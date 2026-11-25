@@ -585,7 +585,13 @@ export class InspectionSession {
               console.warn('merged RGB develop failed; using the gray view', err);
             }
             if (!bitmap) {
-              const values = downsampleU16(m.pixels, m.width, m.height, outW, outH);
+              // gray fallback: sample a single channel (Bayer mosaic, or the green
+              // channel of a linear RGB super-resolution result)
+              const stride = m.linear ? 3 : 1;
+              const chan = m.linear ? 1 : 0;
+              const gray = new Uint16Array(m.width * m.height);
+              for (let i = 0; i < gray.length; i++) gray[i] = m.pixels[i * stride + chan];
+              const values = downsampleU16(gray, m.width, m.height, outW, outH);
               const black = m.blackLevel.reduce((a, b) => a + b, 0) / m.blackLevel.length;
               let max = 0;
               for (let i = 0; i < values.length; i++) {
@@ -602,7 +608,7 @@ export class InspectionSession {
           bitmap,
           crop,
           info: developed
-            ? `merged result of ${m.count} frames · developed RGB (demosaic, WB, color matrix, sRGB) · "Download DNG" below`
+            ? `merged result of ${m.count} frames · developed RGB (${m.linear ? 'linear RGB — no demosaic needed' : 'demosaic'}, WB, color matrix, sRGB) · "Download DNG" below`
             : `merged result of ${m.count} frames · gray tonemap (flashraw develop failed) · "Download DNG" below`,
         };
       }

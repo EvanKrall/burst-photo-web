@@ -11,6 +11,7 @@ import { initGPU, GPUContext } from './gpu.js';
 import { WGSL } from './kernels.js';
 import { alignMergeSpatial } from './pipeline.js';
 import { alignMergeFrequencyDomain } from './merge_frequency.js';
+import { alignMergeSuperres } from './merge_superres.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
 import { decodeRaw } from './raw.js';
@@ -70,6 +71,7 @@ const DEFAULT_TIMINGS = { // ms, used until localStorage has real measurements
   decodePerShot: 120,
   alignMergePerShot: 900,
   alignMergePerShotHQ: 3600,
+  alignMergePerShotSR: 2600,
   dng: 500,
   preview: 500,
 };
@@ -108,11 +110,14 @@ function recordTiming(key, ms) {
 
 // Re-weight the bar for a burst of nShots: scale the per-shot stages by shot
 // count, keep the constant stages fixed, normalize the widths to [0, 1].
+// algorithm: 'fast' | 'hq' | 'sr' (all super-res zoom levels share one estimate).
 function planStageWidths(nShots, algorithm = 'fast') {
   const est = loadTimingEstimates();
   const weight = {
     decode: est.decodePerShot * nShots,
-    alignMerge: (algorithm === 'hq' ? est.alignMergePerShotHQ : est.alignMergePerShot) * nShots,
+    alignMerge: (algorithm === 'hq' ? est.alignMergePerShotHQ
+      : algorithm === 'sr' ? est.alignMergePerShotSR
+      : est.alignMergePerShot) * nShots,
     dng: est.dng,
     preview: est.preview,
   };
@@ -123,6 +128,14 @@ function planStageWidths(nShots, algorithm = 'fast') {
     PROGRESS_STAGES[stage] = [acc, end];
     acc = end;
   }
+}
+
+// Merge-algorithm select value → the keys used for planning/timings/logging.
+// 'sr1' | 'sr2' | 'sr3' select the super-resolution merge at a zoom factor.
+function algorithmSetting() {
+  const value = document.getElementById('mergeAlgorithm').value;
+  if (value.startsWith('sr')) return { algorithm: 'sr', zoom: Number(value.slice(2)) || 1 };
+  return { algorithm: value === 'hq' ? 'hq' : 'fast', zoom: 1 };
 }
 
 let loadedFrames = []; // [{ name, width, height, data, blackLevel, whiteLevel, cfa, colorMatrix, make, model }]
@@ -196,7 +209,7 @@ async function loadFiles(fileList) {
   showPane('progress');
 
   // size the bar for this burst (the selected algorithm's per-shot merge cost)
-  planStageWidths(files.length, document.getElementById('mergeAlgorithm').value === 'hq' ? 'hq' : 'fast');
+  planStageWidths(files.length, algorithmSetting().algorithm);
 
   let decodeMsTotal = 0;
   try {
@@ -438,7 +451,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       searchDistance: Number(document.getElementById('searchDistance').value),
       noiseReduction: Number(document.getElementById('noiseReduction').value),
     };
-    const algorithm = document.getElementById('mergeAlgorithm').value === 'hq' ? 'hq' : 'fast';
+    const { algorithm, zoom } = algorithmSetting();
     // validate the reuse offer (grid presence is guaranteed — the inspection aligned
     // every frame — but stay defensive)
     let prealigned = null;
@@ -455,12 +468,18 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
         }
       }
     }
-    const algoName = algorithm === 'hq' ? 'frequency domain (higher quality)' : 'spatial domain (fast)';
-    log(`${prealigned ? 'Merging' : 'Aligning & merging'} ${frames.length} frames (${algoName}, tile=${options.tileSize}, search=${options.searchDistance}, noise=${options.noiseReduction})${prealigned ? ' — reusing the inspection alignment' : ''}…`);
+    const algoName = algorithm === 'hq'
+      ? 'frequency domain (higher quality)'
+      : algorithm === 'sr'
+        ? `super-resolution ${zoom}× (Wronski 2019) — RGB output, linear DNG`
+        : 'spatial domain (fast)';
+    log(`${prealigned ? 'Merging' : 'Aligning & merging'} ${frames.length} frames (${algoName}, tile=${options.tileSize}, search=${options.searchDistance}${algorithm !== 'sr' ? `, noise=${options.noiseReduction}` : ''})${prealigned ? ' — reusing the inspection alignment' : ''}…`);
     if (prealigned) log(`reference: frame ${String(refIdxCapture).padStart(2, '0')} (inspection reference) — the per-frame pyramid search is skipped.`);
 
-    const mergeFn = algorithm === 'hq' ? alignMergeFrequencyDomain : alignMergeSpatial;
-    const result = await mergeFn(gpu, frames, { ...options, prealigned }, (p) => {
+    const mergeFn = algorithm === 'hq' ? alignMergeFrequencyDomain
+      : algorithm === 'sr' ? alignMergeSuperres
+      : alignMergeSpatial;
+    const result = await mergeFn(gpu, frames, { ...options, zoom, prealigned }, (p) => {
       const inner = p.total > 1 ? p.frame / p.total : 1;
       setProgress(stageProgress('alignMerge', inner), `${p.stage} ${p.frame}/${p.total}`);
       const t = p.timings;
@@ -471,20 +490,48 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       log(`align+merge: ${result.timings.totalMs.toFixed(0)} ms ` +
           `(align ${result.timings.alignMs.toFixed(0)} ms, 4 merge iterations ${result.timings.mergeMs.toFixed(0)} ms) — ` +
           `robustness_norm=${result.params.robustnessNorm.toFixed(2)}, read_noise=${result.params.readNoise.toFixed(0)}, max_motion_norm=${result.params.maxMotionNorm.toFixed(2)}, merge canvas ${result.freq.canvasW}×${result.freq.canvasH}`);
+    } else if (algorithm === 'sr') {
+      log(`align+merge: ${result.timings.totalMs.toFixed(0)} ms — ` +
+          `zoom ${zoom}× → ${result.width}×${result.height} RGB, ` +
+          `SNR ≈ ${result.noise.snr.toFixed(1)} dB (k_detail=${result.kernelParams.k_detail.toFixed(2)}, k_denoise=${result.kernelParams.k_denoise.toFixed(1)}, D_th=${result.kernelParams.d_th.toFixed(2)}), ` +
+          `noise fit α=${result.noise.alpha.toExponential(2)}, β=${result.noise.beta.toExponential(2)}`);
+      const med = (arr) => {
+        const s = [...arr].filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+        return s.length ? s[s.length >> 1] : NaN;
+      };
+      for (let i = 0; i < result.flows.length; i++) {
+        const fl = result.flows[i];
+        const mx = [], my = [];
+        for (let k = 0; k < fl.texels.length; k += 2) { mx.push(fl.texels[k]); my.push(fl.texels[k + 1]); }
+        log(`frame ${i + 1}: LK flow median (${med(mx).toFixed(2)}, ${med(my).toFixed(2)}) level-0 px`);
+      }
     } else {
       log(`align+merge: ${result.timings.alignMergeMs.toFixed(0)} ms ` +
           `(prepare ${result.timings.prepareMs.toFixed(0)} ms, finalize ${result.timings.finalizeMs.toFixed(0)} ms) — noise_sd=${result.noiseSd.toFixed(2)}`);
     }
     // Per-shot pipeline cost for the bar's width estimate (per algorithm — the
-    // frequency-domain merge is substantially slower than the spatial one).
-    // totalMs is used deliberately: the CPU-side loop finishes enqueueing long before
-    // the GPU drains, and the drain lands in the final readBack.
-    recordTiming(algorithm === 'hq' ? 'alignMergePerShotHQ' : 'alignMergePerShot', result.timings.totalMs / frames.length);
+    // frequency-domain merge and super-resolution are substantially slower than
+    // the spatial one). totalMs is used deliberately: the CPU-side loop finishes
+    // enqueueing long before the GPU drains, and the drain lands in the final
+    // readBack.
+    const timingKey = algorithm === 'hq' ? 'alignMergePerShotHQ'
+      : algorithm === 'sr' ? 'alignMergePerShotSR' : 'alignMergePerShot';
+    recordTiming(timingKey, result.timings.totalMs / frames.length);
 
     // ---- DNG output (metadata follows Google's HDR+ convention) ----
     setProgress(stageProgress('dng', 0), 'writing DNG');
     const refMeta = frames[0];
     const n = frames.length;
+    const isSr = algorithm === 'sr';
+    // super-resolution output is full RGB (linear DNG) — black level per channel
+    const srBlack3 = isSr
+      ? (() => {
+          const sum = [0, 0, 0], cnt = [0, 0, 0];
+          const cfa = Array.isArray(refMeta.cfa) && refMeta.cfa.length === 4 ? refMeta.cfa : [0, 1, 1, 2];
+          for (let i = 0; i < 4; i++) { const c = Math.min(2, Math.max(0, cfa[i] | 0)); sum[c] += refMeta.blackLevel[i]; cnt[c] += 1; }
+          return sum.map((s, c) => s / Math.max(1, cnt[c]));
+        })()
+      : null;
     const exposureTimes = frames.map((f) => f.exif?.exposureTime).filter((t) => Number.isFinite(t) && t > 0);
     const totalExposure = exposureTimes.length === n
       ? exposureTimes.reduce((a, b) => a + b, 0)
@@ -504,7 +551,8 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     const dngBytes = await writeDNG(result.pixels, {
       width: result.width,
       height: result.height,
-      blackLevel: refMeta.blackLevel,
+      blackLevel: isSr ? srBlack3 : refMeta.blackLevel,
+      linear: isSr,
       whiteLevel: refMeta.whiteLevel,
       cfa: refMeta.cfa,
       colorMatrix: refMeta.colorMatrix,
@@ -516,9 +564,9 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       exif,
     });
     recordTiming('dng', performance.now() - tDng);
-    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB)`);
+    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB)${isSr ? ' — linear RGB (pre-demosaicked, PhotometricInterpretation 34892)' : ''}`);
     const blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
-    const filename = refMeta.name.replace(/\.dng$/i, '') + '_merged_web.dng';
+    const filename = refMeta.name.replace(/\.dng$/i, '') + (isSr ? `_superres${zoom}x_web.dng` : '_merged_web.dng');
     downloadLink.href = URL.createObjectURL(blob);
     downloadLink.download = filename;
     downloadLink.classList.remove('disabled');
@@ -532,7 +580,8 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       dngBytes,
       width: result.width,
       height: result.height,
-      blackLevel: refMeta.blackLevel,
+      blackLevel: isSr ? srBlack3 : refMeta.blackLevel,
+      linear: isSr,
       whiteLevel: refMeta.whiteLevel,
       cfa: refMeta.cfa,
       colorMatrix: refMeta.colorMatrix,

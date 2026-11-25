@@ -644,6 +644,42 @@ try {
     /robustness_norm=[\d.]+, read_noise=\d+, max_motion_norm=[\d.]+, merge canvas \d+×\d+/.test(hqLog.summary || ''),
     hqLog.summary || '(missing)');
 
+  // ---- re-merge with the super-resolution algorithm (2× zoom) through the UI ----
+  // produces a linear RGB DNG at double resolution; the inspection alignment seeds
+  // the Lucas-Kanade subpixel refinement
+  await page.select('#mergeAlgorithm', 'sr2');
+  await page.click('#inspMerge');
+  await page.waitForFunction(() =>
+    document.getElementById('log').textContent.includes('SNR ≈'),
+  { timeout: 300000 });
+  await page.waitForFunction(() => {
+    const b = document.getElementById('inspMergedMode');
+    return b && !b.hidden && b.classList.contains('active') && !document.getElementById('inspectorPane').hidden;
+  }, { timeout: 60000 });
+  const srLog = await page.evaluate(() => {
+    const text = document.getElementById('log').textContent;
+    const summary = text.split('\n').find((l) => l.includes('SNR ≈'));
+    const dims = text.split('\n').find((l) => l.includes('zoom 2×'));
+    return {
+      reuse: text.includes('reusing the inspection alignment'),
+      lkMedians: (text.match(/LK flow median \(([-\d.]+), ([-\d.]+)\)/g) || []).length,
+      dims,
+      summary,
+      downloadName: document.getElementById('download').download,
+    };
+  });
+  check('super-res merge runs through the UI with reused alignment and LK refinement',
+    srLog.reuse && srLog.lkMedians >= 1, JSON.stringify({ reuse: srLog.reuse, lk: srLog.lkMedians }));
+  check('super-res merge logs zoom output dims + SNR-selected kernel tuning',
+    /zoom 2× → \d+×\d+ RGB, SNR ≈ [\d.]+ dB/.test(srLog.summary || '') && srLog.dims,
+    srLog.summary || '(missing)');
+  check('super-res download is a linear-DNG file named for the zoom',
+    srLog.downloadName.endsWith('_superres2x_web.dng'), srLog.downloadName);
+  // the inspector's merged view must develop the linear DNG through flashraw
+  const srView = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
+  check('super-res merged view renders developed linear RGB',
+    srView.includes('linear RGB — no demosaic needed'), srView.slice(0, 110));
+
   check('no page errors during e2e run', pageErrors.length === 0,
     pageErrors.slice(0, 3).join(' | '));
 } catch (err) {

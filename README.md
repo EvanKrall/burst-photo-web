@@ -16,12 +16,20 @@ hot-pixel suppression, no exposure bracketing. Both of Burst Photo's merging
 algorithms are ported: **Fast** (spatial domain) and **Higher quality**
 (frequency domain — 8×8-merge-tile FFTs with Wiener shrinkage, sub-pixel
 alignment via the Fourier shift theorem, and four displaced tile grids whose
-raised-cosine windows sum to exactly 1). The reference frame can be
-designated freely from the alignment inspector. See "PoC scope" below.
+raised-cosine windows sum to exactly 1) — plus a third family Burst Photo
+doesn't have: **Handheld Multi-Frame Super-Resolution** (Wronski et al. 2019,
+the algorithm behind Google's Super-Res Zoom / Night Sight merge). Super-res
+merges the raw burst straight to a full RGB image — no demosaic step — at 1×,
+2× or 3× the input resolution, and downloads as a **linear DNG**
+(PhotometricInterpretation 34892, pre-demosaicked RGB raw) instead of a Bayer
+DNG. The reference frame can be designated freely from the alignment inspector
+(its integer alignment grids seed the super-res pipeline's Lucas-Kanade
+subpixel refinement). See "PoC scope" below.
 
 The flashraw integration and the DNG writer are verified headlessly
 (`npm test`: synthetic Bayer frame → DNG → flashraw decode → exact pixel +
-metadata round-trip, 20 checks). The WGSL kernels are verified on a real GPU
+metadata round-trip, plus the same for a linear RGB DNG — 40+ checks). The
+WGSL kernels are verified on a real GPU
 (`npm run smoke`: opens a Chrome window, compiles the shader module, then runs
 the full pipeline plus the alignment inspection on synthetic bursts on your
 actual GPU — identical frames must round-trip exactly, a (2,1)-shifted
@@ -30,9 +38,18 @@ known shift, and ROI scoring must separate rigid frames from a moved subject;
 the frequency-domain merge additionally verifies the FFT pair against the
 raised-cosine window, geometry/robustness derivations against the Swift
 formulas, identical-frame exactness, shift tracking, determinism, and
-bit-identical alignment-grid reuse).
+bit-identical alignment-grid reuse; the super-resolution merge additionally
+verifies 1× per-channel exactness (also on a frame with non-zero padding and
+a GBRG CFA), the kernel-anisotropy orientation (Ω's narrow axis must be
+perpendicular to vertical, horizontal and ±45° gratings), Lucas-Kanade
+refinement of a 0.5 px sub-pixel shift, 2× output that beats nearest-neighbor
+upscaling against a true sub-pixel scene, determinism, noise robustness, and
+bit-identical grid reuse).
 `npm run e2e` additionally drives the real page (decode → inspector → frame
-selection → merge → preview) with a synthetic DNG burst. All suites currently
+selection → merge → preview) with a synthetic DNG burst, including re-merges
+through the UI with the frequency-domain and super-resolution algorithms (the
+latter verifying the linear-DNG download name and the inspector's developed
+linear-RGB view). All suites currently
 pass.
 
 ## flashraw integration notes (verified against v0.4.0 source)
@@ -64,7 +81,7 @@ dist/ contains exactly what a web server needs:
 ```
 dist/
 ├── index.html
-├── src/                    # the 7 JS modules, unchanged
+├── src/                    # the 8 JS modules, unchanged
 └── vendor/flashraw/dist/   # flashraw JS glue + .wasm binaries
 ```
 
@@ -119,9 +136,15 @@ designates the selected frame as the burst's reference — the whole burst is
 re-aligned against it and the inspection view rebuilds with your frame
 selection and subject area carried over. The **Merge algorithm** select in
 the left panel switches between *Fast (spatial)* — Burst Photo's default —
-and *Higher quality (frequency)*, which merges in the frequency domain for
+*Higher quality (frequency)*, which merges in the frequency domain for
 less noise at the cost of ~9× the merge time (measured on a 10-frame 24 MP
-burst: 1.3 s vs 12 s after inspection).
+burst: 1.3 s vs 12 s after inspection), and *Super-resolution 1×/2×/3×*
+(Wronski et al. 2019), which produces a full-RGB merged image at up to 3×
+the input resolution — hand tremor supplies the sub-pixel offsets, per-tile
+Lucas-Kanade refinement measures them, anisotropic Gaussian kernels merge
+the aliased samples, and a per-channel robustness model (with a noise model
+fitted from the burst itself) rejects motion and misalignment. Super-res
+output downloads as a linear DNG (RGB raw — no demosaic needed downstream).
 
 **Input formats**: everything flashraw decodes — DNG, NEF/NRW, ARW/SR2/SRF/ARQ,
 CR2/CR3/CRW, RAF, RW2/RWL, ORF, PEF, SRW, MRW, IIQ, 3FR/FFF, KDC/DCR/DCS, ERF,
@@ -176,6 +199,12 @@ src/merge_frequency.js port of merge/frequency.swift ("Higher quality" algorithm
                       FFT-based merge over four displaced merge-tile grids; aligns once
                       on the shared alignment padding and re-places frames into
                       per-iteration canvases so inspection grids stay reusable
+src/merge_superres.js Handheld Multi-Frame Super-Resolution (Wronski et al. 2019):
+                      pyramid block matching + per-tile Lucas-Kanade subpixel
+                      refinement, structure-tensor merge kernels, noise-model-
+                      corrected per-channel robustness, gather-merge to an RGB
+                      grid at 1×/2×/3× zoom (strip-tiled accumulation bounds the
+                      GPU memory; output is linear RGB, written as a linear DNG)
 src/kernels.js        WGSL compute kernels (ports of the Metal kernels)
 src/inspect.js        alignment inspection session (port of inspect/inspect.swift):
                       align-only pass, per-frame alignment grids, on-demand warped/
@@ -189,7 +218,8 @@ src/inspector.js      inspection UI (port of inspect/AlignmentInspectorView.swif
                       frame list with scores/checkboxes, zoomable image with anchor
                       point + subject-area selection, render queue, merge bar
 src/gpu.js            WebGPU helpers (buffers, dispatch, readback, uniform packing)
-src/dng_writer.js     minimal 16-bit uncompressed Bayer DNG writer (phone-DNG style)
+src/dng_writer.js     minimal 16-bit uncompressed DNG writer — Bayer (phone-DNG style)
+                      and linear RGB (PhotometricInterpretation 34892) variants
 server.mjs            zero-dependency static server
 ```
 
@@ -362,32 +392,79 @@ alignment-field color mapping (`render_alignment_color`) runs on the CPU in
 `src/viz.js` — the tile grids are tiny, and the texels are already read back
 for scoring.
 
-## PoC simplifications (vs Burst Photo)
+### Super-resolution merge (13 new WGSL kernels, `sr_*` prefix)
 
-1. Spatial merge only (the app's "Fast" mode). The frequency-domain merge
-   (12 kernels incl. tiled FFT) is the natural next milestone — WGSL workgroup
-   storage maps well to the Metal threadgroup FFT.
-2. No `correct_upsampling_error` — alignment quality at moving-object borders
+New for the Wronski 2019 port — no Metal originals exist (Google shipped
+OpenGL ES shaders): all kernels written from the paper + its supplemental
+parameters, cross-checked against the two public reference implementations
+(kunzmi/ImageStackAlignator and the numba/cuda re-implementation), which
+document where the paper is ambiguous or wrong (see the WGSL comments for
+the point-by-point list).
+
+| Kernel | Purpose |
+|---|---|
+| `sr_guide` | half-res RGB guide image (+ luma) from the padded Bayer plane |
+| `blur_rgba` | separable binomial vec4 blur (isolates high-freq noise for the fit) |
+| `sr_noise_moments` | per-pixel moments for the σ² = α·μ + β noise-model fit |
+| `sr_stats` | 3×3 per-channel means/variances of the guide image |
+| `sr_tensor` | GAT'd structure tensor → merge-kernel covariance Ω (eq. 3-4) |
+| `sr_grad` | central-difference gradients of the reference's level-0 plane |
+| `sr_hessian` | per-tile LK Hessian (constant across frames/iterations) |
+| `sr_grid_i32_to_f32` | integer alignment grid → float grid (LK input) |
+| `sr_lk` | one Lucas-Kanade iteration per tile (subpixel alignment, §3.2) |
+| `sr_motion_s` | motion prior M over 3×3 tiles → robustness scale s (eq. 7-8) |
+| `sr_robust` | per-channel robustness R = s·exp(−d²/σ²) − t (eq. 5-6) |
+| `sr_erode` | 5×5 min erosion of the robustness mask (eq. 9) |
+| `sr_merge` | gather-merge: 9 nearest Bayer samples, exp(−½dᵀΩ⁻¹d)·R̂ weights |
+| `sr_finalize` | per-channel normalization → 16-bit RGB |
+
+Alignment reuses the existing pyramid block matcher, then refines each tile
+by 3 LK iterations on the level-0 planes (the paper's registration recipe).
+The noise model is fitted from the burst's reference frame (least squares on
+high-frequency residual moments vs brightness — no per-camera calibration),
+and the estimated SNR selects the kernel tuning (§7.2). Output accumulation
+is strip-tiled so the num/den buffers stay bounded even at 3× zoom on 24 MP
+bursts. The result is interleaved 16-bit linear RGB in raw units, written as
+a linear DNG (PhotometricInterpretation 34892, one black level per channel,
+ColorMatrix1/AsShotNeutral preserved) that both flashraw (in-app preview) and
+desktop RAW converters decode directly.
+
+## PoC simplifications (vs Burst Photo / the SR paper)
+
+1. No `correct_upsampling_error` — alignment quality at moving-object borders
    is slightly worse (one of the three candidate re-tests in Hasinoff 2016).
-3. Generic `compute_tile_differences` instead of the 25-candidate fast path
+2. Generic `compute_tile_differences` instead of the 25-candidate fast path
    (correct but slower; costs ~25× full-tile evaluations per level).
-4. No hot-pixel suppression, no exposure correction, no bracketing.
-5. Out-of-bounds reads clamp to edge (Metal returns 0) — border pixels only.
+3. No hot-pixel suppression, no exposure correction, no bracketing.
+4. Out-of-bounds reads clamp to edge (Metal returns 0) — border pixels only.
    Unlike Metal's exact `dispatchThreads`, WebGPU always launches whole
    workgroups, so every kernel guards its invocations against the intended
    grid (without the guards, extra invocations corrupt neighboring rows' —
    discovered by the inspector's tile-cost readbacks).
-6. Output DNG is a minimal phone-style Bayer DNG: IFD0 carries a ≤256 px
+5. Output DNG is a minimal phone-style Bayer DNG (or, for super-resolution, a
+   minimal linear DNG): IFD0 carries a ≤256 px
    uncompressed RGB thumbnail developed through the same flashraw chain as the
    in-app views (demosaic, as-shot WB, color matrix, sRGB — so the icon matches
    Quick Look; macOS Finder uses it for file icons, and without it the icons
    come out black). The full-resolution raw lives in a SubIFD with resolution,
-   bit-depth, CFA, black/white level, color matrix, AsShotNeutral, orientation,
+   bit-depth, CFA (or LinearRaw photometric), black/white level, color matrix,
+   AsShotNeutral, orientation,
    and IFD0 also points to an EXIF sub-IFD
    with burst-adjusted capture parameters (ExposureTime = total integration time
    over the burst; ISO = reference ISO / shot count — the Google HDR+
    convention) plus Make/Model/Software/DateTime. Not copied: lens-correction
    opcodes, lens profiles, full EXIF/maker notes.
+6. Super-resolution specifics: the paper's merge-kernel/robustness parameters
+   are taken from its supplemental material as verified by the public reference
+   implementations (the paper itself misstates the anisotropy measure — λ1/λ2
+   is never in [0,1] — and is ambiguous about whether merge tensors come from
+   every frame or the reference; we use reference-only tensors, sampled at the
+   resampling grid position, as the CUDA reference argues). The robustness
+   noise model is auto-fitted from the burst instead of per-camera calibration
+   (the paper/Monte-Carlo curves assume a calibrated sensor). The inspector's
+   alignment view still shows the integer block-matching field; the SR
+   pipeline's Lucas-Kanade refinement happens at merge time (per-frame medians
+   are logged).
 
 ## Next steps
 
@@ -395,10 +472,13 @@ for scoring.
   for exactly this — parallel decode with per-request cancellation) + OPFS caching.
   Threads need COOP/COEP headers; without them the single-threaded build is used
   and "nothing else changes".
-- Frequency-domain merge (tiled FFT) for "higher quality" mode
 - `correct_upsampling_error` + `compute_tile_differences25`
 - Exposure bracketing + exposure correction
 - Hot-pixel suppression
+- Super-resolution polish: surface the sub-pixel LK flow in the inspector
+  (difference views currently use the integer grid), spatial denoising for
+  regions rejected by the robustness mask (paper §7.4), and an optional
+  tripod-mode synthetic motion (§7.3).
 - Note on a tempting optimization: flashraw can decode straight to GPU-resident
   buffers (`output: 'gpu-raw-u16'`, `init({ gpu: true })`), but those buffers live
   on **flashraw's own GPUDevice** ("passing in an application-created GPUDevice is

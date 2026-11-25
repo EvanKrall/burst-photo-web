@@ -442,6 +442,211 @@ try {
       sessionF.destroy();
     }
 
+    // ---- T15: super-resolution merge (Wronski 2019 port) ----
+    const t15 = {};
+    {
+      const { alignMergeSuperres } = await import('/src/merge_superres.js');
+
+      // T15a: identical frames at 1× — RGB output at W×H, each channel close to
+      // the corresponding Bayer samples (the black pedestal is retained)
+      const refS = mkFrame();
+      const srOpts = { tileSize: 16, searchDistance: 32, zoom: 1 };
+      const rs1 = await alignMergeSuperres(gpu, [refS, mkFrame()], srOpts, null);
+      t15.dims1 = { w: rs1.width, h: rs1.height, len: rs1.pixels.length, rgbLen: W * H * 3 };
+      let dSum = 0, dMax = 0, dN = 0, nonFinite = 0;
+      const cellOf = (x, y) => (y % 2) * 2 + (x % 2);
+      for (let y = 8; y < H - 8; y++) {
+        for (let x = 8; x < W - 8; x++) {
+          const cell = cellOf(x, y);
+          const ch = cell === 0 ? 0 : cell === 3 ? 2 : 1; // RGGB: cell0=R, cells 1/2=G, cell3=B
+          const expected = refS.data[y * W + x];
+          const v = rs1.pixels[(y * W + x) * 3 + ch];
+          if (!Number.isFinite(v)) nonFinite++;
+          const d = Math.abs(v - expected);
+          dSum += d; dMax = Math.max(dMax, d); dN++;
+        }
+      }
+      t15.identical1x = { mean: dSum / dN, max: dMax, nonFinite };
+
+      // T15b: deterministic across runs
+      const rs1b = await alignMergeSuperres(gpu, [refS, mkFrame()], srOpts, null);
+      let drift = 0;
+      for (let i = 0; i < rs1.pixels.length; i++) drift = Math.max(drift, Math.abs(rs1.pixels[i] - rs1b.pixels[i]));
+      t15.deterministic = drift === 0;
+
+      // T15a2: a frame whose padded plane has NON-ZERO padding (the 64×64 frames
+      // above pad to nothing, which hides plane-stride bugs). With identical frames
+      // at 1× every output pixel has exactly one R and one B sample in its gather
+      // window, so those channels must reproduce the reference's Bayer samples
+      // bit-exactly; G averages up to three samples and only needs to stay close.
+      const scene = (x, y) => 20 + 3.0 * x + 2.0 * y + 10 * Math.sin(x * 0.35) * Math.cos(y * 0.3) + 4 * Math.sin(x * 0.11 + y * 0.07)
+        + 8 * Math.sin(x * 0.9) * Math.sin(y * 0.8);   // sub-pixel-sensitive mid frequencies
+      // (run for RGGB and GBRG — the merge must honour the CFA uniforms)
+      {
+        const { deriveAlignmentSetup } = await import('/src/pipeline.js');
+        const W2 = 100, H2 = 60;
+        const setup = deriveAlignmentSetup(W2, H2, srOpts.tileSize, srOpts.searchDistance);
+        t15.padded = { padX: setup.padX, padY: setup.padY, perCfa: {} };
+        for (const cfa of [[0, 1, 1, 2], [1, 1, 2, 0]]) { // RGGB, GBRG
+          const mkPad = () => {
+            const data = new Uint16Array(W2 * H2);
+            for (let y = 0; y < H2; y++) for (let x = 0; x < W2; x++) {
+              const s = scene(x, y);
+              data[y * W2 + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[cellOf(x, y)] + s)));
+            }
+            return { width: W2, height: H2, data, blackLevel: BLACK, whiteLevel: WHITE, cfa, name: 'padded' };
+          };
+          const refP = mkPad();
+          const rp = await alignMergeSuperres(gpu, [refP, mkPad()], srOpts, null);
+          let maxRB = 0, sumG = 0, nG = 0;
+          for (let y = 4; y < H2 - 4; y++) for (let x = 4; x < W2 - 4; x++) {
+            const cell = cellOf(x, y);
+            const ch = cfa[cell];
+            const v = rp.pixels[(y * W2 + x) * 3 + ch];
+            if (ch === 1) { sumG += Math.abs(v - refP.data[y * W2 + x]); nG++; }
+            else maxRB = Math.max(maxRB, Math.abs(v - refP.data[y * W2 + x]));
+          }
+          t15.padded.perCfa[cfa.join('')] = { maxRB, meanG: sumG / nG };
+        }
+      }
+
+      // T15g: kernel orientation — the narrow axis of Ω must be PERPENDICULAR to
+      // the local edge (paper Fig. 7: anisotropy is what suppresses zipper
+      // artifacts). A transposed Ω makes a wide-across / narrow-along kernel that
+      // blurs across edges and lattice-locks the along-edge selection (the 2×
+      // sawtooth/crosshatch seen on real bursts).
+      {
+        const n = 32;
+        const mkGuide = (f) => {
+          const g = new Float32Array(n * n * 4);
+          for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) { g[(y * n + x) * 4 + 3] = f(x, y) * WHITE; }
+          return gpu.storageFromData('sr-tensor-guide', g);
+        };
+        const out = gpu.zeros('sr-tensor-out', n * n * 16);
+        const run = (guide) => {
+          gpu.dispatch('sr_tensor',
+            [{ buffer: guide }, { buffer: out },
+             { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+               [n, n, 1e-6, 1e-6, WHITE, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0]) }],
+            [Math.ceil(n / 8), Math.ceil(n / 8), 1]);
+        };
+        // edge pixels: those with a dominant tensor eigenvalue well above the flat floor
+        // expectedNarrow: unit vector along the gradient; avoid: pixels where the
+        // forward-difference tensor is inherently ill-defined (grating crests)
+        const oriented = async (expectedNarrow, avoid = () => false) => {
+          const o = new Float32Array(await gpu.readBack(out, n * n * 16));
+          let l1Max = 0;
+          for (let i = 0; i < n * n; i++) { const xx = o[4 * i], yy = o[4 * i + 1], xy = o[4 * i + 2]; l1Max = Math.max(l1Max, 0.5 * (xx + yy + Math.hypot(yy - xx, 2 * xy))); }
+          let worst = 0, checked = 0;
+          for (let i = 0; i < n * n; i++) {
+            const px = i % n, py = (i / n) | 0;
+            if (px < 1 || px > n - 2 || py < 1 || py > n - 2) continue;   // clamped 3×3 window at the border
+            if (avoid(px, py)) continue;
+            const xx = o[4 * i], yy = o[4 * i + 1], xy = o[4 * i + 2];
+            const help = Math.sqrt((yy - xx) ** 2 + 4 * xy * xy);
+            const l2 = 0.5 * (xx + yy - help), l1 = 0.5 * (xx + yy + help);
+            if (l1 < 1e-2 * l1Max || (l1 - l2) / (l1 + l2) < 0.5) continue;   // grating extrema / flat: undefined direction
+            let ex, ey; // eigenvector for λ (smallest): (xx−λ) vx + xy vy = 0
+            if (Math.abs(xy) > 1e-12 * Math.max(l1, 1e-20)) { ex = xy; ey = l2 - xx; } else { ex = xx < yy ? 1 : 0; ey = xx < yy ? 0 : 1; }
+            const nrm = Math.hypot(ex, ey) || 1; ex /= nrm; ey /= nrm;
+            const dot = Math.abs(ex * expectedNarrow[0] + ey * expectedNarrow[1]);
+            worst = Math.max(worst, 1 - dot); checked++;
+          }
+          return { worst, checked };
+        };
+        // smooth sinusoidal gratings (period 16): a well-defined gradient
+        // direction at every pixel, unlike a discrete 45° staircase whose corner
+        // gradients see axis-aligned rungs
+        const grating = (f) => mkGuide((x, y) => 0.5 + 0.3 * Math.sin(2 * Math.PI * f(x, y) / 16));
+        run(grating((x) => x));                                         // vertical bands → gradient along x
+        const vert = await oriented([1, 0]);
+        run(grating((x, y) => y));                                      // horizontal bands → gradient along y
+        const horiz = await oriented([0, 1]);
+        // crests of sin(2π(x±y)/16) sit on x±y ≡ 4 (mod 8): the corner gradients
+        // there straddle the crest and disagree in sign, so the orientation is
+        // undefined by construction — exclude a 2-px band around them
+        const crest = (k) => { const m = ((k - 4) % 8 + 8) % 8; return m <= 2 || m >= 6; };
+        run(grating((x, y) => x + y));                                  // 45° bands → gradient along (1,1)/√2
+        const diag = await oriented([Math.SQRT1_2, Math.SQRT1_2], (x, y) => crest(x + y));
+        run(grating((x, y) => x - y));                                  // −45° bands → gradient along (1,−1)/√2
+        const diag2 = await oriented([Math.SQRT1_2, -Math.SQRT1_2], (x, y) => crest(x - y));
+        t15.orientation = { vert, horiz, diag, diag2 };
+      }
+
+      // T15c: subpixel flow — a comp frame sampled at a (−0.5, −0.5) sensor-px
+      // offset must yield a refined flow of ≈ (+0.25, +0.25) level-0 px (the
+      // integer pyramid search alone cannot see sub-pixel shifts)
+      const mkShiftFrame = (ox, oy) => {
+        const data = new Uint16Array(W * H);
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          data[y * W + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[cellOf(x, y)] + scene(x - ox, y - oy))));
+        }
+        return { width: W, height: H, data, blackLevel: BLACK, whiteLevel: WHITE, cfa: [0, 1, 1, 2], name: `shift(${ox},${oy})` };
+      };
+      const rsHalf = await alignMergeSuperres(gpu, [mkShiftFrame(0, 0), mkShiftFrame(0.5, 0.5)], srOpts, null);
+      const fl = rsHalf.flows[0];
+      const med = (arr) => { const s = [...arr].sort((a, b) => a - b); return s[s.length >> 1]; };
+      const mfx = [], mfy = [];
+      for (let k = 0; k < fl.texels.length; k += 2) { mfx.push(fl.texels[k]); mfy.push(fl.texels[k + 1]); }
+      t15.subpixelFlow = { mx: med(mfx), my: med(mfy) };
+
+      // T15d: 2× zoom — dims double and the merged result tracks a known
+      // sub-pixel-shifted burst closer than a bilinear upscale of the reference
+      const z = 2;
+      const rs2 = await alignMergeSuperres(gpu, [mkShiftFrame(0, 0), mkShiftFrame(0.5, 0.5)], { ...srOpts, zoom: z }, null);
+      t15.dims2 = { w: rs2.width, h: rs2.height };
+      // ground-truth green signal at each output site's scene position
+      const sceneAt = (xo, oy2) => scene((xo + 0.5) / z - 0.5, (oy2 + 0.5) / z - 0.5);
+      let srErr = 0, srN = 0;
+      for (let y = 16; y < rs2.height - 16; y++) {
+        for (let x = 16; x < rs2.width - 16; x += 2) { // green channel every other px is plenty
+          const v = rs2.pixels[(y * rs2.width + x) * 3 + 1];
+          srErr += Math.abs(v - BLACK[1] - sceneAt(x, y)); srN++; // output keeps the black pedestal
+        }
+      }
+      srErr /= srN;
+      // bilinear upscale of the reference green (nearest same-color samples per site →
+      // use the raw reference, bilinear in x then y on the R-grid would mix colors, so
+      // compare against nearest-neighbor upscale of green samples — the honest baseline
+      let nnErr = 0;
+      for (let y = 16; y < rs2.height - 16; y++) {
+        for (let x = 16; x < rs2.width - 16; x += 2) {
+          const sx = Math.min(W - 1, Math.max(0, Math.round((x + 0.5) / z - 0.5)));
+          const sy = Math.min(H - 1, Math.max(0, Math.round((y + 0.5) / z - 0.5)));
+          nnErr += Math.abs(refS.data[sy * W + sx] - BLACK[cellOf(sx, sy)] - sceneAt(x, y));
+        }
+      }
+      nnErr /= srN;
+      t15.zoom2 = { srErr, nnErr };
+
+      // T15e: a wildly noisy comparison frame must not poison the merge (finite output)
+      const noisy = mkFrame(2, 1);
+      for (let i = 0; i < noisy.data.length; i++) {
+        noisy.data[i] = Math.max(0, Math.min(WHITE - 1, noisy.data[i] + Math.round(((Math.sin(i * 12.9898) * 43758.5453) % 1) * 300)));
+      }
+      const rsN = await alignMergeSuperres(gpu, [refS, noisy], srOpts, null);
+      let nf = 0;
+      for (let i = 0; i < rsN.pixels.length; i++) if (!Number.isFinite(rsN.pixels[i])) nf++;
+      t15.noisyFinite = nf;
+
+      // T15f: inspection-grid reuse == fresh alignment (bit-identical), like the
+      // other two pipelines
+      const framesS = [mkFrame(0, 0), mkFrame(2, 1), mkFrame(-1, 2)];
+      const sessionS = await performInspection(gpu, framesS,
+        { tileSize: srOpts.tileSize, searchDistance: srOpts.searchDistance, refIdx: 0 }, null);
+      const gridsS = framesS.map((_, i) => {
+        const f = sessionS.frameList.find((fr) => fr.idx === i);
+        return f && !f.isRef ? { texels: f.texels, w: sessionS.tileInfo.w, h: sessionS.tileInfo.h } : null;
+      });
+      const rSrFresh = await alignMergeSuperres(gpu, framesS, srOpts, null);
+      const rSrReuse = await alignMergeSuperres(gpu, framesS, { ...srOpts, prealigned: gridsS }, null);
+      let srReuseDelta = 0;
+      for (let i = 0; i < rSrFresh.pixels.length; i++) srReuseDelta = Math.max(srReuseDelta, Math.abs(rSrFresh.pixels[i] - rSrReuse.pixels[i]));
+      t15.reuseIdentical = srReuseDelta === 0;
+      t15.snr = rs1.noise.snr;
+      sessionS.destroy();
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -457,6 +662,7 @@ try {
       t9,
       t7,
       t10,
+      t15,
     };
   });
 
@@ -531,6 +737,36 @@ try {
     check('T14 frequency merge: fresh alignment == inspection-grid reuse (bit-identical)',
       out.t10.reuseIdentical);
     console.log('T10 details:', JSON.stringify(out.t10, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
+
+    // ---- super-resolution merge (T15) ----
+    check('T15 padded plane (non-zero padX/padY) keeps R/B bit-exact vs the reference samples, RGGB + GBRG',
+      out.t15.padded.padX > 0 && out.t15.padded.padY > 0
+      && Object.values(out.t15.padded.perCfa).every((r) => r.maxRB === 0 && r.meanG < 6),
+      JSON.stringify(out.t15.padded));
+    check('T15 kernel anisotropy: the narrow axis of Ω is perpendicular to the edge (vertical, horizontal, ±45° gratings)',
+      ['vert', 'horiz', 'diag', 'diag2'].every((k) => out.t15.orientation[k].checked >= 4 && out.t15.orientation[k].worst < 0.02),
+      JSON.stringify(out.t15.orientation, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
+    check('T15 1× output is RGB at W×H',
+      out.t15.dims1.w === 64 && out.t15.dims1.h === 64 && out.t15.dims1.len === out.t15.dims1.rgbLen,
+      JSON.stringify(out.t15.dims1));
+    check('T15 1× identical frames: no non-finite samples', out.t15.identical1x.nonFinite === 0,
+      `nonFinite=${out.t15.identical1x.nonFinite}`);
+    check('T15 1× identical frames: channels ≈ Bayer samples (mean < 6, max < 40)',
+      out.t15.identical1x.mean < 6 && out.t15.identical1x.max < 40,
+      `mean=${out.t15.identical1x.mean?.toFixed(2)} max=${out.t15.identical1x.max?.toFixed(1)} (SNR est ${out.t15.snr?.toFixed(1)} dB)`);
+    check('T15 merge is deterministic across runs', out.t15.deterministic);
+    check('T15 LK refines a 0.5 px sub-pixel shift to ≈ (0.25, 0.25) level-0 px',
+      Math.abs(out.t15.subpixelFlow.mx - 0.25) < 0.15 && Math.abs(out.t15.subpixelFlow.my - 0.25) < 0.15,
+      `median flow (${out.t15.subpixelFlow.mx?.toFixed(3)}, ${out.t15.subpixelFlow.my?.toFixed(3)}) l0-px`);
+    check('T15 2× output dims double', out.t15.dims2.w === 128 && out.t15.dims2.h === 128,
+      JSON.stringify(out.t15.dims2));
+    check('T15 2× merge beats nearest-neighbor upscale against the true sub-pixel scene',
+      out.t15.zoom2.srErr < out.t15.zoom2.nnErr,
+      `SR err=${out.t15.zoom2.srErr?.toFixed(2)} vs NN err=${out.t15.zoom2.nnErr?.toFixed(2)}`);
+    check('T15 noisy comparison frame keeps the merge finite', out.t15.noisyFinite === 0,
+      `nonFinite=${out.t15.noisyFinite}`);
+    check('T15 super-res: fresh alignment == inspection-grid reuse (bit-identical)', out.t15.reuseIdentical);
+    console.log('T15 details:', JSON.stringify(out.t15, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
   }
 } catch (err) {
   console.log('FAIL  smoke test crashed —', String(err?.stack || err).slice(0, 1200));

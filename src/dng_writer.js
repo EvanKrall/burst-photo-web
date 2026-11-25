@@ -19,6 +19,14 @@
 //   - ExposureTime = TOTAL integration time (sum over the burst)
 //   - ISOSpeedRatings = reference ISO / number of shots
 //
+// Linear DNG output (meta.linear === true, used by the super-resolution merge,
+// which produces full RGB instead of a Bayer mosaic): the raw SubIFD stores
+// interleaved 16-bit RGB with PhotometricInterpretation = LinearRaw (34892)
+// instead of CFA — a "pre-demosaicked DNG" per the DNG spec. All other tags
+// (color matrix, AsShotNeutral, white/black levels, EXIF) are unchanged, so
+// RAW converters treat it like camera raw. blackLevel must be [r, g, b]
+// (one value per channel) for linear output.
+//
 // @param {Uint16Array} pixels Bayer mosaic, width*height
 // @param {object} meta {
 //   width, height,
@@ -130,18 +138,49 @@ function poolBayer(pixels, W, H, outW, outH, f) {
   return out;
 }
 
+// Box-average an interleaved RGB image down by an integer factor (linear DNG
+// thumbnails). Every channel is averaged over the same pixels, so no parity
+// bookkeeping is needed.
+function poolRgb(pixels, W, H, outW, outH, f) {
+  const out = new Uint16Array(outW * outH * 3);
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      let r = 0, g = 0, b = 0, n = 0;
+      for (let dy = 0; dy < f; dy++) {
+        const sy = y * f + dy;
+        if (sy >= H) break;
+        for (let dx = 0; dx < f; dx++) {
+          const sx = x * f + dx;
+          if (sx >= W) break;
+          const i = (sy * W + sx) * 3;
+          r += pixels[i]; g += pixels[i + 1]; b += pixels[i + 2];
+          n++;
+        }
+      }
+      const o = (y * outW + x) * 3;
+      out[o] = Math.round(r / n);
+      out[o + 1] = Math.round(g / n);
+      out[o + 2] = Math.round(b / n);
+    }
+  }
+  return out;
+}
+
 // Develop the ≤256 px thumbnail through the flashraw chain on a pooled-down
 // copy of the mosaic (developing the full ~24 MP frame would be 100× the work
 // for the same 252×168 result). Uses buildDng on the small mosaic — NOT
-// writeDNG — to avoid infinite recursion.
+// writeDNG — to avoid infinite recursion. Linear RGB input is pooled with a
+// plain box average and marked linear so the temp DNG decodes the same way.
 async function developThumbnail(pixels, meta) {
   const f = Math.max(2, Math.ceil(meta.width / (2 * THUMB_MAX_PX)));
   const factor = f + (f % 2); // round up to even
   const sw = Math.max(2, Math.floor(meta.width / factor));
   const sh = Math.max(2, Math.floor(meta.height / factor));
-  const small = poolBayer(pixels, meta.width, meta.height, sw, sh, factor);
+  const small = meta.linear
+    ? poolRgb(pixels, meta.width, meta.height, sw, sh, factor)
+    : poolBayer(pixels, meta.width, meta.height, sw, sh, factor);
   const temp = buildDng(small, { ...meta, width: sw, height: sh }, ONE_PIXEL_THUMB);
-  const dev = await developPreview(temp, { demosaic: 'half-size' });
+  const dev = await developPreview(temp, { demosaic: meta.linear ? 'bilinear' : 'half-size' });
   const bytes = new Uint8Array(dev.width * dev.height * 3);
   for (let i = 0, j = 0; i < dev.rgba.length; i += 4) {
     bytes[j++] = dev.rgba[i];
@@ -160,9 +199,11 @@ function buildDng(pixels, meta, thumb) {
     Number.isFinite(meta.orientation) && meta.orientation >= 1 && meta.orientation <= 8
       ? meta.orientation
       : 1;
+  const linear = meta.linear === true;
+  const bytesPerPixel = linear ? 6 : 2; // interleaved RGB16 vs single-channel Bayer
 
   const blackLevels = Array.isArray(meta.blackLevel) ? meta.blackLevel : [meta.blackLevel];
-  const perCell = blackLevels.length === 4 && blackLevels.every((b) => Number.isFinite(b));
+  const perCell = !linear && blackLevels.length === 4 && blackLevels.every((b) => Number.isFinite(b));
   const white = Number.isFinite(meta.whiteLevel) && meta.whiteLevel > 0 ? meta.whiteLevel : 65535;
   const cfa = meta.cfa && meta.cfa.length === 4 ? meta.cfa : [0, 1, 1, 2]; // RGGB fallback
   const cameraName = meta.model ? `${meta.make || ''} ${meta.model}`.trim() : 'burst-photo-web';
@@ -192,26 +233,35 @@ function buildDng(pixels, meta, thumb) {
     new IFDEntry(50708, ASCII, strBytes(cameraName)),    // UniqueCameraModel
   ];
 
-  // ---- raw SubIFD: the full-resolution Bayer image ----
+  // ---- raw SubIFD: the full-resolution image (Bayer CFA, or linear RGB for
+  //      pre-demosaicked / super-resolution output) ----
   const rawEntries = [
     new IFDEntry(254, LONG, [0]),                        // NewSubfileType: full resolution
     new IFDEntry(256, LONG, [width]),                    // ImageWidth
     new IFDEntry(257, LONG, [height]),                   // ImageLength
-    new IFDEntry(258, SHORT, [16]),                      // BitsPerSample
+    new IFDEntry(258, SHORT, linear ? [16, 16, 16] : [16]), // BitsPerSample
     new IFDEntry(259, SHORT, [1]),                       // Compression: none
-    new IFDEntry(262, SHORT, [32803]),                   // PhotometricInterpretation: CFA
+    new IFDEntry(262, SHORT, [linear ? 34892 : 32803]),  // PhotometricInterpretation: LinearRaw / CFA
     new IFDEntry(274, SHORT, [orientation]),             // Orientation
     new IFDEntry(273, LONG, [0]),                        // StripOffsets (patched)
-    new IFDEntry(277, SHORT, [1]),                       // SamplesPerPixel
+    new IFDEntry(277, SHORT, [linear ? 3 : 1]),          // SamplesPerPixel
     new IFDEntry(278, LONG, [height]),                   // RowsPerStrip
-    new IFDEntry(279, LONG, [width * height * 2]),       // StripByteCounts
+    new IFDEntry(279, LONG, [width * height * bytesPerPixel]), // StripByteCounts
     new IFDEntry(284, SHORT, [1]),                       // PlanarConfiguration: chunky
-    new IFDEntry(33421, SHORT, [2, 2]),                  // CFARepeatPatternDim
-    new IFDEntry(33422, BYTE, cfa),                      // CFAPattern
-    blackTag(perCell, blackLevels),
-    new IFDEntry(50713, SHORT, perCell ? [2, 2] : [1, 1]),  // BlackLevelRepeatDim (0xC619)
-    new IFDEntry(50717, LONG, [white]),                  // WhiteLevel
   ];
+  if (linear) {
+    // LinearRaw: one black level per channel (BlackLevelRepeatDim [1,1] × 3 samples)
+    const bl3 = blackLevels.length === 3 && blackLevels.every((b) => Number.isFinite(b))
+      ? blackLevels : [0, 0, 0];
+    rawEntries.push(new IFDEntry(50714, RATIONAL, bl3.map((b) => rational(b)))); // BlackLevel
+    rawEntries.push(new IFDEntry(50713, SHORT, [1, 1]));    // BlackLevelRepeatDim
+  } else {
+    rawEntries.push(new IFDEntry(33421, SHORT, [2, 2]));    // CFARepeatPatternDim
+    rawEntries.push(new IFDEntry(33422, BYTE, cfa));        // CFAPattern
+    rawEntries.push(blackTag(perCell, blackLevels));
+    rawEntries.push(new IFDEntry(50713, SHORT, perCell ? [2, 2] : [1, 1]));  // BlackLevelRepeatDim (0xC619)
+  }
+  rawEntries.push(new IFDEntry(50717, LONG, [white]));    // WhiteLevel
 
   if (meta.make) entries.push(new IFDEntry(271, ASCII, strBytes(meta.make)));   // Make
   if (meta.model) entries.push(new IFDEntry(272, ASCII, strBytes(meta.model))); // Model
@@ -271,7 +321,7 @@ function buildDng(pixels, meta, thumb) {
   const rawIfdValOff = rawIfdOff + rawIfdSize;
   const thumbOffset = align2(rawIfdValOff + valuesSize(rawEntries));
   const pixelOffset = align2(thumbOffset + thumbBytes.length);
-  const fileLength = pixelOffset + width * height * 2;
+  const fileLength = pixelOffset + width * height * bytesPerPixel;
 
   const buf = new ArrayBuffer(fileLength);
   const dv = new DataView(buf);
@@ -323,7 +373,8 @@ function buildDng(pixels, meta, thumb) {
   // ---- thumbnail pixels: RGB8, display-oriented (flashraw applied the orientation) ----
   u8.set(thumbBytes, thumbOffset);
 
-  // ---- pixel data: little-endian 16-bit samples ----
+  // ---- pixel data: little-endian 16-bit samples (Bayer, or interleaved RGB
+  //      for linear DNG output) ----
   let p = pixelOffset;
   for (let i = 0; i < pixels.length; i++) {
     dv.setUint16(p, pixels[i], true);

@@ -52,18 +52,18 @@ const check = (label, ok, detail = '') => {
 
 // ---- structure sanity: parse the TIFF IFDs back ----
 const dv = new DataView(dng.buffer, dng.byteOffset, dng.byteLength);
-const parseIfd = (off) => {
+const parseIfd = (view, off) => {
   const tags = new Map();
-  const n = dv.getUint16(off, true);
+  const n = view.getUint16(off, true);
   for (let i = 0; i < n; i++) {
     const e = off + 2 + i * 12;
-    tags.set(dv.getUint16(e, true), { type: dv.getUint16(e + 2, true), count: dv.getUint32(e + 4, true), value: dv.getUint32(e + 8, true) });
+    tags.set(view.getUint16(e, true), { type: view.getUint16(e + 2, true), count: view.getUint32(e + 4, true), value: view.getUint32(e + 8, true) });
   }
   return tags;
 };
 check('TIFF magic II*', dv.getUint16(0, true) === 0x4949 && dv.getUint16(2, true) === 42);
 const ifdOff = dv.getUint32(4, true);
-const tags = parseIfd(ifdOff);
+const tags = parseIfd(dv, ifdOff);
 check('IFD0 entry count', tags.size >= 15, `${tags.size} entries`);
 
 // IFD0 is the thumbnail (DNG spec): reduced-resolution uncompressed RGB
@@ -84,7 +84,7 @@ check('thumbnail shows the gradient (non-black pixels)', thumbNonBlack > thumbW 
 
 check('SubIFDs pointer present (330)', tags.has(330));
 const rawOff = tags.get(330).value;
-const rawTags = parseIfd(rawOff);
+const rawTags = parseIfd(dv, rawOff);
 check('raw SubIFD: CFA photometric (262=32803)', rawTags.get(262)?.value === 32803);
 check('raw SubIFD: bits per sample (258=16)', rawTags.get(258)?.value === 16);
 check('raw SubIFD: full resolution (254=0)', rawTags.get(254)?.value === 0);
@@ -100,7 +100,7 @@ check('DateTime tag (306)', tags.has(306));
 // ---- EXIF sub-IFD: parse it back and verify burst-adjusted values ----
 check('ExifIFDPointer present (34665)', tags.has(34665));
 const exifOff = tags.get(34665).value;
-const exifTags = parseIfd(exifOff);
+const exifTags = parseIfd(dv, exifOff);
 check('EXIF IFD entry count', exifTags.size >= 5, `${exifTags.size} entries`);
 const readRational = (tag) => {
   const t = exifTags.get(tag);
@@ -164,6 +164,74 @@ const cm = pickColorMatrix(frame.colorMatrices, 'test');
 check('colorMatrix extracted (9 values)', Array.isArray(cm) && cm.length === 9, cm ? `illuminant-based, [${cm.slice(0, 3).map((v) => v.toFixed(2))}…]` : 'null');
 
 raw.close();
+
+// ============================================================ linear DNG
+// The super-resolution merge outputs full RGB — written as a linear DNG
+// (PhotometricInterpretation 34892 LinearRaw, interleaved 16-bit RGB). Same
+// round-trip as above: our writer → flashraw decode → exact pixels + metadata.
+
+const rgbPixels = new Uint16Array(W * H * 3);
+for (let y = 0; y < H; y++) {
+  for (let x = 0; x < W; x++) {
+    const i = (y * W + x) * 3;
+    rgbPixels[i] = BLACK[0] + Math.round((x / W) * 1500);
+    rgbPixels[i + 1] = BLACK[1] + Math.round(((x + y) / (W + H)) * 1500);
+    rgbPixels[i + 2] = BLACK[3] + Math.round((y / H) * 1200);
+  }
+}
+const SR_BLACK = [200, 203, 205]; // R, G (avg of the two greens), B
+const linDng = await writeDNG(rgbPixels, {
+  width: W,
+  height: H,
+  blackLevel: SR_BLACK,
+  linear: true,
+  whiteLevel: WHITE,
+  colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622],
+  orientation: 1,
+  make: 'TestCam',
+  model: 'PoC-SR',
+  whiteBalance: [2.1, 1, 1.9, 1],
+  exif: { exposureTime: 0.032, iso: 25, fNumber: 4, focalLength: 50, captureTime: '2024-06-01T12:00:00Z' },
+});
+
+const ldv = new DataView(linDng.buffer, linDng.byteOffset, linDng.byteLength);
+const linIfdOff = ldv.getUint32(4, true);
+const linTags = parseIfd(ldv, linIfdOff);
+const linRawTags = parseIfd(ldv, linTags.get(330).value);
+check('linear DNG: raw photometric LinearRaw (262=34892)', linRawTags.get(262)?.value === 34892, String(linRawTags.get(262)?.value));
+check('linear DNG: samples per pixel 3', linRawTags.get(277)?.value === 3);
+check('linear DNG: BitsPerSample [16,16,16]', linRawTags.get(258)?.count === 3, `count ${linRawTags.get(258)?.count}`);
+check('linear DNG: no CFAPattern tag', !linRawTags.has(33422));
+check('linear DNG: strip bytes = W*H*6', linRawTags.get(279)?.value === W * H * 6, String(linRawTags.get(279)?.value));
+check('linear DNG: thumbnail still present', linTags.get(262)?.value === 2);
+
+const linRaw = await FlashRaw.open(linDng);
+const linMeta = linRaw.metadata;
+check('linear DNG: flashraw sees a non-Bayer layout', linMeta.layout !== 'bayer', linMeta.layout);
+check('linear DNG: camera model', linMeta.camera?.model === 'PoC-SR');
+const linFrame = await linRaw.decode({ backend: 'cpu', output: 'raw-u16', crop: 'active' });
+check('linear DNG: frame dimensions', linFrame.width === W && linFrame.height === H, `${linFrame.width}x${linFrame.height}`);
+check('linear DNG: 3 channels', linFrame.channels === 3, String(linFrame.channels));
+check('linear DNG: white level', JSON.stringify(linFrame.whiteLevel) === JSON.stringify([WHITE]), JSON.stringify(linFrame.whiteLevel));
+const linData = linFrame.zeroCopy ? linFrame.detach() : linFrame.data;
+let linMaxDiff = 0;
+let linDiffCount = 0;
+for (let i = 0; i < W * H * 3; i++) {
+  const d = Math.abs(linData[i] - rgbPixels[i]);
+  if (d > linMaxDiff) linMaxDiff = d;
+  if (d !== 0) linDiffCount++;
+}
+check('linear DNG: pixels round-trip exactly', linDiffCount === 0, `maxDiff=${linMaxDiff}, diffs=${linDiffCount}/${W * H * 3}`);
+
+// the in-app merged view develops the same bytes with white balance + sRGB
+// (developBayer passes demosaic 'auto' for linear payloads — verify it is accepted)
+const linDev = await linRaw.decode({ backend: 'cpu', output: 'rgba8', whiteBalance: 'as-shot', demosaic: 'auto' });
+check('linear DNG: develops to display RGB', linDev.width === W && linDev.height === H && linDev.data.length === W * H * 4,
+  `${linDev.width}x${linDev.height}, ${linDev.data?.length} samples`);
+let linDevLit = 0;
+for (let i = 0; i < linDev.data.length; i += 4) if (linDev.data[i] + linDev.data[i + 1] + linDev.data[i + 2] > 12) linDevLit++;
+check('linear DNG: developed thumbnail is non-black', linDevLit > (W * H) / 2, `${linDevLit}/${W * H} lit`);
+linRaw.close();
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
 process.exit(failures === 0 ? 0 : 1);

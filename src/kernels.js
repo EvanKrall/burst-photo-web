@@ -1295,6 +1295,322 @@ fn deconvolute_frequency_domain(@builtin(global_invocation_id) gid3: vec3<u32>) 
     }
 }
 
+// ===========================================================================
+// ==   HANDHELD MULTI-FRAME SUPER-RESOLUTION (Wronski et al. 2019) — merge ==
+// ===========================================================================
+// Port of the merge half of the SIGGRAPH 2019 paper (Sections 5.1 + 5.2): the
+// alignment half reuses this repo's pyramid block matcher, refined to subpixel
+// accuracy per tile by Lucas-Kanade iterations on the level-0 (half-res)
+// planes, exactly as the paper describes (3 iterations of LK image warping).
+//
+// Deviations / clarifications (following the two public reference
+// implementations — kunzmi/ImageStackAlignator and the numba/cuda re-
+// implementation of the algorithm — which document where the paper is
+// ambiguous or outright wrong):
+//  - Kernel covariance Ω is estimated from the REFERENCE frame only (the
+//    paper's fig. 2 shows per-frame tensors, but the kernels must describe
+//    the structure around the resampling grid point — the reference's
+//    structure — and per-frame tensors would also cost a full extra pass
+//    per frame). Sampled bilinearly at the scene point per the paper.
+//  - The paper's λ1/λ2 "anisotropy in [0,1]" claim is wrong (λ1 ≥ λ2 makes
+//    it ≥ 1); we use the standard coherence measure A = 1 + sqrt((λ1-λ2)/(λ1+λ2))
+//    and the linear selection law for k1/k2 (supplemental-material values,
+//    verified by both reference implementations).
+//  - Gradient structure tensor operates on a variance-stabilized (GAT) half-
+//    res luma of the reference, so the D_tr detail threshold is meaningful.
+//  - Robustness: per-channel R = s·exp(-d²/σ²) - t on the half-res RGB guide
+//    image; σ clamped from below by the noise model (fitted from the burst's
+//    reference frame, see merge_superres.js), d Wiener-shrunk; s from the
+//    tile-flow motion prior (eq. 7-8); 5×5 min erosion (eq. 9); nearest-
+//    neighbour upsample to the merge grid.
+//  - Merging (eq. 1-2): for every output pixel, the 9 nearest Bayer samples
+//    of the aligned frame are gathered, weighted by exp(-½dᵀΩ⁻¹d)·R̂ per
+//    channel and accumulated; the reference frame joins with flow 0, R̂ = 1.
+
+// ---------------------------------------------------------------- sr_guide
+// Half-resolution RGB guide image (+ luma in .w) from the padded Bayer plane:
+// R and B samples directly, the two greens averaged, luma = quad mean.
+// Channel roles come from the CFA uniforms (0=R, 1=G, 2=B per cell) so non-RGGB
+// patterns (GRBG, GBRG, BGGR) get correctly labelled masks.
+// Params: frame_w, frame_h, pad_x, pad_y, c0, c1, c2, c3
+struct SgParams { frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, c0: i32, c1: i32, c2: i32, c3: i32, };
+@group(0) @binding(0) var<storage, read>       sg_plane: array<f32>;
+@group(0) @binding(1) var<storage, read_write> sg_out:   array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>             sg_p:     SgParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_guide(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let gx = i32(gid3.x);
+    let gy = i32(gid3.y);
+    if (gx >= sg_p.frame_w / 2 || gy >= sg_p.frame_h / 2) { return; }
+    let wp = sg_p.frame_w + 2 * sg_p.pad_x;
+    let x0 = 2 * gx + sg_p.pad_x;
+    let y0 = 2 * gy + sg_p.pad_y;
+    let vals = array<f32, 4>(
+        sg_plane[y0 * wp + x0], sg_plane[y0 * wp + x0 + 1],
+        sg_plane[(y0 + 1) * wp + x0], sg_plane[(y0 + 1) * wp + x0 + 1]);
+    let chans = array<i32, 4>(sg_p.c0, sg_p.c1, sg_p.c2, sg_p.c3);
+    var r = 0.0; var g = 0.0; var b = 0.0; var ng = 0.0;
+    for (var i = 0; i < 4; i++) {
+        if (chans[i] == 0) { r += vals[i]; }
+        else if (chans[i] == 1) { g += vals[i]; ng += 1.0; }
+        else { b += vals[i]; }
+    }
+    g = g / max(ng, 1.0);
+    sg_out[gy * (sg_p.frame_w / 2) + gx] = vec4<f32>(r, g, b, 0.25 * (vals[0] + vals[1] + vals[2] + vals[3]));
+}
+
+// --------------------------------------------------------------- blur_rgba
+// Separable binomial blur (radius 2, weights 6/4/1 like the pyramid blur) on a
+// vec4 plane — used to isolate high-frequency noise for the noise-model fit.
+// Params: w, h, direction (0 = x, 1 = y)
+struct BrParams { w: i32, h: i32, direction: i32, };
+@group(0) @binding(0) var<storage, read>       br_in:  array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> br_out: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>             br_p:   BrParams;
+
+@compute @workgroup_size(8, 8)
+fn blur_rgba(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= br_p.w || y >= br_p.h) { return; }
+    // taps at offsets -2..2 along the blur direction, binomial weights (6,4,1)
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var d = -2; d <= 2; d++) {
+        var wgt = 1.0;
+        let ad = abs(d);
+        if (ad == 0) { wgt = 6.0; } else if (ad == 1) { wgt = 4.0; } else { wgt = 1.0; }
+        let xx = select(x, clampi(x + d, 0, br_p.w - 1), br_p.direction == 0);
+        let yy = select(clampi(y + d, 0, br_p.h - 1), y, br_p.direction == 0);
+        acc += wgt * br_in[yy * br_p.w + xx];
+        wsum += wgt;
+    }
+    br_out[y * br_p.w + x] = acc / wsum;
+}
+
+// -------------------------------------------------------- sr_noise_moments
+// Per-guide-pixel moments for the global noise-model least-squares fit
+// σ²(μ) = α·μ + β (normalized units): m0 = μ, m1 = μ², m2 = μ·n², m3 = n²,
+// where μ = luma/white and n² = mean squared high-frequency residual of the
+// three color channels (guide minus its blurred copy, in white-normalized²).
+// Params: w, h (guide dims), white
+struct Nm2Params { w: i32, h: i32, white: f32, };
+@group(0) @binding(0) var<storage, read>       nm2_guide: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       nm2_blur:  array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> nm2_m0:    array<f32>;
+@group(0) @binding(3) var<storage, read_write> nm2_m1:    array<f32>;
+@group(0) @binding(4) var<storage, read_write> nm2_m2:    array<f32>;
+@group(0) @binding(5) var<storage, read_write> nm2_m3:    array<f32>;
+@group(0) @binding(6) var<uniform>             nm2_p:     Nm2Params;
+
+@compute @workgroup_size(8, 8)
+fn sr_noise_moments(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= nm2_p.w || y >= nm2_p.h) { return; }
+    let i = y * nm2_p.w + x;
+    let g = nm2_guide[i];
+    let b = nm2_blur[i];
+    let d = g.xyz - b.xyz;
+    let n2 = dot(d, d) / 3.0 / (nm2_p.white * nm2_p.white);
+    let mu = g.w / nm2_p.white;
+    nm2_m0[i] = mu;
+    nm2_m1[i] = mu * mu;
+    nm2_m2[i] = mu * n2;
+    nm2_m3[i] = n2;
+}
+
+// ---------------------------------------------------------------- sr_stats
+// 3×3 (clamped) per-channel means and variances of the guide image.
+// means.w = luma mean (drives the noise model's brightness); vars.w unused.
+// Params: w, h (guide dims)
+struct StParams { w: i32, h: i32, };
+@group(0) @binding(0) var<storage, read>       st_guide: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> st_means: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> st_vars:  array<vec4<f32>>;
+@group(0) @binding(3) var<uniform>             st_p:     StParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_stats(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= st_p.w || y >= st_p.h) { return; }
+    var sum = vec4<f32>(0.0);
+    var sum2 = vec4<f32>(0.0);
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let v = st_guide[clampu(y + dy, u32(st_p.h)) * u32(st_p.w) + clampu(x + dx, u32(st_p.w))];
+            sum += v;
+            sum2 += v * v;
+        }
+    }
+    let mean = sum / 9.0;
+    st_means[y * st_p.w + x] = mean;
+    st_vars[y * st_p.w + x] = max(sum2 / 9.0 - mean * mean, vec4<f32>(0.0));
+}
+
+// ---------------------------------------------------------------- sr_tensor
+// Merge-kernel covariance Ω per guide pixel, from the reference's
+// variance-stabilized luma: gradients by 2×2 forward differencing (the
+// paper's "3×3 color window" four gradient values), structure tensor summed
+// over the 2×2 gradient neighborhood, then the supplemental-material kernel
+// law. Output vec4 = (Ωxx, Ωyy, Ωxy, 0) in px² units (pixel sigmas squared).
+// Params: w, h (guide dims), alpha, beta (normalized noise fit), white,
+//         k_detail, k_denoise, d_th, d_tr, k_stretch, k_shrink
+struct TxParams {
+    w: i32, h: i32, alpha: f32, beta: f32, white: f32,
+    k_detail: f32, k_denoise: f32, d_th: f32, d_tr: f32, k_stretch: f32, k_shrink: f32,
+};
+@group(0) @binding(0) var<storage, read>       tx_guide: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> tx_out:   array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>             tx_p:     TxParams;
+
+// GAT luma at an arbitrary (clamped) guide position
+fn tx_gat(guide: ptr<storage, array<vec4<f32>>, read>, w: i32, h: i32, white: f32, alpha: f32, beta: f32, xx: i32, yy: i32) -> f32 {
+    let v = (*guide)[clampu(yy, u32(h)) * u32(w) + clampu(xx, u32(w))].w / white;
+    return 2.0 / alpha * sqrt(alpha * v + 0.375 * alpha * alpha + beta);
+}
+
+@compute @workgroup_size(8, 8)
+fn sr_tensor(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= tx_p.w || y >= tx_p.h) { return; }
+
+    // Generalized Anscombe transform of the normalized luma: variance-stable
+    // (noise σ ≈ 1) so the D_tr detail threshold means "σ in stabilized units".
+    // Floor α/β at 1e-6: a degenerate fit (synthetic noise-free input) still
+    // yields a monotone, gradient-bearing transform instead of NaNs.
+    let alpha = max(tx_p.alpha, 1e-6);
+    let beta = max(tx_p.beta, 1e-6);
+
+    // corner gradients of the 2×2 window around (x, y): forward x-difference
+    // averaged over two rows, forward y-difference averaged over two columns
+    let gxm = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y - 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y - 1))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y));
+    let gxp = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x + 1, y - 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y - 1))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x + 1, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y));
+    let gym = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y - 1))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y - 1));
+    let gyp = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y + 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y + 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y));
+
+    // structure tensor over the four corner gradients (paper's "3×3 color
+    // window → four different horizontal and vertical gradient values")
+    var a11 = 0.0; var a22 = 0.0; var a12 = 0.0;
+    var gx = gxm; var gy = gym;   // corner (x-1, y-1)
+    a11 += gx * gx; a22 += gy * gy; a12 += gx * gy;
+    gx = gxp; gy = gym;           // corner (x, y-1)
+    a11 += gx * gx; a22 += gy * gy; a12 += gx * gy;
+    gx = gxm; gy = gyp;           // corner (x-1, y)
+    a11 += gx * gx; a22 += gy * gy; a12 += gx * gy;
+    gx = gxp; gy = gyp;           // corner (x, y)
+    a11 += gx * gx; a22 += gy * gy; a12 += gx * gy;
+
+    // eigen-decomposition (closed form), dominant eigenvalue λ1 first
+    let help = sqrt((a22 - a11) * (a22 - a11) + 4.0 * a12 * a12);
+    let l1 = 0.5 * (a11 + a22 + help);
+    let l2 = 0.5 * (a11 + a22 - help);
+    // dominant eigenvector (gradient direction), normalized. Two equivalent
+    // closed forms exist — (2a12, a22−a11+help) and (a11−a22+help, 2a12) — and each
+    // degenerates to (0, ±ε) for one axis ordering (e.g. √(a11²) ≠ a11 by an ulp
+    // when a12 = a22 = 0), which would silently flip the orientation. Pick the
+    // form whose leading component is provably ≥ |a11 − a22| > 0.
+    var ec: f32; var es: f32;
+    if (a22 >= a11) { ec = 2.0 * a12; es = (a22 - a11) + help; }
+    else { ec = (a11 - a22) + help; es = 2.0 * a12; }
+    let enorm = sqrt(ec * ec + es * es);
+    if (enorm > 0.0) { ec = ec / enorm; es = es / enorm; } else { ec = 1.0; es = 0.0; } // isotropic → (1,0)
+
+    // kernel law (supplemental material, linear selection law; the paper's
+    // λ1/λ2 ∈ [0,1] claim is a typo — coherence measure A = 1 + sqrt((λ1-λ2)/(λ1+λ2)) ∈ [1,2])
+    let trace = a11 + a22;
+    var coh = 0.0;
+    if (trace > 1e-12) { coh = sqrt(max(l1 - l2, 0.0) / trace); }
+    let A = 1.0 + coh;
+    let D = clamp(1.0 - sqrt(max(l1, 0.0)) / tx_p.d_tr + tx_p.d_th, 0.0, 1.0);
+    let k1 = tx_p.k_detail * ((1.0 - D) * ((2.0 - A) + (A - 1.0) / tx_p.k_shrink) + D * tx_p.k_denoise);
+    let k2 = tx_p.k_detail * ((1.0 - D) * ((2.0 - A) + (A - 1.0) * tx_p.k_stretch) + D * tx_p.k_denoise);
+
+    // Ω = k1²·e1e1ᵀ + k2²·e2e2ᵀ with e1 = (ec, es) the DOMINANT (gradient,
+    // across-edge) direction — k1 carries 1/k_shrink (narrow ACROSS the edge so
+    // samples on the far side are excluded), k2 carries k_stretch (wide ALONG
+    // the edge so same-side samples are averaged); e2 = (-es, ec) is tangential.
+    let e1x = ec; let e1y = es;
+    let e2x = -es; let e2y = ec;
+    let oxx = k1 * k1 * e1x * e1x + k2 * k2 * e2x * e2x;
+    let oyy = k1 * k1 * e1y * e1y + k2 * k2 * e2y * e2y;
+    let oxy = k1 * k1 * e1x * e1y + k2 * k2 * e2x * e2y;
+    tx_out[y * tx_p.w + x] = vec4<f32>(oxx, oyy, oxy, 0.0);
+}
+
+// ----------------------------------------------------------------- sr_grad
+// Central-difference gradients of the reference's level-0 plane (LK input).
+// Output vec4 = (gx, gy, 0, 0). Params: w, h (level-0 dims)
+struct GrParams { w: i32, h: i32, };
+@group(0) @binding(0) var<storage, read>       gr_img: array<f32>;
+@group(0) @binding(1) var<storage, read_write> gr_out: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>             gr_p:   GrParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_grad(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= gr_p.w || y >= gr_p.h) { return; }
+    let xm = clampi(x - 1, 0, gr_p.w - 1);
+    let xp = clampi(x + 1, 0, gr_p.w - 1);
+    let ym = clampi(y - 1, 0, gr_p.h - 1);
+    let yp = clampi(y + 1, 0, gr_p.h - 1);
+    let gx = 0.5 * (gr_img[y * gr_p.w + xp] - gr_img[y * gr_p.w + xm]);
+    let gy = 0.5 * (gr_img[yp * gr_p.w + x] - gr_img[ym * gr_p.w + x]);
+    gr_out[y * gr_p.w + x] = vec4<f32>(gx, gy, 0.0, 0.0);
+}
+
+// -------------------------------------------------------------- sr_hessian
+// Per-tile LK Hessian H = Σ ∇∇ᵀ over the tile window (precomputed once from
+// the reference gradients; constant across frames and LK iterations).
+// Output vec4 = (Hxx, Hxy, Hyy, 0).
+// Params: grad_w, grad_h (level-0 dims), n_tiles_x, n_tiles_y, tile (level-0 px)
+struct HeParams { grad_w: i32, grad_h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, };
+@group(0) @binding(0) var<storage, read>       he_grad: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> he_out:  array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>             he_p:    HeParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_hessian(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= he_p.n_tiles_x || ty >= he_p.n_tiles_y) { return; }
+    let ht = he_p.tile / 2;
+    var hxx = 0.0; var hyy = 0.0; var hxy = 0.0;
+    for (var dy = 0; dy < he_p.tile; dy++) {
+        for (var dx = 0; dx < he_p.tile; dx++) {
+            let g = he_grad[(ty * ht + dy) * he_p.grad_w + (tx * ht + dx)];
+            hxx += g.x * g.x;
+            hyy += g.y * g.y;
+            hxy += g.x * g.y;
+        }
+    }
+    he_out[ty * he_p.n_tiles_x + tx] = vec4<f32>(hxx, hxy, hyy, 0.0);
+}
+
+// ----------------------------------------------------- sr_grid_i32_to_f32
+// Cast an integer alignment grid (vec2<i32>, level-0 px) to float texels.
+// Params: n (texel count — exact-dispatch guard, like every other kernel)
+struct GiParams { n: u32, };
+@group(0) @binding(0) var<storage, read>       gi_in:  array<vec2<i32>>;
+@group(0) @binding(1) var<storage, read_write> gi_out: array<vec2<f32>>;
+@group(0) @binding(2) var<uniform>             gi_p:   GiParams;
+
+@compute @workgroup_size(64)
+fn sr_grid_i32_to_f32(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    if (gid3.x >= gi_p.n) { return; }  // exact-dispatch guard — without it, whole
+    // workgroups write past the grid and WebGPU clamps those writes back INTO the
+    // buffer, corrupting neighboring texels (seen as 1.06e9-valued flow texels)
+    gi_out[gid3.x] = vec2<f32>(gi_in[gid3.x]);
+}
+
 // ============================================ reduce_artifacts_tile_border
 // Port of frequency.metal:reduce_artifacts_tile_border — clamp negative (sub-black)
 // values and blend tile-border pixels with the reference via the raised cosine window.
@@ -1328,6 +1644,348 @@ fn reduce_artifacts_tile_border(@builtin(global_invocation_id) gid3: vec3<u32>) 
             rab_out[idx] = pixel_value;
         }
     }
+}
+
+// -------------------------------------------------------------------- sr_lk
+// One Lucas-Kanade iteration per tile (forward-additive, reference gradients
+// as the derivative approximation — the paper's "refine the block matching
+// alignment vectors by three iterations of Lucas-Kanade optical flow image
+// warping"). residual = ref − warp(comp, flow) sampled bilinearly;
+// Δ = H⁻¹·Σ ∇ref·residual, clamped to ±1 level-0 px per iteration; flow += Δ.
+// Params: w, h (level-0 dims), n_tiles_x, n_tiles_y, tile (level-0 px)
+struct LkParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, };
+@group(0) @binding(0) var<storage, read>       lk_ref:      array<f32>;
+@group(0) @binding(1) var<storage, read>       lk_mov:      array<f32>;
+@group(0) @binding(2) var<storage, read>       lk_grad:     array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read>       lk_hess:     array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read>       lk_flow_in:  array<vec2<f32>>;
+@group(0) @binding(5) var<storage, read_write> lk_flow_out: array<vec2<f32>>;
+@group(0) @binding(6) var<uniform>             lk_p:        LkParams;
+
+fn lk_sample(img: ptr<storage, array<f32>, read>, w: i32, h: i32, x: f32, y: f32) -> f32 {
+    let x0 = clampi(i32(floor(x)), 0, w - 1);
+    let y0 = clampi(i32(floor(y)), 0, h - 1);
+    let x1 = clampi(x0 + 1, 0, w - 1);
+    let y1 = clampi(y0 + 1, 0, h - 1);
+    let fx = clamp(x - f32(x0), 0.0, 1.0);
+    let fy = clamp(y - f32(y0), 0.0, 1.0);
+    let a = (*img)[y0 * w + x0];
+    let b = (*img)[y0 * w + x1];
+    let c = (*img)[y1 * w + x0];
+    let d = (*img)[y1 * w + x1];
+    return mix(mix(a, b, fx), mix(c, d, fx), fy);
+}
+
+@compute @workgroup_size(8, 8)
+fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= lk_p.n_tiles_x || ty >= lk_p.n_tiles_y) { return; }  // exact-dispatch guard
+    let tile = lk_p.tile;
+    let tile_idx = ty * lk_p.n_tiles_x + tx;
+    let flow = lk_flow_in[tile_idx];
+    let h = lk_hess[tile_idx];
+    // flat tiles (ill-conditioned Hessian) barely move — the +1e-6 guard keeps
+    // the update bounded; Δ itself is clamped to ±1 px per iteration
+    let det = h.x * h.z - h.y * h.y + 1e-6;
+    let x0 = tx * (tile / 2);
+    let y0 = ty * (tile / 2);
+    var bx = 0.0;
+    var by = 0.0;
+    for (var dy = 0; dy < tile; dy++) {
+        for (var dx = 0; dx < tile; dx++) {
+            let px = x0 + dx;
+            let py = y0 + dy;
+            let warped = lk_sample(&lk_mov, lk_p.w, lk_p.h, f32(px) + flow.x, f32(py) + flow.y);
+            let res = lk_ref[py * lk_p.w + px] - warped;
+            let g = lk_grad[py * lk_p.w + px];
+            bx += g.x * res;
+            by += g.y * res;
+        }
+    }
+    let ddx = clamp((h.z * bx - h.y * by) / det, -1.0, 1.0);
+    let ddy = clamp((h.x * by - h.y * bx) / det, -1.0, 1.0);
+    lk_flow_out[tile_idx] = flow + vec2<f32>(ddx, ddy);
+}
+
+// -------------------------------------------------------------- sr_motion_s
+// Motion prior (paper eq. 7-8): per tile, M = span of the flow over the 3×3
+// tile neighborhood; s = s_motion if M > M_th else s_static. Stored as vec2
+// (s, M) so other stages can reuse the same grid lookup.
+// Params: n_tiles_x, n_tiles_y, m_th, s_static, s_motion
+struct MsParams { n_tiles_x: i32, n_tiles_y: i32, m_th: f32, s_static: f32, s_motion: f32, };
+@group(0) @binding(0) var<storage, read>       ms_flow: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read_write> ms_out:  array<vec2<f32>>;
+@group(0) @binding(2) var<uniform>             ms_p:    MsParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_motion_s(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= ms_p.n_tiles_x || ty >= ms_p.n_tiles_y) { return; }  // exact-dispatch guard
+    var minx = 1e30; var miny = 1e30; var maxx = -1e30; var maxy = -1e30;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let cx = clampi(tx + dx, 0, ms_p.n_tiles_x - 1);
+            let cy = clampi(ty + dy, 0, ms_p.n_tiles_y - 1);
+            let f = ms_flow[cy * ms_p.n_tiles_x + cx];
+            minx = min(minx, f.x); maxx = max(maxx, f.x);
+            miny = min(miny, f.y); maxy = max(maxy, f.y);
+        }
+    }
+    let m = sqrt((maxx - minx) * (maxx - minx) + (maxy - miny) * (maxy - miny));
+    let s = select(ms_p.s_static, ms_p.s_motion, m > ms_p.m_th);
+    ms_out[ty * ms_p.n_tiles_x + tx] = vec2<f32>(s, m);
+}
+
+// Bilinear vec2 lookup of a per-tile grid at a sensor-space position (the same
+// interpolation warp_bayer uses: u = (x + 0.5)/tile − 1 over the tile grid).
+fn sr_grid_lookup(grid: ptr<storage, array<vec2<f32>>, read>, ntx: i32, nty: i32, ts: f32, sx: f32, sy: f32) -> vec2<f32> {
+    let u = (sx + 0.5) / ts - 1.0;
+    let v = (sy + 0.5) / ts - 1.0;
+    let x0 = clampi(i32(floor(u)), 0, ntx - 1);
+    let y0 = clampi(i32(floor(v)), 0, nty - 1);
+    let x1 = clampi(x0 + 1, 0, ntx - 1);
+    let y1 = clampi(y0 + 1, 0, nty - 1);
+    let fx = clamp(u - f32(x0), 0.0, 1.0);
+    let fy = clamp(v - f32(y0), 0.0, 1.0);
+    let a = (*grid)[y0 * ntx + x0];
+    let b = (*grid)[y0 * ntx + x1];
+    let c = (*grid)[y1 * ntx + x0];
+    let d = (*grid)[y1 * ntx + x1];
+    return mix(mix(a, b, fx), mix(c, d, fx), fy);
+}
+
+// Bilinear vec4 sample with the pixel-center convention (continuous position
+// u; index coordinate = u − 0.5), clamped at the borders.
+fn sr_sample_v4(img: ptr<storage, array<vec4<f32>>, read>, w: i32, h: i32, u: f32, v: f32) -> vec4<f32> {
+    let x = u - 0.5;
+    let y = v - 0.5;
+    let x0 = clampi(i32(floor(x)), 0, w - 1);
+    let y0 = clampi(i32(floor(y)), 0, h - 1);
+    let x1 = clampi(x0 + 1, 0, w - 1);
+    let y1 = clampi(y0 + 1, 0, h - 1);
+    let fx = clamp(x - f32(x0), 0.0, 1.0);
+    let fy = clamp(y - f32(y0), 0.0, 1.0);
+    let a = (*img)[y0 * w + x0];
+    let b = (*img)[y0 * w + x1];
+    let c = (*img)[y1 * w + x0];
+    let d = (*img)[y1 * w + x1];
+    return mix(mix(a, b, fx), mix(c, d, fx), fy);
+}
+
+// ---------------------------------------------------------------- sr_robust
+// Per-channel robustness mask on the guide grid (paper eq. 5-6 + the motion
+// prior of eq. 7-8). d = |ref mean − comp mean (sampled at +flow)| per
+// channel; σ = max(measured 3×3 variance, noise model); d Wiener-shrunk by
+// the noise model; R = clamp(s·exp(−d²/σ²) − t, 0, 1).
+// Params: guide_w, guide_h, n_tiles_x, n_tiles_y, tile_s (sensor px),
+//         downscale (level-0 → sensor), alpha, beta (normalized fit), white, t
+struct RbParams {
+    guide_w: i32, guide_h: i32, n_tiles_x: i32, n_tiles_y: i32,
+    tile_s: i32, downscale: i32, alpha: f32, beta: f32, white: f32, t: f32,
+};
+@group(0) @binding(0) var<storage, read>       rb_ref_means: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       rb_ref_vars:  array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       rb_mov_means: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read>       rb_flow:      array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read>       rb_s:         array<vec2<f32>>;
+@group(0) @binding(5) var<storage, read_write> rb_out:       array<vec4<f32>>;
+@group(0) @binding(6) var<uniform>             rb_p:         RbParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_robust(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let gx = i32(gid3.x);
+    let gy = i32(gid3.y);
+    if (gx >= rb_p.guide_w || gy >= rb_p.guide_h) { return; }  // exact-dispatch guard
+    let gi = gy * rb_p.guide_w + gx;
+
+    // scene point (quad center) in sensor coordinates
+    let sx = f32(2 * gx + 1);
+    let sy = f32(2 * gy + 1);
+    let flow = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, f32(rb_p.tile_s), sx, sy) * f32(rb_p.downscale);
+    let mx = sx + flow.x;
+    let my = sy + flow.y;
+
+    // comp local means at the aligned position; ref local stats at the scene point
+    let mov = sr_sample_v4(&rb_mov_means, rb_p.guide_w, rb_p.guide_h, mx / 2.0, my / 2.0);
+    let refm = rb_ref_means[gi];
+    let refv = rb_ref_vars[gi];
+    let d = abs(refm.xyz - mov.xyz);
+
+    // noise model (normalized luma fit → raw² per channel): single-sample
+    // channels carry 4× the luma variance, the averaged green 2×
+    let var_l = (rb_p.alpha * (refm.w / rb_p.white) + rb_p.beta) * rb_p.white * rb_p.white;
+    let sigma_md2 = vec3<f32>(4.0 * var_l, 2.0 * var_l, 4.0 * var_l);
+    let sigma_ms2 = refv.xyz;
+
+    let s = sr_grid_lookup(&rb_s, rb_p.n_tiles_x, rb_p.n_tiles_y, f32(rb_p.tile_s), sx, sy).x;
+    var r = array<f32, 3>(0.0, 0.0, 0.0);
+    for (var ch = 0; ch < 3; ch++) {
+        let ms2 = sigma_ms2[ch];
+        let md2 = sigma_md2[ch];
+        let sigma2 = max(ms2, md2) + 1e-9;
+        // Wiener shrinkage of the measured difference (eq. 6 — the reference
+        // implementations' reading: d ← d·σ_ms²/(σ_ms² + σ_md²))
+        let shrink = select(0.0, ms2 / (ms2 + md2), ms2 + md2 > 0.0);
+        let dd = d[ch] * shrink;
+        r[ch] = clamp(s * exp(-dd * dd / sigma2) - rb_p.t, 0.0, 1.0);
+    }
+    rb_out[gi] = vec4<f32>(r[0], r[1], r[2], 0.0);
+}
+
+// ---------------------------------------------------------------- sr_erode
+// 5×5 minimum (paper eq. 9): the morphological refinement of the robustness
+// mask. Params: w, h (guide dims)
+struct ErParams { w: i32, h: i32, };
+@group(0) @binding(0) var<storage, read>       er_in:  array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> er_out: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>             er_p:   ErParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_erode(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= er_p.w || y >= er_p.h) { return; }  // exact-dispatch guard
+    var m = vec4<f32>(1e30);
+    for (var dy = -2; dy <= 2; dy++) {
+        for (var dx = -2; dx <= 2; dx++) {
+            m = min(m, er_in[clampu(y + dy, u32(er_p.h)) * u32(er_p.w) + clampu(x + dx, u32(er_p.w))]);
+        }
+    }
+    er_out[y * er_p.w + x] = m;
+}
+
+// ---------------------------------------------------------------- sr_merge
+// The gather-merge (paper eq. 1-2), strip-tiled over the output grid: for
+// every output pixel, look up the tile flow (bilinear), gather the 9 nearest
+// Bayer samples of the (subpixel-)aligned comparison frame around the scene
+// point, weight each by exp(−½dᵀΩ⁻¹d) — Ω bilinearly upsampled from the
+// reference's guide grid — and the per-channel robustness; accumulate
+// weighted values and weights per channel. One thread per output pixel;
+// num/den accumulate across frames and are never reset by this kernel.
+// Params: w, h (UNPADDED frame dims — the plane stride is w + 2·pad_x),
+//         pad_x, pad_y, out_w, strip_y0, strip_y1, zoom,
+//         n_tiles_x, n_tiles_y, tile_s, downscale, guide_w, guide_h, is_ref,
+//         CFA c0..c3 (0=R, 1=G, 2=B), radius (gather window half-size)
+struct MgParams {
+    w: i32, h: i32, pad_x: i32, pad_y: i32,
+    out_w: i32, strip_y0: i32, strip_y1: i32, zoom: i32,
+    n_tiles_x: i32, n_tiles_y: i32, tile_s: i32, downscale: i32,
+    guide_w: i32, guide_h: i32, is_ref: i32,
+    c0: i32, c1: i32, c2: i32, c3: i32,
+    radius: i32,
+};
+@group(0) @binding(0) var<storage, read>       mg_plane: array<f32>;
+@group(0) @binding(1) var<storage, read>       mg_align: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read>       mg_omega: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read>       mg_rob:   array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> mg_num:   array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> mg_den:   array<vec4<f32>>;
+@group(0) @binding(6) var<uniform>             mg_p:     MgParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let ox = i32(gid3.x);
+    let oy = i32(gid3.y) + mg_p.strip_y0;
+    if (ox >= mg_p.out_w || oy >= mg_p.strip_y1) { return; }  // exact-dispatch guard
+
+    // output grid point → scene position in base-frame sensor coordinates
+    let zf = f32(mg_p.zoom);
+    let sx = (f32(ox) + 0.5) / zf - 0.5;
+    let sy = (f32(oy) + 0.5) / zf - 0.5;
+
+    // tile flow (level-0 px → sensor px); zero for the reference frame
+    var fx = 0.0;
+    var fy = 0.0;
+    if (mg_p.is_ref == 0) {
+        let f = sr_grid_lookup(&mg_align, mg_p.n_tiles_x, mg_p.n_tiles_y, f32(mg_p.tile_s), sx, sy) * f32(mg_p.downscale);
+        fx = f.x;
+        fy = f.y;
+    }
+    let mx = sx + fx;
+    let my = sy + fy;
+
+    // kernel covariance at the scene point (bilinear upsample through the
+    // guide grid), then inverted: dᵀΩ⁻¹d for the Gaussian RBF weight (eq. 2)
+    let o = sr_sample_v4(&mg_omega, mg_p.guide_w, mg_p.guide_h, sx / 2.0, sy / 2.0);
+    let det = max(o.x * o.y - o.z * o.z, 1e-9);
+    let ixx = o.y / det;
+    let iyy = o.x / det;
+    let ixy = -o.z / det;
+
+    // robustness: 1 for the reference frame, else the nearest guide texel of
+    // the eroded mask at the scene point
+    var r = array<f32, 3>(1.0, 1.0, 1.0);
+    if (mg_p.is_ref == 0) {
+        let ri = clampu(i32(floor(sy / 2.0)), u32(mg_p.guide_h)) * u32(mg_p.guide_w)
+               + clampu(i32(floor(sx / 2.0)), u32(mg_p.guide_w));
+        r[0] = mg_rob[ri].x;
+        r[1] = mg_rob[ri].y;
+        r[2] = mg_rob[ri].z;
+    }
+
+    let wp = mg_p.w + 2 * mg_p.pad_x;
+    let ci = i32(floor(my));
+    let cj = i32(floor(mx));
+    var val = array<f32, 3>(0.0, 0.0, 0.0);
+    var wsum = array<f32, 3>(0.0, 0.0, 0.0);
+    // gather radius (paper: 1 → 3×3 Bayer samples; 2 → 5×5 as in the CUDA
+    // reference — see the deviations note in merge_superres.js)
+    let rad = mg_p.radius;
+    for (var di = -rad; di <= rad; di++) {
+        for (var dj = -rad; dj <= rad; dj++) {
+            let iy = ci + di;
+            let ix = cj + dj;
+            if (iy < 0 || iy >= mg_p.h || ix < 0 || ix >= mg_p.w) { continue; }
+            // CFA color of this sensor site → accumulation channel (0=R, 1=G, 2=B)
+            let cell = (iy & 1) * 2 + (ix & 1);
+            var ch = mg_p.c0;
+            if (cell == 1) { ch = mg_p.c1; } else if (cell == 2) { ch = mg_p.c2; } else if (cell == 3) { ch = mg_p.c3; }
+
+            let v = mg_plane[(iy + mg_p.pad_y) * wp + (ix + mg_p.pad_x)];
+            let dx = f32(ix) + 0.5 - mx;
+            let dy = f32(iy) + 0.5 - my;
+            var z = ixx * dx * dx + 2.0 * ixy * dx * dy + iyy * dy * dy;
+            z = max(z, 0.0);   // numerical guard: Ω⁻¹ is PSD but roundoff can dip below 0
+            let wgt = exp(-0.5 * z);
+            val[ch] += wgt * r[ch] * v;
+            wsum[ch] += wgt * r[ch];
+        }
+    }
+    let oi = (oy - mg_p.strip_y0) * mg_p.out_w + ox;
+    mg_num[oi] += vec4<f32>(val[0], val[1], val[2], 0.0);
+    mg_den[oi] += vec4<f32>(wsum[0], wsum[1], wsum[2], 0.0);
+}
+
+// -------------------------------------------------------------- sr_finalize
+// Normalize the accumulated merge (eq. 1's division) and clamp to 16-bit raw
+// units. The per-channel black pedestal is RETAINED (like the Bayer merges and
+// convert_to_u16) — the linear DNG carries it as BlackLevel, so developing the
+// file subtracts it exactly once. Output: one u32 per RGB sample.
+// Params: out_w, strip_y0, strip_y1, white
+struct FnParams { out_w: i32, strip_y0: i32, strip_y1: i32, white: f32, };
+@group(0) @binding(0) var<storage, read>       fn_num:  array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       fn_den:  array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> fn_out:  array<u32>;
+@group(0) @binding(3) var<uniform>             fn_p:    FnParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_finalize(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let ox = i32(gid3.x);
+    let oy = i32(gid3.y) + fn_p.strip_y0;
+    if (ox >= fn_p.out_w || oy >= fn_p.strip_y1) { return; }  // exact-dispatch guard
+    let oi = (oy - fn_p.strip_y0) * fn_p.out_w + ox;
+    // NOTE: the den floor must stay far below the smallest legitimate weight —
+    // narrow detail kernels can make every matching sample weigh ~1e-7 (the
+    // reference frame's contribution is included, so den is only ever exactly 0
+    // when every weight underflowed; then rgb = 0 and the black clamp catches it)
+    let rgb = fn_num[oi].xyz / max(fn_den[oi].xyz, vec3<f32>(1e-20));
+    let lim = i32(min(fn_p.white, UINT16_MAX_VAL));
+    let o = oi * 3;
+    fn_out[o + 0] = u32(clampi(i32(round(rgb.x)), 0, lim));
+    fn_out[o + 1] = u32(clampi(i32(round(rgb.y)), 0, lim));
+    fn_out[o + 2] = u32(clampi(i32(round(rgb.z)), 0, lim));
 }
 
 `;

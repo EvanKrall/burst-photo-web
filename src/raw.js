@@ -132,7 +132,10 @@ export async function decodeRaw(arrayBuffer, name = 'frame') {
  */
 export async function developBayer(frame, { demosaic = 'bilinear' } = {}) {
   const dng = await writeDNG(frame.data, frame, { thumbnail: null });
-  return developPreview(dng, { demosaic });
+  // linear DNGs (pre-demosaicked super-resolution output) need no demosaic —
+  // flashraw decodes the 3-channel raw directly, and only 'edge-aware'/'bilinear'
+  // /'auto' are even accepted for non-Bayer sensors
+  return developPreview(dng, frame.linear ? { demosaic: 'auto' } : { demosaic });
 }
 
 // Fully develop a DNG (e.g. our own merged output) with flashraw and return display-ready

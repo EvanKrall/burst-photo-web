@@ -1551,10 +1551,10 @@ fn sr_stats(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // the supplemental-material kernel law. Output vec4 = (Ωxx, Ωyy, Ωxy, 0) in
 // guide-px² units (pixel sigmas squared).
 // Params: w, h (guide dims),
-//         k_detail, k_denoise, d_th, d_tr, k_stretch, k_shrink
+//         k_detail, k_denoise, d_th, d_tr, k_stretch, k_shrink, w_min
 struct TxParams {
     w: i32, h: i32,
-    k_detail: f32, k_denoise: f32, d_th: f32, d_tr: f32, k_stretch: f32, k_shrink: f32,
+    k_detail: f32, k_denoise: f32, d_th: f32, d_tr: f32, k_stretch: f32, k_shrink: f32, w_min: f32,
 };
 @group(0) @binding(0) var<storage, read>       tx_guide: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> tx_out:   array<vec4<f32>>;
@@ -1615,8 +1615,15 @@ fn sr_tensor(@builtin(global_invocation_id) gid3: vec3<u32>) {
     if (trace > 1e-12) { coh = sqrt(max(l1 - l2, 0.0) / trace); }
     let A = 1.0 + coh;
     let D = clamp(1.0 - sqrt(max(l1, 0.0)) / tx_p.d_tr + tx_p.d_th, 0.0, 1.0);
-    let k1 = tx_p.k_detail * ((1.0 - D) * ((2.0 - A) + (A - 1.0) / tx_p.k_shrink) + D * tx_p.k_denoise);
-    let k2 = tx_p.k_detail * ((1.0 - D) * ((2.0 - A) + (A - 1.0) * tx_p.k_stretch) + D * tx_p.k_denoise);
+    var k1 = tx_p.k_detail * ((1.0 - D) * ((2.0 - A) + (A - 1.0) / tx_p.k_shrink) + D * tx_p.k_denoise);
+    var k2 = tx_p.k_detail * ((1.0 - D) * ((2.0 - A) + (A - 1.0) * tx_p.k_stretch) + D * tx_p.k_denoise);
+    // σ floor: the nearest site of EVERY CFA color lies within √2 px of any scene
+    // point, so a kernel never narrower than w_min guarantees every frame feeds
+    // every channel (a 1×1 kernel leaves channels with zero support wherever the
+    // frames' nearest sites share a color → complementary-color lattice; a σ
+    // below ~0.1 px underflows exp(−d²/2σ²) to 0 in f32 for the same reason).
+    k1 = max(k1, tx_p.w_min);
+    k2 = max(k2, tx_p.w_min);
 
     // Ω = k1²·e1e1ᵀ + k2²·e2e2ᵀ with e1 = (ec, es) the DOMINANT (gradient,
     // across-edge) direction — k1 carries 1/k_shrink (narrow ACROSS the edge so
@@ -1960,8 +1967,7 @@ struct MgParams {
     guide_w: i32, guide_h: i32, is_ref: i32,
     c0: i32, c1: i32, c2: i32, c3: i32,
     radius: i32,
-    nearest: i32,   // NR 0: 1×1 kernel — no gather loop, no Ω; the single sample
-};                  // at (floor(mx), floor(my)) is provably the nearest site
+};
 @group(0) @binding(0) var<storage, read>       mg_plane: array<f32>;
 @group(0) @binding(1) var<storage, read>       mg_align: array<vec2<f32>>;
 @group(0) @binding(2) var<storage, read>       mg_omega: array<vec4<f32>>;
@@ -2016,20 +2022,6 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let cj = i32(floor(mx));
     var val = array<f32, 3>(0.0, 0.0, 0.0);
     var wsum = array<f32, 3>(0.0, 0.0, 0.0);
-    if (mg_p.nearest != 0) {
-        // Noise reduction 0: the kernel collapses to 1×1 — take exactly the site
-        // whose center (c+0.5) brackets the scene point (that site is always the
-        // nearest one), skipping the weighted gather entirely. Robustness still
-        // applies, so this is a temporal-only merge with zero spatial blur.
-        if (ci >= 0 && ci < mg_p.h && cj >= 0 && cj < mg_p.w) {
-            let cell = (ci & 1) * 2 + (cj & 1);
-            var ch = mg_p.c0;
-            if (cell == 1) { ch = mg_p.c1; } else if (cell == 2) { ch = mg_p.c2; } else if (cell == 3) { ch = mg_p.c3; }
-            let v = mg_plane[(ci + mg_p.pad_y) * wp + (cj + mg_p.pad_x)];
-            val[ch] += r[ch] * v;
-            wsum[ch] += r[ch];
-        }
-    } else {
     // gather radius (paper: 1 → 3×3 Bayer samples; 2 → 5×5 as in the CUDA
     // reference — see the deviations note in merge_superres.js)
     let rad = mg_p.radius;
@@ -2052,7 +2044,6 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
             val[ch] += wgt * r[ch] * v;
             wsum[ch] += wgt * r[ch];
         }
-    }
     }
     let oi = (oy - mg_p.strip_y0) * mg_p.out_w + ox;
     mg_num[oi] += vec4<f32>(val[0], val[1], val[2], 0.0);

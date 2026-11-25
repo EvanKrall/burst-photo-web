@@ -527,8 +527,8 @@ try {
         const run = (guide) => {
           gpu.dispatch('sr_tensor',
             [{ buffer: guide }, { buffer: out },
-             { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
-               [n, n, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0]) }],
+             { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+               [n, n, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0, 0.0]) }],   // w_min = 0: the raw law
             [Math.ceil(n / 8), Math.ceil(n / 8), 1]);
         };
         // edge pixels: those with a dominant tensor eigenvalue well above the flat floor
@@ -600,8 +600,8 @@ try {
           ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'i32'],
           [Wg, Hg, 0, 0, 0, 1, 1, 2, a, b, WHITEg, 0]);   // lut_bins=0 → unit gains
         const dummyLut = gpu.storageFromData('sr-gg-lut', new Float32Array(4).fill(1));
-        const tensorUni = packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
-          [gw2, gh2, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0]);
+        const tensorUni = packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+          [gw2, gh2, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0, 0.0]);   // w_min = 0: the raw law
         const runScale = async (alphaS, betaS) => {
           gpu.dispatch('sr_guide_gat', [{ buffer: pbuf }, { buffer: gg }, { buffer: guideUni(alphaS, betaS) }, { buffer: dummyLut }], [gw2 / 8, gh2 / 8, 1]);
           gpu.dispatch('sr_tensor', [{ buffer: gg }, { buffer: om }, { buffer: tensorUni }], [gw2 / 8, gh2 / 8, 1]);
@@ -638,20 +638,59 @@ try {
         };
       }
 
-      // T15j: NR 0 collapses the kernel to exactly 1×1 — at 1× every interior
-      // output channel must equal its Bayer sample bit-exactly (reference
-      // robustness = 1, so num/den is the sample itself; comparison frames are
-      // identical, so the temporal average changes nothing)
+      // T15j: the kernel σ floor (KERNEL_SIGMA_MIN). NR 0 drives k_detail to
+      // 0.1015 → 0.05 px across coherent edges, where exp(−d²/2σ²) underflows
+      // for every neighbor and a channel is left without support whenever the
+      // frames' nearest sites share a color (complementary-color lattice).
+      // (a) every Ω texel has both eigenvalues ≥ σ_min²;
+      // (b) at 1× the center-color channel of an R or B site is still bit-exact:
+      //     the output grid sits on sensor-pixel CORNERS (output ox ↔ scene ox),
+      //     so the 3×3 window holds exactly one R/B sample (a G site shares its
+      //     corner with a diagonal G at the same distance → their mean, which is
+      //     the least interpolation a Bayer mosaic allows);
+      // (c) at 2× every output channel is a convex combination of that color's
+      //     samples in the gather window — a zero-support channel emits 0,
+      //     outside [min, max].
       {
-        const rN0 = await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, noiseReduction: 0 }, null);
-        let maxD = 0;
+        const rN0 = await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, noiseReduction: 0, debug: true }, null);
+        let maxD = 0, checkedRB = 0;
         const cellOf0 = (x, y) => (y % 2) * 2 + (x % 2);
         for (let y = 2; y < H - 2; y++) for (let x = 2; x < W - 2; x++) {
           const cell = cellOf0(x, y);
-          const ch = cell === 0 ? 0 : cell === 3 ? 2 : 1;
+          if (cell === 1 || cell === 2) continue;   // G: two corner-sharing G sites
+          const ch = cell === 0 ? 0 : 2;
+          checkedRB++;
           maxD = Math.max(maxD, Math.abs(rN0.pixels[(y * W + x) * 3 + ch] - refS.data[y * W + x]));
         }
-        t15.nr0Exact = maxD;
+        t15.nr0Exact = { maxD, checkedRB };
+        const om = rN0.debug.omega;
+        let minEig = Infinity;
+        for (let i = 0; i < om.length; i += 4) {
+          const tr = om[i] + om[i + 1];
+          const det = om[i] * om[i + 1] - om[i + 2] * om[i + 2];
+          const eig = 0.5 * (tr - Math.sqrt(Math.max(tr * tr - 4 * det, 0)));
+          minEig = Math.min(minEig, eig);
+        }
+        t15.nr0MinEig = minEig;
+
+        const rN0z2 = await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, zoom: 2, noiseReduction: 0 }, null);
+        let outOfRange = 0, checked = 0;
+        const chOf = (x, y) => { const c = cellOf0(x, y); return c === 0 ? 0 : c === 3 ? 2 : 1; };
+        for (let oy = 2; oy < rN0z2.height - 3; oy++) for (let ox = 2; ox < rN0z2.width - 3; ox++) {
+          const cj = Math.floor(ox / 2 - 0.25), ci = Math.floor(oy / 2 - 0.25);
+          for (let ch = 0; ch < 3; ch++) {
+            let lo = Infinity, hi = -Infinity;
+            for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+              if (chOf(cj + dx, ci + dy) !== ch) continue;
+              const v = refS.data[(ci + dy) * W + (cj + dx)];
+              lo = Math.min(lo, v); hi = Math.max(hi, v);
+            }
+            const o = rN0z2.pixels[(oy * rN0z2.width + ox) * 3 + ch];
+            checked++;
+            if (o < lo - 1 || o > hi + 1) outOfRange++;
+          }
+        }
+        t15.nr0Zoom2Support = { outOfRange, checked };
       }
 
       // T15c: subpixel flow — a comp frame sampled at a (−0.5, −0.5) sensor-px
@@ -833,8 +872,12 @@ try {
                near(lo_kn, base_kn * rLo) && near(hi_kn, base_kn * rHi);
       })(),
       JSON.stringify(out.t15.nrScale, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
-    check('T15j NR 0 is an exact 1×1 kernel (1× output == Bayer samples bit-exactly)',
-      out.t15.nr0Exact === 0, `maxDiff=${out.t15.nr0Exact}`);
+    check('T15j kernel σ floor: every Ω eigenvalue ≥ KERNEL_SIGMA_MIN² at NR 0',
+      out.t15.nr0MinEig >= 0.25 * 0.25 - 1e-5, `minEig=${out.t15.nr0MinEig}`);
+    check('T15j NR 0 keeps R/B center channels bit-exact at 1× (σ floor ≈ no blur)',
+      out.t15.nr0Exact.maxD === 0 && out.t15.nr0Exact.checkedRB > 1000, JSON.stringify(out.t15.nr0Exact));
+    check('T15j NR 0 at 2×: every channel is a convex combination of its gather-window samples (no zero support)',
+      out.t15.nr0Zoom2Support.outOfRange === 0, JSON.stringify(out.t15.nr0Zoom2Support));
     check('T15h GAT-before-decimation keeps noise kernels wide + isotropic',
       out.t15.noiseScale.good.medRatio <= 2.5 && out.t15.noiseScale.bad.medRatio >= 4 &&
       out.t15.noiseScale.good.medTrace >= out.t15.noiseScale.bad.medTrace,

@@ -409,7 +409,7 @@ the point-by-point list).
 | `blur_rgba` | separable binomial vec4 blur (isolates high-freq noise for the fit) |
 | `sr_noise_moments` | per-pixel moments for the σ² = α·μ + β noise-model fit |
 | `sr_stats` | 3×3 per-channel means/variances of the guide image |
-| `sr_tensor` | structure tensor of the GAT'd guide → merge-kernel covariance Ω (eq. 3-4) |
+| `sr_tensor` | structure tensor of the GAT'd guide → merge-kernel covariance Ω (eq. 3-4), σ floored at KERNEL_SIGMA_MIN |
 | `sr_grad` | central-difference gradients of the reference's level-0 plane |
 | `sr_hessian` | per-tile LK Hessian (constant across frames/iterations) |
 | `sr_grid_i32_to_f32` | integer alignment grid → float grid (LK input) |
@@ -477,8 +477,19 @@ desktop RAW converters decode directly.
    calibrateGatGains; texture can only inflate the residual, so the calibration
    errs toward more smoothing, never toward banding). The Burst Photo
    "Noise reduction" select scales all merge-kernel widths by 2^((NR−13)/10)
-   (NR 13 = the paper's values; NR 0 ≈ single-sample rendering, no blur; NR 23
-   ≈ 2× widths). The inspector's
+   (NR 13 = the paper's values; NR 0 ≈ nearest-sample rendering; NR 23 ≈ 2×
+   widths), floored at σ = 0.25 px on both axes (KERNEL_SIGMA_MIN). The
+   floor is not cosmetic: the nearest Bayer site of every CFA color lies within
+   √2 px of any scene point, so a kernel narrower than ~0.1 px (which the law
+   reaches on coherent edges at low NR: 0.5·k_detail = 0.05 px) underflows
+   exp(−d²/2σ²) to 0 for every other-color sample, and a channel is left with
+   zero support wherever the frames' nearest sites share a color — den = 0,
+   that channel renders 0, and the pixel shows its complement in a per-tile
+   lattice (an exact 1×1 kernel does this everywhere; it covered 12.9% of a
+   real 2× merge). At the floor the center sample keeps ≥ 99.97% of its
+   channel's weight at 1×, the other channels come from their nearest
+   same-color samples (a nearest-neighbor demosaic), and the paper's law is
+   untouched at NR 13 except on the very sharpest coherent edges. The inspector's
    alignment view still shows the integer block-matching field; the SR
    pipeline's Lucas-Kanade refinement happens at merge time (per-frame medians
    are logged).

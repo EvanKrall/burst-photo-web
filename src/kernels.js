@@ -1960,7 +1960,8 @@ struct MgParams {
     guide_w: i32, guide_h: i32, is_ref: i32,
     c0: i32, c1: i32, c2: i32, c3: i32,
     radius: i32,
-};
+    nearest: i32,   // NR 0: 1×1 kernel — no gather loop, no Ω; the single sample
+};                  // at (floor(mx), floor(my)) is provably the nearest site
 @group(0) @binding(0) var<storage, read>       mg_plane: array<f32>;
 @group(0) @binding(1) var<storage, read>       mg_align: array<vec2<f32>>;
 @group(0) @binding(2) var<storage, read>       mg_omega: array<vec4<f32>>;
@@ -2015,6 +2016,20 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let cj = i32(floor(mx));
     var val = array<f32, 3>(0.0, 0.0, 0.0);
     var wsum = array<f32, 3>(0.0, 0.0, 0.0);
+    if (mg_p.nearest != 0) {
+        // Noise reduction 0: the kernel collapses to 1×1 — take exactly the site
+        // whose center (c+0.5) brackets the scene point (that site is always the
+        // nearest one), skipping the weighted gather entirely. Robustness still
+        // applies, so this is a temporal-only merge with zero spatial blur.
+        if (ci >= 0 && ci < mg_p.h && cj >= 0 && cj < mg_p.w) {
+            let cell = (ci & 1) * 2 + (cj & 1);
+            var ch = mg_p.c0;
+            if (cell == 1) { ch = mg_p.c1; } else if (cell == 2) { ch = mg_p.c2; } else if (cell == 3) { ch = mg_p.c3; }
+            let v = mg_plane[(ci + mg_p.pad_y) * wp + (cj + mg_p.pad_x)];
+            val[ch] += r[ch] * v;
+            wsum[ch] += r[ch];
+        }
+    } else {
     // gather radius (paper: 1 → 3×3 Bayer samples; 2 → 5×5 as in the CUDA
     // reference — see the deviations note in merge_superres.js)
     let rad = mg_p.radius;
@@ -2037,6 +2052,7 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
             val[ch] += wgt * r[ch] * v;
             wsum[ch] += wgt * r[ch];
         }
+    }
     }
     let oi = (oy - mg_p.strip_y0) * mg_p.out_w + ox;
     mg_num[oi] += vec4<f32>(val[0], val[1], val[2], 0.0);

@@ -638,6 +638,22 @@ try {
         };
       }
 
+      // T15j: NR 0 collapses the kernel to exactly 1×1 — at 1× every interior
+      // output channel must equal its Bayer sample bit-exactly (reference
+      // robustness = 1, so num/den is the sample itself; comparison frames are
+      // identical, so the temporal average changes nothing)
+      {
+        const rN0 = await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, noiseReduction: 0 }, null);
+        let maxD = 0;
+        const cellOf0 = (x, y) => (y % 2) * 2 + (x % 2);
+        for (let y = 2; y < H - 2; y++) for (let x = 2; x < W - 2; x++) {
+          const cell = cellOf0(x, y);
+          const ch = cell === 0 ? 0 : cell === 3 ? 2 : 1;
+          maxD = Math.max(maxD, Math.abs(rN0.pixels[(y * W + x) * 3 + ch] - refS.data[y * W + x]));
+        }
+        t15.nr0Exact = maxD;
+      }
+
       // T15c: subpixel flow — a comp frame sampled at a (−0.5, −0.5) sensor-px
       // offset must yield a refined flow of ≈ (+0.25, +0.25) level-0 px (the
       // integer pyramid search alone cannot see sub-pixel shifts)
@@ -817,6 +833,8 @@ try {
                near(lo_kn, base_kn * rLo) && near(hi_kn, base_kn * rHi);
       })(),
       JSON.stringify(out.t15.nrScale, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
+    check('T15j NR 0 is an exact 1×1 kernel (1× output == Bayer samples bit-exactly)',
+      out.t15.nr0Exact === 0, `maxDiff=${out.t15.nr0Exact}`);
     check('T15h GAT-before-decimation keeps noise kernels wide + isotropic',
       out.t15.noiseScale.good.medRatio <= 2.5 && out.t15.noiseScale.bad.medRatio >= 4 &&
       out.t15.noiseScale.good.medTrace >= out.t15.noiseScale.bad.medTrace,

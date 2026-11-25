@@ -32,8 +32,9 @@
 //          must share dimensions and even width/height.
 // options: { tileSize: 16|32|64, searchDistance: 32|64|128, noiseReduction:
 //            0..23 (scales all merge-kernel widths by 2^((NR−13)/10); 13 = the
-//            paper's tuned values, 0 ≈ single-sample rendering, 23 ≈ heavy
-//            denoise),
+//            paper's tuned values, 23 ≈ heavy denoise; 0 collapses the kernel
+//            to exactly 1×1 — nearest Bayer sample per frame, temporal-only
+//            merge, no spatial blur),
 //            zoom: 1|2|3, prealigned?: [{texels, w, h}|null] } — prealigned
 //            integer grids from an inspection session (entry 0 = ref = null).
 //            Tuning/experiment knobs: gatherRadius (1 = paper's 3×3 Bayer
@@ -78,9 +79,9 @@ function srKernelParams(snr, kernelScale = 1) {
 // The Burst Photo "Noise reduction" select (0..23, default 13 — the value the
 // other pipelines feed to their robustness revision) maps to an SR kernel
 // scale: 2^((NR−13)/10). NR 13 = the paper's tuned widths; NR 23 ≈ 2× widths
-// (heavy denoise); NR 0 ≈ 0.41× widths, where the nearest Bayer sample
-// dominates every output pixel — effectively single-sample rendering with no
-// blur (and no paintbrush/banding, at the cost of the merged noise).
+// (heavy denoise). NR 0 is special-cased as an EXACT 1×1 kernel: sr_merge
+// takes only the nearest Bayer sample per frame (robustness-weighted temporal
+// average, no spatial blur) and the kernel-covariance pipeline is skipped.
 export function superresNoiseScale(noiseReduction) {
   const nr = Number.isFinite(noiseReduction) ? Math.max(0, Math.min(23, noiseReduction)) : 13;
   return 2 ** ((nr - 13) / 10);
@@ -143,10 +144,10 @@ function mergeDispatch(gpu, plane, grid, omega, rob, num, den, p, strip) {
     [{ buffer: plane.buf }, { buffer: grid.buf }, { buffer: omega.buf }, { buffer: rob.buf },
      { buffer: num.buf }, { buffer: den.buf },
      { buffer: packUniforms(
-       ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+       ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
        [p.W, p.H, p.padX, p.padY, p.outW, strip.y0, strip.y1, p.zoom,
         p.nTilesX, p.nTilesY, p.tileSensor, p.downscale, p.guideW, p.guideH, p.isRef,
-        p.cfa[0], p.cfa[1], p.cfa[2], p.cfa[3], p.radius]) }],
+        p.cfa[0], p.cfa[1], p.cfa[2], p.cfa[3], p.radius, p.nearest]) }],
     groups(p.outW, strip.y1 - strip.y0));
 }
 
@@ -222,6 +223,10 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const meanMu2 = s1 / n;
   const varAtMean = alpha * (s0 / n) + beta;
   const snr = Math.min(30, Math.max(6, 10 * Math.log10(Math.max(meanMu2 / Math.max(varAtMean, 1e-12), 1e-12))));
+  // Noise reduction 0: collapse the kernel to exactly 1×1 (nearest Bayer sample
+  // per frame, robustness-weighted temporal average — no spatial blur at all).
+  // Ω, the GAT guide and its calibration are skipped entirely.
+  const nearestOnly = Math.round(Number(options.noiseReduction ?? 13)) === 0;
   const kParams = srKernelParams(snr, options.kernelScale ?? superresNoiseScale(options.noiseReduction));
 
   // 3×3 local means/variances of the reference guide (robustness statistics)
@@ -238,6 +243,12 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   // its transition band at λ1 ∈ [~0.1, ~3] in stabilized units, which only
   // discriminates noise (λ1 ≈ 1 post-GAT-first) from structure if the guide's
   // post-GAT noise is σ = 1/2, matching the reference implementation.
+  let omega;
+  if (nearestOnly) {
+    // no kernel-covariance machinery needed — sr_merge ignores Ω in this mode
+    omega = new Plane(gpu.zeros('sr-omega', gw * gh * 16), gw, gh);
+    refGuide.buf.destroy();
+  } else {
   // GAT pass 1 with unit gains — the calibration below measures the actual
   // stabilized noise level and turns it into a per-brightness-bin gain LUT
   const gatGuide = new Plane(gpu.zeros('sr-guide-gat', gw * gh * 16), gw, gh);
@@ -281,7 +292,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(LUT_BINS) }, { buffer: lutB }],
     groups(gw, gh));
   if (options.debug) debugGat = calib;
-  const omega = new Plane(gpu.zeros('sr-omega', gw * gh * 16), gw, gh);
+  omega = new Plane(gpu.zeros('sr-omega', gw * gh * 16), gw, gh);
   gpu.dispatch('sr_tensor',
     [{ buffer: gatGuide.buf }, { buffer: omega.buf },
      { buffer: packUniforms(
@@ -291,7 +302,8 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     groups(gw, gh));
   gatGuide.buf.destroy();
   lutB.destroy();
-  if (options.debug) debugOmega = new Float32Array(await gpu.readBack(omega.buf, gw * gh * 16));
+  }
+  if (options.debug && !nearestOnly) debugOmega = new Float32Array(await gpu.readBack(omega.buf, gw * gh * 16));
 
   // LK inputs: reference gradients + per-tile Hessian (constant across frames)
   const refGrad = new Plane(gpu.zeros('sr-ref-grad', refL0.w * refL0.h * 16), refL0.w, refL0.h);
@@ -327,6 +339,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     W, H, padX, padY, outW, zoom, nTilesX, nTilesY, tileSensor, downscale,
     guideW: gw, guideH: gh, cfa,
     radius: options.gatherRadius ?? GATHER_RADIUS,
+    nearest: nearestOnly ? 1 : 0,
   };
 
   // reference frame joins with flow 0 and full confidence (paper: R̂ = 1)

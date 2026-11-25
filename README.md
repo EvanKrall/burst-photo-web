@@ -392,7 +392,7 @@ alignment-field color mapping (`render_alignment_color`) runs on the CPU in
 `src/viz.js` — the tile grids are tiny, and the texels are already read back
 for scoring.
 
-### Super-resolution merge (13 new WGSL kernels, `sr_*` prefix)
+### Super-resolution merge (15 new WGSL kernels, `sr_*` prefix)
 
 New for the Wronski 2019 port — no Metal originals exist (Google shipped
 OpenGL ES shaders): all kernels written from the paper + its supplemental
@@ -404,10 +404,12 @@ the point-by-point list).
 | Kernel | Purpose |
 |---|---|
 | `sr_guide` | half-res RGB guide image (+ luma) from the padded Bayer plane |
+| `sr_guide_gat` | variance-stabilized guide for the tensor: GAT per raw sample (with calibrated per-brightness gains), then quad average |
+| `sr_gat_check` | per-pixel (raw μ, stabilized residual²) — feeds the empirical GAT gain calibration |
 | `blur_rgba` | separable binomial vec4 blur (isolates high-freq noise for the fit) |
 | `sr_noise_moments` | per-pixel moments for the σ² = α·μ + β noise-model fit |
 | `sr_stats` | 3×3 per-channel means/variances of the guide image |
-| `sr_tensor` | GAT'd structure tensor → merge-kernel covariance Ω (eq. 3-4) |
+| `sr_tensor` | structure tensor of the GAT'd guide → merge-kernel covariance Ω (eq. 3-4) |
 | `sr_grad` | central-difference gradients of the reference's level-0 plane |
 | `sr_hessian` | per-tile LK Hessian (constant across frames/iterations) |
 | `sr_grid_i32_to_f32` | integer alignment grid → float grid (LK input) |
@@ -461,7 +463,22 @@ desktop RAW converters decode directly.
    every frame or the reference; we use reference-only tensors, sampled at the
    resampling grid position, as the CUDA reference argues). The robustness
    noise model is auto-fitted from the burst instead of per-camera calibration
-   (the paper/Monte-Carlo curves assume a calibrated sensor). The inspector's
+   (the paper/Monte-Carlo curves assume a calibrated sensor). The GAT must be
+   applied per raw sample (with the per-sample model = 4× the guide fit)
+   BEFORE the 2×2 quad average — the reverse order doubles the post-GAT guide
+   noise, which pushes the kernel law's noise parameter D into the anisotropic
+   detail regime in pure-noise areas and smears noise into topo-map contours
+   (see sr_guide_gat; deviation: the reference scales a calibrated per-channel
+   DNG NoiseProfile, we scale our single global fit by 4). Because a global fit
+   cannot separate noise from micro-texture (over-estimating noise in textured
+   areas) and mis-estimates deep shadow, the transform is then self-calibrated
+   against its own design target: per brightness bin, the stabilized guide's
+   high-pass residual is driven to σ = 0.5 by a gain LUT (sr_gat_check +
+   calibrateGatGains; texture can only inflate the residual, so the calibration
+   errs toward more smoothing, never toward banding). The Burst Photo
+   "Noise reduction" select scales all merge-kernel widths by 2^((NR−13)/10)
+   (NR 13 = the paper's values; NR 0 ≈ single-sample rendering, no blur; NR 23
+   ≈ 2× widths). The inspector's
    alignment view still shows the integer block-matching field; the SR
    pipeline's Lucas-Kanade refinement happens at merge time (per-frame medians
    are logged).

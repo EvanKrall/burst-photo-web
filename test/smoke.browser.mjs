@@ -473,7 +473,6 @@ try {
       let drift = 0;
       for (let i = 0; i < rs1.pixels.length; i++) drift = Math.max(drift, Math.abs(rs1.pixels[i] - rs1b.pixels[i]));
       t15.deterministic = drift === 0;
-
       // T15a2: a frame whose padded plane has NON-ZERO padding (the 64×64 frames
       // above pad to nothing, which hides plane-stride bugs). With identical frames
       // at 1× every output pixel has exactly one R and one B sample in its gather
@@ -519,6 +518,8 @@ try {
         const n = 32;
         const mkGuide = (f) => {
           const g = new Float32Array(n * n * 4);
+          // large amplitudes so λ1 ≫ d_tr and the anisotropic detail branch of
+          // the kernel law is exercised (D → 0)
           for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) { g[(y * n + x) * 4 + 3] = f(x, y) * WHITE; }
           return gpu.storageFromData('sr-tensor-guide', g);
         };
@@ -526,8 +527,8 @@ try {
         const run = (guide) => {
           gpu.dispatch('sr_tensor',
             [{ buffer: guide }, { buffer: out },
-             { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
-               [n, n, 1e-6, 1e-6, WHITE, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0]) }],
+             { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+               [n, n, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0]) }],
             [Math.ceil(n / 8), Math.ceil(n / 8), 1]);
         };
         // edge pixels: those with a dominant tensor eigenvalue well above the flat floor
@@ -571,6 +572,70 @@ try {
         run(grating((x, y) => x - y));                                  // −45° bands → gradient along (1,−1)/√2
         const diag2 = await oriented([Math.SQRT1_2, -Math.SQRT1_2], (x, y) => crest(x - y));
         t15.orientation = { vert, horiz, diag, diag2 };
+      }
+
+      // T15h: noise-scale law — the GAT must be applied per raw sample BEFORE
+      // quad averaging (reference: gat() then average_bayer_quads()). With the
+      // correct per-sample model (4× the guide fit) the post-GAT guide has
+      // σ = 0.5, so pure noise yields λ1 ≈ 1 and the kernel law's D lands in the
+      // wide isotropic denoise regime. Underestimating the model 4× (equivalent
+      // to GAT-ing the quad average with its own fit — the old behavior) leaves
+      // guide noise at σ = 1, λ1 ≈ 4, D → 0: narrow, randomly-oriented kernels
+      // that smear noise into topo-map contours on real bursts.
+      {
+        const Wg = 128, Hg = 128, WHITEg = 1023, v0 = 0.3;
+        const alphaTrue = 1e-3, betaTrue = 1e-4;      // per-sample noise model
+        // deterministic Gaussian noise with σ² = α_true·v + β_true at brightness v0
+        let seed = 1234567;
+        const rand = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+        const gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+        const sigma = Math.sqrt(alphaTrue * v0 + betaTrue);
+        const plane = new Float32Array(Wg * Hg);
+        for (let i = 0; i < plane.length; i++) plane[i] = Math.max(0, (v0 + sigma * gauss()) * WHITEg);
+        const pbuf = gpu.storageFromData('sr-gg-plane', plane);
+        const gw2 = Wg / 2, gh2 = Hg / 2;
+        const gg = gpu.zeros('sr-gg-out', gw2 * gh2 * 16);
+        const om = gpu.zeros('sr-gg-omega', gw2 * gh2 * 16);
+        const guideUni = (a, b) => packUniforms(
+          ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'i32'],
+          [Wg, Hg, 0, 0, 0, 1, 1, 2, a, b, WHITEg, 0]);   // lut_bins=0 → unit gains
+        const dummyLut = gpu.storageFromData('sr-gg-lut', new Float32Array(4).fill(1));
+        const tensorUni = packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+          [gw2, gh2, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0]);
+        const runScale = async (alphaS, betaS) => {
+          gpu.dispatch('sr_guide_gat', [{ buffer: pbuf }, { buffer: gg }, { buffer: guideUni(alphaS, betaS) }, { buffer: dummyLut }], [gw2 / 8, gh2 / 8, 1]);
+          gpu.dispatch('sr_tensor', [{ buffer: gg }, { buffer: om }, { buffer: tensorUni }], [gw2 / 8, gh2 / 8, 1]);
+          const o = new Float32Array(await gpu.readBack(om, gw2 * gh2 * 16));
+          const traces = [], ratios = [];
+          for (let i = 0; i < gw2 * gh2; i++) {
+            const xx = o[4 * i], yy = o[4 * i + 1], xy = o[4 * i + 2];
+            const help = Math.hypot(yy - xx, 2 * xy);
+            const k1s = 0.5 * (xx + yy - help), k2s = 0.5 * (xx + yy + help);   // squared kernel widths
+            traces.push((xx + yy) / 2);
+            ratios.push(k2s / Math.max(k1s, 1e-12));
+          }
+          const med = (a) => { const s = a.slice().sort((p, q) => p - q); return s[s.length >> 1]; };
+          return { medTrace: med(traces), medRatio: med(ratios) };
+        };
+        const good = await runScale(alphaTrue, betaTrue);              // correct per-sample model
+        const bad = await runScale(alphaTrue / 4, betaTrue / 4);       // 4× underestimated (old scale)
+        // correct: near-isotropic (median k2²/k1² ≤ 2.5) and at least as wide
+        // as the mis-scaled variant; wrong (D → 0 detail branch): extreme
+        // random anisotropy from the 4-sample tensor, median ratio ≥ 4
+        t15.noiseScale = { good, bad };
+      }
+
+      // T15i: the Noise reduction select drives the SR kernel scale — NR 13 (the
+      // default) reproduces the paper's tuned widths; widths shrink/grow
+      // symmetrically around it (2^((NR−13)/10)) for BOTH branches of the law
+      {
+        const base = rs1.kernelParams;
+        const lo = (await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, noiseReduction: 0 }, null)).kernelParams;
+        const hi = (await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, noiseReduction: 23 }, null)).kernelParams;
+        t15.nrScale = {
+          base_kd: base.k_detail, lo_kd: lo.k_detail, hi_kd: hi.k_detail,
+          base_kn: base.k_denoise, lo_kn: lo.k_denoise, hi_kn: hi.k_denoise,
+        };
       }
 
       // T15c: subpixel flow — a comp frame sampled at a (−0.5, −0.5) sensor-px
@@ -743,6 +808,19 @@ try {
       out.t15.padded.padX > 0 && out.t15.padded.padY > 0
       && Object.values(out.t15.padded.perCfa).every((r) => r.maxRB === 0 && r.meanG < 6),
       JSON.stringify(out.t15.padded));
+    check('T15i Noise reduction drives the SR kernel scale (2^((NR-13)/10))',
+      (() => {
+        const { base_kd, lo_kd, hi_kd, base_kn, lo_kn, hi_kn } = out.t15.nrScale;
+        const rLo = 2 ** ((0 - 13) / 10), rHi = 2 ** ((23 - 13) / 10);
+        const near = (a, b) => Math.abs(a - b) < 1e-3 * Math.max(1, b);
+        return near(lo_kd, base_kd * rLo) && near(hi_kd, base_kd * rHi) &&
+               near(lo_kn, base_kn * rLo) && near(hi_kn, base_kn * rHi);
+      })(),
+      JSON.stringify(out.t15.nrScale, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
+    check('T15h GAT-before-decimation keeps noise kernels wide + isotropic',
+      out.t15.noiseScale.good.medRatio <= 2.5 && out.t15.noiseScale.bad.medRatio >= 4 &&
+      out.t15.noiseScale.good.medTrace >= out.t15.noiseScale.bad.medTrace,
+      `good trace=${out.t15.noiseScale.good.medTrace.toFixed(3)} ratio=${out.t15.noiseScale.good.medRatio.toFixed(2)} | bad trace=${out.t15.noiseScale.bad.medTrace.toFixed(3)} ratio=${out.t15.noiseScale.bad.medRatio.toFixed(2)}`);
     check('T15 kernel anisotropy: the narrow axis of Ω is perpendicular to the edge (vertical, horizontal, ±45° gratings)',
       ['vert', 'horiz', 'diag', 'diag2'].every((k) => out.t15.orientation[k].checked >= 4 && out.t15.orientation[k].worst < 0.02),
       JSON.stringify(out.t15.orientation, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));

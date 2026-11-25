@@ -1360,6 +1360,99 @@ fn sr_guide(@builtin(global_invocation_id) gid3: vec3<u32>) {
     sg_out[gy * (sg_p.frame_w / 2) + gx] = vec4<f32>(r, g, b, 0.25 * (vals[0] + vals[1] + vals[2] + vals[3]));
 }
 
+// ---------------------------------------------------------------- sr_guide_gat
+// Variance-stabilized guide for the merge-kernel covariance: each raw CFA
+// sample is transformed by the generalized Anscombe transform BEFORE the 2×2
+// quad average (the reference applies gat() to the raw mosaic and then
+// average_bayer_quads()). The order matters: GAT-ing the quad average with the
+// average's own noise fit leaves guide noise at σ = 1 in stabilized units, so
+// noise-driven gradients get λ1 ≈ 4 and the kernel law's noise parameter D
+// (whose transition band sits at λ1 ∈ [~0.1, ~3]) stays in the anisotropic
+// detail regime exactly where there is only noise — producing random-orientation
+// kernels that smear noise into topo-map contours. GAT-first gives the quad
+// average σ = 1/2, λ1(noise) ≈ 1, and D lands in the wide isotropic denoise
+// regime. α/β are the fitted guide-noise model (σ² = α·μ + β on quad-average
+// values); the per-sample model is 4× that (independent samples average down
+// by 4), scaled on the JS side. Deviation: the reference uses calibrated
+// per-channel DNG NoiseProfile values — we scale our single global fit.
+// Params: frame_w, frame_h, pad_x, pad_y, c0..c3, alpha_s, beta_s, white,
+//         lut_bins — size of the gain LUT (sgg_lut); 0 disables it
+struct SgGParams {
+    frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, c0: i32, c1: i32, c2: i32, c3: i32,
+    alpha_s: f32, beta_s: f32, white: f32, lut_bins: i32,
+};
+@group(0) @binding(0) var<storage, read>       sgg_plane: array<f32>;
+@group(0) @binding(1) var<storage, read_write> sgg_out:   array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>             sgg_p:     SgGParams;
+@group(0) @binding(3) var<storage, read>       sgg_lut:   array<f32>;
+
+// GAT of a white-normalized raw sample: variance-stabilizing (σ ≈ 1 per sample)
+fn sgg_gat(v: f32, a: f32, b: f32) -> f32 {
+    return 2.0 / a * sqrt(a * v + 0.375 * a * a + b);
+}
+
+// per-brightness-bin gain on the GAT output: rescaling the noise model
+// (α,β) → s·(α,β) is, to within the negligible 0.375α² term, exactly I/√s —
+// so the empirical calibration of the stabilized noise level is a gain LUT
+// (see merge_superres.js: bins measure the stabilized guide's residual and
+// normalize it to the design σ = 0.5)
+fn sgg_gain(v: f32) -> f32 {
+    if (sgg_p.lut_bins < 2) { return 1.0; }
+    let x = clamp(v, 0.0, 1.0) * f32(sgg_p.lut_bins - 1);
+    let i0 = min(i32(x), sgg_p.lut_bins - 2);
+    let f = x - f32(i0);
+    let g0 = sgg_lut[i0];
+    return g0 + f * (sgg_lut[i0 + 1] - g0);
+}
+
+@compute @workgroup_size(8, 8)
+fn sr_guide_gat(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let gx = i32(gid3.x);
+    let gy = i32(gid3.y);
+    if (gx >= sgg_p.frame_w / 2 || gy >= sgg_p.frame_h / 2) { return; }
+    let wp = sgg_p.frame_w + 2 * sgg_p.pad_x;
+    let x0 = 2 * gx + sgg_p.pad_x;
+    let y0 = 2 * gy + sgg_p.pad_y;
+    let vals = array<f32, 4>(
+        sgg_plane[y0 * wp + x0], sgg_plane[y0 * wp + x0 + 1],
+        sgg_plane[(y0 + 1) * wp + x0], sgg_plane[(y0 + 1) * wp + x0 + 1]);
+    let a = max(sgg_p.alpha_s, 4e-6);
+    let b = max(sgg_p.beta_s, 4e-6);
+    let chans = array<i32, 4>(sgg_p.c0, sgg_p.c1, sgg_p.c2, sgg_p.c3);
+    var r = 0.0; var g = 0.0; var bsum = 0.0; var luma = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let v = vals[i] / sgg_p.white;
+        let vi = sgg_gat(v, a, b) * sgg_gain(v);
+        luma += 0.25 * vi;
+        if (chans[i] == 0) { r += vi; }
+        else if (chans[i] == 1) { g += vi; }
+        else { bsum += vi; }
+    }
+    sgg_out[gy * (sgg_p.frame_w / 2) + gx] = vec4<f32>(r, g, bsum, luma);
+}
+
+// -------------------------------------------------------------- sr_gat_check
+// Calibration pass: per guide pixel, the raw quad luma μ (binning variable) and
+// the stabilized guide's high-pass residual² (the empirical noise level to
+// equalize). merge_superres.js reads this back, takes per-bin medians, and
+// derives the gain LUT that renormalizes every bin to σ ≈ 0.5.
+struct GcParams { w: i32, h: i32, white: f32, };
+@group(0) @binding(0) var<storage, read>       gc_raw:  array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       gc_gat:  array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       gc_blur: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> gc_out:  array<vec4<f32>>;
+@group(0) @binding(4) var<uniform>             gc_p:    GcParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_gat_check(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= gc_p.w || y >= gc_p.h) { return; }
+    let i = y * gc_p.w + x;
+    let d = gc_gat[i].w - gc_blur[i].w;
+    gc_out[i] = vec4<f32>(gc_raw[i].w / gc_p.white, d * d, 0.0, 0.0);
+}
+
 // --------------------------------------------------------------- blur_rgba
 // Separable binomial blur (radius 2, weights 6/4/1 like the pyramid blur) on a
 // vec4 plane — used to isolate high-frequency noise for the noise-model fit.
@@ -1452,24 +1545,23 @@ fn sr_stats(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 // ---------------------------------------------------------------- sr_tensor
 // Merge-kernel covariance Ω per guide pixel, from the reference's
-// variance-stabilized luma: gradients by 2×2 forward differencing (the
-// paper's "3×3 color window" four gradient values), structure tensor summed
-// over the 2×2 gradient neighborhood, then the supplemental-material kernel
-// law. Output vec4 = (Ωxx, Ωyy, Ωxy, 0) in px² units (pixel sigmas squared).
-// Params: w, h (guide dims), alpha, beta (normalized noise fit), white,
+// variance-stabilized (GAT'd) guide produced by sr_guide_gat — gradients by
+// 2×2 forward differencing (the paper's "3×3 color window" four gradient
+// values), structure tensor summed over the 2×2 gradient neighborhood, then
+// the supplemental-material kernel law. Output vec4 = (Ωxx, Ωyy, Ωxy, 0) in
+// guide-px² units (pixel sigmas squared).
+// Params: w, h (guide dims),
 //         k_detail, k_denoise, d_th, d_tr, k_stretch, k_shrink
 struct TxParams {
-    w: i32, h: i32, alpha: f32, beta: f32, white: f32,
+    w: i32, h: i32,
     k_detail: f32, k_denoise: f32, d_th: f32, d_tr: f32, k_stretch: f32, k_shrink: f32,
 };
 @group(0) @binding(0) var<storage, read>       tx_guide: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> tx_out:   array<vec4<f32>>;
 @group(0) @binding(2) var<uniform>             tx_p:     TxParams;
 
-// GAT luma at an arbitrary (clamped) guide position
-fn tx_gat(guide: ptr<storage, array<vec4<f32>>, read>, w: i32, h: i32, white: f32, alpha: f32, beta: f32, xx: i32, yy: i32) -> f32 {
-    let v = (*guide)[clampu(yy, u32(h)) * u32(w) + clampu(xx, u32(w))].w / white;
-    return 2.0 / alpha * sqrt(alpha * v + 0.375 * alpha * alpha + beta);
+fn tx_gat(guide: ptr<storage, array<vec4<f32>>, read>, w: i32, h: i32, xx: i32, yy: i32) -> f32 {
+    return (*guide)[clampu(yy, u32(h)) * u32(w) + clampu(xx, u32(w))].w;
 }
 
 @compute @workgroup_size(8, 8)
@@ -1478,23 +1570,16 @@ fn sr_tensor(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let y = i32(gid3.y);
     if (x >= tx_p.w || y >= tx_p.h) { return; }
 
-    // Generalized Anscombe transform of the normalized luma: variance-stable
-    // (noise σ ≈ 1) so the D_tr detail threshold means "σ in stabilized units".
-    // Floor α/β at 1e-6: a degenerate fit (synthetic noise-free input) still
-    // yields a monotone, gradient-bearing transform instead of NaNs.
-    let alpha = max(tx_p.alpha, 1e-6);
-    let beta = max(tx_p.beta, 1e-6);
-
     // corner gradients of the 2×2 window around (x, y): forward x-difference
     // averaged over two rows, forward y-difference averaged over two columns
-    let gxm = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y - 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y - 1))
-             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y));
-    let gxp = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x + 1, y - 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y - 1))
-             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x + 1, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y));
-    let gym = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y - 1))
-             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y - 1));
-    let gyp = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y + 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x - 1, y))
-             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y + 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, tx_p.white, alpha, beta, x, y));
+    let gxm = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y - 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y - 1))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y));
+    let gxp = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x + 1, y - 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y - 1))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x + 1, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y));
+    let gym = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y - 1))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y - 1));
+    let gyp = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y + 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y + 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y));
 
     // structure tensor over the four corner gradients (paper's "3×3 color
     // window → four different horizontal and vertical gradient values")

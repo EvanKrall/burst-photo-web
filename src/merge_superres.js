@@ -19,18 +19,27 @@
 // burst's reference frame itself (σ² = α·μ + β over white-normalized luma,
 // least squares on per-pixel moments of the high-frequency residual), so no
 // per-camera calibration is needed. SNR estimated from the same fit selects
-// the kernel tuning (Section 7.2).
+// the kernel tuning (Section 7.2). The merge-kernel tensor consumes a
+// variance-stabilized guide built by applying the GAT per raw sample (with
+// the per-sample model = 4× the guide fit) BEFORE quad averaging, matching
+// the reference's gat()-then-average_bayer_quads() order — the reverse order
+// doubles the post-GAT guide noise, pushing λ1(noise) from ≈1 to ≈4 and the
+// kernel law's noise parameter D into the anisotropic detail regime in
+// pure-noise areas (topo-map contours); see sr_guide_gat in kernels.js.
 //
 // frames: [{ width, height, data: Uint16Array (Bayer mosaic), blackLevel:
 //            number[4], whiteLevel, cfa }] — reference frame first, all frames
 //          must share dimensions and even width/height.
-// options: { tileSize: 16|32|64, searchDistance: 32|64|128, noiseReduction
-//            (accepted for signature compatibility; SNR drives SR tuning),
+// options: { tileSize: 16|32|64, searchDistance: 32|64|128, noiseReduction:
+//            0..23 (scales all merge-kernel widths by 2^((NR−13)/10); 13 = the
+//            paper's tuned values, 0 ≈ single-sample rendering, 23 ≈ heavy
+//            denoise),
 //            zoom: 1|2|3, prealigned?: [{texels, w, h}|null] } — prealigned
 //            integer grids from an inspection session (entry 0 = ref = null).
 //            Tuning/experiment knobs: gatherRadius (1 = paper's 3×3 Bayer
 //            gather; 2 = 5×5 as in the CUDA reference), kernelScale (multiplies
-//            k_detail, i.e. all kernel widths), debug (Ω and mask readbacks).
+//            both kernel widths, overriding noiseReduction), debug (Ω and mask
+//            readbacks).
 //
 // returns { width: W·zoom, height: H·zoom, pixels: Uint16Array (interleaved
 //          RGB), timings, zoom, noise: {alpha, beta, snr}, kernelParams,
@@ -51,15 +60,71 @@ const ROBUSTNESS = { t: 0.12, s_static: 12, s_motion: 2, m_th: 0.8 }; // level-0
 // material values as published by the numba reference implementation)
 const lerpSNR = (snr, lo, hi) => lo + (hi - lo) * Math.min(1, Math.max(0, (snr - 6) / 24));
 
+// Kernel-law base widths for a given SNR estimate (§7.2 tuning, linear in
+// [6,30] dB), scaled by `kernelScale`. Both k_detail and k_denoise scale — the
+// noise-reduction control must shrink the wide denoise branch too, or lowering
+// NR would leave flat areas blurred while only edges sharpen.
 function srKernelParams(snr, kernelScale = 1) {
   return {
     k_detail: kernelScale * lerpSNR(snr, 0.33, 0.25),
-    k_denoise: lerpSNR(snr, 5.0, 3.0),
+    k_denoise: kernelScale * lerpSNR(snr, 5.0, 3.0),
     d_th: lerpSNR(snr, 0.81, 0.71),
     d_tr: lerpSNR(snr, 1.24, 1.0),
     k_stretch: 4.0,
     k_shrink: 2.0,
   };
+}
+
+// The Burst Photo "Noise reduction" select (0..23, default 13 — the value the
+// other pipelines feed to their robustness revision) maps to an SR kernel
+// scale: 2^((NR−13)/10). NR 13 = the paper's tuned widths; NR 23 ≈ 2× widths
+// (heavy denoise); NR 0 ≈ 0.41× widths, where the nearest Bayer sample
+// dominates every output pixel — effectively single-sample rendering with no
+// blur (and no paintbrush/banding, at the cost of the merged noise).
+export function superresNoiseScale(noiseReduction) {
+  const nr = Number.isFinite(noiseReduction) ? Math.max(0, Math.min(23, noiseReduction)) : 13;
+  return 2 ** ((nr - 13) / 10);
+}
+
+// Empirical GAT calibration (see the dispatch-site comment): per brightness bin
+// of the raw quad luma μ, the stabilized guide's median high-pass residual² is
+// driven to the design level. Residual vs a 3×3 box mean attenuates IID noise
+// by 8/9 in variance, so the target is 0.5²·(8/9). Texture can only inflate a
+// bin's residual → its gain shrinks → more smoothing — the failure direction
+// of the estimator is always the safe one. Empty bins interpolate between
+// their nearest measured neighbors; gains clamp to [0.25, 8].
+export function calibrateGatGains(chk, bins) {
+  const TARGET = 0.25 * 8 / 9;
+  const lists = Array.from({ length: bins }, () => []);
+  for (let i = 0; i < chk.length; i += 4) {
+    const mu = chk[i];
+    if (!Number.isFinite(mu)) continue;
+    const b = Math.min(bins - 1, Math.max(0, Math.round(mu * (bins - 1))));
+    lists[b].push(chk[i + 1]);
+  }
+  const med = (arr) => { const t = arr.slice().sort((p, q) => p - q); return t[t.length >> 1]; };
+  const gains = new Float32Array(bins).fill(1);
+  const preSigma = new Array(bins).fill(null);
+  const valid = [];
+  for (let b = 0; b < bins; b++) {
+    if (lists[b].length < 32) continue;
+    const m = med(lists[b]);
+    preSigma[b] = Math.sqrt(m);
+    gains[b] = Math.min(8, Math.max(0.25, Math.sqrt(TARGET / Math.max(m, 1e-12))));
+    valid.push(b);
+  }
+  // fill unmeasured bins from the nearest measured neighbors
+  for (let b = 0; b < bins; b++) {
+    if (preSigma[b] !== null) continue;
+    const lo = [...valid].reverse().find((v) => v < b);
+    const hi = valid.find((v) => v > b);
+    if (lo !== undefined && hi !== undefined) {
+      const t = (b - lo) / (hi - lo);
+      gains[b] = gains[lo] * (1 - t) + gains[hi] * t;
+    } else if (lo !== undefined) gains[b] = gains[lo];
+    else if (hi !== undefined) gains[b] = gains[hi];
+  }
+  return { gains, preSigma, target: Math.sqrt(TARGET) };
 }
 
 // ---- thin GPU-stage wrappers ------------------------------------------------
@@ -114,6 +179,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const cfa = Array.isArray(frames[0].cfa) && frames[0].cfa.length === 4 ? frames[0].cfa : [0, 1, 1, 2];
 
   let debugOmega = null; // options.debug: Ω readback for diagnostics
+  let debugGat = null;   // options.debug: GAT calibration (gains + pre-cal σ per bin)
 
   // ---- reference frame: padded plane, level-0 pyramid base, guide, stats ----
   onProgress?.({ stage: 'prepare', frame: 0, total: nImages });
@@ -156,7 +222,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const meanMu2 = s1 / n;
   const varAtMean = alpha * (s0 / n) + beta;
   const snr = Math.min(30, Math.max(6, 10 * Math.log10(Math.max(meanMu2 / Math.max(varAtMean, 1e-12), 1e-12))));
-  const kParams = srKernelParams(snr, options.kernelScale ?? 1);
+  const kParams = srKernelParams(snr, options.kernelScale ?? superresNoiseScale(options.noiseReduction));
 
   // 3×3 local means/variances of the reference guide (robustness statistics)
   const refMeans = new Plane(gpu.zeros('sr-ref-means', gw * gh * 16), gw, gh);
@@ -166,16 +232,65 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
      { buffer: packUniforms(['i32', 'i32'], [gw, gh]) }],
     groups(gw, gh));
 
-  // merge-kernel covariance Ω from the reference's structure tensor
+  // merge-kernel covariance Ω from the reference's structure tensor. The
+  // tensor consumes the variance-stabilized guide (GAT per raw sample, then
+  // quad average — see sr_guide_gat): the kernel law's noise parameter D has
+  // its transition band at λ1 ∈ [~0.1, ~3] in stabilized units, which only
+  // discriminates noise (λ1 ≈ 1 post-GAT-first) from structure if the guide's
+  // post-GAT noise is σ = 1/2, matching the reference implementation.
+  // GAT pass 1 with unit gains — the calibration below measures the actual
+  // stabilized noise level and turns it into a per-brightness-bin gain LUT
+  const gatGuide = new Plane(gpu.zeros('sr-guide-gat', gw * gh * 16), gw, gh);
+  const LUT_BINS = 128;
+  const lutA = gpu.storageFromData('sr-gat-lut-a', new Float32Array(LUT_BINS).fill(1));
+  const gatUniforms = (lut) => packUniforms(
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'i32'],
+    [W, H, padX, padY, cfa[0], cfa[1], cfa[2], cfa[3],
+     4 * Math.max(alpha, 1e-6), 4 * Math.max(beta, 1e-6), white, lut]);
+  gpu.dispatch('sr_guide_gat',
+    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(LUT_BINS) }, { buffer: lutA }],
+    groups(gw, gh));
+
+  // Empirical VST calibration: the fitted σ² = α·μ + β cannot separate noise
+  // from real micro-texture (the global least-squares over-estimates in
+  // textured areas) and mis-estimates deep shadow (β floors), which pushes
+  // λ1 away from its design noise level and either over-smooths or — worse —
+  // leaves D = 0 in noise (topo-map contours). The GAT's design target is
+  // well-defined though: guide noise σ = 0.5 after stabilization. Measure the
+  // actual per-brightness residual on the stabilized guide and derive a gain
+  // LUT that equalizes it (rescaling the model by s is numerically I/√s, so
+  // the correction is a pure gain — see sgg_gain in kernels.js). Texture only
+  // ever inflates the measured residual → gains err toward MORE smoothing,
+  // never toward the banding direction.
+  const gatBlur = blurRGBA(gpu, gatGuide, 0);
+  const check = new Plane(gpu.zeros('sr-gat-check', gw * gh * 16), gw, gh);
+  gpu.dispatch('sr_gat_check',
+    [{ buffer: refGuide.buf }, { buffer: gatGuide.buf }, { buffer: gatBlur.buf }, { buffer: check.buf },
+     { buffer: packUniforms(['i32', 'i32', 'f32'], [gw, gh, white]) }],
+    groups(gw, gh));
+  gatBlur.buf.destroy();
+  const chk = new Float32Array(await gpu.readBack(check.buf, gw * gh * 16));
+  check.buf.destroy();
+  refGuide.buf.destroy();
+  const calib = calibrateGatGains(chk, LUT_BINS);
+  lutA.destroy();
+  const lutB = gpu.storageFromData('sr-gat-lut-b', calib.gains);
+
+  // GAT pass 2 with the calibrated gains, then the tensor
+  gpu.dispatch('sr_guide_gat',
+    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(LUT_BINS) }, { buffer: lutB }],
+    groups(gw, gh));
+  if (options.debug) debugGat = calib;
   const omega = new Plane(gpu.zeros('sr-omega', gw * gh * 16), gw, gh);
   gpu.dispatch('sr_tensor',
-    [{ buffer: refGuide.buf }, { buffer: omega.buf },
+    [{ buffer: gatGuide.buf }, { buffer: omega.buf },
      { buffer: packUniforms(
-       ['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
-       [gw, gh, alpha, beta, white, kParams.k_detail, kParams.k_denoise, kParams.d_th,
+       ['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+       [gw, gh, kParams.k_detail, kParams.k_denoise, kParams.d_th,
         kParams.d_tr, kParams.k_stretch, kParams.k_shrink]) }],
     groups(gw, gh));
-  refGuide.buf.destroy();
+  gatGuide.buf.destroy();
+  lutB.destroy();
   if (options.debug) debugOmega = new Float32Array(await gpu.readBack(omega.buf, gw * gh * 16));
 
   // LK inputs: reference gradients + per-tile Hessian (constant across frames)
@@ -391,6 +506,6 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     kernelParams: kParams,
     robustness: ROBUSTNESS,
     flows,
-    debug: options.debug ? { omega: debugOmega, guideW: gw, guideH: gh, padX, padY, tileSize: tileSensor, nTilesX, nTilesY } : undefined,
+    debug: options.debug ? { omega: debugOmega, gat: debugGat, guideW: gw, guideH: gh, padX, padY, tileSize: tileSensor, nTilesX, nTilesY } : undefined,
   };
 }

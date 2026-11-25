@@ -473,7 +473,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       : algorithm === 'sr'
         ? `super-resolution ${zoom}× (Wronski 2019) — RGB output, linear DNG`
         : 'spatial domain (fast)';
-    log(`${prealigned ? 'Merging' : 'Aligning & merging'} ${frames.length} frames (${algoName}, tile=${options.tileSize}, search=${options.searchDistance}${algorithm !== 'sr' ? `, noise=${options.noiseReduction}` : ''})${prealigned ? ' — reusing the inspection alignment' : ''}…`);
+    log(`${prealigned ? 'Merging' : 'Aligning & merging'} ${frames.length} frames (${algoName}, tile=${options.tileSize}, search=${options.searchDistance}, noise=${options.noiseReduction})${prealigned ? ' — reusing the inspection alignment' : ''}…`);
     if (prealigned) log(`reference: frame ${String(refIdxCapture).padStart(2, '0')} (inspection reference) — the per-frame pyramid search is skipped.`);
 
     const mergeFn = algorithm === 'hq' ? alignMergeFrequencyDomain

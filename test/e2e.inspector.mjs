@@ -108,13 +108,17 @@ const mkPixels = (dx = 0, dy = 0) => {
 // a frame with a locally displaced subject block (moving subject): the block spans several
 // alignment tiles and is displaced by a few tiles' worth of sensor pixels
 // a frame with a locally displaced subject block (moving subject): the block spans a full
-// tile region (tile = 64 sensor px at level 0) so its tiles must disagree with the rest
+// tile region (tile = 64 sensor px at level 0) so its tiles must disagree with the rest.
+// The displacement (16, 12) sensor px = (8, 6) level-0 px deliberately EXCEEDS the
+// pyramid search's reach (±2 px per level → at most (6, 6) l0 from a (2, 2)-level-1
+// lock), so the initial alignment gets the block wrong — the scenario the manual
+// refinement ("Refine alignment") exists to fix.
 const mkSubjectDNG = () => {
   const pixels = mkPixels();
   for (let y = 64; y < 192; y++) {
     for (let x = 64; x < 192; x++) {
       const cell = (y % 2) * 2 + (x % 2);
-      pixels[y * W + x] = BLACK[cell] + texture(x - 7, y - 5);
+      pixels[y * W + x] = BLACK[cell] + texture(x - 16, y - 12);
     }
   }
   return pixels;
@@ -569,6 +573,81 @@ try {
     && Math.abs(afApplied.anchor.u - 0.45) < 1e-9 && Math.abs(afApplied.anchor.v - 0.45) < 1e-9
     && Number.isInteger(afApplied.anchor.tileX) && Number.isInteger(afApplied.anchor.tileY),
     `anchor=${JSON.stringify(afApplied.anchor)} manual=${afApplied.anchorManual}`);
+
+  // ---- manual alignment refinement ("Refine alignment" mode) ----
+  // The subject frame's moved block is misaligned after the pyramid search (its (8,6)
+  // l0-px displacement exceeds the per-level search reach), which is exactly what the
+  // manual refinement fixes: clicking the block's center floods outward over the
+  // neighbors, re-aligning the moved tiles, and stops at the static background tiles
+  // (whose existing alignment beats anything within 2 px of the flood source).
+  await page.evaluate(() => {
+    const row = [...document.querySelectorAll('.insp-row')]
+      .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng');
+    row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  await new Promise((r) => setTimeout(r, 500));
+  const texelsBefore = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const f = insp.session.frame(insp.state.selectedIdx);
+    const w = insp.session.tileInfo.w;
+    const t = (x, y) => [f.texels[(y * w + x) * 2], f.texels[(y * w + x) * 2 + 1]];
+    return { selected: f.name, center: t(3, 3), corner: t(0, 0) };
+  });
+  check('subject frame selected for refinement (block misaligned by the pyramid search)',
+    texelsBefore.selected === 'd_subject.dng' && texelsBefore.center[0] <= 6,
+    JSON.stringify(texelsBefore));
+  await page.click('#inspRefine');
+  const refineToggled = await page.evaluate(() => ({
+    active: document.getElementById('inspRefine').classList.contains('active'),
+    hint: document.getElementById('inspInfoLine').textContent.includes('REFINE MODE'),
+  }));
+  check('Refine alignment toggle activates refinement mode', refineToggled.active && refineToggled.hint);
+
+  await page.mouse.move(cx, cy); // overlay center = subject-block center = tile (3, 3)
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.waitForFunction(() =>
+    document.getElementById('inspInfoLine').textContent.includes('refine done'), { timeout: 60000 });
+  const refineResult = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const f = insp.session.frame(insp.state.selectedIdx);
+    const w = insp.session.tileInfo.w;
+    const t = (x, y) => [f.texels[(y * w + x) * 2], f.texels[(y * w + x) * 2 + 1]];
+    return {
+      info: document.getElementById('inspInfoLine').textContent,
+      btnBusy: document.getElementById('inspRefine').disabled,
+      interior: { center: t(3, 3), nw: t(2, 2), se: t(4, 4), sw: t(2, 4), ne: t(4, 2), n: t(3, 2), w: t(2, 3) },
+      staticTiles: { corner: t(0, 0), left: t(0, 3), right: t(6, 3), top: t(3, 0), bottom: t(3, 6) },
+    };
+  });
+  check('refinement finishes and re-enables the toggle',
+    /refine done/.test(refineResult.info) && !refineResult.btnBusy, refineResult.info.slice(0, 130));
+  check('refinement re-aligns the moved block\'s tiles to the true displacement (8, 6) l0-px',
+    Object.values(refineResult.interior).every(([dx, dy]) => dx === 8 && dy === 6),
+    JSON.stringify(refineResult.interior));
+  check('refinement flood stops at the static background (alignment there untouched)',
+    Object.values(refineResult.staticTiles).every(([dx, dy]) => dx === 0 && dy === 0)
+    && refineResult.staticTiles.corner[0] === texelsBefore.corner[0],
+    JSON.stringify(refineResult.staticTiles));
+
+  // the reference frame cannot be refined (its alignment is zero by definition)
+  await page.evaluate(() => {
+    const row = [...document.querySelectorAll('.insp-row')].find((r) => r.querySelector('.insp-refbadge'));
+    row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  await new Promise((r) => setTimeout(r, 500));
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  await page.mouse.up();
+  await new Promise((r) => setTimeout(r, 500));
+  const refReject = await page.evaluate(() => ({
+    info: document.getElementById('inspInfoLine').textContent,
+    busy: document.getElementById('inspRefine').disabled,
+  }));
+  check('refining on the reference frame is rejected with a hint',
+    /is the reference/.test(refReject.info) && !refReject.busy, refReject.info.slice(0, 120));
+  await page.click('#inspRefine'); // leave refinement mode for the rest of the run
+  await new Promise((r) => setTimeout(r, 200));
 
   // merge the remaining 3 frames → back into the inspector with a "Merged" view
   await page.click('#inspMerge');

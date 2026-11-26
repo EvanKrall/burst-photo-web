@@ -229,6 +229,82 @@ fn find_best_tile_alignment(@builtin(global_invocation_id) gid3: vec3<u32>) {
         prev.y + (min_diff_idx / fbta_p.n_pos_1d) - fbta_p.search_dist);
 }
 
+// ============================================ refine_tile_alignment
+// Manual alignment refinement (alignment inspector): one invocation per batch entry
+// finds the best level-0 L1 alignment within ±search_dist of a per-entry search
+// center — the clicked tile's current alignment (seed, larger radius) or a flood-fill
+// neighbor's freshly found alignment (flood, small radius). Also reports the L1
+// difference at the tile's prior alignment, so the caller can reject moves that would
+// make the tile worse (the flood-fill stop condition). Tile geometry matches
+// compute_tile_differences: tile (ix, iy) at level-0 origin (ix·tile/2, iy·tile/2),
+// L1 on level 0 (the pyramid uses SSD only on coarser levels), out-of-frame
+// comparison pixels contribute the same 2·FLOAT16_MIN_VAL penalty.
+// Params: level_w, level_h, tile_size, search_dist, count
+struct RefineParams {
+    level_w: i32, level_h: i32, tile_size: i32,
+    search_dist: i32, count: i32,
+};
+@group(0) @binding(0) var<storage, read>       rf_ref:    array<f32>;
+@group(0) @binding(1) var<storage, read>       rf_comp:   array<f32>;
+@group(0) @binding(2) var<storage, read>       rf_tile:   array<vec2<i32>>;  // grid position (ix, iy) per entry
+@group(0) @binding(3) var<storage, read>       rf_center: array<vec2<i32>>;  // search center per entry (level-0 px)
+@group(0) @binding(4) var<storage, read>       rf_prior:  array<vec2<i32>>;  // current alignment per entry (level-0 px)
+@group(0) @binding(5) var<storage, read_write> rf_out:    array<vec4<i32>>;  // [best_x, best_y, bitcast(best_diff), bitcast(prior_diff)]
+@group(0) @binding(6) var<uniform>             rf_p:      RefineParams;
+
+fn rf_tile_l1(x0: i32, y0: i32, dx: i32, dy: i32) -> f32 {
+    var diff = 0.0;
+    for (var dy1: i32 = 0; dy1 < rf_p.tile_size; dy1++) {
+        for (var dx1: i32 = 0; dx1 < rf_p.tile_size; dx1++) {
+            let ref_x = x0 + dx1;
+            let ref_y = y0 + dy1;
+            let comp_x = ref_x + dx;
+            let comp_y = ref_y + dy;
+            var diff_abs: f32;
+            if (comp_x < 0 || comp_y < 0 ||
+                comp_x >= rf_p.level_w || comp_y >= rf_p.level_h) {
+                // out of frame: same large penalty as compute_tile_differences
+                diff_abs = abs(rf_ref[ref_y * rf_p.level_w + ref_x] - 2.0 * FLOAT16_MIN_VAL);
+            } else {
+                diff_abs = abs(rf_ref[ref_y * rf_p.level_w + ref_x]
+                             - rf_comp[comp_y * rf_p.level_w + comp_x]);
+            }
+            diff += diff_abs;
+        }
+    }
+    return diff;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn refine_tile_alignment(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let k = i32(gid3.x);
+    if (k >= rf_p.count) { return; }  // exact-dispatch guard
+    let tile = rf_tile[k];
+    let x0 = tile.x * rf_p.tile_size / 2;
+    let y0 = tile.y * rf_p.tile_size / 2;
+    let center = rf_center[k];
+    let prior = rf_prior[k];
+
+    // baseline: the difference at the tile's current alignment — a refined result must
+    // match or beat this, or the tile is rejected (and the flood stops here)
+    let prior_diff = rf_tile_l1(x0, y0, prior.x, prior.y);
+
+    var best_diff = 1e30;
+    var best = prior;
+    for (var oy: i32 = -rf_p.search_dist; oy <= rf_p.search_dist; oy++) {
+        for (var ox: i32 = -rf_p.search_dist; ox <= rf_p.search_dist; ox++) {
+            let cx = center.x + ox;
+            let cy = center.y + oy;
+            let d = rf_tile_l1(x0, y0, cx, cy);
+            if (d < best_diff) {  // strict: ties keep the earlier candidate (row-major), and
+                best_diff = d;    // a window containing the prior keeps the prior exactly
+                best = vec2<i32>(cx, cy);
+            }
+        }
+    }
+    rf_out[k] = vec4<i32>(best.x, best.y, bitcast<i32>(best_diff), bitcast<i32>(prior_diff));
+}
+
 // ============================================================== warp_bayer
 // Port of align.metal:warp_texture_bayer (verbatim; reads clamped to bounds).
 // Params: in_w, in_h, half_tile, n_tiles_x, n_tiles_y, downscale

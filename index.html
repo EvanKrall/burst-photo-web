@@ -93,7 +93,9 @@
     .insp-ctl { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: #8a929c; }
     .insp-ctl input[type="range"] { width: 110px; }
     .insp-ctl input[type="checkbox"] { accent-color: #4a9eff; }
-    #inspClearAnchor, #inspSetAfRoi, #inspClearRoi { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
+    #inspClearAnchor, #inspSetAfRoi, #inspClearRoi, #inspRefine { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
+    #inspRefine.active { background: #1c4e80; color: #fff; font-weight: 600; }
+    #inspRefine:disabled { opacity: 0.4; cursor: default; }
     #inspRoiColor { font-size: 0.75rem; }
     #inspMain { flex: 1; display: flex; min-height: 0; }
     #inspSidebar {
@@ -291,6 +293,7 @@
             <span id="inspDiffGainLabel">gain 4.0</span>
             <input type="range" id="inspDiffGain" min="0.5" max="20" step="0.5" value="4">
           </span>
+          <button id="inspRefine" title="Manual refinement mode: click the image in ANY view to re-align the area around the clicked tile. The clicked tile searches near its current alignment for a better match, then the fix spreads outward over neighboring tiles (each searching close to its neighbor's new alignment). The fill stops at tiles whose existing alignment is already better — typically just one moved object gets fixed.">Refine alignment</button>
           <button id="inspClearAnchor" hidden>Clear anchor</button>
           <button id="inspSetAfRoi" hidden title="Use the autofocus area read from the reference frame's maker notes as the subject area">Set subject from autofocus point</button>
           <button id="inspClearRoi" hidden>Clear subject</button>

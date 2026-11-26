@@ -259,6 +259,20 @@ alignment grids. The session then renders, on demand and per selected frame:
   merge bar; the inspection stays alive so you can go back to scoring and
   re-merge with a different frame selection.
 
+**Manual refinement** ("Refine alignment" toolbar toggle): when the
+pyramid search misaligns a coherently moved object, clicking the preview —
+in any view mode, at any zoom — re-aligns it. The clicked tile searches
+within ±5 level-0 px of its current alignment for a better match; the fix
+then spreads outward over the 4-neighbors, each searching within ±2
+level-0 px of its discoverer's freshly found alignment (a smoothness
+prior: the fill stays inside one moved object). A tile is adopted only if
+its best search result matches or beats the difference at its existing
+alignment — tiles outside the object keep their (better) alignment and
+stop the fill there. Changes feed straight into the session's grids (the
+next merge reuses them), refresh all scores, and are reported in the info
+line. The reference frame needs no refinement (its alignment is zero by
+definition).
+
 Every frame is scored inside the subject area — mean brightness-matched
 difference and alignment-field variation (mean per-tile deviation from the
 region's median shift, the same metric the Swift app uses for automatic

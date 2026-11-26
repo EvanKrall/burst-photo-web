@@ -32,6 +32,15 @@ import { developBayer } from './raw.js';
 
 const WORKGROUP = 8;
 
+// Manual flood-fill alignment refinement (inspector "Refine alignment" mode): radii for
+// the seed tile's local search (around its current alignment) and for flood tiles
+// (around the neighbor's freshly found alignment — the smoothness prior that confines
+// the fill to one coherently moving object). All in pyramid level-0 px, like the grids.
+export const REFINE_SEED_RADIUS = 5;
+export const REFINE_NEIGHBOR_RADIUS = 2;
+
+const blackLevelMean = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
+
 /**
  * Align every frame of the burst against the reference frame (identical setup to
  * alignMergeSpatial, so the visualization shows exactly the alignment the merge would use)
@@ -142,6 +151,7 @@ export class InspectionSession {
 
     this.gridBuffers = new Map(); // idx -> GPUBuffer with the alignment grid (array<vec2<i32>>)
     this.zeroGrid = null;
+    this._refL0 = null;           // retained pyramid level-0 plane of the reference (manual refinement)
     this._rgbCache = new Map();   // developed RGB photo views, key (view, frame, shift, size)
     this._rgbCacheSize = null;    // display size the cache was built for
     this._developCache = new Map(); // key -> PROMISE of the full-res developed RGBA (LRU ≤ 3,
@@ -160,12 +170,17 @@ export class InspectionSession {
   addFrame(entry) {
     this.frameList.push(entry);
     this.byIdx.set(entry.idx, entry);
-    if (!entry.isRef) {
-      const magnitudes = this.frameList.filter((f) => f.stats).map((f) => f.stats.meanMagnitude).sort((a, b) => a - b);
-      this.medianMeanShift = medianOfSorted(magnitudes);
-      this.burstMaxShift = Math.max(1, ...this.frameList.filter((f) => f.stats).map((f) => f.stats.maxAbsShift));
-      this.alignmentScale = Math.max(1, Math.min(Math.round(this.medianMeanShift * 2), this.burstMaxShift));
-    }
+    this.refreshAlignmentScale();
+  }
+
+  // burst-wide shared alignment scale (saturation point), port of the Swift inspector's
+  // init: 2 × median mean |shift|, capped by the burst's largest shift — recomputed
+  // whenever a frame is added or its grid changes (manual refinement)
+  refreshAlignmentScale() {
+    const magnitudes = this.frameList.filter((f) => f.stats).map((f) => f.stats.meanMagnitude).sort((a, b) => a - b);
+    this.medianMeanShift = medianOfSorted(magnitudes);
+    this.burstMaxShift = Math.max(1, ...this.frameList.filter((f) => f.stats).map((f) => f.stats.maxAbsShift));
+    this.alignmentScale = Math.max(1, Math.min(Math.round(this.medianMeanShift * 2), this.burstMaxShift));
   }
 
   frame(idx) { return this.byIdx.get(idx); }
@@ -174,6 +189,7 @@ export class InspectionSession {
   destroy() {
     this.destroyed = true;
     this.refCropped?.buf.destroy();
+    this._refL0?.buf.destroy();
     for (const b of this.gridBuffers.values()) b.destroy();
     this.zeroGrid?.destroy();
     this._spatialRef?.refBlurred.buf.destroy();
@@ -226,6 +242,239 @@ export class InspectionSession {
       for (let x = cx0; x < cx1; x++) { sum += d.values[row + x]; count++; }
     }
     return count ? sum / count : null;
+  }
+
+  // ------------------------------------------------- manual alignment refinement
+  // Flood-fill refinement of one frame's alignment grid, driven from the inspector's
+  // "Refine alignment" mode: the user clicks a tile; that tile searches near its current
+  // alignment for a better one, then the fill walks outwards over 4-neighbors. Each
+  // neighbor searches within REFINE_NEIGHBOR_RADIUS of its discoverer's freshly found
+  // alignment — a smoothness prior that confines the fill to one coherently moved
+  // object: a tile whose existing alignment is strictly better than anything near the
+  // flood source keeps it and stops the fill (a refined move must match or beat the
+  // tile's prior L1 difference, computed with the same kernel conventions as the
+  // level-0 pyramid search). All radii are in level-0 px, like the grids.
+
+  /** Wait for the background calibration pass (it reads the grids via alignedPlane). */
+  async whenCalibrationIdle() {
+    while (this.calibrating && !this.destroyed) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+
+  /** Pyramid level-0 plane of the reference frame (built lazily, retained). */
+  async _refLevel0() {
+    if (this._refL0) return this._refL0;
+    const downscale = this.alignmentSetup.downscaleFactorArray[0];
+    const ref = this.framesIn[this.refIdx];
+    const refPadded = await prepareFrame(this.gpu, ref, this.padX, this.padY);
+    this._refL0 = avgPool(this.gpu, refPadded, downscale, blackLevelMean(ref));
+    refPadded.buf.destroy();
+    return this._refL0;
+  }
+
+  /** Pyramid level-0 plane of one comparison frame (freshly built; caller destroys). */
+  async _compLevel0(idx) {
+    const downscale = this.alignmentSetup.downscaleFactorArray[0];
+    const f = this.framesIn[idx];
+    const compPadded = await prepareFrame(this.gpu, f, this.padX, this.padY);
+    const l0 = avgPool(this.gpu, compPadded, downscale, blackLevelMean(f));
+    compPadded.buf.destroy();
+    return l0;
+  }
+
+  /**
+   * Run refine_tile_alignment for one BFS frontier: every entry searches
+   * ±radius (level-0 px) around its center and reports the best alignment plus the
+   * differences (best, prior). Returns interleaved Int32/Float32 views of one readback:
+   * aligns[4k..4k+1] = best (dx, dy), diffs[4k+2] = best diff, diffs[4k+3] = prior diff.
+   */
+  async _refineBatch(texels, entries, radius, refL0, compL0) {
+    const count = entries.length;
+    const w = this.tileInfo.w;
+    const tileCoords = new Int32Array(count * 2);
+    const centers = new Int32Array(count * 2);
+    const priors = new Int32Array(count * 2);
+    for (let k = 0; k < count; k++) {
+      const e = entries[k];
+      tileCoords[2 * k] = e.x;
+      tileCoords[2 * k + 1] = e.y;
+      centers[2 * k] = e.center[0];
+      centers[2 * k + 1] = e.center[1];
+      priors[2 * k] = texels[(e.y * w + e.x) * 2];
+      priors[2 * k + 1] = texels[(e.y * w + e.x) * 2 + 1];
+    }
+    const tileBuf = this.gpu.storageFromData('refine-tiles', tileCoords);
+    const centerBuf = this.gpu.storageFromData('refine-centers', centers);
+    const priorBuf = this.gpu.storageFromData('refine-priors', priors);
+    const outBuf = this.gpu.zeros('refine-out', count * 16);
+    this.gpu.dispatch('refine_tile_alignment',
+      [{ buffer: refL0.buf }, { buffer: compL0.buf }, { buffer: tileBuf }, { buffer: centerBuf },
+       { buffer: priorBuf }, { buffer: outBuf },
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
+         [refL0.w, refL0.h, this.tileInfo.tileSize, radius, count]) }],
+      [Math.ceil(count / 64), 1, 1]);
+    const raw = await this.gpu.readBack(outBuf, count * 16);
+    for (const b of [tileBuf, centerBuf, priorBuf, outBuf]) b.destroy();
+    return { aligns: new Int32Array(raw), diffs: new Float32Array(raw) };
+  }
+
+  /**
+   * Manual flood-fill alignment refinement for one comparison frame: start at the seed
+   * tile (searching REFINE_SEED_RADIUS around its current alignment), then expand over
+   * 4-neighbors, each searching REFINE_NEIGHBOR_RADIUS around its discoverer's freshly
+   * found alignment. A tile succeeds when the best search result matches or beats the
+   * difference at its prior alignment — on success its grid entry is updated (a no-op
+   * when the best result IS the prior) and the fill continues from it; otherwise the
+   * prior alignment is kept and the fill stops at this tile. Ties go to the prior
+   * (the search window containing the prior keeps it exactly).
+   *
+   * (tileX, tileY): seed tile (already clamped to the grid). Returns
+   * { processed, updated, failed, cancelled } — tiles visited, tiles realigned, tiles
+   * rejected by their prior, and whether the run was cancelled (session destroyed /
+   * isCancelled; partial updates stay applied and consistent).
+   * onProgress: ({ processed, updated, failed, pending }) => void
+   */
+  async refineAlignment(idx, tileX, tileY, { onProgress = null, isCancelled = null } = {}) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) {
+      throw new Error('alignment refinement needs a comparison frame (the reference is unwarped by definition)');
+    }
+    if (!this.alignmentSetup) {
+      throw new Error('refinement needs the alignment setup (session created by performInspection)');
+    }
+    await this.whenCalibrationIdle(); // the calibration pass reads the grids — don't race it
+    if (this.destroyed || isCancelled?.()) return { processed: 0, updated: 0, failed: 0, cancelled: true };
+
+    const ti = this.tileInfo;
+    const w = ti.w, h = ti.h;
+    const seedX = Math.min(Math.max(tileX, 0), w - 1);
+    const seedY = Math.min(Math.max(tileY, 0), h - 1);
+    const texels = f.texels;
+
+    const refL0 = await this._refLevel0();
+    const compL0 = await this._compLevel0(idx);
+    try {
+      const visited = new Uint8Array(w * h);
+      const queued = new Uint8Array(w * h);
+      const si = seedY * w + seedX;
+      let frontier = [{ x: seedX, y: seedY, radius: REFINE_SEED_RADIUS,
+                        center: [texels[si * 2], texels[si * 2 + 1]] }];
+      queued[si] = 1;
+      let processed = 0, updated = 0, failed = 0;
+      // a refined result must match or beat the prior difference (tiny slack for the
+      // GPU's float summation; the prior-inside-window tie is exact either way)
+      const epsilon = (priorDiff) => Math.max(1e-3, priorDiff * 1e-5);
+      while (frontier.length) {
+        if (this.destroyed || isCancelled?.()) {
+          if (updated > 0) this._afterRefinement(idx); // keep texels ↔ GPU grid consistent
+          return { processed, updated, failed, cancelled: true };
+        }
+        const { aligns, diffs } = await this._refineBatch(texels, frontier, frontier[0].radius, refL0, compL0);
+        const next = [];
+        for (let k = 0; k < frontier.length; k++) {
+          const e = frontier[k];
+          const gi = e.y * w + e.x;
+          visited[gi] = 1;
+          const bestX = aligns[4 * k], bestY = aligns[4 * k + 1];
+          const bestDiff = diffs[4 * k + 2], priorDiff = diffs[4 * k + 3];
+          if (bestDiff <= priorDiff + epsilon(priorDiff)) {
+            // success: adopt the best alignment (unchanged when it is the prior) and flood on
+            const o = gi * 2;
+            if (texels[o] !== bestX || texels[o + 1] !== bestY) {
+              texels[o] = bestX;
+              texels[o + 1] = bestY;
+              updated += 1;
+            }
+            processed += 1;
+            const found = [texels[o], texels[o + 1]]; // this tile's freshly found alignment
+            for (const [nx, ny] of [[e.x - 1, e.y], [e.x + 1, e.y], [e.x, e.y - 1], [e.x, e.y + 1]]) {
+              if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+              const ni = ny * w + nx;
+              if (visited[ni] || queued[ni]) continue;
+              queued[ni] = 1;
+              next.push({ x: nx, y: ny, radius: REFINE_NEIGHBOR_RADIUS, center: found });
+            }
+          } else {
+            failed += 1; // the prior alignment is strictly better — keep it, stop here
+          }
+        }
+        onProgress?.({ processed, updated, failed, pending: next.length });
+        frontier = next;
+      }
+      if (updated > 0) {
+        this._afterRefinement(idx);
+        await this.recalibrateFrame(idx);
+      }
+      return { processed, updated, failed, cancelled: false };
+    } finally {
+      compL0.buf.destroy();
+    }
+  }
+
+  /**
+   * Make the session consistent after a refinement changed a frame's texels: refresh
+   * stats + shared scales, drop the frame's GPU grid (re-uploaded on next access) and
+   * every derived cache entry (warped/difference data, brightness matches, robustness
+   * masks, developed photo views).
+   */
+  _afterRefinement(idx) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) return;
+    f.stats = alignmentStats(f.texels);
+    this.refreshAlignmentScale();
+    const old = this.gridBuffers.get(idx);
+    if (old) {
+      old.destroy();
+      this.gridBuffers.delete(idx); // gridBufferFor re-uploads the refined texels
+    }
+    this.frameData.delete(idx);
+    this.matchCache.delete(idx);
+    for (const key of [...this.maskCache.keys()]) {
+      if (key.endsWith(`|${idx}`)) this.maskCache.delete(key);
+    }
+    for (const key of [...this._developCache.keys()]) {
+      if (key === `w:${idx}` || key.startsWith(`w:${idx}:`)
+        || key === `p:${idx}` || key.startsWith(`p:${idx}:`)) this._developCache.delete(key);
+    }
+    this._rgbCache.clear();
+  }
+
+  /**
+   * Re-run the calibration pass's per-frame measurements for one frame after its grid
+   * changed (warped/difference downsamples, brightness match) and refresh the shared
+   * difference scale (median over all measured frames).
+   */
+  async recalibrateFrame(idx) {
+    if (this.destroyed || this.frame(idx)?.isRef) return;
+    await this.ensureRefPooled();
+    const refValues = this.refPooled.values;
+    const pool = InspectionSession.pickPool(this.refCropped, 4);
+    const aligned = await this.alignedPlane(idx);
+    const pooled = await this.pooledPlane(aligned, pool);
+    aligned.buf.destroy();
+    let warpedMax = 0;
+    for (const v of pooled.values) if (v > warpedMax) warpedMax = v;
+    const match = brightnessMatchValues(refValues, pooled.values);
+    this.matchCache.set(idx, match);
+    const diffValues = new Float32Array(pooled.values.length);
+    let diffSum = 0;
+    for (let i = 0; i < pooled.values.length; i++) {
+      const d = Math.abs(refValues[i] - (match.gain * pooled.values[i] + match.offset));
+      diffValues[i] = d;
+      diffSum += d;
+    }
+    this.frameData.set(idx, {
+      warped48: downsampleValues(pooled.values, pooled.width, pooled.height),
+      diff48: downsampleValues(diffValues, pooled.width, pooled.height),
+      diff192: downsampleValues(diffValues, pooled.width, pooled.height, 192),
+      diffMean: diffSum / pooled.values.length,
+      warpedMax,
+    });
+    const means = this.comparisonFrames()
+      .map((fr) => this.frameData.get(fr.idx)?.diffMean)
+      .filter((v) => v != null).sort((a, b) => a - b);
+    if (means.length) this.medianDiffMean = medianOfSorted(means);
   }
 
   // ------------------------------------------------------------------ GPU plumbing

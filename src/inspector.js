@@ -93,6 +93,7 @@ export class InspectorUI {
       makeRef: $('inspMakeRef'),
       mergedMode: $('inspMergedMode'),
       downloadDng: $('inspDownloadDng'),
+      refine: $('inspRefine'),
     };
     // fresh view: no merged result yet (the buttons are revealed by setMerged; the DOM
     // elements persist across inspections, so re-hide them here)
@@ -121,7 +122,11 @@ export class InspectorUI {
       sortMode: 0,
       zoom: 1,
       renderedInfo: '',
+      refineInfo: null, // manual refinement progress/result (survives re-renders)
+      refineMode: false, // "Refine alignment" toggle: clicks re-align instead of anchoring
     };
+    this.refining = false; // a refinement flood fill is running (button disabled meanwhile)
+    this._refineRun = 0;   // run token: in-flight refinements see themselves superseded
     const first = this.state.selectedIdx;
     this.state.selection = new Set([first]);
     this.state.lastClicked = first;
@@ -364,6 +369,13 @@ export class InspectorUI {
       this.refreshToolbar();
       this.scheduleRender();
     }, { signal });
+    // manual refinement mode: clicks on the preview (in ANY view mode) flood-refine the
+    // selected frame's alignment starting at the clicked tile, instead of setting the anchor
+    el.refine.addEventListener('click', () => {
+      this.state.refineMode = !this.state.refineMode;
+      el.refine.classList.toggle('active', this.state.refineMode);
+      this.refreshStatsBar();
+    }, { signal });
     el.colHead.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-sort]');
       if (!btn) return;
@@ -435,12 +447,20 @@ export class InspectorUI {
       const isDoubleClick = now - lastClickTime < 400;
       lastClickTime = now;
       if (isDoubleClick) {
-        this.setZoom(1);
+        // in refine mode the double-click is just a second refinement on the same spot
+        // (either still running — the refining guard swallows it — or a harmless no-op);
+        // zoom reset stays available by toggling the mode off
+        if (!this.state.refineMode) this.setZoom(1);
         return;
       }
       const rect = this.fittedRect();
       const pos = this.overlayPos(e);
-      this.setAnchor((pos.x - rect.x) / rect.w, (pos.y - rect.y) / rect.h);
+      const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
+      if (this.state.refineMode) {
+        this.refineAt(u, v);
+        return;
+      }
+      this.setAnchor(u, v);
     }, { signal });
     overlay.addEventListener('pointercancel', () => { drag = null; this.drawOverlay(); }, { signal });
 
@@ -723,6 +743,55 @@ export class InspectorUI {
     this.refreshSelection();
     this.scheduleRender();
     return true;
+  }
+
+  // ------------------------------------------------- manual alignment refinement
+
+  /**
+   * Refinement-mode click on the preview (any view mode): flood-refine the selected
+   * comparison frame's alignment starting at the clicked tile. The click maps through
+   * the image (not the rendered view), so it lands on the same tile in every mode and
+   * at any zoom. The reference frame is rejected — its alignment is zero by definition.
+   */
+  async refineAt(u, v) {
+    if (this.refining) return; // one flood fill at a time
+    const idx = this.state.selectedIdx;
+    const f = this.session.frame(idx);
+    const scene = this.sceneAnchor(clamp(u, 0, 1), clamp(v, 0, 1));
+    if (!f || f.isRef) {
+      this.state.refineInfo = `frame ${String(idx).padStart(2, '0')} is the reference — its alignment is zero by definition; select a comparison frame.`;
+      this.refreshStatsBar();
+      return;
+    }
+    this.refining = true;
+    this.el.refine.disabled = true;
+    const run = ++this._refineRun;
+    // refinement progress/result lives in its own info slot: the render pump owns
+    // renderedInfo and would overwrite it as soon as the post-refine re-render lands
+    const setInfo = (s) => { this.state.refineInfo = s; this.refreshStatsBar(); };
+    setInfo(`refining frame ${String(idx).padStart(2, '0')} from tile (${scene.tileX}, ${scene.tileY})…`);
+    try {
+      const r = await this.session.refineAlignment(idx, scene.tileX, scene.tileY, {
+        onProgress: (p) => setInfo(`refining from tile (${scene.tileX}, ${scene.tileY})… ${p.processed} tiles processed, ${p.updated} realigned, ${p.failed} rejected`),
+        isCancelled: () => this.aborted || run !== this._refineRun,
+      });
+      if (r.cancelled) {
+        setInfo(`refinement cancelled — ${r.updated} tiles realigned before the cancel (kept).`);
+      } else {
+        setInfo(`refine done from tile (${scene.tileX}, ${scene.tileY}): ${r.processed} tiles visited, ${r.updated} realigned, ${r.failed} rejected by their prior alignment — re-merge to apply the fixes`);
+      }
+      this.lastThumbKey = null;
+      this.refreshScores();
+      this.lastQueuedKey = null; // the data changed although the render params did not — force the re-render
+      this.scheduleRender();
+    } catch (err) {
+      console.error('alignment refinement failed:', err);
+      this.state.refineInfo = `refine failed: ${err.message}`;
+      this.refreshStatsBar();
+    } finally {
+      this.refining = false;
+      this.el.refine.disabled = false;
+    }
   }
 
   // ------------------------------------------------------------------ toolbar
@@ -1217,7 +1286,12 @@ export class InspectorUI {
     const calibrating = s.mode === 'difference' && s.diffShared && s.matchExposure && !this.session.calibrated;
     const calibText = calibrating ? ` · measuring shared scale… ${this.session.calibrationProgress}/${this.session.comparisonFrames().length}` : '';
     this.el.statsLine.textContent = stats + calibText;
+    const actions = s.refineMode
+      ? 'REFINE MODE: click = re-align from the clicked tile (flood fill)'
+      : 'click = anchor, drag = subject area';
+    const refineText = s.refineInfo ? ` · ${s.refineInfo}` : '';
     this.el.infoLine.textContent = [s.renderedInfo, anchorText].filter(Boolean).join('')
-      + '  — ↑/↓ frame · ←/→ mode · space = check · r = make reference · click = anchor, drag = subject area · wheel = zoom, double-click reset';
+      + refineText
+      + `  — ↑/↓ frame · ←/→ mode · space = check · r = make reference · ${actions} · wheel = zoom, double-click reset`;
   }
 }

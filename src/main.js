@@ -152,6 +152,8 @@ function disposeInspector() {
     inspector = null;
   }
   inspectionReuse = null;
+  lastMergeContext = null;
+  remergePending = null;
 }
 
 // ---- drag & drop + right-pane switching ----
@@ -291,6 +293,14 @@ async function redesignateReference(idx) {
 // inspection view exists). Set by runInspection, cleared by disposeInspector.
 let inspectionReuse = null;
 
+// Merge settings of the most recent successful merge (frame selection + algorithm +
+// zoom + noise reduction) — the Merged-view region update must reproduce THAT merge,
+// not whatever the selects show when a refinement lands.
+let lastMergeContext = null;
+// Sensor-px rect awaiting a background region update of the Merged view (union of the
+// refinements that happened since the last update/merge).
+let remergePending = null;
+
 // ---- alignment inspection (pre-merge review) ----
 // refIdxOverride: designate a specific frame as the reference ("Make reference" action);
 // defaults to the burst center. carried: user decisions from a previous inspection view
@@ -364,6 +374,9 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       // "Make reference" re-aligns the burst against the chosen frame and rebuilds
       // this view with the user's decisions carried over
       onReferenceChange: (idx) => redesignateReference(idx),
+      // manual refinement: background region update of the Merged view (deferred by
+      // the inspector until the Merged tab is viewed; this side queues + pumps it)
+      onRemerge: requestMergedRegionUpdate,
     });
     // the Robustness view mirrors the merge settings (algorithm + noise reduction)
     const algo = algorithmSetting();
@@ -411,84 +424,81 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
 }
 
 // ---- processing ----
-// frameIndices: optional list of indices into loadedFrames to merge (inspector selection);
-// defaults to every loaded frame. The reference is the inspection's reference when merging
-// with alignment reuse, otherwise the center frame of the merged list (Burst Photo default).
-async function processBurst(frameIndices = null, { reuse = null, returnToInspector = false } = {}) {
-  if (decoding || processing) {
-    log('Still working — wait for the current operation to finish first.');
-    return null;
-  }
-  if (loadedFrames.length < 2) return null;
-  const tAll = performance.now(); // wall time of the whole merge (for the final summary)
+// Core merge pipeline: GPU init → order frames around the reference → validate the
+// alignment-reuse offer → run the selected merge → build the inspector payload
+// (pixels + metadata + the merge context that produced it). No DNG writing, no
+// download-link updates, no pane switching, and — with quiet — no per-frame progress.
+// Shared by processBurst (the user-facing flow) and the inspector's background region
+// update of the Merged view after a manual refinement: `overrides` pins algorithm /
+// zoom / noise reduction to a previous merge's context, because the region update must
+// reproduce THAT merge, not whatever the selects show when the refinement lands.
+// Returns the payload; throws on failure (callers log their own errors).
+async function computeMergedPayload({ frameIndices = null, reuse = null, overrides = null, quiet = false } = {}) {
   const indices = frameIndices && frameIndices.length >= 2
     ? frameIndices
     : loadedFrames.map((_, i) => i);
-  if (indices.length < 2) {
-    log('At least 2 frames must be selected to merge.');
-    return;
-  }
-  settingsDirty = false;
-  processing = true;
-  processBtn.disabled = true;
-  if (!inspectorPane.hidden) showPane('progress'); // merging from the inspector pane
-  try {
-    log('Initializing WebGPU…');
-    const { adapter, device } = await initGPU();
-    log(`Adapter: ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''} — max buffer ${(device.limits.maxStorageBufferBindingSize / 1e6).toFixed(0)} MB`);
+  if (indices.length < 2) throw new Error('at least 2 frames are needed to merge');
+  const { adapter, device } = await initGPU();
+  if (!quiet) log(`Adapter: ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''} — max buffer ${(device.limits.maxStorageBufferBindingSize / 1e6).toFixed(0)} MB`);
 
-    const gpu = new GPUContext(device);
-    gpu.setShaderModule(WGSL);
+  const gpu = new GPUContext(device);
+  gpu.setShaderModule(WGSL);
 
-    // reference frame: when merging from the inspection view, keep the inspection's
-    // reference (the alignment grids are relative to it, and it's the frame the user
-    // reviewed). Otherwise the center frame of the merged list (Burst Photo default).
-    const pinnedRef = reuse && indices.includes(reuse.refCaptureIdx) ? reuse.refCaptureIdx : -1;
-    const refPos = pinnedRef >= 0 ? indices.indexOf(pinnedRef) : Math.floor(indices.length / 2);
-    const refIdxCapture = indices[refPos];
-    const ordered = [indices[refPos], ...indices.slice(0, refPos), ...indices.slice(refPos + 1)];
-    const frames = ordered.map((i) => loadedFrames[i]);
+  // reference frame: when merging from the inspection view, keep the inspection's
+  // reference (the alignment grids are relative to it, and it's the frame the user
+  // reviewed). Otherwise the center frame of the merged list (Burst Photo default).
+  const pinnedRef = reuse && indices.includes(reuse.refCaptureIdx) ? reuse.refCaptureIdx : -1;
+  const refPos = pinnedRef >= 0 ? indices.indexOf(pinnedRef) : Math.floor(indices.length / 2);
+  const refIdxCapture = indices[refPos];
+  const ordered = [indices[refPos], ...indices.slice(0, refPos), ...indices.slice(refPos + 1)];
+  const frames = ordered.map((i) => loadedFrames[i]);
 
-    const options = {
-      tileSize: Number(document.getElementById('tileSize').value),
-      searchDistance: Number(document.getElementById('searchDistance').value),
-      noiseReduction: Number(document.getElementById('noiseReduction').value),
-    };
-    const { algorithm, zoom } = algorithmSetting();
-    // validate the reuse offer (grid presence is guaranteed — the inspection aligned
-    // every frame — but stay defensive)
-    let prealigned = null;
-    if (reuse) {
-      if (reuse.reason) {
-        log(`Not reusing the inspection alignment: ${reuse.reason} — aligning from scratch.`);
-      } else if (refIdxCapture !== reuse.refCaptureIdx) {
-        log('Not reusing the inspection alignment: its reference frame is excluded from the merge — aligning from scratch.');
-      } else {
-        prealigned = ordered.map((ci) => reuse.grids.get(ci) ?? null);
-        if (prealigned.slice(1).some((g) => !g)) {
-          prealigned = null;
-          log('Not reusing the inspection alignment: missing alignment grids — aligning from scratch.');
-        }
+  const algoSel = algorithmSetting();
+  const algorithm = overrides?.algorithm ?? algoSel.algorithm;
+  const zoom = overrides?.zoom ?? algoSel.zoom;
+  const options = {
+    tileSize: Number(document.getElementById('tileSize').value),
+    searchDistance: Number(document.getElementById('searchDistance').value),
+    noiseReduction: overrides?.noiseReduction ?? Number(document.getElementById('noiseReduction').value),
+  };
+  // validate the reuse offer (grid presence is guaranteed — the inspection aligned
+  // every frame — but stay defensive)
+  let prealigned = null;
+  if (reuse) {
+    if (reuse.reason) {
+      if (!quiet) log(`Not reusing the inspection alignment: ${reuse.reason} — aligning from scratch.`);
+    } else if (refIdxCapture !== reuse.refCaptureIdx) {
+      if (!quiet) log('Not reusing the inspection alignment: its reference frame is excluded from the merge — aligning from scratch.');
+    } else {
+      prealigned = ordered.map((ci) => reuse.grids.get(ci) ?? null);
+      if (prealigned.slice(1).some((g) => !g)) {
+        prealigned = null;
+        if (!quiet) log('Not reusing the inspection alignment: missing alignment grids — aligning from scratch.');
       }
     }
-    const algoName = algorithm === 'hq'
-      ? 'frequency domain (higher quality)'
-      : algorithm === 'sr'
-        ? `super-resolution ${zoom}× (Wronski 2019) — RGB output, linear DNG`
-        : 'spatial domain (fast)';
+  }
+  const algoName = algorithm === 'hq'
+    ? 'frequency domain (higher quality)'
+    : algorithm === 'sr'
+      ? `super-resolution ${zoom}× (Wronski 2019) — RGB output, linear DNG`
+      : 'spatial domain (fast)';
+  if (!quiet) {
     log(`${prealigned ? 'Merging' : 'Aligning & merging'} ${frames.length} frames (${algoName}, tile=${options.tileSize}, search=${options.searchDistance}, noise=${options.noiseReduction})${prealigned ? ' — reusing the inspection alignment' : ''}…`);
     if (prealigned) log(`reference: frame ${String(refIdxCapture).padStart(2, '0')} (inspection reference) — the per-frame pyramid search is skipped.`);
+  }
 
-    const mergeFn = algorithm === 'hq' ? alignMergeFrequencyDomain
-      : algorithm === 'sr' ? alignMergeSuperres
-      : alignMergeSpatial;
-    const result = await mergeFn(gpu, frames, { ...options, zoom, prealigned }, (p) => {
-      const inner = p.total > 1 ? p.frame / p.total : 1;
-      setProgress(stageProgress('alignMerge', inner), `${p.stage} ${p.frame}/${p.total}`);
-      const t = p.timings;
-      log(`${p.stage} ${p.frame}/${p.total}${t ? ` — prepare ${t.prepareMs.toFixed(0)} ms, ${t.reused ? 'warp' : 'align'} ${t.alignMs.toFixed(0)} ms, merge ${t.mergeMs.toFixed(0)} ms` : ''}`);
-    });
+  const mergeFn = algorithm === 'hq' ? alignMergeFrequencyDomain
+    : algorithm === 'sr' ? alignMergeSuperres
+    : alignMergeSpatial;
+  const result = await mergeFn(gpu, frames, { ...options, zoom, prealigned }, (p) => {
+    if (quiet) return;
+    const inner = p.total > 1 ? p.frame / p.total : 1;
+    setProgress(stageProgress('alignMerge', inner), `${p.stage} ${p.frame}/${p.total}`);
+    const t = p.timings;
+    log(`${p.stage} ${p.frame}/${p.total}${t ? ` — prepare ${t.prepareMs.toFixed(0)} ms, ${t.reused ? 'warp' : 'align'} ${t.alignMs.toFixed(0)} ms, merge ${t.mergeMs.toFixed(0)} ms` : ''}`);
+  });
 
+  if (!quiet) {
     if (algorithm === 'hq') {
       log(`align+merge: ${result.timings.totalMs.toFixed(0)} ms ` +
           `(align ${result.timings.alignMs.toFixed(0)} ms, 4 merge iterations ${result.timings.mergeMs.toFixed(0)} ms) — ` +
@@ -512,64 +522,173 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       log(`align+merge: ${result.timings.alignMergeMs.toFixed(0)} ms ` +
           `(prepare ${result.timings.prepareMs.toFixed(0)} ms, finalize ${result.timings.finalizeMs.toFixed(0)} ms) — noise_sd=${result.noiseSd.toFixed(2)}`);
     }
-    // Per-shot pipeline cost for the bar's width estimate (per algorithm — the
-    // frequency-domain merge and super-resolution are substantially slower than
-    // the spatial one). totalMs is used deliberately: the CPU-side loop finishes
-    // enqueueing long before the GPU drains, and the drain lands in the final
-    // readBack.
-    const timingKey = algorithm === 'hq' ? 'alignMergePerShotHQ'
-      : algorithm === 'sr' ? 'alignMergePerShotSR' : 'alignMergePerShot';
-    recordTiming(timingKey, result.timings.totalMs / frames.length);
+  }
+  // Per-shot pipeline cost for the bar's width estimate (per algorithm — the
+  // frequency-domain merge and super-resolution are substantially slower than
+  // the spatial one). totalMs is used deliberately: the CPU-side loop finishes
+  // enqueueing long before the GPU drains, and the drain lands in the final
+  // readBack.
+  const timingKey = algorithm === 'hq' ? 'alignMergePerShotHQ'
+    : algorithm === 'sr' ? 'alignMergePerShotSR' : 'alignMergePerShot';
+  recordTiming(timingKey, result.timings.totalMs / frames.length);
+
+  // ---- inspector payload (DNG write + download link stay with the UI-flow caller) ----
+  const refMeta = frames[0];
+  const n = frames.length;
+  const isSr = algorithm === 'sr';
+  // super-resolution output is full RGB (linear DNG) — black level per channel
+  const srBlack3 = isSr
+    ? (() => {
+        const sum = [0, 0, 0], cnt = [0, 0, 0];
+        const cfa = Array.isArray(refMeta.cfa) && refMeta.cfa.length === 4 ? refMeta.cfa : [0, 1, 1, 2];
+        for (let i = 0; i < 4; i++) { const c = Math.min(2, Math.max(0, cfa[i] | 0)); sum[c] += refMeta.blackLevel[i]; cnt[c] += 1; }
+        return sum.map((s, c) => s / Math.max(1, cnt[c]));
+      })()
+    : null;
+  const exposureTimes = frames.map((f) => f.exif?.exposureTime).filter((t) => Number.isFinite(t) && t > 0);
+  const totalExposure = exposureTimes.length === n
+    ? exposureTimes.reduce((a, b) => a + b, 0)
+    : null;
+  const refIso = refMeta.exif?.iso;
+  const exif = {
+    // total integration time across the burst (matches Night Sight/HDR+ output)
+    exposureTime: totalExposure,
+    // effective ISO: reference ISO / number of shots
+    iso: Number.isFinite(refIso) && refIso > 0 ? refIso / n : null,
+    fNumber: refMeta.exif?.fNumber ?? null,
+    focalLength: refMeta.exif?.focalLength ?? null,
+    captureTime: refMeta.exif?.captureTime ?? null,
+  };
+  if (!quiet && totalExposure) log(`metadata: exposure ${totalExposure.toFixed(3)} s (Σ ${n} frames), ISO ≈ ${Math.round(exif.iso)} (ref ${refIso} / ${n})`);
+  return {
+    pixels: result.pixels,
+    width: result.width,
+    height: result.height,
+    blackLevel: isSr ? srBlack3 : refMeta.blackLevel,
+    linear: isSr,
+    whiteLevel: refMeta.whiteLevel,
+    cfa: refMeta.cfa,
+    colorMatrix: refMeta.colorMatrix,
+    whiteBalance: refMeta.whiteBalance,
+    whiteBalanceApplied: refMeta.whiteBalanceApplied,
+    orientation: refMeta.orientation,
+    make: refMeta.make,
+    model: refMeta.model,
+    count: n,
+    name: refMeta.name,
+    noiseSd: result.noiseSd,
+    exif,
+    // how this result was produced — the Merged-view region update reproduces it
+    mergeContext: { frameIndices: indices, algorithm, zoom, noiseReduction: options.noiseReduction },
+  };
+}
+
+// ---- background region update of the Merged view after a manual refinement ----
+// The merge pipelines are whole-frame, so the update re-merges with the refined
+// alignment grids (the same merge context as the result being updated) and then patches
+// ONLY the refined region into the displayed payload — outside it the new merge is
+// pixel-identical (same frames, same algorithm, untouched alignments). The inspector
+// defers the request until the Merged tab is viewed; updates never blank the preview.
+
+function unionSensorRects(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return { x0: Math.min(a.x0, b.x0), y0: Math.min(a.y0, b.y0), x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1) };
+}
+
+/** Inspector callback: queue a region update; false when there is no merged result. */
+function requestMergedRegionUpdate(rect) {
+  if (!inspector || !inspector.mergedResult) return false;
+  remergePending = unionSensorRects(remergePending, rect);
+  pumpMergedRegionUpdate();
+  return true;
+}
+
+/** Start the queued region update when nothing else is using the GPU pipeline. */
+function pumpMergedRegionUpdate() {
+  if (decoding || processing || !remergePending || !inspector || !inspector.mergedResult) return;
+  const rect = remergePending;
+  remergePending = null;
+  runMergedRegionUpdate(rect);
+}
+
+async function runMergedRegionUpdate(rect) {
+  processing = true;
+  processBtn.disabled = true;
+  try {
+    const reuse = inspectionReuse ? inspectionReuse() : null;
+    if (!reuse || reuse.reason) {
+      log(`Not updating the Merged view after the refinement: ${reuse?.reason ?? 'no inspection alignment available'} — merge manually to apply the fix.`);
+      return;
+    }
+    const ctx = lastMergeContext;
+    if (!ctx) return;
+    log(`Updating the Merged view in the refined region (x ${rect.x0}–${rect.x1}, y ${rect.y0}–${rect.y1}) — re-merging ${ctx.frameIndices.length} frames with the refined alignment (${ctx.algorithm})…`);
+    const t0 = performance.now();
+    const fresh = await computeMergedPayload({ frameIndices: ctx.frameIndices, reuse, overrides: ctx, quiet: true });
+    if (!inspector || !inspector.mergedResult) return; // view disposed while re-merging
+    const patched = inspector.applyMergedPatch(rect, fresh);
+    log(patched
+      ? `Merged view updated in the refined region in ${(performance.now() - t0).toFixed(0)} ms — the DNG download still reflects the last full merge (re-merge to refresh it).`
+      : 'Merged-view region update produced a mismatched result — keeping the previous merge.');
+  } catch (err) {
+    log(`ERROR updating the Merged view: ${err.message}`);
+    console.error(err);
+  } finally {
+    processing = false;
+    updateProcessBtn();
+    pumpMergedRegionUpdate(); // another refinement may have queued an update meanwhile
+  }
+}
+
+// frameIndices: optional list of indices into loadedFrames to merge (inspector selection);
+// defaults to every loaded frame. The reference is the inspection's reference when merging
+// with alignment reuse, otherwise the center frame of the merged list (Burst Photo default).
+async function processBurst(frameIndices = null, { reuse = null, returnToInspector = false } = {}) {
+  if (decoding || processing) {
+    log('Still working — wait for the current operation to finish first.');
+    return null;
+  }
+  if (loadedFrames.length < 2) return null;
+  const indices = frameIndices && frameIndices.length >= 2
+    ? frameIndices
+    : loadedFrames.map((_, i) => i);
+  if (indices.length < 2) {
+    log('At least 2 frames must be selected to merge.');
+    return;
+  }
+  const tAll = performance.now(); // wall time of the whole merge (for the final summary)
+  settingsDirty = false;
+  processing = true;
+  processBtn.disabled = true;
+  if (!inspectorPane.hidden) showPane('progress'); // merging from the inspector pane
+  try {
+    const payload = await computeMergedPayload({ frameIndices: indices, reuse });
+    payload.wallMs = performance.now() - tAll;
+    lastMergeContext = payload.mergeContext;
 
     // ---- DNG output (metadata follows Google's HDR+ convention) ----
     setProgress(stageProgress('dng', 0), 'writing DNG');
-    const refMeta = frames[0];
-    const n = frames.length;
-    const isSr = algorithm === 'sr';
-    // super-resolution output is full RGB (linear DNG) — black level per channel
-    const srBlack3 = isSr
-      ? (() => {
-          const sum = [0, 0, 0], cnt = [0, 0, 0];
-          const cfa = Array.isArray(refMeta.cfa) && refMeta.cfa.length === 4 ? refMeta.cfa : [0, 1, 1, 2];
-          for (let i = 0; i < 4; i++) { const c = Math.min(2, Math.max(0, cfa[i] | 0)); sum[c] += refMeta.blackLevel[i]; cnt[c] += 1; }
-          return sum.map((s, c) => s / Math.max(1, cnt[c]));
-        })()
-      : null;
-    const exposureTimes = frames.map((f) => f.exif?.exposureTime).filter((t) => Number.isFinite(t) && t > 0);
-    const totalExposure = exposureTimes.length === n
-      ? exposureTimes.reduce((a, b) => a + b, 0)
-      : null;
-    const refIso = refMeta.exif?.iso;
-    const exif = {
-      // total integration time across the burst (matches Night Sight/HDR+ output)
-      exposureTime: totalExposure,
-      // effective ISO: reference ISO / number of shots
-      iso: Number.isFinite(refIso) && refIso > 0 ? refIso / n : null,
-      fNumber: refMeta.exif?.fNumber ?? null,
-      focalLength: refMeta.exif?.focalLength ?? null,
-      captureTime: refMeta.exif?.captureTime ?? null,
-    };
-    if (totalExposure) log(`metadata: exposure ${totalExposure.toFixed(3)} s (Σ ${n} frames), ISO ≈ ${Math.round(exif.iso)} (ref ${refIso} / ${n})`);
     const tDng = performance.now();
-    const dngBytes = await writeDNG(result.pixels, {
-      width: result.width,
-      height: result.height,
-      blackLevel: isSr ? srBlack3 : refMeta.blackLevel,
-      linear: isSr,
-      whiteLevel: refMeta.whiteLevel,
-      cfa: refMeta.cfa,
-      colorMatrix: refMeta.colorMatrix,
-      whiteBalance: refMeta.whiteBalance,
-      whiteBalanceApplied: refMeta.whiteBalanceApplied,
-      orientation: refMeta.orientation,
-      make: refMeta.make,
-      model: refMeta.model,
-      exif,
+    const dngBytes = await writeDNG(payload.pixels, {
+      width: payload.width,
+      height: payload.height,
+      blackLevel: payload.blackLevel,
+      linear: payload.linear,
+      whiteLevel: payload.whiteLevel,
+      cfa: payload.cfa,
+      colorMatrix: payload.colorMatrix,
+      whiteBalance: payload.whiteBalance,
+      whiteBalanceApplied: payload.whiteBalanceApplied,
+      orientation: payload.orientation,
+      make: payload.make,
+      model: payload.model,
+      exif: payload.exif,
     });
     recordTiming('dng', performance.now() - tDng);
-    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB)${isSr ? ' — linear RGB (pre-demosaicked, PhotometricInterpretation 34892)' : ''}`);
+    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB)${payload.linear ? ' — linear RGB (pre-demosaicked, PhotometricInterpretation 34892)' : ''}`);
     const blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
-    const filename = refMeta.name.replace(/\.dng$/i, '') + (isSr ? `_superres${zoom}x_web.dng` : '_merged_web.dng');
+    const filename = payload.name.replace(/\.dng$/i, '') + (payload.linear ? `_superres${payload.mergeContext.zoom}x_web.dng` : '_merged_web.dng');
     downloadLink.href = URL.createObjectURL(blob);
     downloadLink.download = filename;
     downloadLink.classList.remove('disabled');
@@ -578,37 +697,18 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     // hand the result to the inspection view (extra "Merged" tab) or finish on the intro
     // panel. The developed RGB preview is no longer rendered here: the Merged view
     // develops the DNG lazily (src/inspect.js) with the same flashraw chain.
-    const payload = {
-      pixels: result.pixels,
-      dngBytes,
-      width: result.width,
-      height: result.height,
-      blackLevel: isSr ? srBlack3 : refMeta.blackLevel,
-      linear: isSr,
-      whiteLevel: refMeta.whiteLevel,
-      cfa: refMeta.cfa,
-      colorMatrix: refMeta.colorMatrix,
-      whiteBalance: refMeta.whiteBalance,
-      whiteBalanceApplied: refMeta.whiteBalanceApplied,
-      orientation: refMeta.orientation,
-      make: refMeta.make,
-      model: refMeta.model,
-      count: frames.length,
-      name: refMeta.name,
-      noiseSd: result.noiseSd,
-      wallMs: performance.now() - tAll,
-    };
+    const merged = { ...payload, dngBytes };
     if (returnToInspector && inspector) {
       showPane('inspector'); // pane must be visible before the UI measures its canvas area
-      inspector.setMerged(payload);
+      inspector.setMerged(merged);
       setProgress(stageProgress('preview', 1), 'done');
-      log(`Merged result added to the inspector as the "Merged" view (${(payload.wallMs / 1000).toFixed(2)} s wall)${autoDownload.checked ? ' — DNG saved to your downloads' : ' — download the DNG from there'}.`);
+      log(`Merged result added to the inspector as the "Merged" view (${(merged.wallMs / 1000).toFixed(2)} s wall)${autoDownload.checked ? ' — DNG saved to your downloads' : ' — download the DNG from there'}.`);
     } else {
       showPane('intro');
       setProgress(stageProgress('preview', 1), 'done');
       log(`Done in ${((performance.now() - tAll) / 1000).toFixed(2)} s (wall)${autoDownload.checked ? ' — merged DNG saved to your downloads' : ' — "Download merged.dng" in the panel on the left'}.`);
     }
-    return payload;
+    return merged;
   } catch (err) {
     log(`ERROR: ${err.message}`);
     console.error(err);
@@ -616,6 +716,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
   } finally {
     processing = false;
     updateProcessBtn();
+    pumpMergedRegionUpdate(); // a refinement queued a Merged-view update while this ran
   }
 }
 

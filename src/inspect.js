@@ -330,9 +330,11 @@ export class InspectionSession {
    * (the search window containing the prior keeps it exactly).
    *
    * (tileX, tileY): seed tile (already clamped to the grid). Returns
-   * { processed, updated, failed, cancelled } — tiles visited, tiles realigned, tiles
-   * rejected by their prior, and whether the run was cancelled (session destroyed /
-   * isCancelled; partial updates stay applied and consistent).
+   * { processed, updated, failed, cancelled, rect } — tiles visited, tiles realigned,
+   * tiles rejected by their prior, whether the run was cancelled (session destroyed /
+   * isCancelled; partial updates stay applied and consistent), and the bounding box of
+   * the rewritten area in sensor px (null when nothing changed — e.g. every visited
+   * tile already sat at its optimum).
    * onProgress: ({ processed, updated, failed, pending }) => void
    */
   async refineAlignment(idx, tileX, tileY, { onProgress = null, isCancelled = null } = {}) {
@@ -362,13 +364,14 @@ export class InspectionSession {
                         center: [texels[si * 2], texels[si * 2 + 1]] }];
       queued[si] = 1;
       let processed = 0, updated = 0, failed = 0;
+      const changedTiles = []; // flat [x0, y0, x1, y1, …] — tiles whose alignment was rewritten
       // a refined result must match or beat the prior difference (tiny slack for the
       // GPU's float summation; the prior-inside-window tie is exact either way)
       const epsilon = (priorDiff) => Math.max(1e-3, priorDiff * 1e-5);
       while (frontier.length) {
         if (this.destroyed || isCancelled?.()) {
           if (updated > 0) this._afterRefinement(idx); // keep texels ↔ GPU grid consistent
-          return { processed, updated, failed, cancelled: true };
+          return { processed, updated, failed, cancelled: true, rect: this._tilesToSensorRect(changedTiles) };
         }
         const { aligns, diffs } = await this._refineBatch(texels, frontier, frontier[0].radius, refL0, compL0);
         const next = [];
@@ -385,6 +388,7 @@ export class InspectionSession {
               texels[o] = bestX;
               texels[o + 1] = bestY;
               updated += 1;
+              changedTiles.push(e.x, e.y);
             }
             processed += 1;
             const found = [texels[o], texels[o + 1]]; // this tile's freshly found alignment
@@ -406,10 +410,37 @@ export class InspectionSession {
         this._afterRefinement(idx);
         await this.recalibrateFrame(idx);
       }
-      return { processed, updated, failed, cancelled: false };
+      return { processed, updated, failed, cancelled: false, rect: this._tilesToSensorRect(changedTiles) };
     } finally {
       compL0.buf.destroy();
     }
+  }
+
+  /**
+   * Bounding box (unpadded sensor px, one tile of margin — the warp blends adjacent
+   * tiles' shifts and the merge's 16-px blur spreads the affected area further) of the
+   * tiles a refinement rewrote. null when nothing changed. Tile (ix, iy) covers padded
+   * sensor x ∈ [(ix+1)·hts, (ix+2)·hts) — the warp kernel's halfTile grid step.
+   */
+  _tilesToSensorRect(tiles) {
+    if (!tiles.length) return null;
+    const ti = this.tileInfo;
+    const hts = ti.downscale === 2 ? ti.tileSize : ti.downscale * ti.tileSize;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let k = 0; k < tiles.length; k += 2) {
+      x0 = Math.min(x0, (tiles[k] + 1) * hts);
+      y0 = Math.min(y0, (tiles[k + 1] + 1) * hts);
+      x1 = Math.max(x1, (tiles[k] + 2) * hts);
+      y1 = Math.max(y1, (tiles[k + 1] + 2) * hts);
+    }
+    const m = hts + 16;
+    const rect = {
+      x0: Math.max(0, Math.floor(x0 - this.padX - m)),
+      y0: Math.max(0, Math.floor(y0 - this.padY - m)),
+      x1: Math.min(this.width, Math.ceil(x1 - this.padX + m)),
+      y1: Math.min(this.height, Math.ceil(y1 - this.padY + m)),
+    };
+    return rect.x1 > rect.x0 && rect.y1 > rect.y0 ? rect : null;
   }
 
   /**

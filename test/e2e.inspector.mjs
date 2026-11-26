@@ -149,10 +149,13 @@ try {
   // inject the synthetic burst through the file input (with auto-download off —
   // the default-on setting would otherwise save DNGs to ~/Downloads here); a fresh
   // page.goto each call also resets all app state and the log between passes
-  const loadBurst = async () => {
+  const loadBurst = async (inspectFirstOn = false) => {
     await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
-    await page.evaluate((files) => {
+    await page.evaluate((files, inspectFirstOn) => {
       document.getElementById('autoDownload').checked = false;
+      // only force the flag ON — the default path relies on the app's own persisted
+      // settings (the manual-inspection pass seeds localStorage with inspectFirst: true)
+      if (inspectFirstOn) document.getElementById('inspectFirst').checked = true;
       const toBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
       const dt = new DataTransfer();
       for (const [name, b64] of Object.entries(files)) {
@@ -161,7 +164,7 @@ try {
       const input = document.getElementById('fileInput');
       input.files = dt.files;
       input.dispatchEvent(new Event('change', { bubbles: true }));
-    }, dngBase64);
+    }, dngBase64, inspectFirstOn);
   };
 
   // ---- pass 1: default flow — "Inspect alignment first" unchecked → auto-merge ----
@@ -646,6 +649,65 @@ try {
   }));
   check('refining on the reference frame is rejected with a hint',
     /is the reference/.test(refReject.info) && !refReject.busy, refReject.info.slice(0, 120));
+
+  // ---- "all frames" refinement ----
+  // (refinement mode is still on from the single-frame test) the checkbox must follow
+  // the toggle in both directions
+  await page.click('#inspRefine'); // off
+  await new Promise((r) => setTimeout(r, 150));
+  const allFramesOffState = await page.evaluate(() => ({
+    hidden: document.getElementById('inspRefineAllWrap').hidden,
+    active: document.getElementById('inspRefine').classList.contains('active'),
+  }));
+  await page.click('#inspRefine'); // on
+  await new Promise((r) => setTimeout(r, 150));
+  const allFramesOnState = await page.evaluate(() => ({
+    hidden: document.getElementById('inspRefineAllWrap').hidden,
+    active: document.getElementById('inspRefine').classList.contains('active'),
+  }));
+  check('all-frames checkbox follows the refinement toggle',
+    allFramesOffState.hidden && !allFramesOffState.active
+    && !allFramesOnState.hidden && allFramesOnState.active,
+    JSON.stringify({ off: allFramesOffState, on: allFramesOnState }));
+  await page.evaluate(() => { document.getElementById('inspRefineAll').checked = true; });
+
+  // select the subject frame again and refine ALL frames from the same clicked tile:
+  // b_shifted (globally shifted) and c_identical flood their whole grid with nothing to
+  // change (each tile's prior is within 2 px of its neighbor's result and still optimal),
+  // d_subject floods its moved block — together ~120+ tiles visited across 3 frames
+  await page.evaluate(() => {
+    const row = [...document.querySelectorAll('.insp-row')]
+      .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng');
+    row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  await new Promise((r) => setTimeout(r, 400));
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.waitForFunction(() =>
+    document.getElementById('inspInfoLine').textContent.includes('refine done (all'), { timeout: 120000 });
+  const allFramesInfo = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
+  const visited = Number((allFramesInfo.match(/(\d+) tiles visited/) || [])[1]);
+  check('all-frames refinement ran on every comparison frame',
+    visited >= 90 && visited < 200, allFramesInfo.slice(allFramesInfo.indexOf('refine done')).slice(0, 170));
+  const allTexels = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const w = insp.session.tileInfo.w;
+    const t = (f, x, y) => [f.texels[(y * w + x) * 2], f.texels[(y * w + x) * 2 + 1]];
+    const byName = {};
+    for (const f of insp.session.frameList) {
+      if (f.isRef) continue;
+      byName[f.name] = { center: t(f, 3, 3), corner: t(f, 0, 0) };
+    }
+    return byName;
+  });
+  check('all-frames refinement keeps every frame at its own optimum',
+    allTexels['b_shifted.dng'].center.join(',') === '2,1'
+    && allTexels['c_identical.dng'].center.join(',') === '0,0'
+    && allTexels['d_subject.dng'].center.join(',') === '8,6'
+    && allTexels['d_subject.dng'].corner.join(',') === '0,0',
+    JSON.stringify(allTexels));
+
   await page.click('#inspRefine'); // leave refinement mode for the rest of the run
   await new Promise((r) => setTimeout(r, 200));
 
@@ -787,6 +849,94 @@ try {
   const srView = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
   check('super-res merged view renders developed linear RGB',
     srView.includes('linear RGB — no demosaic needed'), srView.slice(0, 110));
+
+  // ---- pass 2: refinement + deferred Merged-view region update ----
+  // A fresh burst with "Inspect alignment first" on: merge all 4 frames with the
+  // ORIGINAL (misaligned) grids, then refine the subject frame from another tab. The
+  // Merged view must stay untouched (deferred) until its tab is opened, then update in
+  // the background — block region changes, everything outside stays identical, and the
+  // old image remains up until the new one is rendered (no blanking).
+  await loadBurst(true);
+  await page.waitForFunction(() =>
+    !document.getElementById('inspectorPane').hidden
+    && document.querySelectorAll('.insp-row').length === 4, { timeout: 120000 });
+  // wait for the calibration pass so the refinement doesn't queue behind it
+  await page.waitForFunction(() => {
+    const rows = [...document.querySelectorAll('.insp-row')].filter((r) => !r.querySelector('.insp-refbadge'));
+    return rows.every((r) => r.children[3].textContent !== '–');
+  }, { timeout: 60000 });
+
+  await page.click('#inspMerge'); // all 4 frames, subject block still misaligned
+  await page.waitForFunction(() => {
+    const b = document.getElementById('inspMergedMode');
+    return b && !b.hidden && !document.getElementById('inspectorPane').hidden;
+  }, { timeout: 120000 });
+  await new Promise((r) => setTimeout(r, 800)); // let the Merged render land
+
+  const mergedRegionSum = () => page.evaluate(() => {
+    const m = window.__inspector.mergedResult;
+    if (!m) return null;
+    const ch = m.linear ? 3 : 1;
+    let center = 0, corner = 0;
+    for (let y = Math.round(m.height * 0.4); y < Math.round(m.height * 0.6); y++) {
+      for (let x = Math.round(m.width * 0.4); x < Math.round(m.width * 0.6); x++) {
+        center += m.pixels[(y * m.width + x) * ch];
+      }
+    }
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) corner += m.pixels[(y * m.width + x) * ch];
+    }
+    return { center, corner };
+  });
+  const mergedBefore = await mergedRegionSum();
+  check('pass 2: merged result exists (4 frames, pre-refinement)', mergedBefore && mergedBefore.center > 0);
+
+  // refine the subject frame from the Original tab → the update must defer
+  await page.click('#inspModes button[data-mode="original"]');
+  await new Promise((r) => setTimeout(r, 600));
+  await page.evaluate(() => {
+    const row = [...document.querySelectorAll('.insp-row')]
+      .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng');
+    row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  await new Promise((r) => setTimeout(r, 500));
+  await page.click('#inspRefine');
+  const overlayBox2 = await (await page.$('#inspOverlay')).boundingBox();
+  const cx2 = overlayBox2.x + overlayBox2.width / 2, cy2 = overlayBox2.y + overlayBox2.height / 2;
+  await page.mouse.move(cx2, cy2);
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.waitForFunction(() =>
+    document.getElementById('inspInfoLine').textContent.includes('the Merged view will update when you open it'),
+    { timeout: 120000 });
+  const mergedMid = await mergedRegionSum();
+  check('pass 2: Merged view untouched while the update is deferred',
+    mergedMid.center === mergedBefore.center && mergedMid.corner === mergedBefore.corner,
+    `center=${mergedMid.center} corner=${mergedMid.corner}`);
+
+  // opening the Merged tab triggers the background region update: the block region
+  // changes (the refined frame now contributes correctly), the corner is untouched
+  await page.click('#inspMergedMode');
+  await page.waitForFunction(() =>
+    document.getElementById('inspInfoLine').textContent.includes('Merged view updated'), { timeout: 120000 });
+  await new Promise((r) => setTimeout(r, 800)); // let the follow-up render land
+  const mergedAfter = await mergedRegionSum();
+  check('pass 2: Merged view updated in the refined region (block changed, corner untouched)',
+    mergedAfter.center !== mergedBefore.center && mergedAfter.corner === mergedBefore.corner,
+    `center ${mergedBefore.center} → ${mergedAfter.center}, corner ${mergedBefore.corner} → ${mergedAfter.corner}`);
+  const updateLogged = await page.evaluate(() =>
+    document.getElementById('log').textContent.includes('Merged view updated in the refined region'));
+  check('pass 2: region update logged with timing', updateLogged);
+  // the canvas still shows a fully rendered (non-blank) merged image after the update
+  const mergedCanvas = await page.evaluate(() => {
+    const c = document.getElementById('inspCanvas');
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    let lit = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 24) lit++;
+    return lit / (d.length / 4);
+  });
+  check('pass 2: Merged view re-rendered without blanking', mergedCanvas > 0.9,
+    `lit=${(mergedCanvas * 100).toFixed(0)}%`);
 
   check('no page errors during e2e run', pageErrors.length === 0,
     pageErrors.slice(0, 3).join(' | '));

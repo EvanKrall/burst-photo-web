@@ -271,7 +271,19 @@ alignment — tiles outside the object keep their (better) alignment and
 stop the fill there. Changes feed straight into the session's grids (the
 next merge reuses them), refresh all scores, and are reported in the info
 line. The reference frame needs no refinement (its alignment is zero by
-definition).
+definition). With the **all frames** checkbox (shown while the mode is
+on), every comparison frame refines independently from the same clicked
+tile — each keeps only the tiles that genuinely improve for it.
+
+After a refinement that changed something, the inspector asks the app for
+a background **region update of the Merged view** (immediately when that
+tab is up, deferred until it is opened otherwise). The update re-merges
+with the refined alignment using the merge context of the result being
+updated (same frames, algorithm and noise reduction) and patches only the
+refined region into the displayed result — outside it the output is
+pixel-identical — then re-renders once: the old image stays up until the
+new one is ready, so nothing flashes. The DNG download keeps reflecting
+the last full merge; re-merge to refresh it.
 
 Every frame is scored inside the subject area — mean brightness-matched
 difference and alignment-field variation (mean per-tile deviation from the

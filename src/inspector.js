@@ -38,6 +38,13 @@ const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === '
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 
+/** Union of two sensor-px rects (either may be null/absent). */
+function unionSensorRect(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return { x0: Math.min(a.x0, b.x0), y0: Math.min(a.y0, b.y0), x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1) };
+}
+
 /** Robustness-mask entry → aspect-preserving thumbnail bitmap (long side 44 px). */
 function maskThumbBitmap(entry) {
   const long = Math.max(entry.width, entry.height);
@@ -51,13 +58,17 @@ export class InspectorUI {
    * @param {InspectionSession} session from performInspection()
    * @param {{ onMerge: (includedFrames: Array) => void,
    *           onReferenceChange?: (frameIdx: number) => void,
+   *           onRemerge?: (rect: {x0:number,y0:number,x1:number,y1:number}) => boolean,
    *           initialRoi?: {x0:number,y0:number,x1:number,y1:number}|null }} opts
    *   initialRoi: subject area detected from the reference frame's AF metadata; when
    *   omitted (or arriving late via applyAfAreaRoi), the centered half is used.
    *   onReferenceChange: designate the given frame as the new reference (re-inspects).
+   *   onRemerge: background region update of the Merged view for a refined sensor-px
+   *   rect; returns false when there is no merged result to update.
    */
-  constructor(session, { onMerge, onReferenceChange = null, initialRoi = null }) {
+  constructor(session, { onMerge, onReferenceChange = null, onRemerge = null, initialRoi = null }) {
     this.onReferenceChange = onReferenceChange;
+    this.onRemerge = onRemerge;
     this.session = session;
     this.onMerge = onMerge;
 
@@ -94,6 +105,8 @@ export class InspectorUI {
       mergedMode: $('inspMergedMode'),
       downloadDng: $('inspDownloadDng'),
       refine: $('inspRefine'),
+      refineAllWrap: $('inspRefineAllWrap'),
+      refineAll: $('inspRefineAll'),
     };
     // fresh view: no merged result yet (the buttons are revealed by setMerged; the DOM
     // elements persist across inspections, so re-hide them here)
@@ -127,6 +140,7 @@ export class InspectorUI {
     };
     this.refining = false; // a refinement flood fill is running (button disabled meanwhile)
     this._refineRun = 0;   // run token: in-flight refinements see themselves superseded
+    this.pendingRemerge = null; // refined sensor-px rect awaiting a Merged-tab region update
     const first = this.state.selectedIdx;
     this.state.selection = new Set([first]);
     this.state.lastClicked = first;
@@ -374,6 +388,7 @@ export class InspectorUI {
     el.refine.addEventListener('click', () => {
       this.state.refineMode = !this.state.refineMode;
       el.refine.classList.toggle('active', this.state.refineMode);
+      this.refreshToolbar(); // shows/hides the all-frames scope checkbox with the mode
       this.refreshStatsBar();
     }, { signal });
     el.colHead.addEventListener('click', (e) => {
@@ -586,6 +601,14 @@ export class InspectorUI {
     this.state.mode = mode;
     this.refreshToolbar();
     this.scheduleRender();
+    // entering the Merged tab flushes a deferred region update: the refinement that
+    // queued it happened while another view was up. Runs in the background — the view
+    // keeps showing the old merge until the patched image is ready (no blanking).
+    if (mode === 'merged' && this.pendingRemerge && this.onRemerge) {
+      const rect = this.pendingRemerge;
+      this.pendingRemerge = null;
+      this.onRemerge(rect);
+    }
   }
 
   /**
@@ -616,6 +639,7 @@ export class InspectorUI {
     this.session.mergedResult = merged;
     this.session._mergedCache = null; // invalidate the rendered overview
     this.mergedResult = merged;
+    this.pendingRemerge = null; // a fresh merge already used the refined grids
     this.el.mergedMode.hidden = false;
     this.el.downloadDng.hidden = false;
     this.setMode('merged');
@@ -748,42 +772,85 @@ export class InspectorUI {
   // ------------------------------------------------- manual alignment refinement
 
   /**
-   * Refinement-mode click on the preview (any view mode): flood-refine the selected
-   * comparison frame's alignment starting at the clicked tile. The click maps through
-   * the image (not the rendered view), so it lands on the same tile in every mode and
-   * at any zoom. The reference frame is rejected — its alignment is zero by definition.
+   * Refinement-mode click on the preview (any view mode): flood-refine the comparison
+   * frame(s)' alignment starting at the clicked tile. The click maps through the image
+   * (not the rendered view), so it lands on the same tile in every mode and at any
+   * zoom. With the "all frames" checkbox set, every comparison frame refines
+   * independently from that tile (the reference frame is skipped — its alignment is
+   * zero by definition). Afterwards a background region update of the Merged view is
+   * requested (immediately when that tab is up, deferred until it is opened otherwise).
    */
   async refineAt(u, v) {
     if (this.refining) return; // one flood fill at a time
     const idx = this.state.selectedIdx;
-    const f = this.session.frame(idx);
-    const scene = this.sceneAnchor(clamp(u, 0, 1), clamp(v, 0, 1));
-    if (!f || f.isRef) {
+    const allFrames = this.el.refineAll.checked;
+    const comparisonIdx = this.session.comparisonFrames().map((f) => f.idx);
+    if (!comparisonIdx.length) return;
+    const selectedIsComparison = comparisonIdx.includes(idx);
+    if (!allFrames && !selectedIsComparison) {
       this.state.refineInfo = `frame ${String(idx).padStart(2, '0')} is the reference — its alignment is zero by definition; select a comparison frame.`;
       this.refreshStatsBar();
       return;
     }
+    const scene = this.sceneAnchor(clamp(u, 0, 1), clamp(v, 0, 1));
+    // comparison frames only (the reference is unwarped by definition); the selected
+    // frame goes first for immediate feedback, the rest follow in capture order
+    const targets = !allFrames
+      ? [idx]
+      : selectedIsComparison
+        ? [idx, ...comparisonIdx.filter((i) => i !== idx)]
+        : comparisonIdx;
     this.refining = true;
     this.el.refine.disabled = true;
     const run = ++this._refineRun;
     // refinement progress/result lives in its own info slot: the render pump owns
     // renderedInfo and would overwrite it as soon as the post-refine re-render lands
     const setInfo = (s) => { this.state.refineInfo = s; this.refreshStatsBar(); };
-    setInfo(`refining frame ${String(idx).padStart(2, '0')} from tile (${scene.tileX}, ${scene.tileY})…`);
+    setInfo(allFrames
+      ? `refining all ${targets.length} comparison frames from tile (${scene.tileX}, ${scene.tileY})…`
+      : `refining frame ${String(idx).padStart(2, '0')} from tile (${scene.tileX}, ${scene.tileY})…`);
     try {
-      const r = await this.session.refineAlignment(idx, scene.tileX, scene.tileY, {
-        onProgress: (p) => setInfo(`refining from tile (${scene.tileX}, ${scene.tileY})… ${p.processed} tiles processed, ${p.updated} realigned, ${p.failed} rejected`),
-        isCancelled: () => this.aborted || run !== this._refineRun,
-      });
-      if (r.cancelled) {
-        setInfo(`refinement cancelled — ${r.updated} tiles realigned before the cancel (kept).`);
+      let totProcessed = 0, totUpdated = 0, totFailed = 0, frameErrors = 0;
+      let union = null;
+      for (let n = 0; n < targets.length; n++) {
+        const t = targets[n];
+        if (this.aborted || run !== this._refineRun) break;
+        try {
+          const r = await this.session.refineAlignment(t, scene.tileX, scene.tileY, {
+            onProgress: (p) => setInfo(`${allFrames ? `all frames ${n + 1}/${targets.length} — ` : ''}frame ${String(t).padStart(2, '0')}: ${p.processed} tiles processed, ${p.updated} realigned, ${p.failed} rejected`),
+            isCancelled: () => this.aborted || run !== this._refineRun,
+          });
+          totProcessed += r.processed;
+          totUpdated += r.updated;
+          totFailed += r.failed;
+          if (r.rect) union = unionSensorRect(union, r.rect);
+        } catch (err) {
+          frameErrors += 1;
+          console.error(`alignment refinement failed for frame ${t}:`, err);
+        }
+      }
+      const scope = allFrames ? `all ${targets.length} comparison frames` : `frame ${String(idx).padStart(2, '0')}`;
+      if (this.aborted || run !== this._refineRun) {
+        setInfo(`refinement cancelled — ${totUpdated} tiles realigned before the cancel (kept).`);
       } else {
-        setInfo(`refine done from tile (${scene.tileX}, ${scene.tileY}): ${r.processed} tiles visited, ${r.updated} realigned, ${r.failed} rejected by their prior alignment — re-merge to apply the fixes`);
+        setInfo(`refine done (${scope}) from tile (${scene.tileX}, ${scene.tileY}): ${totProcessed} tiles visited, ${totUpdated} realigned, ${totFailed} rejected by their prior alignment${frameErrors ? `, ${frameErrors} frame(s) failed` : ''}`
+          + (union ? ' — re-merge to apply the fixes' : ''));
       }
       this.lastThumbKey = null;
       this.refreshScores();
       this.lastQueuedKey = null; // the data changed although the render params did not — force the re-render
       this.scheduleRender();
+      // background region update of the Merged view: immediate when that tab is up,
+      // otherwise deferred until it is opened (a fresh manual merge supersedes it)
+      if (union && this.mergedResult && this.onRemerge) {
+        if (this.state.mode === 'merged') {
+          setInfo('updating the Merged view in the refined region…');
+          this.onRemerge(union);
+        } else {
+          this.pendingRemerge = unionSensorRect(this.pendingRemerge, union);
+          setInfo(`${this.state.refineInfo} · the Merged view will update when you open it`);
+        }
+      }
     } catch (err) {
       console.error('alignment refinement failed:', err);
       this.state.refineInfo = `refine failed: ${err.message}`;
@@ -792,6 +859,40 @@ export class InspectorUI {
       this.refining = false;
       this.el.refine.disabled = false;
     }
+  }
+
+  /**
+   * Patch the merged result in place with a freshly merged payload, restricted to the
+   * sensor-px rect the refinement touched (outside it the new merge is pixel-identical:
+   * same frames, algorithm and unchanged alignments). Invalidates the merged-view
+   * caches and re-renders ONCE — the canvas keeps the old image until the new one is
+   * fully rendered, so the update never blanks the preview.
+   */
+  applyMergedPatch(rect, fresh) {
+    const m = this.mergedResult;
+    if (!m || !fresh
+      || fresh.width !== m.width || fresh.height !== m.height
+      || !!fresh.linear !== !!m.linear) return false;
+    const zx = m.width / this.session.width, zy = m.height / this.session.height;
+    const ch = m.linear ? 3 : 1;
+    const x0 = clamp(Math.floor(rect.x0 * zx), 0, m.width);
+    const y0 = clamp(Math.floor(rect.y0 * zy), 0, m.height);
+    const x1 = clamp(Math.ceil(rect.x1 * zx), 0, m.width);
+    const y1 = clamp(Math.ceil(rect.y1 * zy), 0, m.height);
+    if (x1 <= x0 || y1 <= y0) return false;
+    for (let y = y0; y < y1; y++) {
+      const src = (y * fresh.width + x0) * ch;
+      m.pixels.set(fresh.pixels.subarray(src, src + (x1 - x0) * ch), (y * m.width + x0) * ch);
+    }
+    this.session._mergedCache = null;       // display-size overview cache
+    this.session._developCache.delete('merged'); // full-res developed RGB cache
+    if (this.state.refineInfo) {
+      this.state.refineInfo += ' · Merged view updated in the refined region';
+      this.refreshStatsBar();
+    }
+    this.lastQueuedKey = null; // data changed, render params did not — force the re-render
+    this.scheduleRender();
+    return true;
   }
 
   // ------------------------------------------------------------------ toolbar
@@ -806,6 +907,8 @@ export class InspectorUI {
     el.alignScaleLabel.hidden = this.state.alignShared;
     el.alignScale.hidden = this.state.alignShared;
     el.alignScaleLabel.textContent = `±${Math.round(this.state.alignManualScale)} px`;
+    // the all-frames scope only means something while refinement mode is on
+    el.refineAllWrap.hidden = !this.state.refineMode;
   }
 
   // ---------------------------------------------------------------- rendering

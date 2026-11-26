@@ -33,14 +33,14 @@ import {
   alignmentGridGeometry, deriveAlignmentSetup, sumToScalar,
 } from './pipeline.js';
 
-const TILE_MERGE = 8; // merge tile size in RGBA px (fixed by the Swift implementation)
+export const TILE_MERGE = 8; // merge tile size in RGBA px (fixed by the Swift implementation)
 
 // Per-iteration zero-padding shifts, port of:
 //   shift_left   = i % 2 == 0 ? ts : 0;  shift_right = i % 2 == 1 ? ts : 0;
 //   shift_top    = i < 3       ? ts : 0;  shift_bottom = i >= 3      ? ts : 0;
 // The four displaced merge-tile grids suppress frequency-tiling artifacts; the four
 // runs' results are averaged.
-const ITERATION_SHIFTS = [
+export const ITERATION_SHIFTS = [
   { left: 0, right: TILE_MERGE, top: TILE_MERGE, bottom: 0 },
   { left: TILE_MERGE, right: 0, top: TILE_MERGE, bottom: 0 },
   { left: 0, right: TILE_MERGE, top: 0, bottom: TILE_MERGE },
@@ -88,8 +88,10 @@ export function frequencyMergeParams(noiseReduction) {
 }
 
 // ---- thin GPU-stage wrappers around the WGSL kernels -----------------------
+// (the mismatch-chain wrappers are also used by the alignment inspector's
+// Robustness view — src/inspect.js — so they are exported)
 
-function placeF32(gpu, src, outW, outH, ox, oy) {
+export function placeF32(gpu, src, outW, outH, ox, oy) {
   const out = new Plane(gpu.zeros(`place-${ox},${oy}`, outW * outH * 4), outW, outH);
   gpu.dispatch('place_f32',
     [{ buffer: src.buf }, { buffer: out.buf },
@@ -98,7 +100,7 @@ function placeF32(gpu, src, outW, outH, ox, oy) {
   return out;
 }
 
-function convertToRGBA(gpu, canvas) {
+export function convertToRGBA(gpu, canvas) {
   const out = new Plane(gpu.zeros('rgba', canvas.w * canvas.h * 4), canvas.w / 2, canvas.h / 2); // vec4: ×16 B/px = ×4/px of the f32 canvas
   gpu.dispatch('convert_to_rgba',
     [{ buffer: canvas.buf }, { buffer: out.buf },
@@ -117,7 +119,7 @@ function convertToBayer(gpu, rgbaPlane) {
   return out;
 }
 
-function calculateRms(gpu, refRGBA, nTiles) {
+export function calculateRms(gpu, refRGBA, nTiles) {
   const out = new Plane(gpu.zeros('rms', nTiles.x * nTiles.y * 16), nTiles.x, nTiles.y); // vec4
   gpu.dispatch('calculate_rms_rgba',
     [{ buffer: refRGBA.buf }, { buffer: out.buf },
@@ -126,7 +128,7 @@ function calculateRms(gpu, refRGBA, nTiles) {
   return out;
 }
 
-function calculateAbsDiff(gpu, refRGBA, compRGBA) {
+export function calculateAbsDiff(gpu, refRGBA, compRGBA) {
   const out = new Plane(gpu.zeros('absdiff', refRGBA.w * refRGBA.h * 16), refRGBA.w, refRGBA.h); // vec4
   gpu.dispatch('calculate_abs_diff_rgba',
     [{ buffer: refRGBA.buf }, { buffer: compRGBA.buf }, { buffer: out.buf },
@@ -135,7 +137,7 @@ function calculateAbsDiff(gpu, refRGBA, compRGBA) {
   return out;
 }
 
-function calculateMismatch(gpu, absDiff, rms, nTiles) {
+export function calculateMismatch(gpu, absDiff, rms, nTiles) {
   const out = new Plane(gpu.zeros('mismatch', nTiles.x * nTiles.y * 4), nTiles.x, nTiles.y);
   gpu.dispatch('calculate_mismatch_rgba',
     [{ buffer: absDiff.buf }, { buffer: rms.buf }, { buffer: out.buf },
@@ -144,7 +146,7 @@ function calculateMismatch(gpu, absDiff, rms, nTiles) {
   return out;
 }
 
-function normalizeMismatch(gpu, mismatch, mean) {
+export function normalizeMismatch(gpu, mismatch, mean) {
   gpu.dispatch('normalize_mismatch',
     [{ buffer: mismatch.buf }, { buffer: packUniforms(['u32', 'f32'], [mismatch.w * mismatch.h, mean]) }],
     [Math.ceil((mismatch.w * mismatch.h) / 64), 1, 1]);

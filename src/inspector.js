@@ -30,13 +30,21 @@
 // - Arrow keys scrub through frames IN LOCKSTEP with the preview: while a render is in flight,
 //   repeated steps coalesce into one pending move that is applied when the render finishes.
 
-import { renderAlignmentField, grayBitmapFromValues, roiIsDegenerate, normalizeRoi } from './viz.js';
+import { renderAlignmentField, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA } from './viz.js';
 
-const MODES = ['alignment', 'difference', 'original', 'warped', 'reference'];
+const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
 const MODE_IS_ALIGNMENT = (m) => m === 'alignment';
 const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === 'merged'; // thumbnails keep previous mode
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+
+/** Robustness-mask entry → aspect-preserving thumbnail bitmap (long side 44 px). */
+function maskThumbBitmap(entry) {
+  const long = Math.max(entry.width, entry.height);
+  const tw = Math.max(1, Math.round(entry.width * 44 / long));
+  const th = Math.max(1, Math.round(entry.height * 44 / long));
+  return downsampleRGBA(entry.rgba, entry.width, entry.height, tw, th);
+}
 
 export class InspectorUI {
   /**
@@ -99,6 +107,8 @@ export class InspectorUI {
       lastClicked: 0,
       excluded: new Set(),
       mode: 'alignment', // per-tile shift field: hue = shift direction, brightness = magnitude
+      algorithm: 'fast',   // merge algorithm the Robustness (mask) view mirrors — set by main.js
+      noiseReduction: 13, // noise-reduction setting the spatial/frequency masks depend on
       alignShared: true,
       alignManualScale: 32,
       diffShared: true,
@@ -558,6 +568,19 @@ export class InspectorUI {
     this.scheduleRender();
   }
 
+  /**
+   * Merge settings the Robustness (mask) view mirrors — called by main.js when the
+   * inspector is created and whenever the algorithm / noise-reduction selects change.
+   * Changing either re-renders the mask view and its thumbnails (the render and
+   * thumbnail keys include them), so the view always shows the current merge's weights.
+   */
+  setMergeContext({ algorithm, noiseReduction }) {
+    if (algorithm !== undefined) this.state.algorithm = algorithm;
+    if (noiseReduction !== undefined) this.state.noiseReduction = noiseReduction;
+    this.lastThumbKey = null;
+    this.scheduleRender();
+  }
+
   moveMode(delta) {
     const known = this.mergedResult ? [...MODES, 'merged'] : MODES;
     const next = clamp(known.indexOf(this.state.mode) + delta, 0, known.length - 1);
@@ -907,7 +930,7 @@ export class InspectorUI {
     // resolution — the bitmap then maps 1:1 onto the screen at any zoom depth
     let crop = null;
     let outWidth = target.outWidth, outHeight = target.outHeight;
-    if (s.mode !== 'alignment' && s.mode !== 'difference' && s.zoom > 1) {
+    if (s.mode !== 'alignment' && s.mode !== 'difference' && s.mode !== 'mask' && s.zoom > 1) {
       const full = this.fullCssSize();
       const wrap = this.el.imageWrap;
       const x0 = clamp(wrap.scrollLeft / full.w, 0, 1);
@@ -927,6 +950,8 @@ export class InspectorUI {
       mode: s.mode,
       alignmentScale: s.alignShared ? this.session.alignmentScale : Math.max(Math.round(s.alignManualScale), 1),
       anchor: s.anchor,
+      // the mask view computes the selected merge algorithm's robustness weights
+      ...(s.mode === 'mask' ? { algorithm: s.algorithm, noiseReduction: s.noiseReduction } : {}),
       diffWhiteOverride: (s.mode === 'difference' && s.diffShared && s.matchExposure && this.session.calibrated)
         ? s.diffGain * this.session.medianDiffMean : null,
       diffGain: s.diffGain,
@@ -993,7 +1018,7 @@ export class InspectorUI {
       this.el.canvas.width = bitmap.width;
       this.el.canvas.height = bitmap.height;
       ctx.putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
-      this.el.holder.classList.toggle('pixelated', MODE_IS_ALIGNMENT(req.params.mode));
+      this.el.holder.classList.toggle('pixelated', MODE_IS_ALIGNMENT(req.params.mode) || req.params.mode === 'mask');
       // baseScale belongs to the full-image bitmap, not the zoom level: recompute when
       // the FULL-render dims change (mode switches — alignment's tile-grid bitmap is tiny
       // compared to the photo views) or the pane box changed since the last fit. Crop
@@ -1056,6 +1081,7 @@ export class InspectorUI {
       s.mode, scale,
       s.anchor ? `${s.anchor.tileX},${s.anchor.tileY}` : 'none',
       s.mode === 'difference' ? s.diffGain : 0,
+      s.mode === 'mask' ? `${s.algorithm}|${s.noiseReduction}` : '',
       this.session.calibrated,
       (this.session.calibrationProgress / 10) | 0,
     ].join('|');
@@ -1065,7 +1091,6 @@ export class InspectorUI {
     for (const f of this.session.frameList) {
       const thumb = this.rows.get(f.idx)?.thumb;
       if (!thumb) continue;
-      const ctx = thumb.getContext('2d');
       let bitmap = null;
       if (MODE_IS_ALIGNMENT(s.mode)) {
         const texels = f.isRef ? new Int32Array(this.session.tileInfo.w * this.session.tileInfo.h * 2) : f.texels;
@@ -1091,17 +1116,51 @@ export class InspectorUI {
           const data = this.session.frameData.get(f.idx);
           if (data) bitmap = grayBitmapFromValues(data.warped48.values, data.warped48.width, data.warped48.height, Math.max(data.warpedMax, 1e-6));
         }
+      } else if (s.mode === 'mask') {
+        // robustness masks are computed on demand (async GPU work): cached entries render
+        // synchronously; misses kick off a chained background computation that fills the
+        // thumbnail in when it lands
+        if (f.isRef) {
+          bitmap = { rgba: new Uint8ClampedArray(8 * 6 * 4).fill(255), width: 8, height: 6 };
+        } else {
+          const entry = this.session.peekMask(f.idx, s.algorithm, s.noiseReduction);
+          if (entry) bitmap = maskThumbBitmap(entry);
+          else this.queueMaskThumbnail(f.idx, key);
+        }
       }
       if (!bitmap) continue; // keep the previous mode's thumbnail until data exists
-      const tmp = new OffscreenCanvas(bitmap.width, bitmap.height);
-      tmp.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
-      ctx.imageSmoothingEnabled = false;
-      ctx.clearRect(0, 0, thumb.width, thumb.height);
-      // preserve aspect inside the 44x30 box
-      const scaleFit = Math.min(thumb.width / bitmap.width, thumb.height / bitmap.height);
-      const w = bitmap.width * scaleFit, h = bitmap.height * scaleFit;
-      ctx.drawImage(tmp, (thumb.width - w) / 2, (thumb.height - h) / 2, w, h);
+      this.drawThumbBitmap(thumb, bitmap);
     }
+  }
+
+  /** Draw a bitmap into a 44×30 thumbnail canvas, preserving aspect. */
+  drawThumbBitmap(thumb, bitmap) {
+    const ctx = thumb.getContext('2d');
+    const tmp = new OffscreenCanvas(bitmap.width, bitmap.height);
+    tmp.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, thumb.width, thumb.height);
+    // preserve aspect inside the 44x30 box
+    const scaleFit = Math.min(thumb.width / bitmap.width, thumb.height / bitmap.height);
+    const w = bitmap.width * scaleFit, h = bitmap.height * scaleFit;
+    ctx.drawImage(tmp, (thumb.width - w) / 2, (thumb.height - h) / 2, w, h);
+  }
+
+  /**
+   * Compute one frame's robustness mask in the background (chained so burst-wide
+   * thumbnail refreshes don't stampede the GPU) and fill the row's thumbnail in when it
+   * lands. Skipped silently when the mode, the settings or the view changed meanwhile.
+   */
+  queueMaskThumbnail(idx, key) {
+    const params = { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction };
+    this.maskThumbChain = (this.maskThumbChain ?? Promise.resolve())
+      .then(() => this.session.maskFor(idx, params))
+      .then((entry) => {
+        if (this.aborted || this.state.mode !== 'mask' || this.lastThumbKey !== key) return;
+        const thumb = this.rows.get(idx)?.thumb;
+        if (thumb) this.drawThumbBitmap(thumb, maskThumbBitmap(entry));
+      })
+      .catch(() => {}); // a failed mask computation just keeps the previous thumbnail
   }
 
   // -------------------------------------------------------------- calibration

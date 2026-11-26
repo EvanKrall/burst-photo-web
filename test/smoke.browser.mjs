@@ -208,6 +208,29 @@ try {
       renders[mode] = { nonBlackRatio: nonBlack / (px.length / 4), info: r.info };
     }
 
+    // T6b: the Robustness (mask) view — each merge algorithm's keep/discard weights,
+    // computed on demand from the session's retained grids. The bit-identical frame
+    // (idx 2) must weight 1 everywhere in every algorithm; the displaced-subject frame
+    // (idx 3) must lose weight somewhere; dims are per algorithm (quad grid / tile grid).
+    const t6m = {};
+    {
+      const meanWeight = (b) => {
+        let sum = 0;
+        for (let i = 0; i < b.rgba.length; i += 4) sum += (b.rgba[i] + b.rgba[i + 1] + b.rgba[i + 2]) / 3;
+        return sum / (b.rgba.length / 4) / 255;
+      };
+      for (const [algo, dims] of [['fast', '64×64'], ['hq', '10×10'], ['sr', '64×64']]) {
+        const rId = await session.renderFrame(2, { mode: 'mask', algorithm: algo, noiseReduction: 13 });
+        const rSub = await session.renderFrame(3, { mode: 'mask', algorithm: algo, noiseReduction: 13 });
+        t6m[algo] = {
+          dims: `${rId.bitmap.width}×${rId.bitmap.height}`, dimsOk: rId.bitmap.width === +dims.split('×')[0] && rId.bitmap.height === +dims.split('×')[1],
+          identical: meanWeight(rId.bitmap), subject: meanWeight(rSub.bitmap), info: rId.info,
+        };
+      }
+      const rRef = await session.renderFrame(0, { mode: 'mask', algorithm: 'fast', noiseReduction: 13 });
+      t6m.ref = { mean: meanWeight(rRef.bitmap) };
+    }
+
     // T7: rendering the REFERENCE frame in difference mode (with brightness match + anchor,
     // so localMatch/globalMatch run) must not clobber the retained reference plane — the
     // match helpers used to destroy the caller-owned refCropped buffer, blacking out every
@@ -778,6 +801,7 @@ try {
       t5: { matchNoisy, matchShifted, medianDiffMean: session.medianDiffMean, calibrated: session.calibrated,
             progress: session.calibrationProgress },
       t6: renders,
+      t6m,
       t8,
       t9,
       t7,
@@ -823,6 +847,16 @@ try {
       check(`T6 render ${mode}: non-trivial output`, r.nonBlackRatio > 0.1,
         `nonBlack=${(r.nonBlackRatio * 100).toFixed(0)}% — ${r.info.slice(0, 80)}`);
     }
+    for (const [algo, m] of Object.entries(out.t6m)) {
+      if (algo === 'ref') continue;
+      check(`T6b ${algo} mask: dims`, m.dimsOk, `dims=${m.dims}`);
+      check(`T6b ${algo} mask: identical frame weights 1 everywhere`, m.identical > 0.995,
+        `identical=${m.identical?.toFixed(4)} — ${m.info.slice(0, 70)}`);
+      check(`T6b ${algo} mask: displaced subject loses weight`, m.subject < m.identical,
+        `subject=${m.subject?.toFixed(4)} < identical=${m.identical?.toFixed(4)}`);
+    }
+    check('T6b mask: reference frame renders all-white (weight 1)', out.t6m.ref.mean === 1,
+      `mean=${out.t6m.ref.mean}`);
     check('T8 reuse-merge output is pixel-identical to a full align+merge', out.t8.identical,
       `maxDelta=${out.t8.maxDelta} grid=${out.t8.gridDims} reuseMs=${out.t8.reuseMs?.toFixed(0)}`);
     check('T9 merged view renders developed RGB (cached across frames)',

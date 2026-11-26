@@ -67,7 +67,7 @@ const GATHER_RADIUS = 1;   // paper: 3×3 Bayer samples (2 → 5×5, as in the C
 // the far-side sample's blend rises from 1e-14 to 3e-4).
 const KERNEL_SIGMA_MIN = 0.25;
 const DIAG = false;        // true: also read back the pre-LK flow grids (flows[].initial)
-const ROBUSTNESS = { t: 0.12, s_static: 12, s_motion: 2, m_th: 0.8 }; // level-0 px units
+export const ROBUSTNESS = { t: 0.12, s_static: 12, s_motion: 2, m_th: 0.8 }; // level-0 px units
 // SNR-dependent kernel tuning (lerp over SNR ∈ [6, 30] dB — supplemental
 // material values as published by the numba reference implementation)
 const lerpSNR = (snr, lo, hi) => lo + (hi - lo) * Math.min(1, Math.max(0, (snr - 6) / 24));
@@ -422,7 +422,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
          [nTilesX, nTilesY, ROBUSTNESS.m_th, ROBUSTNESS.s_static, ROBUSTNESS.s_motion]) }],
       groups(nTilesX, nTilesY));
 
-    // comp guide → local means → per-channel robustness → 5×5 erosion
+    // comp guide → local means → monochrome robustness → 5×5 erosion
     const compGuide = new Plane(gpu.zeros(`sr-guide-${f}`, gw * gh * 16), gw, gh);
     gpu.dispatch('sr_guide',
       [{ buffer: compPadded.buf }, { buffer: compGuide.buf }, { buffer: guideUniforms() }],

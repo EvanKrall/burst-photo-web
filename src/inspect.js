@@ -14,9 +14,15 @@
 
 import {
   prepareFrame, buildPyramid, crop, alignTextureEx, avgPool, sumToScalar,
-  Plane, groups, deriveAlignmentSetup,
+  Plane, groups, deriveAlignmentSetup, blurPlane, colorDifference, cropRectFn,
+  alignmentGridGeometry, warpPlane,
 } from './pipeline.js';
 import { packUniforms } from './gpu.js';
+import {
+  TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup,
+  placeF32, convertToRGBA, calculateRms, calculateAbsDiff, calculateMismatch, normalizeMismatch,
+} from './merge_frequency.js';
+import { ROBUSTNESS as SR_ROBUSTNESS } from './merge_superres.js';
 import {
   alignmentStats, renderAlignmentField, alignmentVariationInRoi, normalizeRoi,
   brightnessMatchValues, robustBrightnessMatchValues, medianOfSorted,
@@ -53,6 +59,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
   const session = new InspectionSession(gpu, frames, refIdx, {
     width: W, height: H, padX, padY, refCropped,
     tileInfo: { w: 0, h: 0, tileSize: tileSizeArray[0], downscale: downscaleFactorArray[0] },
+    alignmentSetup: { downscaleFactorArray, tileSizeArray, nLevels },
   });
 
   // ---- align every comparison frame, retaining only the small alignment grids
@@ -101,7 +108,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
  * until then.
  */
 export class InspectionSession {
-  constructor(gpu, frames, refIdx, { width, height, padX, padY, refCropped, tileInfo }) {
+  constructor(gpu, frames, refIdx, { width, height, padX, padY, refCropped, tileInfo, alignmentSetup = null }) {
     this.gpu = gpu;
     this.device = gpu.device;
     this.framesIn = frames;
@@ -112,6 +119,7 @@ export class InspectionSession {
     this.padY = padY;
     this.refCropped = refCropped;
     this.tileInfo = tileInfo;
+    this.alignmentSetup = alignmentSetup;
 
     this.frameList = []; // [{idx, name, isRef, texels, stats}]
     this.byIdx = new Map();
@@ -138,6 +146,15 @@ export class InspectionSession {
     this._rgbCacheSize = null;    // display size the cache was built for
     this._developCache = new Map(); // key -> PROMISE of the full-res developed RGBA (LRU ≤ 3,
                                     // ~100 MB per entry at 24 MP) — shared by every render size
+
+    // ---- merge-robustness state (the inspector's Robustness view) ----
+    // Each algorithm keeps its reference-side intermediates alive on the GPU (built lazily
+    // on the first mask render, freed in destroy()); per-frame masks are cached as small
+    // CPU bitmaps in an LRU keyed by algorithm|noiseReduction|idx.
+    this.maskCache = new Map(); // key -> { rgba, width, height, kind, mean, ...algorithm extras }
+    this._spatialRef = null;    // { refBlurred: Plane, noiseSd }
+    this._freqRef = null;       // { refRGBA, rms, canvasW, canvasH, nTilesX, nTilesY, geometry, placeOx, placeOy, meanW, meanH, cropL, cropT }
+    this._srRef = null;         // { refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh, nTilesX, nTilesY, tile, downscale, cfa }
   }
 
   addFrame(entry) {
@@ -159,6 +176,15 @@ export class InspectionSession {
     this.refCropped?.buf.destroy();
     for (const b of this.gridBuffers.values()) b.destroy();
     this.zeroGrid?.destroy();
+    this._spatialRef?.refBlurred.buf.destroy();
+    if (this._freqRef) {
+      this._freqRef.refRGBA.buf.destroy();
+      this._freqRef.rms.buf.destroy();
+    }
+    if (this._srRef) {
+      for (const p of [this._srRef.refL0, this._srRef.refGrad, this._srRef.hess,
+                       this._srRef.refMeans, this._srRef.refVars]) p.buf.destroy();
+    }
   }
 
   // ------------------------------------------------------------- alignment access
@@ -412,6 +438,324 @@ export class InspectionSession {
     }
   }
 
+  // ------------------------------------------------------ merge-robustness masks
+  // The inspector's Robustness view: the keep/discard weights each merge algorithm
+  // derives per comparison frame, computed on demand from the session's retained
+  // alignment grids (the same grids the merge reuses). All three algorithms produce a
+  // [0,1] weight image: spatial = per-Bayer-quad merge weight (gray), frequency =
+  // per-merge-tile mismatch weight (gray, tile resolution), super-resolution = the
+  // paper's monochrome robustness R̂ (channel-summed color distance) after motion
+  // prior + erosion (gray).
+
+  maskKey(algorithm, noiseReduction, idx) { return `${algorithm}|${noiseReduction}|${idx}`; }
+
+  /** Cached mask entry or null (used by the frame-list thumbnails, which render synchronously). */
+  peekMask(idx, algorithm, noiseReduction) {
+    return this.maskCache.get(this.maskKey(algorithm, noiseReduction, idx)) ?? null;
+  }
+
+  /**
+   * The robustness mask of one comparison frame for the given merge algorithm.
+   * Returns { rgba, width, height, kind: 'gray'|'rgb'|'tile'|'ref', mean, ...extras }.
+   */
+  async maskFor(idx, { algorithm, noiseReduction }) {
+    const key = this.maskKey(algorithm, noiseReduction, idx);
+    const hit = this.maskCache.get(key);
+    if (hit) {
+      this.maskCache.delete(key);
+      this.maskCache.set(key, hit); // LRU touch
+      return hit;
+    }
+    if (!this.frame(idx) || this.frame(idx).isRef) {
+      // the reference joins the merge with weight 1 everywhere
+      const rgba = new Uint8ClampedArray(8 * 6 * 4).fill(255);
+      return { rgba, width: 8, height: 6, kind: 'ref', mean: 1 };
+    }
+    if (!this.alignmentSetup) {
+      throw new Error('mask view needs the alignment setup (session created by performInspection)');
+    }
+    const built = algorithm === 'hq' ? await this._maskFrequency(idx)
+      : algorithm === 'sr' ? await this._maskSuperres(idx)
+        : await this._maskSpatial(idx, noiseReduction);
+    this.maskCache.set(key, built);
+    while (this.maskCache.size > 6) this.maskCache.delete(this.maskCache.keys().next().value);
+    return built;
+  }
+
+  static clamp01(v) { return Math.min(Math.max(v, 0), 1); }
+
+  /** Weight values → gray RGBA (v = 255·weight). Returns the bitmap plus the mean weight. */
+  static grayMaskBitmap(values, width, height) {
+    const rgba = new Uint8ClampedArray(values.length * 4);
+    let sum = 0;
+    for (let i = 0; i < values.length; i++) {
+      const w = InspectionSession.clamp01(values[i]);
+      const v = Math.round(w * 255);
+      rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = v;
+      rgba[i * 4 + 3] = 255;
+      sum += w;
+    }
+    return { rgba, width, height, mean: sum / values.length };
+  }
+
+  // ---- spatial (fast) pipeline: blur → color difference → compute_merge_weight ----
+
+  async _spatialRefState() {
+    if (this._spatialRef) return this._spatialRef;
+    // identical to alignMergeSpatial: ref vs ref-blurred color difference = the noise σ
+    const refBlurred = blurPlane(this.gpu, this.refCropped, 16, 2);
+    const diff = colorDifference(this.gpu, this.refCropped, refBlurred, 2);
+    const noiseSd = await sumToScalar(this.gpu, diff) / (diff.w * diff.h);
+    diff.buf.destroy();
+    this._spatialRef = { refBlurred, noiseSd };
+    return this._spatialRef;
+  }
+
+  async _maskSpatial(idx, noiseReduction) {
+    const st = await this._spatialRefState();
+    // alignMergeSpatial's robustness revision: 4 steps in NR → factor 2 in the norm
+    const robustnessRev = 0.5 * (36 - Math.round(noiseReduction));
+    const robustness = 0.12 * Math.pow(1.3, robustnessRev) - 0.4529822;
+    const aligned = await this.alignedPlane(idx);
+    const compBlurred = blurPlane(this.gpu, aligned, 16, 2);
+    if (!this.frame(idx).isRef) aligned.buf.destroy();
+    const diff = colorDifference(this.gpu, st.refBlurred, compBlurred, 2);
+    compBlurred.buf.destroy();
+    const weight = new Plane(this.gpu.zeros('mask-weight', diff.size), diff.w, diff.h);
+    this.gpu.dispatch('compute_merge_weight',
+      [{ buffer: diff.buf }, { buffer: weight.buf },
+       { buffer: packUniforms(['i32', 'i32', 'f32', 'f32'], [diff.w, diff.h, st.noiseSd, robustness]) }],
+      groups(diff.w, diff.h));
+    const f32 = new Float32Array(await this.gpu.readBack(weight.buf, weight.size));
+    weight.buf.destroy();
+    diff.buf.destroy();
+    return { ...InspectionSession.grayMaskBitmap(f32, diff.w, diff.h), kind: 'gray', noiseSd: st.noiseSd, robustness };
+  }
+
+  // ---- frequency (higher quality) pipeline: canvas → RMS → abs-diff → mismatch ----
+
+  async _frequencyRefState() {
+    if (this._freqRef) return this._freqRef;
+    const a = this.alignmentSetup;
+    const freq = deriveFrequencySetup(this.width, this.height, a);
+    // the mismatch is defined per displaced-grid iteration; the view shows the first
+    // iteration's canvas placement (interior-mean crop: full tile width, top tile row
+    // cropped — the same normalization the merge's iteration 0 uses)
+    const shift = ITERATION_SHIFTS[0];
+    const geometry = alignmentGridGeometry(
+      Math.floor((this.width + 2 * this.padX) / 2), Math.floor((this.height + 2 * this.padY) / 2),
+      a.downscaleFactorArray, a.tileSizeArray);
+    const refPadded = await prepareFrame(this.gpu, this.framesIn[this.refIdx], this.padX, this.padY);
+    const placeOx = freq.padMergeX + shift.left - this.padX;
+    const placeOy = freq.padMergeY + shift.top - this.padY;
+    const refCanvas = placeF32(this.gpu, refPadded, freq.canvasW, freq.canvasH, placeOx, placeOy);
+    refPadded.buf.destroy();
+    const refRGBA = convertToRGBA(this.gpu, refCanvas);
+    refCanvas.buf.destroy();
+    const rms = calculateRms(this.gpu, refRGBA, { x: freq.nTilesX, y: freq.nTilesY });
+    const cropL = shift.left / TILE_MERGE, cropR = shift.right / TILE_MERGE;
+    const cropT = shift.top / TILE_MERGE, cropB = shift.bottom / TILE_MERGE;
+    this._freqRef = {
+      refRGBA, rms, canvasW: freq.canvasW, canvasH: freq.canvasH,
+      nTilesX: freq.nTilesX, nTilesY: freq.nTilesY, geometry, placeOx, placeOy,
+      meanW: freq.nTilesX - cropL - cropR, meanH: freq.nTilesY - cropT - cropB, cropL, cropT,
+    };
+    return this._freqRef;
+  }
+
+  async _maskFrequency(idx) {
+    const st = await this._frequencyRefState();
+    const compPadded = await prepareFrame(this.gpu, this.framesIn[idx], this.padX, this.padY);
+    // st.nTilesX/Y are the frequency merge-tile grid; the warp grid geometry carries the
+    // (smaller) alignment tile grid the session's retained grids live on
+    const alignedPadded = warpPlane(this.gpu, compPadded,
+      new Plane(this.gridBufferFor(idx), st.geometry.nTilesX, st.geometry.nTilesY), st.geometry);
+    compPadded.buf.destroy();
+    const compCanvas = placeF32(this.gpu, alignedPadded, st.canvasW, st.canvasH, st.placeOx, st.placeOy);
+    alignedPadded.buf.destroy();
+    const compRGBA = convertToRGBA(this.gpu, compCanvas);
+    compCanvas.buf.destroy();
+    const absDiff = calculateAbsDiff(this.gpu, st.refRGBA, compRGBA);
+    compRGBA.buf.destroy();
+    const mismatch = calculateMismatch(this.gpu, absDiff, st.rms, { x: st.nTilesX, y: st.nTilesY });
+    absDiff.buf.destroy();
+    // interior tile mean → normalize so the mean maps to 0.12 (as in the merge)
+    let meanMismatch = 0.12; // degenerate-interior fallback, same as alignMergeFrequencyDomain
+    if (st.meanW > 0 && st.meanH > 0) {
+      const interior = cropRectFn(this.gpu, mismatch, st.meanW, st.meanH, st.cropL, st.cropT);
+      meanMismatch = await sumToScalar(this.gpu, interior) / (st.meanW * st.meanH);
+      interior.buf.destroy();
+    }
+    normalizeMismatch(this.gpu, mismatch, meanMismatch);
+    const f32 = new Float32Array(await this.gpu.readBack(mismatch.buf, mismatch.size));
+    mismatch.buf.destroy();
+    // the keep/discard weight merge_frequency_domain derives from the normalized mismatch
+    const weights = new Float32Array(f32.length);
+    for (let i = 0; i < f32.length; i++) weights[i] = 1 - 10 * (f32[i] - 0.2);
+    return { ...InspectionSession.grayMaskBitmap(weights, st.nTilesX, st.nTilesY), kind: 'tile', meanMismatch };
+  }
+
+  // ---- super-resolution: guide → noise fit → LK flow → motion prior → R̂ → erosion ----
+
+  _blurRGBA(plane, direction) {
+    const out = new Plane(this.gpu.zeros(`sr-blur${direction}`, plane.w * plane.h * 16), plane.w, plane.h);
+    this.gpu.dispatch('blur_rgba',
+      [{ buffer: plane.buf }, { buffer: out.buf },
+       { buffer: packUniforms(['i32', 'i32', 'i32'], [plane.w, plane.h, direction]) }],
+      groups(plane.w, plane.h));
+    return out;
+  }
+
+  /** Reference-side SR state: guide, noise fit (σ² = α·μ + β), stats, LK gradients/Hessian. */
+  async _superresRefState() {
+    if (this._srRef) return this._srRef;
+    const a = this.alignmentSetup;
+    const ref = this.framesIn[this.refIdx];
+    const W = this.width, H = this.height;
+    const downscale = a.downscaleFactorArray[0]; // 2 for Bayer — the level-0 base
+    const blackMean = Math.max(0, ref.blackLevel.reduce((x, y) => x + y, 0) / ref.blackLevel.length);
+    const white = ref.whiteLevel > 0 ? ref.whiteLevel : 65535;
+    const cfa = Array.isArray(ref.cfa) && ref.cfa.length === 4 ? ref.cfa : [0, 1, 1, 2];
+    const gw = Math.floor(W / 2), gh = Math.floor(H / 2);
+    const nTilesX = this.tileInfo.w, nTilesY = this.tileInfo.h;
+    const tile = this.tileInfo.tileSize; // level-0 px, same value the merge passes
+
+    const refPadded = await prepareFrame(this.gpu, ref, this.padX, this.padY);
+    const refL0 = avgPool(this.gpu, refPadded, downscale, blackMean);
+    const guideUniforms = packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+      [W, H, this.padX, this.padY, cfa[0], cfa[1], cfa[2], cfa[3]]);
+    const refGuide = new Plane(this.gpu.zeros('sr-guide-ref', gw * gh * 16), gw, gh);
+    this.gpu.dispatch('sr_guide',
+      [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms }], groups(gw, gh));
+
+    // noise-model fit σ² = α·μ + β on white-normalized luma — identical least squares
+    // over per-pixel moments of the guide's high-frequency residual as alignMergeSuperres
+    const guideBlurred = this._blurRGBA(refGuide, 0);
+    const blurred2 = this._blurRGBA(guideBlurred, 1);
+    guideBlurred.buf.destroy();
+    const m0 = new Plane(this.gpu.zeros('sr-nm-m0', gw * gh * 4), gw, gh);
+    const m1 = new Plane(this.gpu.zeros('sr-nm-m1', gw * gh * 4), gw, gh);
+    const m2 = new Plane(this.gpu.zeros('sr-nm-m2', gw * gh * 4), gw, gh);
+    const m3 = new Plane(this.gpu.zeros('sr-nm-m3', gw * gh * 4), gw, gh);
+    this.gpu.dispatch('sr_noise_moments',
+      [{ buffer: refGuide.buf }, { buffer: blurred2.buf }, { buffer: m0.buf }, { buffer: m1.buf },
+       { buffer: m2.buf }, { buffer: m3.buf },
+       { buffer: packUniforms(['i32', 'i32', 'f32'], [gw, gh, white]) }], groups(gw, gh));
+    blurred2.buf.destroy();
+    const [s0, s1, s2, s3] = await Promise.all([
+      sumToScalar(this.gpu, m0), sumToScalar(this.gpu, m1), sumToScalar(this.gpu, m2), sumToScalar(this.gpu, m3)]);
+    m0.buf.destroy(); m1.buf.destroy(); m2.buf.destroy(); m3.buf.destroy();
+    const n = gw * gh;
+    const cov = s2 / n - (s0 / n) * (s3 / n);
+    const varMu = Math.max(s1 / n - (s0 / n) * (s0 / n), 1e-12);
+    const alpha = Math.max(0, cov / varMu);
+    const beta = Math.max(1e-8, s3 / n - alpha * (s0 / n));
+
+    const refMeans = new Plane(this.gpu.zeros('sr-ref-means', gw * gh * 16), gw, gh);
+    const refVars = new Plane(this.gpu.zeros('sr-ref-vars', gw * gh * 16), gw, gh);
+    this.gpu.dispatch('sr_stats',
+      [{ buffer: refGuide.buf }, { buffer: refMeans.buf }, { buffer: refVars.buf },
+       { buffer: packUniforms(['i32', 'i32'], [gw, gh]) }], groups(gw, gh));
+    refGuide.buf.destroy();
+
+    // LK inputs from the level-0 plane (reference gradients + per-tile Hessian)
+    const refGrad = new Plane(this.gpu.zeros('sr-ref-grad', refL0.w * refL0.h * 16), refL0.w, refL0.h);
+    this.gpu.dispatch('sr_grad',
+      [{ buffer: refL0.buf }, { buffer: refGrad.buf },
+       { buffer: packUniforms(['i32', 'i32'], [refL0.w, refL0.h]) }], groups(refL0.w, refL0.h));
+    const hess = new Plane(this.gpu.zeros('sr-hess', nTilesX * nTilesY * 16), nTilesX, nTilesY);
+    this.gpu.dispatch('sr_hessian',
+      [{ buffer: refGrad.buf }, { buffer: hess.buf },
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
+         [refL0.w, refL0.h, nTilesX, nTilesY, tile]) }], groups(nTilesX, nTilesY));
+    refPadded.buf.destroy();
+
+    this._srRef = { refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh, nTilesX, nTilesY, tile, downscale, cfa };
+    return this._srRef;
+  }
+
+  async _maskSuperres(idx) {
+    const st = await this._superresRefState();
+    const comp = this.framesIn[idx];
+    const blackMean = Math.max(0, comp.blackLevel.reduce((x, y) => x + y, 0) / comp.blackLevel.length);
+    const compPadded = await prepareFrame(this.gpu, comp, this.padX, this.padY);
+    const compL0 = avgPool(this.gpu, compPadded, st.downscale, blackMean);
+
+    // the merge refines the (reused) integer inspection grids with 3 LK iterations —
+    // replicate exactly so the mask shows the flow the merge actually uses
+    const gridBytes = st.nTilesX * st.nTilesY * 8;
+    let flow = new Plane(this.gpu.zeros('sr-grid', gridBytes), st.nTilesX, st.nTilesY);
+    this.gpu.dispatch('sr_grid_i32_to_f32',
+      [{ buffer: this.gridBufferFor(idx) }, { buffer: flow.buf },
+       { buffer: packUniforms(['u32'], [st.nTilesX * st.nTilesY]) }],
+      [Math.ceil(st.nTilesX * st.nTilesY / 64), 1, 1]);
+    for (let it = 0; it < 3; it++) {
+      const next = new Plane(this.gpu.zeros('sr-lk', gridBytes), st.nTilesX, st.nTilesY);
+      this.gpu.dispatch('sr_lk',
+        [{ buffer: st.refL0.buf }, { buffer: compL0.buf }, { buffer: st.refGrad.buf }, { buffer: st.hess.buf },
+         { buffer: flow.buf }, { buffer: next.buf },
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
+           [st.refL0.w, st.refL0.h, st.nTilesX, st.nTilesY, st.tile]) }],
+        groups(st.nTilesX, st.nTilesY));
+      flow.buf.destroy(); // safe after submit — keep only the latest ping alive
+      flow = next;
+    }
+    compL0.buf.destroy();
+
+    // motion prior s (eq. 7-8) from the refined flow
+    const sMap = new Plane(this.gpu.zeros('sr-s', st.nTilesX * st.nTilesY * 8), st.nTilesX, st.nTilesY);
+    this.gpu.dispatch('sr_motion_s',
+      [{ buffer: flow.buf }, { buffer: sMap.buf },
+       { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32'],
+         [st.nTilesX, st.nTilesY, SR_ROBUSTNESS.m_th, SR_ROBUSTNESS.s_static, SR_ROBUSTNESS.s_motion]) }],
+      groups(st.nTilesX, st.nTilesY));
+
+    // comparison guide → local means → monochrome robustness (eq. 5-9) → 5×5 erosion (eq. 9)
+    const guideUniforms = packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+      [this.width, this.height, this.padX, this.padY, st.cfa[0], st.cfa[1], st.cfa[2], st.cfa[3]]);
+    const compGuide = new Plane(this.gpu.zeros('sr-guide', st.gw * st.gh * 16), st.gw, st.gh);
+    this.gpu.dispatch('sr_guide',
+      [{ buffer: compPadded.buf }, { buffer: compGuide.buf }, { buffer: guideUniforms }], groups(st.gw, st.gh));
+    const compMeans = new Plane(this.gpu.zeros('sr-means', st.gw * st.gh * 16), st.gw, st.gh);
+    const compVars = new Plane(this.gpu.zeros('sr-vars', st.gw * st.gh * 16), st.gw, st.gh); // unused output
+    this.gpu.dispatch('sr_stats',
+      [{ buffer: compGuide.buf }, { buffer: compMeans.buf }, { buffer: compVars.buf },
+       { buffer: packUniforms(['i32', 'i32'], [st.gw, st.gh]) }], groups(st.gw, st.gh));
+    compGuide.buf.destroy();
+    compVars.buf.destroy();
+    const rob = new Plane(this.gpu.zeros('sr-rob', st.gw * st.gh * 16), st.gw, st.gh);
+    this.gpu.dispatch('sr_robust',
+      [{ buffer: st.refMeans.buf }, { buffer: st.refVars.buf }, { buffer: compMeans.buf },
+       { buffer: flow.buf }, { buffer: sMap.buf }, { buffer: rob.buf },
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
+         [st.gw, st.gh, st.nTilesX, st.nTilesY, st.tile, st.downscale, st.alpha, st.beta, st.white, SR_ROBUSTNESS.t]) }],
+      groups(st.gw, st.gh));
+    compMeans.buf.destroy();
+    sMap.buf.destroy();
+    flow.buf.destroy();
+    const robEroded = new Plane(this.gpu.zeros('sr-robE', st.gw * st.gh * 16), st.gw, st.gh);
+    this.gpu.dispatch('sr_erode',
+      [{ buffer: rob.buf }, { buffer: robEroded.buf },
+       { buffer: packUniforms(['i32', 'i32'], [st.gw, st.gh]) }], groups(st.gw, st.gh));
+    rob.buf.destroy();
+    compPadded.buf.destroy();
+    const f32 = new Float32Array(await this.gpu.readBack(robEroded.buf, st.gw * st.gh * 16));
+    robEroded.buf.destroy();
+
+    // monochrome R̂ (sr_robust broadcasts one weight into .xyz) → gray bitmap
+    const count = st.gw * st.gh;
+    const rgba = new Uint8ClampedArray(count * 4);
+    let sum = 0;
+    for (let i = 0; i < count; i++) {
+      const w = InspectionSession.clamp01(f32[i * 4]);
+      const v = Math.round(w * 255);
+      rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = v;
+      rgba[i * 4 + 3] = 255;
+      sum += w;
+    }
+    return { rgba, width: st.gw, height: st.gh, kind: 'gray', mean: sum / count };
+  }
+
   // ---------------------------------------------------------------------- rendering
 
   /**
@@ -547,6 +891,27 @@ export class InspectionSession {
   async renderFrame(idx, params) {
     const f = this.frame(idx);
     switch (params.mode) {
+      case 'mask': {
+        // the selected merge algorithm's keep/discard weights for this frame, computed
+        // on demand from the session's alignment grids (see maskFor above)
+        const algorithm = params.algorithm ?? 'fast';
+        const noiseReduction = params.noiseReduction ?? 13;
+        if (f.isRef) {
+          return await this.maskFor(idx, { algorithm, noiseReduction }).then((m) => ({
+            bitmap: { rgba: m.rgba, width: m.width, height: m.height },
+            info: 'reference frame · merged with weight 1 (robustness is defined against the reference)',
+          }));
+        }
+        const m = await this.maskFor(idx, { algorithm, noiseReduction });
+        const mean = ` · mean weight ${m.mean.toFixed(3)}`;
+        const info = algorithm === 'hq'
+          ? `frequency merge mismatch weight per ${2 * TILE_MERGE}-sensor-px tile · clamp(1 − 10·(mismatch − 0.2)), interior mean → 0.12 · black = tile discarded${mean}`
+          : algorithm === 'sr'
+            ? `monochrome robustness R̂ (Wronski 2019 eq. 5–9, fig. 11; channel-summed color distance) · motion prior s = 2 where tile flow varies > ${SR_ROBUSTNESS.m_th} l0-px · 5×5 erosion applied${mean}`
+            : `spatial merge weight · clamp(1 − |Δblur|/(noise σ ${(m.noiseSd ?? 0).toFixed(1)} / robustness ${(m.robustness ?? 0).toFixed(3)})) per Bayer quad · black = discarded${mean}`;
+        return { bitmap: { rgba: m.rgba, width: m.width, height: m.height }, info };
+      }
+
       case 'merged': {
         // the merged result (set by the UI after an inspector merge), developed to RGB
         // with the whole flashraw chain — the same image the old preview pane showed.

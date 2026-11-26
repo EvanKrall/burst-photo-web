@@ -239,7 +239,7 @@ export function buildPyramid(gpu, basePadded, downscaleFactorArray, blackMean) {
   return pyramid;
 }
 
-function blurPlane(gpu, plane, kernelSize, mosaicPatternWidth) {
+export function blurPlane(gpu, plane, kernelSize, mosaicPatternWidth) {
   const tmp = new Plane(gpu.zeros('blur-tmp', plane.size), plane.w, plane.h);
   const out = new Plane(gpu.zeros('blur-out', plane.size), plane.w, plane.h);
   const mkParams = (size, dir) =>
@@ -405,7 +405,7 @@ function alignTexture(gpu, refPyramid, compPadded, opts) {
   return result.warped;
 }
 
-function colorDifference(gpu, plane1, plane2, mosaic) {
+export function colorDifference(gpu, plane1, plane2, mosaic) {
   const outW = Math.floor(plane1.w / mosaic);
   const outH = Math.floor(plane1.h / mosaic);
   const out = new Plane(gpu.zeros('color-diff', outW * outH * 4), outW, outH);

@@ -365,6 +365,9 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       // this view with the user's decisions carried over
       onReferenceChange: (idx) => redesignateReference(idx),
     });
+    // the Robustness view mirrors the merge settings (algorithm + noise reduction)
+    const algo = algorithmSetting();
+    inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value) });
     window.__inspector = inspector; // exposed for tests
     inspector.restoreState(carried);
     // apply the AF area (if any) as the subject area — by now it has usually finished
@@ -682,6 +685,11 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
     settingsDirty = true;
     saveSettings();
     updateProcessBtn();
+    // an open inspector's Robustness view mirrors the merge settings live
+    if (inspector) {
+      const algo = algorithmSetting();
+      inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value) });
+    }
   });
 }
 // "Inspect alignment first" and "Auto-download when done" only affect the flow,

@@ -115,7 +115,7 @@ Safari 26, Firefox with WebGPU). Drop ≥2 RAW files from the same burst. With
 alignment inspector), the burst is aligned without merging and an inspection
 view opens: per-frame alignment fields (optical-flow colors: hue = shift
 direction, brightness = magnitude), warped/original/reference frames, signed
-difference images, and automatic
+difference images, per-algorithm robustness masks, and automatic
 per-frame scoring (mean brightness-matched difference and alignment-field
 variation inside a draggable subject area). Uncheck bad frames, then press
 *Merge* — the pipeline runs on the checked frames only (reusing the
@@ -142,7 +142,7 @@ burst: 1.3 s vs 12 s after inspection), and *Super-resolution 1×/2×/3×*
 (Wronski et al. 2019), which produces a full-RGB merged image at up to 3×
 the input resolution — hand tremor supplies the sub-pixel offsets, per-tile
 Lucas-Kanade refinement measures them, anisotropic Gaussian kernels merge
-the aliased samples, and a per-channel robustness model (with a noise model
+the aliased samples, and a monochrome robustness model (with a noise model
 fitted from the burst itself) rejects motion and misalignment. Super-res
 output downloads as a linear DNG (RGB raw — no demosaic needed downstream).
 
@@ -202,7 +202,7 @@ src/merge_frequency.js port of merge/frequency.swift ("Higher quality" algorithm
 src/merge_superres.js Handheld Multi-Frame Super-Resolution (Wronski et al. 2019):
                       pyramid block matching + per-tile Lucas-Kanade subpixel
                       refinement, structure-tensor merge kernels, noise-model-
-                      corrected per-channel robustness, gather-merge to an RGB
+                      corrected monochrome robustness, gather-merge to an RGB
                       grid at 1×/2×/3× zoom (strip-tiled accumulation bounds the
                       GPU memory; output is linear RGB, written as a linear DNG)
 src/kernels.js        WGSL compute kernels (ports of the Metal kernels)
@@ -238,6 +238,19 @@ alignment grids. The session then renders, on demand and per selected frame:
   (warped brighter = red, darker = blue), white-pointed at a shared median
   scale × user gain; the brightness match is a global least-squares fit, or
   an inlier-maximizing robust fit around the anchor.
+- **Robustness** — the merge's keep/discard weights for the selected
+  algorithm, computed on demand from the session's alignment grids (the same
+  grids the merge reuses): spatial = per-Bayer-quad merge weight
+  `clamp(1 − |Δblur|/(noise σ / robustness))` (gray, half-res); frequency =
+  per-merge-tile mismatch weight `clamp(1 − 10·(mismatch − 0.2))` after the
+  merge's interior-mean normalization (gray, 16-px tile grid);
+  super-resolution = the paper's monochrome robustness R̂ (eq. 5–9, fig. 11:
+  the channel-summed squared color distance, one weight applied to every
+  channel) with the tile-flow motion prior and 5×5 erosion (gray).
+  Black = discarded, white = fully trusted; the
+  frame list shows the same masks as thumbnails, and the info line reports
+  the mean weight. The view mirrors the *Merge algorithm* / *Noise
+  reduction* selects live.
 - **Original / Warped / Reference** — developed RGB previews of each frame
   (the original optionally shifted through the anchor's tile so it stays
   registered).
@@ -390,7 +403,12 @@ red/blue tonemap, pooled readback = `signed_difference_rgba8`), `gray_rgba8`
 resampling, the GPU counterpart of the Swift CPU `downsample_values`). The
 alignment-field color mapping (`render_alignment_color`) runs on the CPU in
 `src/viz.js` — the tile grids are tiny, and the texels are already read back
-for scoring.
+for scoring. The inspector's **Robustness** view reuses the merge kernels
+themselves (`compute_merge_weight` for the spatial algorithm, the mismatch
+chain + `warp_bayer` for the frequency algorithm, and the whole `sr_*`
+robustness chain `sr_guide`/`sr_lk`/`sr_motion_s`/`sr_robust`/`sr_erode` for
+super-resolution), so it shows exactly the weights the selected merge would
+apply, computed on demand from the session's retained alignment grids.
 
 ### Super-resolution merge (15 new WGSL kernels, `sr_*` prefix)
 
@@ -415,7 +433,7 @@ the point-by-point list).
 | `sr_grid_i32_to_f32` | integer alignment grid → float grid (LK input) |
 | `sr_lk` | one Lucas-Kanade iteration per tile (subpixel alignment, §3.2) |
 | `sr_motion_s` | motion prior M over 3×3 tiles → robustness scale s (eq. 7-8) |
-| `sr_robust` | per-channel robustness R = s·exp(−d²/σ²) − t (eq. 5-6) |
+| `sr_robust` | monochrome robustness R = s·exp(−d²/σ²) − t; d² = channel-summed squared color distance (eq. 5-6) |
 | `sr_erode` | 5×5 min erosion of the robustness mask (eq. 9) |
 | `sr_merge` | gather-merge: 9 nearest Bayer samples, exp(−½dᵀΩ⁻¹d)·R̂ weights |
 | `sr_finalize` | per-channel normalization → 16-bit RGB |

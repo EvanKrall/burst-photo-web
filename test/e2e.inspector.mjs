@@ -384,6 +384,35 @@ try {
   const infoAfterModes = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
   check('render info present after mode switches', infoAfterModes.length > 20, infoAfterModes.slice(0, 90));
 
+  // Robustness (mask) tab: per-algorithm weight view driven through the real UI — the
+  // session computes the selected algorithm's mask from the retained grids; the info
+  // line names the algorithm, and the render is non-degenerate
+  const mask = await (async () => {
+    const out = {};
+    await page.click('#inspModes button[data-mode="mask"]');
+    await new Promise((r) => setTimeout(r, 1200));
+    out.fast = await page.evaluate(() => ({
+      active: document.querySelector('#inspModes button[data-mode="mask"]').classList.contains('active'),
+      info: document.getElementById('inspInfoLine').textContent,
+      pixelated: document.getElementById('inspCanvasHolder').classList.contains('pixelated'),
+    }));
+    await page.select('#mergeAlgorithm', 'hq');
+    await new Promise((r) => setTimeout(r, 1200));
+    out.hq = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
+    await page.select('#mergeAlgorithm', 'sr2');
+    await new Promise((r) => setTimeout(r, 2500));
+    out.sr = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
+    await page.select('#mergeAlgorithm', 'fast'); // restore for the rest of the run
+    return out;
+  })();
+  check('Robustness tab renders the spatial merge weight',
+    mask.fast.active && /spatial merge weight/.test(mask.fast.info) && mask.fast.pixelated,
+    mask.fast.info.slice(0, 90));
+  check('Robustness tab mirrors the algorithm select (frequency)', /frequency merge mismatch/.test(mask.hq),
+    mask.hq.slice(0, 90));
+  check('Robustness tab mirrors the algorithm select (super-res R̂)', /monochrome robustness R̂/.test(mask.sr),
+    mask.sr.slice(0, 90));
+
   // subject box overlay: boundary stroke only (no darkened surround), color from the
   // toolbar setting
   const box = await page.evaluate(() => {

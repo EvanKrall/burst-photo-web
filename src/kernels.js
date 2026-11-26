@@ -1318,11 +1318,15 @@ fn deconvolute_frequency_domain(@builtin(global_invocation_id) gid3: vec3<u32>) 
 //    verified by both reference implementations).
 //  - Gradient structure tensor operates on a variance-stabilized (GAT) half-
 //    res luma of the reference, so the D_tr detail threshold is meaningful.
-//  - Robustness: per-channel R = s·exp(-d²/σ²) - t on the half-res RGB guide
-//    image; σ clamped from below by the noise model (fitted from the burst's
-//    reference frame, see merge_superres.js), d Wiener-shrunk; s from the
-//    tile-flow motion prior (eq. 7-8); 5×5 min erosion (eq. 9); nearest-
-//    neighbour upsample to the merge grid.
+//  - Robustness: MONOCHROME R = s·exp(-d²/σ²) - t — one weight per pixel,
+//    broadcast to all three merge channels, with d² the channel-summed
+//    squared color distance on the half-res RGB guide (paper eq. 5 + fig.
+//    11's single mask, matching both reference implementations). An earlier
+//    per-channel variant let channels disagree in poorly aligned areas and
+//    produced color fringing. σ clamped from below by the noise model
+//    (fitted from the burst's reference frame, see merge_superres.js), d
+//    Wiener-shrunk; s from the tile-flow motion prior (eq. 7-8); 5×5 min
+//    erosion (eq. 9); nearest-neighbour upsample to the merge grid.
 //  - Merging (eq. 1-2): for every output pixel, the 9 nearest Bayer samples
 //    of the aligned frame are gathered, weighted by exp(-½dᵀΩ⁻¹d)·R̂ per
 //    channel and accumulated; the reference frame joins with flow 0, R̂ = 1.
@@ -1516,7 +1520,8 @@ fn sr_noise_moments(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 // ---------------------------------------------------------------- sr_stats
 // 3×3 (clamped) per-channel means and variances of the guide image.
-// means.w = luma mean (drives the noise model's brightness); vars.w unused.
+// means.w = luma mean (drives the noise model's brightness); vars.w = luma
+// variance (the monochrome robustness's measured σ_ms²).
 // Params: w, h (guide dims)
 struct StParams { w: i32, h: i32, };
 @group(0) @binding(0) var<storage, read>       st_guide: array<vec4<f32>>;
@@ -1867,10 +1872,15 @@ fn sr_sample_v4(img: ptr<storage, array<vec4<f32>>, read>, w: i32, h: i32, u: f3
 }
 
 // ---------------------------------------------------------------- sr_robust
-// Per-channel robustness mask on the guide grid (paper eq. 5-6 + the motion
-// prior of eq. 7-8). d = |ref mean − comp mean (sampled at +flow)| per
-// channel; σ = max(measured 3×3 variance, noise model); d Wiener-shrunk by
-// the noise model; R = clamp(s·exp(−d²/σ²) − t, 0, 1).
+// Monochrome robustness mask on the guide grid (paper eq. 5-9 + fig. 11's
+// single mask, matching the numba reference exactly): d² = Σ_c (ref mean −
+// comp mean sampled at +flow)² is the channel-summed squared color distance,
+// σ² = max(Σ_c measured 3×3 variance, Σ_c noise model); d² Wiener-shrunk by
+// the noise model; R = clamp(s·exp(−d²/σ²) − t, 0, 1). ONE weight per pixel,
+// broadcast to all three merge channels — motion/misalignment displaces every
+// channel equally, so per-channel weights can only disagree in exactly the
+// poorly-aligned areas where uniformity matters (channel disagreement there
+// = color fringing).
 // Params: guide_w, guide_h, n_tiles_x, n_tiles_y, tile_s (sensor px),
 //         downscale (level-0 → sensor), alpha, beta (normalized fit), white, t
 struct RbParams {
@@ -1903,27 +1913,29 @@ fn sr_robust(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let mov = sr_sample_v4(&rb_mov_means, rb_p.guide_w, rb_p.guide_h, mx / 2.0, my / 2.0);
     let refm = rb_ref_means[gi];
     let refv = rb_ref_vars[gi];
-    let d = abs(refm.xyz - mov.xyz);
-
-    // noise model (normalized luma fit → raw² per channel): single-sample
-    // channels carry 4× the luma variance, the averaged green 2×
-    let var_l = (rb_p.alpha * (refm.w / rb_p.white) + rb_p.beta) * rb_p.white * rb_p.white;
-    let sigma_md2 = vec3<f32>(4.0 * var_l, 2.0 * var_l, 4.0 * var_l);
-    let sigma_ms2 = refv.xyz;
 
     let s = sr_grid_lookup(&rb_s, rb_p.n_tiles_x, rb_p.n_tiles_y, f32(rb_p.tile_s), sx, sy).x;
-    var r = array<f32, 3>(0.0, 0.0, 0.0);
-    for (var ch = 0; ch < 3; ch++) {
-        let ms2 = sigma_ms2[ch];
-        let md2 = sigma_md2[ch];
-        let sigma2 = max(ms2, md2) + 1e-9;
-        // Wiener shrinkage of the measured difference (eq. 6 — the reference
-        // implementations' reading: d ← d·σ_ms²/(σ_ms² + σ_md²))
-        let shrink = select(0.0, ms2 / (ms2 + md2), ms2 + md2 > 0.0);
-        let dd = d[ch] * shrink;
-        r[ch] = clamp(s * exp(-dd * dd / sigma2) - rb_p.t, 0.0, 1.0);
-    }
-    rb_out[gi] = vec4<f32>(r[0], r[1], r[2], 0.0);
+
+    // channel-summed squared color distance (the reference's compute_d_sigma:
+    // d_sq = Σ_c (mean_ref − mean_comp)², one scalar per pixel)
+    let d3 = abs(refm.xyz - mov.xyz);
+    let d2 = dot(d3, d3);
+
+    // noise model (normalized luma fit → raw²): var_l is the quad-mean luma
+    // variance; the distance sums the guide channels' noise (R: 4×, G: 2×,
+    // B: 4× single-sample/averaged-green factors), the measured σ² likewise
+    let var_l = (rb_p.alpha * (refm.w / rb_p.white) + rb_p.beta) * rb_p.white * rb_p.white;
+    let sigma_md2 = 10.0 * var_l;
+    let sigma_ms2 = refv.x + refv.y + refv.z;
+
+    let sigma2 = max(sigma_ms2, sigma_md2) + 1e-9;
+    // Wiener shrinkage of the measured distance (eq. 6 — the reference
+    // implementations' reading: d² ← d²·(σ_ms²/(σ_ms² + σ_md²))²)
+    let shrink = select(0.0, sigma_ms2 / (sigma_ms2 + sigma_md2), sigma_ms2 + sigma_md2 > 0.0);
+    let dd2 = d2 * shrink * shrink;
+    let r = clamp(s * exp(-dd2 / sigma2) - rb_p.t, 0.0, 1.0);
+    // broadcast: sr_merge reads .x for every channel
+    rb_out[gi] = vec4<f32>(r, r, r, 0.0);
 }
 
 // ---------------------------------------------------------------- sr_erode
@@ -1953,7 +1965,8 @@ fn sr_erode(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // every output pixel, look up the tile flow (bilinear), gather the 9 nearest
 // Bayer samples of the (subpixel-)aligned comparison frame around the scene
 // point, weight each by exp(−½dᵀΩ⁻¹d) — Ω bilinearly upsampled from the
-// reference's guide grid — and the per-channel robustness; accumulate
+// reference's guide grid — and the robustness (one monochrome weight applied
+// to every channel); accumulate
 // weighted values and weights per channel. One thread per output pixel;
 // num/den accumulate across frames and are never reset by this kernel.
 // Params: w, h (UNPADDED frame dims — the plane stride is w + 2·pad_x),
@@ -2007,14 +2020,16 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let ixy = -o.z / det;
 
     // robustness: 1 for the reference frame, else the nearest guide texel of
-    // the eroded mask at the scene point
+    // the eroded mask at the scene point — one MONOCHROME weight applied to
+    // every channel (sr_robust broadcasts it into .xyz)
     var r = array<f32, 3>(1.0, 1.0, 1.0);
     if (mg_p.is_ref == 0) {
         let ri = clampu(i32(floor(sy / 2.0)), u32(mg_p.guide_h)) * u32(mg_p.guide_w)
                + clampu(i32(floor(sx / 2.0)), u32(mg_p.guide_w));
-        r[0] = mg_rob[ri].x;
-        r[1] = mg_rob[ri].y;
-        r[2] = mg_rob[ri].z;
+        let rob = mg_rob[ri].x;
+        r[0] = rob;
+        r[1] = rob;
+        r[2] = rob;
     }
 
     let wp = mg_p.w + 2 * mg_p.pad_x;

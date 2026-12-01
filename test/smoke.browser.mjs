@@ -892,7 +892,10 @@ try {
       `median interior shift (${out.t3.meanDx}, ${out.t3.meanDy}) l0-px, grid ${out.t3.tileInfo.w}x${out.t3.tileInfo.h}`);
     check('T3 alignment grid has tiles', out.t3.tileInfo.w >= 4 && out.t3.tileInfo.h >= 4,
       `${out.t3.tileInfo.w}x${out.t3.tileInfo.h}`);
-    check('T4 ROI variation: identical < shifted', out.t4.vIdentical < out.t4.vShifted,
+    // Since correct_upsampling_error was ported, the rigidly shifted frame aligns perfectly
+    // uniformly inside the ROI (variation 0, like the identical frame) — the metric's signal
+    // is now the contrast against the non-rigid subject-motion frame (second check).
+    check('T4 ROI variation: rigid frames uniform (identical & shifted ≈ 0)', out.t4.vIdentical <= 0.01 && out.t4.vShifted <= 0.01,
       `identical=${out.t4.vIdentical.toFixed(2)} shifted=${out.t4.vShifted.toFixed(2)}`);
     check('T4 ROI variation: rigid < subject motion', out.t4.vIdentical < out.t4.vSubject && out.t4.vShifted < out.t4.vSubject,
       `identical=${out.t4.vIdentical.toFixed(2)} shifted=${out.t4.vShifted.toFixed(2)} subject=${out.t4.vSubject.toFixed(2)}`);

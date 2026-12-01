@@ -347,7 +347,7 @@ Full Metal kernel census of Burst Photo (52 kernels) and their PoC status:
 | `compute_tile_differences` | per-tile, per-candidate-offset cost (generic search distance), L1/L2 | ✅ ported |
 | `compute_tile_differences25` | optimized variant for the always-25-candidate case | ❌ optimization only |
 | `compute_tile_differences_exposure25` | 25-candidate variant with exposure weighting (bracketing) | ❌ bracketing out of scope |
-| `correct_upsampling_error` | re-tests 3 candidate alignments per tile to fix upsampled borders | ❌ skipped (quality TODO) |
+| `correct_upsampling_error` | re-tests 3 candidate alignments per tile to fix upsampled borders | ✅ ported |
 | `find_best_tile_alignment` | argmin over candidate costs → alignment vector | ✅ ported |
 | `warp_texture_bayer` | warp comparison frame by alignment grid (bilinear blend) | ✅ ported |
 | `warp_texture_xtrans` | same for Fujifilm X-Trans 6×6 sensors | ❌ Bayer only |
@@ -481,17 +481,15 @@ desktop RAW converters decode directly.
 
 ## PoC simplifications (vs Burst Photo / the SR paper)
 
-1. No `correct_upsampling_error` — alignment quality at moving-object borders
-   is slightly worse (one of the three candidate re-tests in Hasinoff 2016).
-2. Generic `compute_tile_differences` instead of the 25-candidate fast path
+1. Generic `compute_tile_differences` instead of the 25-candidate fast path
    (correct but slower; costs ~25× full-tile evaluations per level).
-3. No hot-pixel suppression, no exposure correction, no bracketing.
-4. Out-of-bounds reads clamp to edge (Metal returns 0) — border pixels only.
+2. No hot-pixel suppression, no exposure correction, no bracketing.
+3. Out-of-bounds reads clamp to edge (Metal returns 0) — border pixels only.
    Unlike Metal's exact `dispatchThreads`, WebGPU always launches whole
    workgroups, so every kernel guards its invocations against the intended
    grid (without the guards, extra invocations corrupt neighboring rows' —
    discovered by the inspector's tile-cost readbacks).
-5. Output DNG is a minimal phone-style Bayer DNG (or, for super-resolution, a
+4. Output DNG is a minimal phone-style Bayer DNG (or, for super-resolution, a
    minimal linear DNG): IFD0 carries a ≤256 px
    uncompressed RGB thumbnail developed through the same flashraw chain as the
    in-app views (demosaic, as-shot WB, color matrix, sRGB — so the icon matches
@@ -504,7 +502,7 @@ desktop RAW converters decode directly.
    over the burst; ISO = reference ISO / shot count — the Google HDR+
    convention) plus Make/Model/Software/DateTime. Not copied: lens-correction
    opcodes, lens profiles, full EXIF/maker notes.
-6. Super-resolution specifics: the paper's merge-kernel/robustness parameters
+5. Super-resolution specifics: the paper's merge-kernel/robustness parameters
    are taken from its supplemental material as verified by the public reference
    implementations (the paper itself misstates the anisotropy measure — λ1/λ2
    is never in [0,1] — and is ambiguous about whether merge tensors come from
@@ -548,7 +546,7 @@ desktop RAW converters decode directly.
   for exactly this — parallel decode with per-request cancellation) + OPFS caching.
   Threads need COOP/COEP headers; without them the single-threaded build is used
   and "nothing else changes".
-- `correct_upsampling_error` + `compute_tile_differences25`
+- `compute_tile_differences25` (the 25-candidate fast path)
 - Exposure bracketing + exposure correction
 - Hot-pixel suppression
 - Super-resolution polish: surface the sub-pixel LK flow in the inspector

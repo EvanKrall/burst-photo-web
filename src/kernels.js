@@ -143,6 +143,89 @@ fn upsample_nearest_i32(@builtin(global_invocation_id) gid3: vec3<u32>) {
     upsnn_out[y * upsnn_p.out_w + x] = upsnn_in[sy * upsnn_p.in_w + sx];
 }
 
+// ============================================ correct_upsampling_error
+// Port of align.metal:correct_upsampling_error (verbatim, minus the bracketed-exposure
+// gain branch — uniform-exposure bursts only in this port).
+//
+// Nearest-neighbor upsampling copies one coarse alignment vector onto every tile of its
+// 2× fine-grid block. At transitions between moving objects and background, the upsampled
+// vector is often wrong for boundary tiles — and typically by more than the ±2 search
+// radius of compute_tile_differences, so the search can never recover. This pass lets
+// each tile re-test, besides its own upsampled vector, the vectors of the neighboring
+// tiles in ±x and ±y (each tile checks the neighbor TOWARD its coarse parent's center:
+// even columns/rows look left/up, odd look right/down) and keeps the cheapest. See the
+// "Hierarchical alignment" section of https://graphics.stanford.edu/papers/hdrp/hasinoff-hdrplus-sigasia16.pdf
+// and "Multi-scale Pyramid Alignment" in https://www.ipol.im/pub/art/2021/336/.
+//
+// Tile cost is identical to compute_tile_differences (L1, or SSD when weight_ssd = 1;
+// out-of-frame pixels compare against 2·FLOAT16_MIN_VAL). Ties resolve exactly like the
+// Metal original: candidate 0 wins only if strictly cheaper than both others, candidate 1
+// wins ties against 0, candidate 2 wins all remaining ties.
+// Params: level_w, level_h, n_tiles_x, n_tiles_y, tile_size, downscale, weight_ssd
+struct CueParams {
+    level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
+    tile_size: i32, downscale: i32, weight_ssd: i32,
+};
+@group(0) @binding(0) var<storage, read>       cue_ref:    array<f32>;
+@group(0) @binding(1) var<storage, read>       cue_comp:   array<f32>;
+@group(0) @binding(2) var<storage, read>       cue_prev:   array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read_write> cue_out:    array<vec2<i32>>;
+@group(0) @binding(4) var<uniform>             cue_p:      CueParams;
+
+@compute @workgroup_size(8, 8, 1)
+fn correct_upsampling_error(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    if (i32(gid3.x) >= cue_p.n_tiles_x || i32(gid3.y) >= cue_p.n_tiles_y) { return; }  // exact-dispatch guard
+    let x0 = i32(gid3.x) * cue_p.tile_size / 2;
+    let y0 = i32(gid3.y) * cue_p.tile_size / 2;
+
+    // the three candidate grid positions: own tile, ±x neighbor, ±y neighbor (toward
+    // the coarse parent's center), clamped at the grid borders
+    let sx = select(1, -1, gid3.x % 2u == 0u);
+    let sy = select(1, -1, gid3.y % 2u == 0u);
+    let tx = clampi(i32(gid3.x) + sx, 0, cue_p.n_tiles_x - 1);
+    let ty = clampi(i32(gid3.y) + sy, 0, cue_p.n_tiles_y - 1);
+
+    // candidate alignments, converted to level pixels by the previous layer's downscale
+    let p0 = cue_prev[i32(gid3.y) * cue_p.n_tiles_x + i32(gid3.x)];
+    let p1 = cue_prev[i32(gid3.y) * cue_p.n_tiles_x + tx];
+    let p2 = cue_prev[ty * cue_p.n_tiles_x + i32(gid3.x)];
+    let dx0 = cue_p.downscale * vec3<i32>(p0.x, p1.x, p2.x);
+    let dy0 = cue_p.downscale * vec3<i32>(p0.y, p1.y, p2.y);
+
+    var diff = vec3<f32>(0.0, 0.0, 0.0);
+    for (var dx1 = 0; dx1 < cue_p.tile_size; dx1++) {
+        for (var dy1 = 0; dy1 < cue_p.tile_size; dy1++) {
+            let ref_tile_x = x0 + dx1;
+            let ref_tile_y = y0 + dy1;
+            let ref_v = cue_ref[ref_tile_y * cue_p.level_w + ref_tile_x];
+            for (var c = 0; c < 3; c++) {
+                let comp_tile_x = ref_tile_x + dx0[c];
+                let comp_tile_y = ref_tile_y + dy0[c];
+                var diff_abs: f32;
+                if (comp_tile_x < 0 || comp_tile_y < 0 ||
+                    comp_tile_x >= cue_p.level_w || comp_tile_y >= cue_p.level_h) {
+                    // out of frame: same large penalty as compute_tile_differences
+                    diff_abs = abs(ref_v - 2.0 * FLOAT16_MIN_VAL);
+                } else {
+                    diff_abs = abs(ref_v - cue_comp[comp_tile_y * cue_p.level_w + comp_tile_x]);
+                }
+                diff[c] += (1.0 - f32(cue_p.weight_ssd)) * diff_abs
+                          + f32(cue_p.weight_ssd) * diff_abs * diff_abs;
+            }
+        }
+    }
+
+    // store the corrected (best) alignment — Metal tie-breaking kept verbatim
+    let tile = i32(gid3.y) * cue_p.n_tiles_x + i32(gid3.x);
+    if (diff[0] < diff[1] && diff[0] < diff[2]) {
+        cue_out[tile] = p0;
+    } else if (diff[1] < diff[2]) {
+        cue_out[tile] = p1;
+    } else {
+        cue_out[tile] = p2;
+    }
+}
+
 // ================================================ compute_tile_differences
 // Port of align.metal:compute_tile_differences (generic search-distance
 // variant; the N=25 optimized kernel is an optimization we skip in the PoC).

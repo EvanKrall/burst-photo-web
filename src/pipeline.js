@@ -3,7 +3,7 @@
 //
 // Scope (proof of concept, Bayer sensors, uniform-exposure bursts):
 //  - pyramid tile alignment (generic tile-difference kernel, no N=25 fast path,
-//    no correct_upsampling_error pass)
+//    includes the correct_upsampling_error boundary fix)
 //  - no hot-pixel suppression
 //  - robust merge in the spatial domain (color_difference + compute_merge_weight)
 //  - no bracketed-exposure handling, no frequency-domain merge
@@ -313,11 +313,21 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     const nPos1d = 2 * 2 + 1; // search_dist is always 2 per level in the spatial pipeline
     const nPos2d = nPos1d * nPos1d;
     const downscale = i < nLevels - 1 ? downscaleFactorArray[i + 1] : 0;
+    const useSsd = i !== 0 ? 1 : 0; // L2 on coarse levels, L1 on the finest level
 
-    const prevUp = upsampleNearest(gpu, prevAlign, nTilesX, nTilesY);
+    const prevUpRaw = upsampleNearest(gpu, prevAlign, nTilesX, nTilesY);
+
+    // correct_upsampling_error: re-test each tile's upsampled vector against a neighbor's
+    // (see the kernel comment) — rescues tiles stranded on the wrong side of a motion
+    // boundary, where the true alignment lies outside compute_tile_differences' ±2 radius
+    const prevUp = new Plane(gpu.zeros('align-corrected', nTilesX * nTilesY * 8), nTilesX, nTilesY);
+    gpu.dispatch('correct_upsampling_error',
+      [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUpRaw.buf }, { buffer: prevUp.buf },
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+         [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, downscale, useSsd]) }], groups(nTilesX, nTilesY));
+    prevUpRaw.buf.destroy();
 
     tileDiff = new Plane(gpu.zeros('tile-diff', nTilesX * nTilesY * nPos2d * 4), nTilesX * nPos2d, nTilesY);
-    const useSsd = i !== 0 ? 1 : 0; // L2 on coarse levels, L1 on the finest level
     gpu.dispatch('compute_tile_differences',
       [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUp.buf }, { buffer: tileDiff.buf },
        { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],

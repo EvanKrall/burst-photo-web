@@ -520,9 +520,11 @@ A port of [LK-Reloaded Super-Resolution](https://github.com/matthew777777/LK-Rel
 (Lecouat, Ponce & Mairal, ICCV 2021). Like that repo — unlike the paper's
 trained model — it needs **no neural-network weights**: reconstruction is a
 pure optimization on the RAW measurements, with the repo's non-learned
-**sliding-DCT prior** as the only spatial regularizer (optional; the desktop
-CLI also defaults to no prior). Select *LK-Reloaded 1×/2×* in the algorithm
-menu; output is camera-linear RGB written as a linear DNG, like super-res.
+**sliding-DCT prior** as the only spatial regularizer (optional, off by
+default like the desktop CLI — it trades detail for spatial denoising, most
+visibly where the robust weights are low). Select *LK-Reloaded 1×/2×* in the
+algorithm menu; output is camera-linear RGB written as a linear DNG, like
+super-res.
 
 The solver (one 512-px tile at a time, 32-px overlap, feather-blended — the
 desktop CLI's tiling) alternates, per HQS iteration on a DPIR-style noise
@@ -537,9 +539,9 @@ schedule 10σ → 1σ:
 2. **Prior x-step** (alternating iterations): the repo's sliding 8×8
    orthonormal DCT (stride 4, empirical-Wiener coefficient shrinkage in
    luma/chroma space with per-pixel noise maps and a dark-block energy gate,
-   Hann overlap-add), followed by mean preservation. The *Noise reduction*
-   select scales the prior strength (2^((13−NR)/10)); the *LK-Reloaded DCT
-   prior* checkbox turns it off entirely.
+   Hann overlap-add), followed by mean preservation. The *LK-Reloaded DCT
+   prior* checkbox (default off) enables it; the *Noise reduction* select then
+   scales its strength (2^((13−NR)/10)).
 3. **Motion step:** Gauss-Newton refinement of each tile's 6-parameter affine
    against the current estimate (the paper's Eq. 7 — exact bilinear-warp
    Jacobians), plus a regularized 16-px local translation field (Jacobi

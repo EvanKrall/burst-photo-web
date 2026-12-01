@@ -595,6 +595,9 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     count: n,
     name: refMeta.name,
     noiseSd: result.noiseSd,
+    // LK-Reloaded: the solver's per-tile motion/weights powering the inspector's
+    // LK-Reloaded alignment + robustness views
+    lkrDiagnostics: result.lkrDiagnostics,
     exif,
     // how this result was produced — the Merged-view region update reproduces it
     mergeContext: { frameIndices: indices, algorithm, zoom, noiseReduction: options.noiseReduction },

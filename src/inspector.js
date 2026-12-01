@@ -30,7 +30,7 @@
 // - Arrow keys scrub through frames IN LOCKSTEP with the preview: while a render is in flight,
 //   repeated steps coalesce into one pending move that is applied when the render finishes.
 
-import { renderAlignmentField, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA } from './viz.js';
+import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, lkrMotionAt as lkrMotionAtWrap, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA } from './viz.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
 // View modes that visualize the block-matching alignment grids (the alignment
@@ -39,7 +39,12 @@ const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'referen
 // solver (the block grids only seed it), so these views would not describe
 // its merge — they are removed while an LK-Reloaded algorithm is selected.
 const LKR_HIDDEN_MODES = ['alignment', 'mask'];
-const MODE_IS_ALIGNMENT = (m) => m === 'alignment';
+const MODE_IS_ALIGNMENT = (m) => m === 'alignment' || m === 'lkr-alignment';
+// LK-Reloaded's own views: the solver's refined motion and its robustness
+// weights (shown instead of the grid-based Alignment/Robustness tabs — the
+// solver computes its own alignment and weights during the reconstruction,
+// so its views exist only after a merge, from the result's diagnostics).
+const LKR_MODES = ['lkr-alignment', 'lkr-weights'];
 const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === 'merged'; // thumbnails keep previous mode
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
@@ -635,8 +640,14 @@ export class InspectorUI {
   /** View modes currently offered: the merged result adds the last tab, and
    *  LK-Reloaded algorithms drop the grid-dependent ones. */
   modesForAlgorithm(algorithm = this.state.algorithm) {
-    const known = this.mergedResult ? [...MODES, 'merged'] : MODES;
-    return algorithm === 'lkr' ? known.filter((m) => !LKR_HIDDEN_MODES.includes(m)) : known;
+    const known = this.mergedResult ? [...MODES, ...LKR_MODES, 'merged'] : [...MODES, ...LKR_MODES];
+    if (algorithm === 'lkr') {
+      // the LK-Reloaded views take the Alignment/Robustness positions
+      return ['lkr-alignment', 'lkr-weights',
+        ...known.filter((m) => !LKR_HIDDEN_MODES.includes(m) && !LKR_MODES.includes(m) && m !== 'merged'),
+        ...known.filter((m) => m === 'merged')];
+    }
+    return known.filter((m) => !LKR_MODES.includes(m));
   }
 
   /** Show/hide the grid-dependent tabs + manual refinement for the algorithm. */
@@ -644,12 +655,28 @@ export class InspectorUI {
     const lkr = this.state.algorithm === 'lkr';
     for (const b of this.el.modes.querySelectorAll('button')) {
       if (LKR_HIDDEN_MODES.includes(b.dataset.mode)) b.hidden = lkr;
+      if (LKR_MODES.includes(b.dataset.mode)) b.hidden = !lkr;
     }
     this.el.refine.hidden = lkr;   // manual refinement edits the block grids
     if (lkr) {
       this.state.refineMode = false;
       this.el.refine.classList.remove('active');
-      if (!this.modesForAlgorithm('lkr').includes(this.state.mode)) this.setMode('difference');
+      if (!this.modesForAlgorithm('lkr').includes(this.state.mode)) this.setMode('lkr-alignment');
+      // the solver views describe the LAST merge's frames: if the selected frame
+      // was excluded from it, move the selection to a frame that participated
+      const merged = this.mergedResult;
+      const idxs = merged?.mergeContext?.frameIndices;
+      if (idxs && !idxs.includes(this.state.selectedIdx)) {
+        const first = this.session.frameList.find((f) => idxs.includes(f.idx) && !f.isRef);
+        if (first) {
+          this.state.selectedIdx = first.idx;
+          this.state.selection = new Set([first.idx]);
+          this.state.lastClicked = first.idx;
+          this.refreshIncluded();
+        }
+      }
+    } else if (LKR_MODES.includes(this.state.mode)) {
+      this.setMode('alignment');
     }
   }
 
@@ -1125,7 +1152,7 @@ export class InspectorUI {
     // resolution — the bitmap then maps 1:1 onto the screen at any zoom depth
     let crop = null;
     let outWidth = target.outWidth, outHeight = target.outHeight;
-    if (s.mode !== 'alignment' && s.mode !== 'difference' && s.mode !== 'mask' && s.zoom > 1) {
+    if (s.mode !== 'alignment' && s.mode !== 'lkr-alignment' && s.mode !== 'lkr-weights' && s.mode !== 'difference' && s.mode !== 'mask' && s.zoom > 1) {
       const full = this.fullCssSize();
       const wrap = this.el.imageWrap;
       const x0 = clamp(wrap.scrollLeft / full.w, 0, 1);
@@ -1185,12 +1212,16 @@ export class InspectorUI {
     this.el.spinner.hidden = false;
     try {
       const s = this.state;
-      // per-frame anchor offset is computed at render time (level-0 px)
+      // per-frame anchor offset is computed at render time (level-0 px); the
+      // grid views subtract the anchored tile's block-matching shift, the
+      // LK-Reloaded view evaluates its own field at the anchor position instead
       let offsetX = 0, offsetY = 0;
-      if (MODE_IS_ALIGNMENT(req.params.mode) && req.params.anchor) {
+      if (req.params.mode === 'alignment' && req.params.anchor) {
         [offsetX, offsetY] = this.session.texelOffset(req.idx, req.params.anchor.tileX, req.params.anchor.tileY);
       }
-      const { bitmap, info, crop } = await this.session.renderFrame(req.idx, { ...req.params, offsetX, offsetY });
+      const anchorUV = req.params.anchor && req.params.mode === 'lkr-alignment'
+        ? { u: req.params.anchor.u, v: req.params.anchor.v } : undefined;
+      const { bitmap, info, crop } = await this.session.renderFrame(req.idx, { ...req.params, offsetX, offsetY, anchorUV });
       const prevBmp = this.currentBitmap;
       // on a mode switch, capture where the viewport center sits in the current image
       // (normalized 0..1 of the WHOLE image extent) so the same content point can be
@@ -1281,6 +1312,7 @@ export class InspectorUI {
       s.mode === 'mask' ? `${s.algorithm}|${s.noiseReduction}` : '',
       this.session.calibrated,
       (this.session.calibrationProgress / 10) | 0,
+      LKR_MODES.includes(s.mode) ? this.mergedResult?.count ?? 0 : 0,
     ].join('|');
     if (key === this.lastThumbKey) return;
     this.lastThumbKey = key;
@@ -1325,6 +1357,28 @@ export class InspectorUI {
           const entry = this.session.peekMask(f.idx, s.algorithm, s.noiseReduction);
           if (entry) bitmap = maskThumbBitmap(entry);
           else this.queueMaskThumbnail(f.idx, key);
+        }
+      } else if (LKR_MODES.includes(s.mode)) {
+        // the LK-Reloaded views come from the merge result's diagnostics (CPU
+        // rendering, cheap at thumbnail size); absent until the first merge
+        const diag = this.mergedResult?.lkrDiagnostics;
+        if (diag) {
+          const lkrScale = lkrFieldScale(diag);
+          const anchor = s.anchor;
+          if (s.mode === 'lkr-alignment') {
+            let ox = 0, oy = 0;
+            if (anchor && !f.isRef) {
+              const v = lkrMotionAtWrap(diag, f.idx, anchor.u * this.session.width, anchor.v * this.session.height);
+              ox = v.dx / 2; oy = v.dy / 2;
+            }
+            bitmap = f.isRef
+              ? { rgba: new Uint8ClampedArray(44 * 30 * 4), width: 44, height: 30 }
+              : renderLkrMotionField(diag, f.idx, 44, 30, { scale: lkrScale, offsetX: ox, offsetY: oy });
+          } else {
+            bitmap = f.isRef
+              ? { rgba: new Uint8ClampedArray(44 * 30 * 4).fill(255), width: 44, height: 30 }
+              : renderLkrWeights(diag, f.idx, 44, 30);
+          }
         }
       }
       if (!bitmap) continue; // keep the previous mode's thumbnail until data exists

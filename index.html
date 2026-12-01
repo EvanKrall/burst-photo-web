@@ -224,8 +224,8 @@
             <option value="32">Large</option>
           </select>
         </label>
-        <label style="flex-direction:row; align-items:center;" title="LK-Reloaded only: the repo's non-learned sliding-DCT prior (empirical-Wiener shrinkage in luma/chroma, Hann overlap-add), scheduled on alternating HQS iterations with the 10σ → 1σ noise schedule. Unchecked = pure data-term reconstruction (the desktop CLI default).">LK-Reloaded DCT prior
-          <input type="checkbox" id="lkrPrior" checked style="accent-color:#4a9eff;">
+        <label style="flex-direction:row; align-items:center;" title="LK-Reloaded only: the repo's non-learned sliding-DCT prior (empirical-Wiener shrinkage in luma/chroma, Hann overlap-add), scheduled on alternating HQS iterations with the 10σ → 1σ noise schedule. It trades detail for spatial denoising — strongest where the robust weights are low. Off = pure data-term reconstruction (the desktop CLI default, sharpest).">LK-Reloaded DCT prior
+          <input type="checkbox" id="lkrPrior" style="accent-color:#4a9eff;">
         </label>
         <label style="flex-direction:row; align-items:center;">Inspect alignment first
           <input type="checkbox" id="inspectFirst" style="accent-color:#4a9eff;">
@@ -283,8 +283,10 @@
         <div id="inspToolbar">
           <div class="seg" id="inspModes">
             <button data-mode="alignment">Alignment</button>
+            <button data-mode="lkr-alignment" hidden title="LK-Reloaded's solver-refined motion (per-tile affine + 16-px local blocks) — exists after a merge">Alignment</button>
             <button data-mode="difference">Difference</button>
             <button data-mode="mask" title="The selected merge algorithm's per-frame robustness weights (keep/discard mask)">Robustness</button>
+            <button data-mode="lkr-weights" hidden title="LK-Reloaded's solver robustness weights of the last HQS iteration — exists after a merge">Robustness</button>
             <button data-mode="original">Original</button>
             <button data-mode="warped">Warped</button>
             <button data-mode="reference">Reference</button>

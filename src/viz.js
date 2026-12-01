@@ -50,32 +50,149 @@ export function alignmentStats(texels) {
  */
 export function renderAlignmentField(texels, width, height, { scale = 8, offsetX = 0, offsetY = 0 }) {
   const rgba = new Uint8ClampedArray(width * height * 4);
-  const s = Math.max(scale, 1e-6);
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const i = (y * width + x) * 2;
-      const dx = texels[i] - offsetX;
-      const dy = texels[i + 1] - offsetY;
-      const o = (y * width + x) * 4;
-      // HSV flow: hue = shift direction, brightness = shift magnitude
-      const hue = (Math.atan2(dy, dx) + Math.PI) / (2 * Math.PI);
-      const mag = clamp01(Math.hypot(dx, dy) / s);
-      const k = Math.floor(hue * 6);
-      const f = hue * 6 - k;
-      let r, g, b;
-      if (k < 0.5) { r = 1; g = f; b = 0; }
-      else if (k < 1.5) { r = 1 - f; g = 1; b = 0; }
-      else if (k < 2.5) { r = 0; g = 1; b = f; }
-      else if (k < 3.5) { r = 0; g = 1 - f; b = 1; }
-      else if (k < 4.5) { r = f; g = 0; b = 1; }
-      else { r = 1; g = 0; b = 1 - f; }
-      rgba[o] = 255 * r * mag;
-      rgba[o + 1] = 255 * g * mag;
-      rgba[o + 2] = 255 * b * mag;
-      rgba[o + 3] = 255;
+      flowColor(rgba, (y * width + x) * 4, texels[i] - offsetX, texels[i + 1] - offsetY, scale);
     }
   }
   return { rgba, width, height };
+}
+
+// HSV flow wheel shared by the alignment renderers: hue = shift direction,
+// brightness = shift magnitude (scale = px at full saturation).
+function flowColor(rgba, o, dx, dy, scale) {
+  const hue = (Math.atan2(dy, dx) + Math.PI) / (2 * Math.PI);
+  const mag = clamp01(Math.hypot(dx, dy) / Math.max(scale, 1e-6));
+  const k = Math.floor(hue * 6);
+  const f = hue * 6 - k;
+  let r, g, b;
+  if (k < 0.5) { r = 1; g = f; b = 0; }
+  else if (k < 1.5) { r = 1 - f; g = 1; b = 0; }
+  else if (k < 2.5) { r = 0; g = 1; b = f; }
+  else if (k < 3.5) { r = 0; g = 1 - f; b = 1; }
+  else if (k < 4.5) { r = f; g = 0; b = 1; }
+  else { r = 1; g = 0; b = 1 - f; }
+  rgba[o] = 255 * r * mag;
+  rgba[o + 1] = 255 * g * mag;
+  rgba[o + 2] = 255 * b * mag;
+  rgba[o + 3] = 255;
+}
+
+// ------------------------------------------------- LK-Reloaded solver field
+//
+// The LK-Reloaded merge refines, per 512-px solve tile, a 6-parameter affine
+// plus a per-16-px-block translation field during the reconstruction — its
+// actual motion model (the block-matching grids only seed it). These helpers
+// evaluate and render that field from the merge's retained diagnostics
+// (payload.lkrDiagnostics), so the inspector can show the solver's own motion
+// the same way the grid-based views show block-matching shifts.
+
+/**
+ * Index of the tile whose center is nearest to sensor position (x, y) — the
+ * field is piecewise-affine per tile; overlapping tiles are assigned Voronoi-style.
+ */
+export function lkrFindTile(diag, x, y) {
+  const cx = diag.tileEdge / 2, cy = diag.tileEdge / 2;
+  let best = 0, bestD = Infinity;
+  for (let ty = 0; ty < diag.ys.length; ty++) {
+    const dy = diag.ys[ty] + cy - y;
+    for (let tx = 0; tx < diag.xs.length; tx++) {
+      const dx = diag.xs[tx] + cx - x;
+      const d = dx * dx + dy * dy;
+      if (d < bestD) { bestD = d; best = ty * diag.xs.length + tx; }
+    }
+  }
+  return best;
+}
+
+/**
+ * The solver-refined displacement (sensor px) of frame `frameIdx` at sensor
+ * position (x, y): (A − I)·u + t + d(u) with u tile-local. This is q − u for
+ * the model q = A·u + t + d — the same quantity the block grids store.
+ */
+export function lkrMotionAt(diag, frameIdx, x, y) {
+  const t = lkrFindTile(diag, x, y);
+  const nbx = Math.ceil(diag.tileEdge / diag.block);
+  const K = diag.affine.length / (diag.tiles.length * 6);
+  const ux = x - diag.tiles[t].gx, uy = y - diag.tiles[t].gy;
+  const o = (t * K + frameIdx) * 6;
+  const dx = (diag.affine[o] - 1) * ux + diag.affine[o + 1] * uy + diag.affine[o + 2];
+  const dy = diag.affine[o + 3] * ux + (diag.affine[o + 4] - 1) * uy + diag.affine[o + 5];
+  const bx = Math.min(nbx - 1, Math.max(0, Math.floor(ux / diag.block)));
+  const by = Math.min(nbx - 1, Math.max(0, Math.floor(uy / diag.block)));
+  const nb = nbx * nbx;
+  const dobj = ((t * K + frameIdx) * nb + by * nbx + bx) * 2;
+  return { dx: dx + diag.dloc[dobj], dy: dy + diag.dloc[dobj + 1] };
+}
+
+/**
+ * Shared color scale for the LKR field: 2 × the median frame's mean |motion|
+ * in level-0 px (half sensor px — the same convention as the grid views).
+ */
+export function lkrFieldScale(diag) {
+  const nbx = Math.ceil(diag.tileEdge / diag.block);
+  const nb = nbx * nbx;
+  const K = diag.affine.length / (diag.tiles.length * 6);
+  const means = [];
+  for (let k = 1; k < K; k++) {
+    let s = 0, n = 0;
+    for (let t = 0; t < diag.tiles.length; t += 2) {
+      const cx = diag.tiles[t].gx + diag.tileEdge / 2, cy = diag.tiles[t].gy + diag.tileEdge / 2;
+      const v = lkrMotionAt(diag, k, cx, cy);
+      s += Math.hypot(v.dx, v.dy) / 2;   // sensor → level-0 px
+      n++;
+    }
+    if (n) means.push(s / n);
+  }
+  if (!means.length) return 8;
+  means.sort((a, b) => a - b);
+  return Math.max(4, Math.min(252, Math.round(2 * means[means.length >> 1])));
+}
+
+/**
+ * Render the solver-refined motion field of one frame at render resolution
+ * (each pixel samples the field at its frame position and maps it through the
+ * same optical-flow wheel as the grid views). offsetX/offsetY (level-0 px) are
+ * subtracted before the color mapping, so the anchored point reads zero.
+ */
+export function renderLkrMotionField(diag, frameIdx, outW, outH, { scale = 8, offsetX = 0, offsetY = 0 } = {}) {
+  const rgba = new Uint8ClampedArray(outW * outH * 4);
+  for (let y = 0; y < outH; y++) {
+    const sy = Math.min(diag.H - 1, Math.round((y + 0.5) * diag.H / outH - 0.5));
+    for (let x = 0; x < outW; x++) {
+      const sx = Math.min(diag.W - 1, Math.round((x + 0.5) * diag.W / outW - 0.5));
+      const v = lkrMotionAt(diag, frameIdx, sx, sy);
+      flowColor(rgba, (y * outW + x) * 4, v.dx / 2 - offsetX, v.dy / 2 - offsetY, scale);
+    }
+  }
+  return { rgba, width: outW, height: outH };
+}
+
+/**
+ * Render the solver's robust data-term weights (last HQS iteration, pooled per
+ * 16-px block) as a gray keep/discard mask: white = fully trusted.
+ */
+export function renderLkrWeights(diag, frameIdx, outW, outH) {
+  const rgba = new Uint8ClampedArray(outW * outH * 4);
+  const nbx = Math.ceil(diag.tileEdge / diag.block);
+  const nb = nbx * nbx;
+  const K = diag.wt.length / (diag.tiles.length * nb);
+  for (let y = 0; y < outH; y++) {
+    const sy = Math.min(diag.H - 1, Math.round((y + 0.5) * diag.H / outH - 0.5));
+    for (let x = 0; x < outW; x++) {
+      const sx = Math.min(diag.W - 1, Math.round((x + 0.5) * diag.W / outW - 0.5));
+      const t = lkrFindTile(diag, sx, sy);
+      const ux = sx - diag.tiles[t].gx, uy = sy - diag.tiles[t].gy;
+      const bx = Math.min(nbx - 1, Math.max(0, Math.floor(ux / diag.block)));
+      const by = Math.min(nbx - 1, Math.max(0, Math.floor(uy / diag.block)));
+      const w = diag.wt[(t * K + frameIdx) * nb + by * nbx + bx];
+      const g = Math.round(255 * Math.min(Math.max(w, 0), 1));
+      const o = (y * outW + x) * 4;
+      rgba[o] = g; rgba[o + 1] = g; rgba[o + 2] = g; rgba[o + 3] = 255;
+    }
+  }
+  return { rgba, width: outW, height: outH };
 }
 
 /**

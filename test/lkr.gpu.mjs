@@ -172,6 +172,32 @@ try {
       t.gbrg = { mean: sum / n, max, nonFinite };
     }
 
+    // T7b: solver diagnostics — on identical frames with the prior OFF the data
+    // fit converges to the frames exactly, so the solver motion must stay at
+    // identity (affine ≈ I, zero local field) and the robust weights must stay
+    // at 1 (residual ≈ 0 → normalized residual² ≈ 0 → Cauchy weight ≈ 1).
+    // (With the prior ON the Gauss-Newton legitimately tilts the affine to
+    // explain the prior's smoothing against the degenerate noise floor of the
+    // noise-free synthetic — the diagnostics make that visible.)
+    const d2 = r2.lkrDiagnostics;
+    let affDev = 0, dlocMax = 0, wtMin = 1;
+    if (d2) {
+      const nb = Math.ceil(d2.tileEdge / d2.block) ** 2;
+      for (let ti = 0; ti < d2.tiles.length; ti++) {
+        for (let k = 0; k < 2; k++) {
+          const o = (ti * 2 + k) * 6;
+          affDev = Math.max(affDev, Math.abs(d2.affine[o] - 1), Math.abs(d2.affine[o + 1]),
+            Math.abs(d2.affine[o + 3]), Math.abs(d2.affine[o + 4] - 1),
+            Math.abs(d2.affine[o + 2]) / 8, Math.abs(d2.affine[o + 5]) / 8);
+          for (let b = 0; b < nb; b++) {
+            dlocMax = Math.max(dlocMax, Math.abs(d2.dloc[(ti * 2 + k) * nb * 2 + b * 2]), Math.abs(d2.dloc[(ti * 2 + k) * nb * 2 + b * 2 + 1]));
+            wtMin = Math.min(wtMin, d2.wt[(ti * 2 + k) * nb + b]);
+          }
+        }
+      }
+    }
+    t.diag = { present: !!d2, tiles: d2?.tiles.length, affDev, dlocMax, wtMin };
+
     // T8: inspection-grid reuse (prealigned) produces the same result as a
     // fresh alignment — the coarse affine fit consumes the same grids
     const { performInspection } = await import('/src/inspect.js');
@@ -226,6 +252,9 @@ try {
       `mean=${t.gbrg.mean?.toFixed(2)} max=${t.gbrg.max}`);
     check('T8 prealigned-grid reuse ≈ fresh alignment (max delta < 4 code values)',
       t.reuseMaxDelta < 4, `maxDelta=${t.reuseMaxDelta}`);
+    check('T7b solver diagnostics: identity motion + full weights on identical frames',
+      t.diag.present && t.diag.affDev < 5e-3 && t.diag.dlocMax < 0.5 && t.diag.wtMin > 0.9,
+      `affDev=${t.diag.affDev?.toExponential(2)} dlocMax=${t.diag.dlocMax?.toFixed(3)} wtMin=${t.diag.wtMin?.toFixed(3)}`);
     console.log('timings:', JSON.stringify(out.timings));
     console.log('noise fit:', JSON.stringify(out.noise, (k, v) => typeof v === 'number' ? +v.toPrecision(4) : v));
     console.log('params:', JSON.stringify(out.params));

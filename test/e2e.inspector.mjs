@@ -895,6 +895,36 @@ try {
   const lkrView = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
   check('LK-Reloaded merged view renders developed linear RGB',
     lkrView.includes('linear RGB — no demosaic needed'), lkrView.slice(0, 110));
+
+  // the solver's own views: motion field + robustness weights from the merge result
+  await page.evaluate(() => {
+    const insp = window.__inspector;
+    const idxs = insp.mergedResult.mergeContext.frameIndices;
+    const target = insp.session.frameList.find((f) => idxs.includes(f.idx) && !f.isRef);
+    insp.state.selectedIdx = target.idx;
+    insp.state.selection = new Set([target.idx]);
+    insp.refreshIncluded();
+  });
+  for (const [mode, label] of [['lkr-alignment', 'solver motion field'], ['lkr-weights', 'solver robustness weights']]) {
+    await page.click(`#inspModes button[data-mode="${mode}"]`);
+    await page.waitForFunction(() => !document.getElementById('inspSpinner').hidden === false
+      && document.getElementById('inspInfoLine').textContent.includes('LK-Reloaded'), { timeout: 30000 });
+    const view = await page.evaluate(async () => {
+      const session = window.__inspector.session;
+      const rendered = await session.renderFrame(window.__inspector.state.selectedIdx, {
+        mode: window.__inspector.state.mode, outWidth: 320, outHeight: 240,
+        alignmentScale: session.alignmentScale,
+      });
+      let nonBlack = 0;
+      for (let i = 0; i < rendered.bitmap.rgba.length; i += 4) {
+        if (rendered.bitmap.rgba[i] + rendered.bitmap.rgba[i + 1] + rendered.bitmap.rgba[i + 2] > 24) nonBlack++;
+      }
+      return { ratio: nonBlack / (rendered.bitmap.rgba.length / 4), info: document.getElementById('inspInfoLine').textContent };
+    });
+    check(`LK-Reloaded inspector view renders (${label})`, view.ratio > 0.01, `${(view.ratio * 100).toFixed(0)}% non-black — ${view.info.slice(0, 90)}`);
+  }
+  // switching back to the merged tab keeps everything consistent
+  await page.click('#inspModes button[data-mode="merged"]');
   // switching back to a grid-based algorithm brings the removed tabs back
   await page.select('#mergeAlgorithm', 'fast');
   const restored = await page.evaluate(() => ({

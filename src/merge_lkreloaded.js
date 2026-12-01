@@ -172,6 +172,11 @@ class LkBatcher {
     this.pass.dispatchWorkgroups(gx, gy, gz);
   }
   copy(src, dst, bytes) {
+    // A copy is an encoder-level command: it cannot be recorded while a compute
+    // pass is open (the encoder is locked). End the pass first — the next add()
+    // opens a fresh one, and separate passes (and the copy between them) still
+    // execute in command order with full synchronization.
+    if (this.pass) { this.pass.end(); this.pass = null; }
     this.encoder.copyBufferToBuffer(src, 0, dst, 0, bytes);
   }
   flush() {
@@ -322,7 +327,7 @@ async function solveTile(gpu, env) {
         { buffer: tdrow.buf }, { buffer: tdetb.buf },
         { buffer: P({ mode: 0, f0: TEMPORAL_DETAIL, f2: prm.clip, robA: prm.noiseA, robB: prm.noiseB }) }],
         gridLR[0], gridLR[1], K);
-      enc.add('lk_wtemp', [{ buffer: rrt.buf }, { buffer: y }, { buffer: rwt2.buf },
+      enc.add('lk_wtemp', [{ buffer: y }, { buffer: rwt2.buf },
         { buffer: wtr.buf }, { buffer: tdrow.buf },
         { buffer: P({ mode: 0, f0: TEMPORAL_DETAIL, f2: prm.clip, f3: prm.temporalTau, robK: prm.temporalK, robA: prm.noiseA, robB: prm.noiseB }) }],
         gridLR[0], gridLR[1], K);
@@ -469,6 +474,24 @@ async function solveTile(gpu, env) {
   const zOut = prm.prior ? new Float32Array(await gpu.readBack(z.buf, HR * 4)) : xOut;
   const nsOut = nsUsed ? new Float32Array(await gpu.readBack(ns.buf, HN * HN * 4)) : null;
   const motionsOut = new Float32Array(await gpu.readBack(p, K * 6 * 4));
+  // inspector diagnostics: the final local motion field and the robust weights
+  // of the last data step (what the merge actually used), pooled per local block
+  let fieldOut = null, wtOut = null;
+  if (prm.diagnostics) {
+    fieldOut = new Float32Array(await gpu.readBack(dloc.buf, K * nb * 8));
+    const wtFull = new Float32Array(await gpu.readBack(wtb.buf, LRK * 4));
+    wtOut = new Float32Array(K * nb);
+    for (let k = 0; k < K; k++)
+      for (let by = 0; by < nby; by++)
+        for (let bx = 0; bx < nbx; bx++) {
+          let acc1 = 0;
+          for (let dy = 0; dy < B; dy++) {
+            const row = (k * n + by * B + dy) * n + bx * B;
+            for (let dx = 0; dx < B; dx++) acc1 += wtFull[row + dx];
+          }
+          wtOut[(k * nby + by) * nbx + bx] = acc1 / (B * B);
+        }
+  }
 
   // y and p are plain GPUBuffers (storageFromData), the rest are Planes
   y.destroy();
@@ -476,7 +499,7 @@ async function solveTile(gpu, env) {
   for (const b of [z, x, z0, acc, acc2, cov, cw, ns, rr, rrt, rwb, wtb, wvb,
     wrawb, wtr, ebuf, wmtmp, rwt2, tdetb, tdrow, dloc, dtmp, part, blk, dz, dzb]) b.buf.destroy();
 
-  return { x: xOut, z: zOut, ns: nsOut, motions: motionsOut, L: env.L, priorCalls };
+  return { x: xOut, z: zOut, ns: nsOut, motions: motionsOut, L: env.L, priorCalls, field: fieldOut, wtBlocks: wtOut };
 }
 
 /**
@@ -488,7 +511,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   const { width: W, height: H } = frames[0];
   if (W % 2 || H % 2) throw new Error(`LK-Reloaded needs even frame dimensions, got ${W}×${H}`);
   const s = Math.max(1, Math.min(2, Math.round(options.zoom ?? 1)));
-  const prior = options.dctPrior !== false;
+  const prior = options.dctPrior === true;   // off by default — the desktop CLI's default; the prior trades detail for spatial denoise
 
   const cfa = Array.isArray(frames[0].cfa) && frames[0].cfa.length === 4 ? frames[0].cfa : [0, 1, 1, 2];
   const black = frames[0].blackLevel;
@@ -658,6 +681,18 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     if (hi && ovh > 0) w = Math.min(w, (HN - v - 0.5) / ovh);
     return Math.max(w, 1e-4);
   };
+  // Per-pixel sum of the feather weights: a row factor times a column factor
+  // (the 2-D tile weight is wgt(Y)·wgt(X)), so two small tables capture it —
+  // the output is Σ w·x / Σ w (a cross-fade), like lkr_full.cpp's blend +
+  // wrow/wcol normalization. Without the division the 32-px seams render at
+  // half brightness and the last row/column of tiles (which overlap their
+  // neighbour by up to tile−step instead of ov) renders up to 2× bright —
+  // the bright H/V bands this port originally shipped with.
+  const wrow = new Float64Array(outH), wcol = new Float64Array(outW);
+  for (let yi = 0; yi < ys.length; yi++)
+    for (let Y = 0; Y < HN; Y++) wrow[s * ys[yi] + Y] += wgt(Y, yi > 0, yi + 1 < ys.length);
+  for (let xi = 0; xi < xs.length; xi++)
+    for (let X = 0; X < HN; X++) wcol[s * xs[xi] + X] += wgt(X, xi > 0, xi + 1 < xs.length);
 
   // shared DCT scratch (inverse Hann window + per-block noise level)
   const ny = (HN - 8) / 4 + 1, nx = (HN - 8) / 4 + 1;
@@ -705,6 +740,17 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   let priorMsTotal = 0;
   let maxL = 0;
   let lastMotions = null;
+  // per-tile solver diagnostics for the inspector's LK-Reloaded alignment /
+  // robustness views (final affine per frame, final local field, pooled weights)
+  const nTiles = jobs.length;
+  const diag = {
+    W, H, s, tileEdge, block: LOCAL_BLOCK,
+    xs, ys,
+    tiles: jobs.map((j) => ({ gx: j.gx, gy: j.gy })),
+    affine: new Float32Array(nTiles * nImages * 6),
+    dloc: new Float32Array(nTiles * nImages * nblocks * nblocks * 2),
+    wt: new Float32Array(nTiles * nImages * nblocks * nblocks),
+  };
 
   // ---- 5) tiles --------------------------------------------------------
   for (let ji = 0; ji < jobs.length; ji++) {
@@ -783,13 +829,16 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     const res = await solveTile(gpu, {
       tileFrames, initImage, motions, dlocInit,
       K: nImages, n: tileEdge, s,
-      prm: { ...prm, mhcInit: true },
+      prm: { ...prm, mhcInit: true, diagnostics: options.diagnostics !== false },
       zeroHR,
       iw, nv,
     });
     maxL = Math.max(maxL, res.L);
     priorMsTotal += res.priorCalls;
     lastMotions = res.motions;
+    diag.affine.set(res.motions, ji * nImages * 6);
+    if (res.field) diag.dloc.set(res.field, ji * nImages * nblocks * nblocks * 2);
+    if (res.wtBlocks) diag.wt.set(res.wtBlocks, ji * nImages * nblocks * nblocks);
 
     // 5f. finishing: shadow weight from the final data fit, then FinishLook
     const shadow = shadowWeight(res.z, HN, HN, { noiseA, noiseB: noiseBFit, wb });
@@ -831,6 +880,17 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   iw.buf.destroy();
   nv.buf.destroy();
 
+  // ---- 5h. normalize by the total feather weight (Σ w·x / Σ w) ---------
+  for (let y = 0; y < outH; y++) {
+    const wr = wrow[y];
+    const orow = y * outW;
+    for (let x = 0; x < outW; x++) {
+      const inv = 1 / (wr * wcol[x] || 1);
+      const o = (orow + x) * 3;
+      rgb[o] *= inv; rgb[o + 1] *= inv; rgb[o + 2] *= inv;
+    }
+  }
+
   // ---- 6) output: clamp to 16-bit raw code units -----------------------
   const pixels = new Uint16Array(outW * outH * 3);
   const lim = Math.min(white, 65535);
@@ -868,6 +928,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
       robustK, equalizeStrength, priorGain,
     },
     motions: motionSummary,
+    lkrDiagnostics: options.diagnostics !== false ? diag : undefined,
   };
 }
 

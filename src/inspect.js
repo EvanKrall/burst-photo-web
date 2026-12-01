@@ -27,6 +27,7 @@ import {
   alignmentStats, alignmentVariationInRoi, normalizeRoi,
   brightnessMatchValues, robustBrightnessMatchValues, medianOfSorted,
   downsampleValues, grayBitmapFromValues, rgbaFromPackedU32, downsampleU16, downsampleRGBA, downsampleRGBAWindow,
+  renderLkrMotionField, renderLkrWeights, lkrMotionAt as lkrMotionAtWrap,
 } from './viz.js';
 import { developBayer } from './raw.js';
 
@@ -1256,6 +1257,69 @@ export class InspectionSession {
             ? `merged result of ${m.count} frames · developed RGB (${m.linear ? 'linear RGB — no demosaic needed' : 'demosaic'}, WB, color matrix, sRGB) · "Download DNG" below`
             : `merged result of ${m.count} frames · gray tonemap (flashraw develop failed) · "Download DNG" below`,
         };
+      }
+
+      case 'lkr-alignment': {
+        // LK-Reloaded's solver-refined motion (per-tile affine + local blocks),
+        // rendered from the merge's retained diagnostics — the same optical-flow
+        // colors as the grid view, but the motion the merge actually used. Only
+        // exists after a merge (the solver computes it during reconstruction).
+        const m = this.mergedResult;
+        const diag = m?.lkrDiagnostics;
+        const outW = params.outWidth, outH = params.outHeight;
+        if (!diag) {
+          return { bitmap: { rgba: new Uint8ClampedArray(outW * outH * 4), width: outW, height: outH },
+                   info: 'no LK-Reloaded merge result yet — the solver-refined motion exists only after a merge (press Merge)' };
+        }
+        // the merge reorders frames (reference first): map session idx → merge frame
+        const mergeIdxA = m.mergeContext?.frameIndices?.indexOf(idx) ?? -1;
+        if (mergeIdxA < 0) {
+          return { bitmap: { rgba: new Uint8ClampedArray(outW * outH * 4), width: outW, height: outH },
+                   info: 'this frame was excluded from the LK-Reloaded merge — the solver never computed its motion' };
+        }
+        const scale = params.alignmentScale;
+        if (f.isRef || mergeIdxA === 0) {
+          return { bitmap: { rgba: new Uint8ClampedArray(outW * outH * 4), width: outW, height: outH },
+                   info: 'reference frame · the solver fixes its motion at identity (uniform black)' };
+        }
+        let offsetX = 0, offsetY = 0;
+        if (params.anchor) {
+          const v = lkrMotionAtWrap(diag, mergeIdxA, params.anchor.u * this.width, params.anchor.v * this.height);
+          offsetX = v.dx / 2; offsetY = v.dy / 2;
+        }
+        const bitmap = renderLkrMotionField(diag, mergeIdxA, outW, outH, { scale, offsetX, offsetY });
+        let info = `LK-Reloaded solver motion · per-tile affine + 16-px local blocks, refined during the solve · saturates at ${scale} level-0 px (${scale * 2} sensor px)`;
+        if (offsetX !== 0 || offsetY !== 0) info += ' · RELATIVE to anchor';
+        return { bitmap, info };
+      }
+
+      case 'lkr-weights': {
+        // the solver's robust data-term weights of the last HQS iteration (what
+        // the merge actually applied), pooled per 16-px local block
+        const m = this.mergedResult;
+        const diag = m?.lkrDiagnostics;
+        const outW = params.outWidth, outH = params.outHeight;
+        if (!diag) {
+          return { bitmap: { rgba: new Uint8ClampedArray(outW * outH * 4), width: outW, height: outH },
+                   info: 'no LK-Reloaded merge result yet — the robustness weights exist only after a merge (press Merge)' };
+        }
+        const mergeIdxW = m.mergeContext?.frameIndices?.indexOf(idx) ?? -1;
+        if (mergeIdxW < 0) {
+          return { bitmap: { rgba: new Uint8ClampedArray(outW * outH * 4), width: outW, height: outH },
+                   info: 'this frame was excluded from the LK-Reloaded merge — the solver never computed its weights' };
+        }
+        if (f.isRef || mergeIdxW === 0) {
+          return { bitmap: { rgba: new Uint8ClampedArray(outW * outH * 4).fill(255), width: outW, height: outH },
+                   info: 'reference frame · merged with weight 1 (robustness is defined against the reference)' };
+        }
+        const bitmap = renderLkrWeights(diag, mergeIdxW, outW, outH);
+        const nb = Math.ceil(diag.tileEdge / diag.block) ** 2;
+        const K = diag.wt.length / (diag.tiles.length * nb);
+        let mean = 0;
+        for (let t = 0; t < diag.tiles.length; t++) mean += diag.wt[(t * K + mergeIdxW) * nb];
+        mean /= diag.tiles.length * nb;
+        return { bitmap,
+                 info: `LK-Reloaded robust weights · Cauchy + temporal test + 3-px spread of the LAST HQS iteration, mean per 16-px block · black = discarded · mean weight ${mean.toFixed(3)} over ${diag.tiles.length} tiles` };
       }
 
       case 'alignment': {

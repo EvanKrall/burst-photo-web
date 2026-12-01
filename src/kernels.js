@@ -2848,12 +2848,14 @@ fn lk_wth(@builtin(global_invocation_id) gid3: vec3<u32>) {
     lkTH_td[row + j] = det;
 }
 
-@group(0) @binding(0) var<storage, read>       lkTW_r:  array<f32>;
-@group(0) @binding(1) var<storage, read>       lkTW_y:  array<f32>;
-@group(0) @binding(2) var<storage, read>       lkTW_tm: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> lkTW_wt: array<f32>;
-@group(0) @binding(4) var<storage, read>       lkTW_td: array<f32>;
-@group(0) @binding(5) var<uniform>             lkP_tw:  LkSolverParams;
+// (the C++ declares the residual buffer too, but its row sums already carry r —
+// unused bindings are omitted from WebGPU's auto layouts, so this kernel binds
+// only what it reads: y, row sums, weight out, model-error sums, params)
+@group(0) @binding(0) var<storage, read>       lkTW_y:  array<f32>;
+@group(0) @binding(1) var<storage, read>       lkTW_tm: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> lkTW_wt: array<f32>;
+@group(0) @binding(3) var<storage, read>       lkTW_td: array<f32>;
+@group(0) @binding(4) var<uniform>             lkP_tw:  LkSolverParams;
 
 // Mean + energy test of one window (sums of r, a y + b, count, r^2, model error).
 fn lkWindowWeight(sr: f32, sv: f32, n: f32, ss: f32, sd: f32, g2: f32, kk: f32) -> f32 {

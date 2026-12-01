@@ -30,7 +30,7 @@
 // frames: [{ width, height, data: Uint16Array (Bayer mosaic), blackLevel:
 //            number[4], whiteLevel, cfa }] — reference frame first, all frames
 //          must share dimensions and even width/height.
-// options: { tileSize: 16|32|64, searchDistance: 32|64|128, noiseReduction:
+// options: { tileSize: 8|16|32|64, searchDistance: 32|64|128, noiseReduction:
 //            0..23 (scales all merge-kernel widths by 2^((NR−13)/10); 13 = the
 //            paper's tuned values, 23 ≈ heavy denoise; 0 ≈ 0.41× widths, clamped
 //            from below by KERNEL_SIGMA_MIN — nearest-sample rendering),

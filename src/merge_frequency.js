@@ -21,7 +21,7 @@
 //
 // frames: [{ width, height, data: Uint16Array (Bayer mosaic), blackLevel: number[4],
 //            whiteLevel: number }] — all frames must share dimensions, reference first.
-// options: { tileSize: 16|32|64, searchDistance: 32|64|128, noiseReduction: 0..23,
+// options: { tileSize: 8|16|32|64, searchDistance: 32|64|128, noiseReduction: 0..23,
 //            prealigned?: [{texels, w, h}|null] } — prealigned grids from an inspection
 //            session (entry 0 = the reference = null), as in alignMergeSpatial.
 //

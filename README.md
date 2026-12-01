@@ -231,9 +231,13 @@ after decoding, every comparison frame is aligned against the reference with
 exactly the merge pipeline's parameters, keeping only the small per-tile
 alignment grids. The session then renders, on demand and per selected frame:
 
-- **Alignment** — the per-tile shift field as optical-flow color (hue =
+- **Alignment** — the shift field as optical-flow color (hue =
   direction, brightness = magnitude), saturating at a burst-wide shared
   scale (2 × median mean |shift|), optionally relative to the anchor tile.
+  Rendered the way the warp applies it: each display pixel bilinearly
+  interpolates the four surrounding tiles' shifts with the warp kernel's
+  exact weights, so the smooth deformation field — not a blocky per-tile
+  map — is what you see (frame-list thumbnails keep the per-tile look).
 - **Difference** — signed, brightness-matched difference to the reference
   (warped brighter = red, darker = blue), white-pointed at a shared median
   scale × user gain; the brightness match is a global least-squares fit, or

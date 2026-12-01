@@ -24,7 +24,7 @@ import {
 } from './merge_frequency.js';
 import { ROBUSTNESS as SR_ROBUSTNESS } from './merge_superres.js';
 import {
-  alignmentStats, renderAlignmentField, alignmentVariationInRoi, normalizeRoi,
+  alignmentStats, alignmentVariationInRoi, normalizeRoi,
   brightnessMatchValues, robustBrightnessMatchValues, medianOfSorted,
   downsampleValues, grayBitmapFromValues, rgbaFromPackedU32, downsampleU16, downsampleRGBA, downsampleRGBAWindow,
 } from './viz.js';
@@ -1259,22 +1259,34 @@ export class InspectionSession {
       }
 
       case 'alignment': {
-        // per-tile shift field as optical-flow colors: hue = shift direction,
-        // brightness = shift magnitude (the reference frame's zero field is uniform black)
-        const texels = f.isRef
-          ? new Int32Array(this.tileInfo.w * this.tileInfo.h * 2)
-          : f.texels;
-        const bitmap = renderAlignmentField(texels, this.tileInfo.w, this.tileInfo.h, {
-          scale: params.alignmentScale,
-          offsetX: params.offsetX || 0,
-          offsetY: params.offsetY || 0,
-        });
+        // the shift field exactly as the warp applies it: each display pixel area-averages
+        // warp_bayer's bilinearly interpolated shifts (four surrounding tiles, kernel
+        // weights) over its source box, then maps the mean vector to optical-flow colors:
+        // hue = shift direction, brightness = magnitude (the reference's zero grid is black)
+        const ti = this.tileInfo;
+        const halfTile = ti.downscale === 2 ? ti.tileSize : ti.downscale * ti.tileSize;
+        const gridBuf = f.isRef
+          ? this.gpu.zeros('align-field-grid', ti.w * ti.h * 8)  // zero grid → uniform black
+          : this.gpu.storageFromData('align-field-grid', f.texels);
+        const outW = params.outWidth, outH = params.outHeight;
+        const out = this.gpu.zeros('align-rgba8', outW * outH * 4);
+        this.gpu.dispatch('align_field_rgba8',
+          [{ buffer: gridBuf }, { buffer: out },
+           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32'],
+             [this.width + 2 * this.padX, this.height + 2 * this.padY, outW, outH,
+              ti.w, ti.h, halfTile, params.alignmentScale, params.offsetX || 0, params.offsetY || 0]) }],
+          groups(outW, outH));
+        const packed = await this.gpu.readBack(out, outW * outH * 4);
+        out.destroy();
+        gridBuf.destroy();
         if (f.isRef) {
-          return { bitmap, info: 'reference frame · alignment is zero by definition (uniform black)' };
+          return { bitmap: { rgba: rgbaFromPackedU32(packed), width: outW, height: outH },
+                   info: 'reference frame · alignment is zero by definition (uniform black)' };
         }
-        let info = `alignment colors saturate at ${params.alignmentScale} level-0 px (${params.alignmentScale * this.tileInfo.downscale} sensor px), shared by all frames · hue = direction, brightness = magnitude`;
+        let info = `alignment colors saturate at ${params.alignmentScale} level-0 px (${params.alignmentScale * ti.downscale} sensor px), shared by all frames · hue = direction, brightness = magnitude`;
+        info += ' · bilinearly interpolated per pixel, exactly like the warp';
         if ((params.offsetX || 0) !== 0 || (params.offsetY || 0) !== 0) info += ' · RELATIVE to anchor';
-        return { bitmap, info };
+        return { bitmap: { rgba: rgbaFromPackedU32(packed), width: outW, height: outH }, info };
       }
 
       case 'difference': {

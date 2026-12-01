@@ -37,8 +37,9 @@ export function alignmentStats(texels) {
 }
 
 /**
- * Render an alignment grid to RGBA (one pixel per tile — the blocky per-tile look;
- * the UI upscales with nearest-neighbor so the tile grid stays honest).
+ * Render an alignment grid to RGBA (one pixel per tile — the blocky per-tile look),
+ * used for the inspector's frame-list thumbnails (the main alignment view renders the
+ * warp's bilinear field on the GPU instead — kernels.js align_field_rgba8).
  * `offset` (level-0 px) is subtracted from every tile shift BEFORE the color mapping,
  * so the anchored tile becomes zero (port of the kernel's offset parameter).
  *

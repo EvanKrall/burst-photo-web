@@ -352,6 +352,95 @@ fn warp_bayer(@builtin(global_invocation_id) gid3: vec3<u32>) {
     warp_out[y * warp_p.in_w + x] = pixel_value / total_weight;
 }
 
+// ======================================================== align_field_rgba8
+// Visualization counterpart of warp_bayer: render the alignment grid the way the warp
+// actually applies it. Each sampled sensor pixel's shift is bilinearly interpolated from
+// the four surrounding grid nodes with warp_bayer's exact coordinates and weights
+// (x_grid = (x + 0.5)/half_tile − 1, weight = (x % half_tile + 0.5)/(2·half_tile)) —
+// area-averaged down to out_w × out_h, and packed as RGBA8 u32 (r | g<<8 | b<<16 | a<<24)
+// for a cheap readback (same conventions as diff_rgba8/gray_rgba8). Color mapping is the
+// optical-flow wheel (hue = shift direction, brightness = magnitude); 'offset' is
+// subtracted from the interpolated shift BEFORE the mapping, so the anchored tile renders
+// as zero (the reference's zero grid is uniform black). Interpolation runs in level-0 px:
+// warp_bayer's per-node ×downscale distributes over the bilinear blend.
+// Params: in_w, in_h (padded sensor dims), out_w, out_h, n_tiles_x, n_tiles_y,
+//         half_tile (sensor px), scale, offset_x, offset_y (level-0 px)
+struct Af8Params {
+    in_w: i32, in_h: i32, out_w: i32, out_h: i32,
+    n_tiles_x: i32, n_tiles_y: i32, half_tile: i32,
+    scale: f32, offset_x: f32, offset_y: f32,
+};
+@group(0) @binding(0) var<storage, read>       af8_grid: array<vec2<i32>>;
+@group(0) @binding(1) var<storage, read_write> af8_out:  array<u32>;
+@group(0) @binding(2) var<uniform>             af8_p:    Af8Params;
+
+// Bilinear grid lookup at a padded sensor position — warp_bayer's exact math. The outer
+// border clamps stand in for the out-of-bounds zero reads WebGPU hands the warp kernel
+// past the last node (see the header note on clamped coordinates).
+fn af8_grid_shift(sx: i32, sy: i32) -> vec2<f32> {
+    let hts = f32(af8_p.half_tile);
+    let x_grid = (f32(sx) + 0.5) / hts - 1.0;
+    let y_grid = (f32(sy) + 0.5) / hts - 1.0;
+    let x0 = min(i32(max(0.0, floor(x_grid)) + 0.1), af8_p.n_tiles_x - 1);
+    let y0 = min(i32(max(0.0, floor(y_grid)) + 0.1), af8_p.n_tiles_y - 1);
+    let x1 = max(min(i32(min(ceil(x_grid), f32(af8_p.n_tiles_x - 1)) + 0.1), af8_p.n_tiles_x - 1), 0);
+    let y1 = max(min(i32(min(ceil(y_grid), f32(af8_p.n_tiles_y - 1)) + 0.1), af8_p.n_tiles_y - 1), 0);
+    let wx = (f32(sx % af8_p.half_tile) + 0.5) / (2.0 * hts);
+    let wy = (f32(sy % af8_p.half_tile) + 0.5) / (2.0 * hts);
+    let a0 = vec2<f32>(af8_grid[y0 * af8_p.n_tiles_x + x0]);
+    let a1 = vec2<f32>(af8_grid[y0 * af8_p.n_tiles_x + x1]);
+    let a2 = vec2<f32>(af8_grid[y1 * af8_p.n_tiles_x + x0]);
+    let a3 = vec2<f32>(af8_grid[y1 * af8_p.n_tiles_x + x1]);
+    return (1.0 - wx) * (1.0 - wy) * a0 + wx * (1.0 - wy) * a1
+         + (1.0 - wx) * wy       * a2 + wx * wy       * a3;
+}
+
+// Optical-flow wheel (viz.js renderAlignmentField's exact mapping): hue = shift direction,
+// brightness = magnitude with 'scale' level-0 px at full saturation.
+fn af8_flow_rgb(dx: f32, dy: f32) -> vec3<f32> {
+    let hue = (atan2(dy, dx) + 3.14159265) / 6.28318531;
+    let mag = clamp(length(vec2<f32>(dx, dy)) / max(af8_p.scale, 1e-6), 0.0, 1.0);
+    let h6 = hue * 6.0;
+    let k = floor(h6);
+    let f = h6 - k;
+    var rgb = vec3<f32>(0.0, 0.0, 0.0);
+    if (k < 0.5)      { rgb = vec3<f32>(1.0, f, 0.0); }
+    else if (k < 1.5) { rgb = vec3<f32>(1.0 - f, 1.0, 0.0); }
+    else if (k < 2.5) { rgb = vec3<f32>(0.0, 1.0, f); }
+    else if (k < 3.5) { rgb = vec3<f32>(0.0, 1.0 - f, 1.0); }
+    else if (k < 4.5) { rgb = vec3<f32>(f, 0.0, 1.0); }
+    else              { rgb = vec3<f32>(1.0, 0.0, 1.0 - f); }
+    return rgb * mag;
+}
+
+@compute @workgroup_size(8, 8)
+fn align_field_rgba8(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    if (i32(gid3.x) >= af8_p.out_w || i32(gid3.y) >= af8_p.out_h) { return; }  // exact-dispatch guard
+    let ox = i32(gid3.x);
+    let oy = i32(gid3.y);
+    let x0 = i32(floor(f32(ox) * f32(af8_p.in_w) / f32(af8_p.out_w)));
+    let x1 = max(i32(floor(f32(ox + 1) * f32(af8_p.in_w) / f32(af8_p.out_w))), x0 + 1);
+    let y0 = i32(floor(f32(oy) * f32(af8_p.in_h) / f32(af8_p.out_h)));
+    let y1 = max(i32(floor(f32(oy + 1) * f32(af8_p.in_h) / f32(af8_p.out_h))), y0 + 1);
+
+    // average the interpolated shift VECTORS over the source box, then color-map the mean
+    // (linear ops commute, so this equals averaging the color-mapped pixels — and avoids
+    // hue spiraling between antipodal cells)
+    var sum = vec2<f32>(0.0, 0.0);
+    let n = f32((y1 - y0) * (x1 - x0));
+    for (var y = y0; y < y1; y++) {
+        for (var x = x0; x < x1; x++) {
+            sum += af8_grid_shift(x, y);
+        }
+    }
+    let shift = sum / n - vec2<f32>(af8_p.offset_x, af8_p.offset_y);
+    let rgb = af8_flow_rgb(shift.x, shift.y);
+    let r = u32(rgb.r * 255.0 + 0.5);
+    let g = u32(rgb.g * 255.0 + 0.5);
+    let b = u32(rgb.b * 255.0 + 0.5);
+    af8_out[oy * af8_p.out_w + ox] = r | (g << 8u) | (b << 16u) | (255u << 24u);
+}
+
 // ========================================================= color_difference
 // Port of merge/spatial.metal:color_difference (verbatim).
 // Params: w (plane width), out_h, mosaic

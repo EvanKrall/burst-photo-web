@@ -120,7 +120,7 @@ export class InspectorUI {
       selection: new Set(),
       lastClicked: 0,
       excluded: new Set(),
-      mode: 'alignment', // per-tile shift field: hue = shift direction, brightness = magnitude
+      mode: 'alignment', // bilinearly interpolated shift field (the warp's actual deformation): hue = direction, brightness = magnitude
       algorithm: 'fast',   // merge algorithm the Robustness (mask) view mirrors — set by main.js
       noiseReduction: 13, // noise-reduction setting the spatial/frequency masks depend on
       alignShared: true,
@@ -686,17 +686,11 @@ export class InspectorUI {
 
   setAnchor(u, v) {
     const uC = clamp(u, 0, 1), vC = clamp(v, 0, 1);
-    const ti = this.session.tileInfo;
-    let tileX, tileY;
-    if (MODE_IS_ALIGNMENT(this.state.mode)) {
-      // click on the tile-grid visualization: one bitmap pixel = one tile
-      tileX = clamp(Math.round(uC * ti.w - 0.5), 0, ti.w - 1);
-      tileY = clamp(Math.round(vC * ti.h - 0.5), 0, ti.h - 1);
-    } else {
-      const scene = this.sceneAnchor(uC, vC);
-      tileX = scene.tileX;
-      tileY = scene.tileY;
-    }
+    // the alignment view renders the true padded-frame geometry now, so the same scene
+    // mapping as the photo views lands the click on the tile under the cursor
+    const scene = this.sceneAnchor(uC, vC);
+    const tileX = scene.tileX;
+    const tileY = scene.tileY;
     this.state.anchor = { u: uC, v: vC, tileX, tileY };
     this.state.anchorManual = true;
     this.refreshToolbar();
@@ -1054,8 +1048,8 @@ export class InspectorUI {
     const wrap = this.el.imageWrap;
     const availW = Math.max(wrap.clientWidth - 24, 100);
     const availH = Math.max(wrap.clientHeight - 24, 100);
-    // no upper cap: alignment-mode bitmaps are tile-grid-sized (a few px) and must fill the
-    // pane like the Swift inspector's fitted view (upscaled nearest-neighbor)
+    // no upper cap: all bitmaps are render-target-sized (≤ pane device pixels), so the fit
+    // scale stays ≈1 and the cap would never bind
     return Math.min(availW / bmp.width, availH / bmp.height);
   }
 
@@ -1084,8 +1078,7 @@ export class InspectorUI {
    * CSS extent of the WHOLE image at the current zoom — the coordinate frame shared by
    * the holder, the overlay and the scroll. Independent of the rendered bitmap, which
    * covers only the visible crop when zoomed in. Based on the last FULL render's bitmap
-   * dims (alignment's tile grid and the photo views have very different dims), falling
-   * back to the render target before the first render.
+   * dims, falling back to the render target before the first render.
    */
   fullCssSize() {
     const s = this.displayScale();
@@ -1190,7 +1183,9 @@ export class InspectorUI {
       this.el.canvas.width = bitmap.width;
       this.el.canvas.height = bitmap.height;
       ctx.putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
-      this.el.holder.classList.toggle('pixelated', MODE_IS_ALIGNMENT(req.params.mode) || req.params.mode === 'mask');
+      // the alignment view now renders the warp's bilinear field at display resolution —
+      // CSS smoothing is what matches it; only the mask view stays a blocky per-cell grid
+      this.el.holder.classList.toggle('pixelated', req.params.mode === 'mask');
       // baseScale belongs to the full-image bitmap, not the zoom level: recompute when
       // the FULL-render dims change (mode switches — alignment's tile-grid bitmap is tiny
       // compared to the photo views) or the pane box changed since the last fit. Crop
@@ -1265,6 +1260,8 @@ export class InspectorUI {
       if (!thumb) continue;
       let bitmap = null;
       if (MODE_IS_ALIGNMENT(s.mode)) {
+        // thumbnails keep the blocky per-tile rendering: at 44×30 the bilinear field would
+        // alias the flow wheel, and the per-tile look communicates the grid structure
         const texels = f.isRef ? new Int32Array(this.session.tileInfo.w * this.session.tileInfo.h * 2) : f.texels;
         let ox = 0, oy = 0;
         if (s.anchor && !f.isRef) [ox, oy] = this.session.texelOffset(f.idx, s.anchor.tileX, s.anchor.tileY);

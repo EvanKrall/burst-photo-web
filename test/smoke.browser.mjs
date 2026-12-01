@@ -231,6 +231,64 @@ try {
       t6m.ref = { mean: meanWeight(rRef.bitmap) };
     }
 
+    // T6c: the alignment view must render the warp's exact bilinear field. Compare the
+    // GPU bitmap against a CPU mirror of align_field_rgba8's math (warp_bayer's grid
+    // coordinates and weights, box-average, flow wheel) at EVERY output pixel.
+    const t6c = {};
+    {
+      const r = await session.renderFrame(1, { mode: 'alignment', alignmentScale: session.alignmentScale, outWidth: 128, outHeight: 96 });
+      const ti = session.tileInfo;
+      const halfTile = ti.downscale === 2 ? ti.tileSize : ti.downscale * ti.tileSize;
+      const inW = session.width + 2 * session.padX, inH = session.height + 2 * session.padY;
+      const texels = session.frame(1).texels;
+      const shiftAt = (sx, sy) => {
+        const xg = (sx + 0.5) / halfTile - 1, yg = (sy + 0.5) / halfTile - 1;
+        const x0 = Math.min(((Math.max(0, Math.floor(xg)) + 0.1) | 0), ti.w - 1);
+        const y0 = Math.min(((Math.max(0, Math.floor(yg)) + 0.1) | 0), ti.h - 1);
+        const x1 = Math.max(Math.min(((Math.min(Math.ceil(xg), ti.w - 1) + 0.1) | 0), ti.w - 1), 0);
+        const y1 = Math.max(Math.min(((Math.min(Math.ceil(yg), ti.h - 1) + 0.1) | 0), ti.h - 1), 0);
+        const wx = ((sx % halfTile) + 0.5) / (2 * halfTile);
+        const wy = ((sy % halfTile) + 0.5) / (2 * halfTile);
+        const t = (gy, gx) => { const i = (gy * ti.w + gx) * 2; return [texels[i], texels[i + 1]]; };
+        const a0 = t(y0, x0), a1 = t(y0, x1), a2 = t(y1, x0), a3 = t(y1, x1);
+        return [
+          (1 - wx) * (1 - wy) * a0[0] + wx * (1 - wy) * a1[0] + (1 - wx) * wy * a2[0] + wx * wy * a3[0],
+          (1 - wx) * (1 - wy) * a0[1] + wx * (1 - wy) * a1[1] + (1 - wx) * wy * a2[1] + wx * wy * a3[1],
+        ];
+      };
+      const rgba = r.bitmap.rgba;
+      let maxDev = 0;
+      for (let oy = 0; oy < r.bitmap.height; oy++) {
+        for (let ox = 0; ox < r.bitmap.width; ox++) {
+          const bx0 = Math.floor(ox * inW / r.bitmap.width);
+          const bx1 = Math.max(Math.floor((ox + 1) * inW / r.bitmap.width), bx0 + 1);
+          const by0 = Math.floor(oy * inH / r.bitmap.height);
+          const by1 = Math.max(Math.floor((oy + 1) * inH / r.bitmap.height), by0 + 1);
+          let sdx = 0, sdy = 0;
+          for (let y = by0; y < by1; y++) {
+            for (let x = bx0; x < bx1; x++) { const s = shiftAt(x, y); sdx += s[0]; sdy += s[1]; }
+          }
+          const dx = sdx / ((by1 - by0) * (bx1 - bx0)), dy = sdy / ((by1 - by0) * (bx1 - bx0));
+          const hue = (Math.atan2(dy, dx) + Math.PI) / (2 * Math.PI);
+          const mag = Math.min(Math.max(Math.hypot(dx, dy) / session.alignmentScale, 0), 1);
+          const k = Math.floor(hue * 6), f = hue * 6 - k;
+          let cr, cg, cb;
+          if (k < 0.5) { cr = 1; cg = f; cb = 0; }
+          else if (k < 1.5) { cr = 1 - f; cg = 1; cb = 0; }
+          else if (k < 2.5) { cr = 0; cg = 1; cb = f; }
+          else if (k < 3.5) { cr = 0; cg = 1 - f; cb = 1; }
+          else if (k < 4.5) { cr = f; cg = 0; cb = 1; }
+          else { cr = 1; cg = 0; cb = 1 - f; }
+          const o = (oy * r.bitmap.width + ox) * 4;
+          maxDev = Math.max(maxDev,
+            Math.abs(rgba[o] - Math.round(255 * cr * mag)),
+            Math.abs(rgba[o + 1] - Math.round(255 * cg * mag)),
+            Math.abs(rgba[o + 2] - Math.round(255 * cb * mag)));
+        }
+      }
+      t6c.maxDev = maxDev;
+    }
+
     // T7: rendering the REFERENCE frame in difference mode (with brightness match + anchor,
     // so localMatch/globalMatch run) must not clobber the retained reference plane — the
     // match helpers used to destroy the caller-owned refCropped buffer, blacking out every
@@ -801,6 +859,7 @@ try {
       t5: { matchNoisy, matchShifted, medianDiffMean: session.medianDiffMean, calibrated: session.calibrated,
             progress: session.calibrationProgress },
       t6: renders,
+      t6c,
       t6m,
       t8,
       t9,
@@ -847,6 +906,8 @@ try {
       check(`T6 render ${mode}: non-trivial output`, r.nonBlackRatio > 0.1,
         `nonBlack=${(r.nonBlackRatio * 100).toFixed(0)}% — ${r.info.slice(0, 80)}`);
     }
+    check('T6c alignment view == CPU mirror of the warp bilinear field', out.t6c.maxDev <= 2,
+      `max channel deviation ${out.t6c.maxDev}`);
     for (const [algo, m] of Object.entries(out.t6m)) {
       if (algo === 'ref') continue;
       check(`T6b ${algo} mask: dims`, m.dimsOk, `dims=${m.dims}`);

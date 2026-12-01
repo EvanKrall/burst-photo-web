@@ -16,9 +16,10 @@ hot-pixel suppression, no exposure bracketing. Both of Burst Photo's merging
 algorithms are ported: **Fast** (spatial domain) and **Higher quality**
 (frequency domain — 8×8-merge-tile FFTs with Wiener shrinkage, sub-pixel
 alignment via the Fourier shift theorem, and four displaced tile grids whose
-raised-cosine windows sum to exactly 1) — plus a third family Burst Photo
-doesn't have: **Handheld Multi-Frame Super-Resolution** (Wronski et al. 2019,
-the algorithm behind Google's Super-Res Zoom / Night Sight merge). Super-res
+raised-cosine windows sum to exactly 1) — plus two further families Burst
+Photo doesn't have: **Handheld Multi-Frame Super-Resolution** (Wronski et al.
+2019, the algorithm behind Google's Super-Res Zoom / Night Sight merge) and
+**LK-Reloaded** (Lecouat, Ponce & Mairal, ICCV 2021 — see below). Super-res
 merges the raw burst straight to a full RGB image — no demosaic step — at 1×,
 2× or 3× the input resolution, and downloads as a **linear DNG**
 (PhotometricInterpretation 34892, pre-demosaicked RGB raw) instead of a Bayer
@@ -44,12 +45,19 @@ a GBRG CFA), the kernel-anisotropy orientation (Ω's narrow axis must be
 perpendicular to vertical, horizontal and ±45° gratings), Lucas-Kanade
 refinement of a 0.5 px sub-pixel shift, 2× output that beats nearest-neighbor
 upscaling against a true sub-pixel scene, determinism, noise robustness, and
-bit-identical grid reuse).
+bit-identical grid reuse; the LK-Reloaded merge additionally verifies
+identical-frame convergence (exact without the prior), a (2,1) shift absorbed
+by the affine Gauss-Newton refinement, determinism of the fixed-point adjoint,
+2× output dims, CFA handling, and prealigned-grid reuse; `npm run test:lkr`
+runs the same LK-Reloaded GPU checks standalone). The LK-Reloaded CPU-side
+port (noise fit, MHC start image, affine fit, finishing) is checked headlessly
+in `test/lkr.mjs` (part of `npm test`).
 `npm run e2e` additionally drives the real page (decode → inspector → frame
 selection → merge → preview) with a synthetic DNG burst, including re-merges
-through the UI with the frequency-domain and super-resolution algorithms (the
-latter verifying the linear-DNG download name and the inspector's developed
-linear-RGB view). All suites currently
+through the UI with the frequency-domain, super-resolution and LK-Reloaded
+algorithms (the latter verifying the linear-DNG download name, the inspector's
+developed linear-RGB view, and that the grid-dependent inspector tabs are
+removed while an LK-Reloaded algorithm is selected). All suites currently
 pass.
 
 ## flashraw integration notes (verified against v0.4.0 source)
@@ -138,13 +146,22 @@ selection and subject area carried over. The **Merge algorithm** select in
 the left panel switches between *Fast (spatial)* — Burst Photo's default —
 *Higher quality (frequency)*, which merges in the frequency domain for
 less noise at the cost of ~9× the merge time (measured on a 10-frame 24 MP
-burst: 1.3 s vs 12 s after inspection), and *Super-resolution 1×/2×/3×*
+burst: 1.3 s vs 12 s after inspection), *Super-resolution 1×/2×/3×*
 (Wronski et al. 2019), which produces a full-RGB merged image at up to 3×
 the input resolution — hand tremor supplies the sub-pixel offsets, per-tile
 Lucas-Kanade refinement measures them, anisotropic Gaussian kernels merge
 the aliased samples, and a monochrome robustness model (with a noise model
-fitted from the burst itself) rejects motion and misalignment. Super-res
-output downloads as a linear DNG (RGB raw — no demosaic needed downstream).
+fitted from the burst itself) rejects motion and misalignment — and
+*LK-Reloaded 1×/2×* (Lecouat et al. ICCV 2021, ported from
+LK-Reloaded-Super-Resolution — no neural weights), which reconstructs the
+image from all frames' RAW measurements directly (half-quadratic splitting
+with per-tile affine motion refinement and an optional sliding-DCT prior).
+Super-res and LK-Reloaded output download as a linear DNG (RGB raw — no
+demosaic needed downstream). While an LK-Reloaded algorithm is selected the
+inspector drops its grid-dependent views (Alignment, Robustness, manual
+refinement): the solver performs its own affine alignment and robustness
+inside the reconstruction and only uses the block-matching grids as a coarse
+starting point.
 
 **Input formats**: everything flashraw decodes — DNG, NEF/NRW, ARW/SR2/SRF/ARQ,
 CR2/CR3/CRW, RAF, RW2/RWL, ORF, PEF, SRW, MRW, IIQ, 3FR/FFF, KDC/DCR/DCS, ERF,
@@ -205,6 +222,23 @@ src/merge_superres.js Handheld Multi-Frame Super-Resolution (Wronski et al. 2019
                       corrected monochrome robustness, gather-merge to an RGB
                       grid at 1×/2×/3× zoom (strip-tiled accumulation bounds the
                       GPU memory; output is linear RGB, written as a linear DNG)
+src/merge_lkreloaded.js LK-Reloaded (Lecouat, Ponce & Mairal, ICCV 2021 — port of
+                      matthew777777/LK-Reloaded-Super-Resolution, the Vulkan
+                      RawLens implementation): half-quadratic-splitting
+                      reconstruction from the RAW forward model with per-tile
+                      affine Gauss-Newton motion refinement, a 16-px local
+                      translation field, Cauchy + temporal robustness against
+                      the burst's own noise fit, the optional non-learned
+                      sliding-DCT prior, and the repo's finishing (Bayer notch,
+                      grain, shadow chroma, highlight desat). Tiled like the
+                      desktop CLI (512 px tiles, 32 px overlap, feathered
+                      blending); output is camera-linear RGB at 1×/2×, written
+                      as a linear DNG
+src/lkr_host.js       LK-Reloaded CPU stages (ports of lkr_host.cpp, lkr_mhc.cpp
+                      and the solver's host helpers): MAD/binned noise fit,
+                      coherent MHC start image, bilinear demosaic + upsample,
+                      mean preservation, shadow weights, Bayer-notch finishing,
+                      exposure-gain estimation, grid→affine least squares
 src/kernels.js        WGSL compute kernels (ports of the Metal kernels)
 src/inspect.js        alignment inspection session (port of inspect/inspect.swift):
                       align-only pass, per-frame alignment grids, on-demand warped/
@@ -479,6 +513,80 @@ a linear DNG (PhotometricInterpretation 34892, one black level per channel,
 ColorMatrix1/AsShotNeutral preserved) that both flashraw (in-app preview) and
 desktop RAW converters decode directly.
 
+### LK-Reloaded merge (25 new WGSL kernels, `lk_*` prefix + sliding-DCT prior)
+
+A port of [LK-Reloaded Super-Resolution](https://github.com/matthew777777/LK-Reloaded-Super-Resolution)
+(the Vulkan implementation used by RawLens) of **Lucas-Kanade Reloaded**
+(Lecouat, Ponce & Mairal, ICCV 2021). Like that repo — unlike the paper's
+trained model — it needs **no neural-network weights**: reconstruction is a
+pure optimization on the RAW measurements, with the repo's non-learned
+**sliding-DCT prior** as the only spatial regularizer (optional; the desktop
+CLI also defaults to no prior). Select *LK-Reloaded 1×/2×* in the algorithm
+menu; output is camera-linear RGB written as a linear DNG, like super-res.
+
+The solver (one 512-px tile at a time, 32-px overlap, feather-blended — the
+desktop CLI's tiling) alternates, per HQS iteration on a DPIR-style noise
+schedule 10σ → 1σ:
+
+1. **Image steps (×3).** Residual against every frame through the RAW forward
+   model `U = D·B·W` (per-tile affine warp, s×s box integration, Bayer
+   sampling), exact adjoint back onto the HR grid via fixed-point **int32
+   atomicAdd** (order-independent → deterministic across GPUs), gradient step
+   `z ← z − η[Uᵀ(Uz−y) + μ(z−x)]` with `η = 1.8/(L+μ)` and the Schur bound
+   `L = max Uᵀ1`.
+2. **Prior x-step** (alternating iterations): the repo's sliding 8×8
+   orthonormal DCT (stride 4, empirical-Wiener coefficient shrinkage in
+   luma/chroma space with per-pixel noise maps and a dark-block energy gate,
+   Hann overlap-add), followed by mean preservation. The *Noise reduction*
+   select scales the prior strength (2^((13−NR)/10)); the *LK-Reloaded DCT
+   prior* checkbox turns it off entirely.
+3. **Motion step:** Gauss-Newton refinement of each tile's 6-parameter affine
+   against the current estimate (the paper's Eq. 7 — exact bilinear-warp
+   Jacobians), plus a regularized 16-px local translation field (Jacobi
+   smoothing toward the 4-neighbour mean) for wind and moving subjects.
+
+Robustness follows the burst's own noise fit `σ² = a·y + b` (MAD Laplacian σ;
+binned Poisson-Gaussian NNLS fit — no per-camera calibration): Cauchy/steep
+IRLS weights on a 3×3 Bayer-quad neighbourhood with a 3-px min-filter spread,
+a 5×5 temporal test of every frame against the reference-only start image,
+and noise-equalization of the prior where frames were rejected. The start
+image is the repo's coherent MHC demosaic. Finishing is the repo's
+"DSLR look": Bayer-period notch (zipper/maze removal, chroma always + luma
+where frames were rejected), luminance-only grain re-injection, shadow chroma
+cleanup, and clipped-highlight neutralization.
+
+Deviations from the Vulkan original (all scoped in `src/merge_lkreloaded.js`
+and `src/kernels.js` headers): the coarse initialization reuses this repo's
+pyramid block matcher — a robust least-squares affine per frame plus a
+grid-derived local-field seed — instead of the CLI's binned-grey global
+Lucas-Kanade (the solver's own Gauss-Newton does the sub-pixel refinement
+either way, and inspection alignment reuse works unchanged); the
+guide-confidence weight path and the deep-shadow wide temporal window are not
+ported (the residual-confidence weights and base 5×5 temporal test are used,
+as in the repo's `--paper 1` ablation); one GPU worker (the browser is
+single-threaded), tiles blended deterministically in job order. The
+inspector's **Alignment** and **Robustness** tabs and *Refine alignment* are
+hidden while an LK-Reloaded algorithm is selected — they visualize the block-
+matching grids, which the solver only consumes as a starting point, not the
+affine motion and robust weights it computes itself; Difference, Original,
+Warped, Reference and Merged remain.
+
+| Kernel | Purpose (port of) |
+|---|---|
+| `lk_resid` | per-frame residuals r_k = m(U_k z − y_k) (resid.comp) |
+| `lk_resid_adj` / `lk_resid_adj_w` | fused residual + adjoint, unweighted/robust (resid_adj*.comp) |
+| `lk_scatter` | exact adjoint of precomputed weighted residuals (scatter.comp) |
+| `lk_zstep` | HQS gradient update, fixed-point accumulator (zstep.comp) |
+| `lk_weight_e` / `lk_weight` | per-sample normalized residuals; 3×3 Cauchy/steep weights (weight_e/weight.comp) |
+| `lk_weight_minh` / `lk_weight_min` | 3-px spread rejection, separable min filter (weight_minh/weight_min.comp) |
+| `lk_tdet` / `lk_wth` / `lk_wtemp` | temporal test vs the reference-only start image (weight_tdet/th/t.comp) |
+| `lk_jac` / `lk_solve` | affine Gauss-Newton partials + 6×6 solve (jac/solve.comp) |
+| `lk_jacblk` / `lk_solveblk` | 16-px local translation field (jacblk/solveblk.comp) |
+| `lk_max_partials` / `lk_max_final` | Schur bound L = max Uᵀ1 |
+| `lk_nscale` | noise-equalization map (host loop → kernel) |
+| `lk_dzsub` / `lk_boxblur` / `lk_dadd` | mean preservation (MeanPreserve → kernels) |
+| `lk_dct_y/u/v` / `lk_dct_yuv` | sliding-DCT prior, luma/chroma + YUV→RGB (dct_x.glsl/dct_yuv.comp) |
+
 ## PoC simplifications (vs Burst Photo / the SR paper)
 
 1. Generic `compute_tile_differences` instead of the 25-candidate fast path
@@ -553,6 +661,12 @@ desktop RAW converters decode directly.
   (difference views currently use the integer grid), spatial denoising for
   regions rejected by the robustness mask (paper §7.4), and an optional
   tripod-mode synthetic motion (§7.3).
+- LK-Reloaded polish: port the guide-confidence weight path (guide_stats/
+  weight_guide) and the deep-shadow wide temporal window, a GPU worker pool
+  for overlapping tile solves (WebGPU has one queue, but tile setup — noise
+  fit, MHC start image, tile upload — overlaps fine on the CPU side), a
+  progress surface for the per-tile solves (currently per-tile counts only),
+  and an inspector view of the solver's final robustness/temporal weights.
 - Note on a tempting optimization: flashraw can decode straight to GPU-resident
   buffers (`output: 'gpu-raw-u16'`, `init({ gpu: true })`), but those buffers live
   on **flashraw's own GPUDevice** ("passing in an application-created GPUDevice is

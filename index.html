@@ -197,6 +197,10 @@
               <option value="sr2">Super-res 2× (RGB)</option>
               <option value="sr3">Super-res 3× (RGB)</option>
             </optgroup>
+            <optgroup label="LK-Reloaded (Lecouat 2021)">
+              <option value="lk1">LK-Reloaded 1× (RGB, linear DNG)</option>
+              <option value="lk2">LK-Reloaded 2× (RGB, linear DNG)</option>
+            </optgroup>
           </select>
         </label>
         <label>Noise reduction
@@ -219,6 +223,9 @@
             <option value="64" selected>Medium</option>
             <option value="32">Large</option>
           </select>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="LK-Reloaded only: the repo's non-learned sliding-DCT prior (empirical-Wiener shrinkage in luma/chroma, Hann overlap-add), scheduled on alternating HQS iterations with the 10σ → 1σ noise schedule. Unchecked = pure data-term reconstruction (the desktop CLI default).">LK-Reloaded DCT prior
+          <input type="checkbox" id="lkrPrior" checked style="accent-color:#4a9eff;">
         </label>
         <label style="flex-direction:row; align-items:center;">Inspect alignment first
           <input type="checkbox" id="inspectFirst" style="accent-color:#4a9eff;">

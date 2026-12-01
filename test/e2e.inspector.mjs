@@ -850,6 +850,61 @@ try {
   check('super-res merged view renders developed linear RGB',
     srView.includes('linear RGB — no demosaic needed'), srView.slice(0, 110));
 
+  // ---- re-merge with the LK-Reloaded algorithm (2×) through the UI ----
+  // The approach computes its own affine alignment + robust weights inside the
+  // solver, so the grid-dependent inspector views (Alignment, Robustness) are
+  // removed and manual refinement is hidden while it is selected.
+  await page.select('#mergeAlgorithm', 'lk2');
+  const lkrUi = await page.evaluate(() => {
+    const btn = (m) => document.querySelector(`#inspModes button[data-mode="${m}"]`);
+    return {
+      alignmentHidden: btn('alignment').hidden,
+      maskHidden: btn('mask').hidden,
+      refineHidden: document.getElementById('inspRefine').hidden,
+      activeMode: window.__inspector.state.mode,
+    };
+  });
+  check('LK-Reloaded removes the grid-dependent inspector views (Alignment, Robustness) + manual refinement',
+    lkrUi.alignmentHidden && lkrUi.maskHidden && lkrUi.refineHidden
+    && !['alignment', 'mask'].includes(lkrUi.activeMode), JSON.stringify(lkrUi));
+  await page.click('#inspMerge');
+  await page.waitForFunction(() =>
+    document.getElementById('log').textContent.includes('operator bound L='),
+  { timeout: 300000 });
+  await page.waitForFunction(() => {
+    const b = document.getElementById('inspMergedMode');
+    return b && !b.hidden && b.classList.contains('active') && !document.getElementById('inspectorPane').hidden;
+  }, { timeout: 60000 });
+  const lkrLog = await page.evaluate(() => {
+    const text = document.getElementById('log').textContent;
+    const summary = text.split('\n').find((l) => l.includes('HQS iterations'));
+    const noise = text.split('\n').find((l) => l.includes('operator bound'));
+    return {
+      reuse: text.includes('reusing the inspection alignment'),
+      summary,
+      noise,
+      downloadName: document.getElementById('download').download,
+    };
+  });
+  check('LK-Reloaded merge runs through the UI with reused alignment (solver refines it)',
+    lkrLog.reuse && /\d+ HQS iterations × \d+ image steps/.test(lkrLog.summary || ''), lkrLog.summary || '(missing)');
+  check('LK-Reloaded logs its noise fit and operator bound',
+    /σ=[\d.]+, a=[\d.e+-]+, b=[\d.e+-]+/.test(lkrLog.noise || ''), lkrLog.noise || '(missing)');
+  check('LK-Reloaded download is a linear-DNG file named for the scale',
+    lkrLog.downloadName.endsWith('_lkreloaded2x_web.dng'), lkrLog.downloadName);
+  const lkrView = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
+  check('LK-Reloaded merged view renders developed linear RGB',
+    lkrView.includes('linear RGB — no demosaic needed'), lkrView.slice(0, 110));
+  // switching back to a grid-based algorithm brings the removed tabs back
+  await page.select('#mergeAlgorithm', 'fast');
+  const restored = await page.evaluate(() => ({
+    alignmentHidden: document.querySelector('#inspModes button[data-mode="alignment"]').hidden,
+    maskHidden: document.querySelector('#inspModes button[data-mode="mask"]').hidden,
+    refineHidden: document.getElementById('inspRefine').hidden,
+  }));
+  check('restoring a grid-based merge algorithm brings the removed tabs back',
+    !restored.alignmentHidden && !restored.maskHidden && !restored.refineHidden, JSON.stringify(restored));
+
   // ---- pass 2: refinement + deferred Merged-view region update ----
   // A fresh burst with "Inspect alignment first" on: merge all 4 frames with the
   // ORIGINAL (misaligned) grids, then refine the subject frame from another tab. The

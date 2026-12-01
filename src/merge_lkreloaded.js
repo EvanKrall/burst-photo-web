@@ -1,0 +1,882 @@
+// WebGPU port of the LK-Reloaded burst merge — matthew777777/LK-Reloaded-Super-Resolution
+// (the RawLens Vulkan implementation of "Lucas-Kanade Reloaded: End-to-End
+// Super-Resolution from Raw Image Bursts", Lecouat/Ponce/Mairal, ICCV 2021).
+//
+// The approach, following the git repo (which needs NO neural-network weights):
+//
+//   1. Coarse alignment. Each comparison frame gets a 6-parameter affine from
+//      this repo's pyramid block matcher (the inspection alignment, or a fresh
+//      GPU search): a robust least-squares fit over the per-tile flows. This
+//      replaces the desktop CLI's binned-grey global Lucas-Kanade — same role
+//      (coarse initialization), reusing proven GPU code. Hand tremor makes the
+//      sub-pixel part of the motion; the solver refines from here.
+//   2. Per-tile reconstruction (half-quadratic splitting). Overlapping 512-px
+//      tiles solve 1/2 Σ_k ||y_k − U_pk x||² + λφ(x) by alternating
+//        a) image steps: residual + exact adjoint of the RAW forward model
+//           U = D·B·W (affine warp, box integration, Bayer sampling) with a
+//           gradient step z <- z − η[Uᵀ(Uz−y) + μ(z−x)], η = 1.8/(L+μ), the
+//           L bound from the coverage max (Schur bound), on a fixed-point
+//           int32 accumulation (order-independent);
+//        b) an x-step: the repo's non-learned sliding-DCT prior (8×8 sliding
+//           orthonormal DCT, stride 4, empirical-Wiener shrinkage in
+//           luma/chroma, Hann overlap-add), scheduled on alternating
+//           iterations with a DPIR-style noise schedule 10σ → 1σ. Optional.
+//        c) a motion step: Gauss-Newton refinement of each tile's affine
+//           against the current estimate (Eq. 7), plus a regularized
+//           16-px local translation field for wind/moving subjects.
+//   3. Robustness. Cauchy data-term weights from the burst's own noise model
+//      (σ² = a·y + b, fitted from the reference frame — no per-camera
+//      calibration), a 3-px minimum-filter spread, and a temporal test of
+//      every frame against the reference-only start image. Where frames were
+//      rejected, the prior noise map is raised accordingly (equalization).
+//   4. Finishing. Bayer-period notch (zipper/maze removal), mean
+//      preservation after prior calls, luminance grain re-injection, shadow
+//      chroma cleanup and clipped-highlight neutralization (FinishLook).
+//
+// Output: linear camera RGB at 1x or 2x, written by the caller as a linear
+// DNG (like the Wronski super-resolution path).
+//
+// Deviations from the Vulkan original (all scoped, none cosmetic):
+//   * Coarse init: block-grid LS affine instead of binned-grey LkAffine
+//     (the desktop's per-tile CPU LkAffine pre-refinement is replaced by the
+//     grid-derived local-field seed — the solver's own Gauss-Newton does the
+//     sub-pixel refinement either way).
+//   * The guide-confidence weight path (guide_stats/weight_guide) is not
+//     ported; the older residual-confidence path (weight_e → weight →
+//     min-spread) is used, as in the repo's `--paper 1` ablation.
+//   * The deep-shadow wide temporal window (weight_tv/weight_td) is not
+//     ported; the base 5x5 temporal test is.
+//   * meanPreserve and the noise-equalization map run as small WGSL kernels
+//     instead of host loops (identical math, no HR-sized readbacks).
+//   * One GPU worker (the browser context is single-threaded); tiles run
+//     sequentially, blended deterministically in job order like the original.
+//
+// frames: [{ width, height, data: Uint16Array (Bayer), blackLevel[4],
+//            whiteLevel, cfa[4], whiteBalance, whiteBalanceApplied }]
+// options: { zoom: 1|2, noiseReduction: 0..23 (scales the prior strength,
+//            13 = the repo's tuned value), dctPrior: bool (default true),
+//            tileSize/searchDistance (feed the coarse block matcher),
+//            prealigned?: grids from an inspection session (used for the
+//            coarse affine fit; the solver refines them regardless) }
+//
+// returns { width, height, pixels (interleaved RGB16, raw code units),
+//           timings, zoom, noise: {sigma, a, b, look}, motions, priorMs... }
+
+import { packUniforms } from './gpu.js';
+import {
+  Plane, prepareFrame, buildPyramid, alignTextureEx,
+  deriveAlignmentSetup, alignmentGridGeometry,
+} from './pipeline.js';
+import {
+  noiseSigma, noiseAB, mhcCoherent, demosaicBilinear, upsampleBilinear,
+  meanPreserve, shadowWeight, finishLook, binnedGrey, greyMedian, fitAffine,
+} from './lkr_host.js';
+
+const TILE = 512;        // LR solve-tile edge (desktop default)
+const OVERLAP = 32;      // LR overlap between tiles (desktop default)
+const LOCAL_BLOCK = 16;  // local translation field block size (jacblk)
+const K_FIXED = 33554432.0;   // 2^25 fixed-point adjoint scale (lkr_solver.cpp)
+const T_ITERATIONS = 8;      // HQS outer iterations (AppDefaults)
+const Z_STEPS = 3;           // image gradient steps per iteration
+const STEP_SCALE = 1.8;      // η = c / (L + μ), stable for c < 2 with the L bound
+const SCHEDULE_MAX = 10.0;   // noise schedule start (× σ)
+const SCHEDULE_END = 1.0;    // noise schedule end (× σ)
+const MOTION_EVERY = 2;      // motion refinement cadence after warm-up
+const MOTION_WARMUP = 4;
+const ROBUST_TAU = 0.1;      // edge misregistration tolerance (LR px)
+const ROBUST_SPREAD = 3;     // min-filter radius (LR px)
+const TEMPORAL_K = 3.0;
+const TEMPORAL_TAU = 0.6;
+const TEMPORAL_DETAIL = 4.0;
+const LOCAL_LAMBDA = 0.1;
+const LOCAL_FLOOR = 0.02;
+const MEAN_PRESERVE = 8;     // prior mean-preservation radius (HR px)
+const CLIP = 0.98;           // normalized level at/above which a sample is clipped
+const PRIOR_GAIN = 0.35;     // σ handed to the prior = gain × σ_t (auto-look endpoints)
+const LOOK_DAY_PRIOR = 0.35, LOOK_NIGHT_PRIOR = 0.35;
+const EQUALIZE_DAY = 0.25, EQUALIZE_NIGHT = 1.0;
+const ROBUST_K_DAY = 2.0, ROBUST_K_NIGHT = 3.0;
+const ROBUST_POW_DAY = 2.0, ROBUST_POW_NIGHT = 1.0;
+const SHADOW_CHROMA = 0.7;   // daylight shadow chroma cleanup
+const DCT_LUMA = 1.0, DCT_CHROMA = 16.0;   // shrinkage thresholds (× noise level)
+const DCT_DARK_LEVEL = 0.02, DCT_DARK_CAP = 8.0, DCT_DARK_LUMA = 0.25;
+
+const cdiv = (a, b) => Math.ceil(a / b);
+
+// "Noise reduction" select (0..23, 13 = repo-tuned) → prior strength scale:
+// higher NR = stronger shrinkage (lower σ handed to the prior), the same
+// convention the SR merge uses for its kernel widths.
+export function lkrPriorScale(noiseReduction) {
+  const nr = Number.isFinite(noiseReduction) ? Math.max(0, Math.min(23, noiseReduction)) : 13;
+  return 2 ** ((13 - nr) / 10);
+}
+
+// Pack the shared LkParams uniform (28 × 4 bytes = the WGSL struct's 112-byte
+// uniform size). Field order matches struct LkParams in kernels.js.
+function lkParams(o) {
+  return packUniforms(
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32',
+     'i32', 'i32', 'i32', 'i32', 'i32',
+     'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32',
+     'f32', 'f32', 'f32', 'f32', 'i32', 'i32', 'i32'],
+    [o.h, o.w, o.s, o.K, o.H, o.W, o.kOff, o.mode,
+     o.cfa0, o.cfa1, o.cfa2, o.cfa3, o.G,
+     o.eta, o.mu, o.scale, o.invScale, o.f0, o.f1, o.f2, o.f3,
+     o.robA, o.robB, o.robK, o.robOn, 0, 0, 0]);
+}
+
+// Pack DctParams (20 × 4 = 80 bytes). Field order matches struct DctParams.
+function dctParams(o) {
+  return packUniforms(
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32',
+     'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32',
+     'f32', 'f32', 'f32', 'i32'],
+    [o.H, o.W, o.ny, o.nx, o.py, o.px, o.ixo, o.hasNs,
+     o.sigma2, o.lvA, o.lvB, o.kY2, o.kC2, o.wbR, o.wbG, o.wbB,
+     o.darkLevel, o.darkCap, o.darkLuma, 0]);
+}
+
+// Batched command recording: one submit per solver stage (the whole HQS
+// iteration) instead of one per kernel — each add() records its own compute
+// pass, and separate passes synchronize, exactly like the Vulkan original's
+// per-dispatch barriers inside one command buffer.
+class LkBatcher {
+  constructor(gpu) {
+    this.gpu = gpu;
+    this.device = gpu.device;
+    this.temps = [];
+    this._open();
+  }
+  _open() {
+    this.encoder = this.device.createCommandEncoder({ label: 'lkr' });
+    this.pass = null;
+  }
+  add(entry, resources, gx, gy = 1, gz = 1) {
+    if (!this.pass) this.pass = this.encoder.beginComputePass({ label: entry });
+    const pipe = this.gpu.pipeline(entry);
+    const entries = resources.map((r, i) => {
+      let buf = r.buffer;
+      if (buf instanceof ArrayBuffer) {
+        const ub = this.device.createBuffer({
+          label: `lkr-uniform-${entry}`, size: Math.max(16, buf.byteLength),
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(ub, 0, buf);
+        this.temps.push(ub);
+        buf = ub;
+      }
+      return { binding: i, resource: { buffer: buf } };
+    });
+    this.pass.setPipeline(pipe);
+    this.pass.setBindGroup(0, this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries }));
+    this.pass.dispatchWorkgroups(gx, gy, gz);
+  }
+  copy(src, dst, bytes) {
+    this.encoder.copyBufferToBuffer(src, 0, dst, 0, bytes);
+  }
+  flush() {
+    if (this.pass) { this.pass.end(); this.pass = null; }
+    this.device.queue.submit([this.encoder.finish()]);
+    for (const b of this.temps) b.destroy();
+    this.temps = [];
+    this._open();
+  }
+}
+
+/**
+ * One solve tile: HQS with robust weights, temporal test, affine + local
+ * motion refinement and the optional sliding-DCT prior. Port of
+ * lkr_solver.cpp Solver::solve (scatter path, residual-confidence weights).
+ *
+ * @param {GPUContext} gpu
+ * @param {object} env { tileFrames (Float32Array K·n·n), motions (Float32Array
+ *                 K·6, in/out), dlocInit (Float32Array K·nb·2 | null), prm }
+ * @returns { x, ns, motions, L, priorCalls }
+ */
+async function solveTile(gpu, env) {
+  const { tileFrames, prm } = env;
+  const K = env.K, n = env.n, s = env.s;
+  const H = s * n, W = H;
+  const HN = H;   // square tiles
+  const HR = 3 * HN * HN;
+  const LRK = K * n * n;
+  const cfa = prm.cfa;
+  const dev = gpu.device;
+
+  // local-block geometry (0 = off)
+  const B = prm.localBlock;
+  const nbx = B > 0 ? cdiv(n, B) : 1, nby = B > 0 ? cdiv(n, B) : 1, nb = nbx * nby;
+  const temporal = prm.temporalK > 0 && prm.robustSpread > 0;
+
+  // ---- buffers -------------------------------------------------------
+  const y = gpu.storageFromData('lkr-y', tileFrames);
+  const init = gpu.storageFromData('lkr-init', env.initImage);
+  const z = new Plane(gpu.zeros('lkr-z', HR * 4), HN, HN);
+  const x = new Plane(gpu.zeros('lkr-x', HR * 4), HN, HN);
+  const z0 = new Plane(gpu.zeros('lkr-z0', HR * 4), HN, HN);
+  const acc = new Plane(gpu.zeros('lkr-acc', HR * 4), HN, HN);
+  const acc2 = new Plane(gpu.zeros('lkr-acc2', HR * 4), HN, HN);
+  const cov = new Plane(gpu.zeros('lkr-cov', HR * 4), HN, HN);   // plain coverage U^T 1
+  const cw = new Plane(gpu.zeros('lkr-cw', HR * 4), HN, HN);     // weighted coverage
+  const ns = new Plane(gpu.zeros('lkr-ns', HN * HN * 4), HN, HN);   // vec4-packed noise map
+  const p = gpu.storageFromData('lkr-p', env.motions);
+  const rr = new Plane(gpu.zeros('lkr-rr', LRK * 4), n, n);
+  const rrt = new Plane(gpu.zeros('lkr-rrt', LRK * 4), n, n);
+  const rwb = new Plane(gpu.zeros('lkr-rw', LRK * 4), n, n);
+  const wtb = new Plane(gpu.zeros('lkr-wt', LRK * 4), n, n);
+  const wvb = new Plane(gpu.zeros('lkr-wv', LRK * 4), n, n);
+  const wrawb = new Plane(gpu.zeros('lkr-wraw', LRK * 4), n, n);
+  const wtr = new Plane(gpu.zeros('lkr-wtr', LRK * 4), n, n);   // temporal weights, start at 1
+  const ebuf = new Plane(gpu.zeros('lkr-e', LRK * 4), n, n);
+  const wmtmp = new Plane(gpu.zeros('lkr-wmin', LRK * 4), n, n);
+  const rwt2 = new Plane(gpu.zeros('lkr-rt2', LRK * 16), n, n);
+  const tdetb = new Plane(gpu.zeros('lkr-tdet', LRK * 4), n, n);
+  const tdrow = new Plane(gpu.zeros('lkr-tdrow', LRK * 4), n, n);   // model-error row sums (lk_wth → lk_wtemp)
+  const dloc = new Plane(gpu.zeros('lkr-dloc', K * nb * 8), nbx, nby);
+  const dtmp = new Plane(gpu.zeros('lkr-dtmp', K * nb * 8), nbx, nby);
+  const G = cdiv(n * n, 64 * 8);
+  const part = new Plane(gpu.zeros('lkr-part', Math.max(K - 1, 1) * G * 27 * 4), G, 1);
+  const blk = new Plane(gpu.zeros('lkr-blk', Math.max(K - 1, 1) * nb * 6 * 4), nbx, nby);
+  // mean-preserve scratch
+  const dz = new Plane(gpu.zeros('lkr-dz', HR * 4), HN, HN);
+  const dzb = new Plane(gpu.zeros('lkr-dzb', HR * 4), HN, HN);
+  { // wtr starts at 1 (no temporal test before the first computation)
+    const ones = new Float32Array(LRK).fill(1);
+    dev.queue.writeBuffer(wtr.buf, 0, ones);
+  }
+  // DCT buffers (created lazily below when the prior is on)
+
+  // z = x = z0 = the start image (upsampled MHC / bilinear of the reference)
+  {
+    const enc = new LkBatcher(gpu);
+    enc.copy(init, z.buf, HR * 4);
+    enc.copy(init, x.buf, HR * 4);
+    enc.copy(init, z0.buf, HR * 4);
+    if (env.dlocInit) dev.queue.writeBuffer(dloc.buf, 0, env.dlocInit);
+    enc.flush();
+  }
+  init.destroy();
+
+  const gridLR = [cdiv(n, 16), cdiv(n, 16)];
+  const gridHR1 = cdiv(HR, 256);
+  const base = {
+    h: n, w: n, s, K, H, W, kOff: B,
+    cfa0: cfa[0], cfa1: cfa[1], cfa2: cfa[2], cfa3: cfa[3],
+    scale: K_FIXED, invScale: 1 / K_FIXED,
+    robA: prm.noiseA, robB: prm.noiseB,
+  };
+  const P = (o) => lkParams({ G: 0, eta: 0, mu: 0, f0: 0, f1: 0, f2: 0, f3: 0, robK: 3, robOn: 0, ...base, ...o });
+
+  const enc = new LkBatcher(gpu);
+  let priorCalls = 0;
+
+  // ---- L bound (Schur): coverage U^T 1 → v, L = max(v) ---------------
+  {
+    enc.add('lk_resid_adj', [{ buffer: cov.buf }, { buffer: y }, { buffer: p },
+      { buffer: acc.buf }, { buffer: dloc.buf }, { buffer: wtb.buf }, { buffer: P({ mode: 2 }) }],
+      gridLR[0], gridLR[1], K);
+    enc.add('lk_zstep', [{ buffer: cov.buf }, { buffer: x.buf }, { buffer: acc.buf },
+      { buffer: P({ mode: 1 }) }], gridHR1);
+    enc.flush();
+  }
+  const nP = cdiv(HR, 8192);
+  {
+    const partials = new Plane(gpu.zeros('lkr-maxp', nP * 4), nP, 1);
+    const scalar = new Plane(gpu.zeros('lkr-maxf', 16), 1, 1);
+    enc.add('lk_max_partials', [{ buffer: cov.buf }, { buffer: partials.buf },
+      { buffer: packUniforms(['u32'], [HR]) }], nP, 1, 1);
+    enc.add('lk_max_final', [{ buffer: partials.buf }, { buffer: scalar.buf },
+      { buffer: packUniforms(['u32'], [nP]) }], 1, 1, 1);
+    enc.flush();
+    const L = new Float32Array(await gpu.readBack(scalar.buf, 4))[0];
+    partials.buf.destroy();
+    scalar.buf.destroy();
+    env.L = Math.max(Number.isFinite(L) ? L : 0, 1e-6);
+  }
+
+  // ---- noise schedule (DPIR-style geometric 10σ → 1σ) -----------------
+  const sig = [];
+  for (let t = 0; t < prm.T; t++)
+    sig.push(prm.T === 1 ? prm.sigmaMax : prm.sigmaMax * (prm.sigmaEnd / prm.sigmaMax) ** (t / (prm.T - 1)));
+  const priorHere = (t) => prm.priorAt.includes(t);
+  const lastPrior = prm.priorAt.length ? Math.max(...prm.priorAt) : -1;
+
+  let temporalStale = true;
+  let nsUsed = false;
+
+  // ---- the HQS loop ---------------------------------------------------
+  for (let t = 0; t < prm.T; t++) {
+    const mu = prm.lam * prm.sigmaNoise ** 2 / sig[t] ** 2;
+    const eta = prm.stepScale / (env.L + mu);
+    const robOn = prm.robust && prm.noiseB > 0 ? Math.max(1, prm.robustPow) : 0;
+    const q = P({ mode: 0, mu, eta, f0: 1e-9, f2: prm.clip, f3: prm.robustTau, robK: prm.robustK, robOn });
+
+    if (temporal && robOn > 0.5 && temporalStale) {
+      temporalStale = false;
+      enc.add('lk_resid', [{ buffer: z0.buf }, { buffer: y }, { buffer: p },
+        { buffer: rrt.buf }, { buffer: dloc.buf }, { buffer: P({ mode: 0, f2: prm.clip }) }],
+        gridLR[0], gridLR[1], K);
+      enc.add('lk_tdet', [{ buffer: rrt.buf }, { buffer: y }, { buffer: tdetb.buf },
+        { buffer: P({ mode: 0, f2: prm.clip }) }], gridLR[0], gridLR[1], K);
+      enc.add('lk_wth', [{ buffer: rrt.buf }, { buffer: y }, { buffer: rwt2.buf },
+        { buffer: tdrow.buf }, { buffer: tdetb.buf },
+        { buffer: P({ mode: 0, f0: TEMPORAL_DETAIL, f2: prm.clip, robA: prm.noiseA, robB: prm.noiseB }) }],
+        gridLR[0], gridLR[1], K);
+      enc.add('lk_wtemp', [{ buffer: rrt.buf }, { buffer: y }, { buffer: rwt2.buf },
+        { buffer: wtr.buf }, { buffer: tdrow.buf },
+        { buffer: P({ mode: 0, f0: TEMPORAL_DETAIL, f2: prm.clip, f3: prm.temporalTau, robK: prm.temporalK, robA: prm.noiseA, robB: prm.noiseB }) }],
+        gridLR[0], gridLR[1], K);
+    }
+
+    // ---- image steps (Eq. 5) ----
+    for (let zs = 0; zs < prm.zSteps; zs++) {
+      if (robOn > 0.5) {
+        if (zs === 0) {
+          enc.add('lk_resid', [{ buffer: z.buf }, { buffer: y }, { buffer: p },
+            { buffer: rr.buf }, { buffer: dloc.buf }, { buffer: q }], gridLR[0], gridLR[1], K);
+          enc.add('lk_weight_e', [{ buffer: rr.buf }, { buffer: y }, { buffer: ebuf.buf },
+            { buffer: q }], gridLR[0], gridLR[1], K);
+          enc.add('lk_weight', [{ buffer: rr.buf }, { buffer: ebuf.buf }, { buffer: rwb.buf },
+            { buffer: wrawb.buf }, { buffer: wvb.buf },
+            { buffer: P({ mode: 0, mu, eta, f0: -1, f2: prm.clip, f3: prm.robustTau, robK: prm.robustK, robOn }) }],
+            gridLR[0], gridLR[1], K);
+          const qm = P({ mode: 0, mu, eta, f0: 0, f2: prm.clip, f3: prm.robustSpread, robK: prm.robustK, robOn });
+          enc.add('lk_weight_minh', [{ buffer: wrawb.buf }, { buffer: wtr.buf }, { buffer: wmtmp.buf },
+            { buffer: qm }], gridLR[0], gridLR[1], K);
+          enc.add('lk_weight_min', [{ buffer: rr.buf }, { buffer: wmtmp.buf }, { buffer: rwb.buf },
+            { buffer: wtb.buf }, { buffer: wvb.buf }, { buffer: qm }], gridLR[0], gridLR[1], K);
+          enc.add('lk_scatter', [{ buffer: rwb.buf }, { buffer: p }, { buffer: acc.buf },
+            { buffer: dloc.buf }, { buffer: q }], gridLR[0], gridLR[1], K);
+          enc.add('lk_zstep', [{ buffer: z.buf }, { buffer: x.buf }, { buffer: acc.buf },
+            { buffer: q }], gridHR1);
+        } else {
+          enc.add('lk_resid_adj_w', [{ buffer: z.buf }, { buffer: y }, { buffer: p },
+            { buffer: acc.buf }, { buffer: dloc.buf }, { buffer: wtb.buf }, { buffer: q }],
+            gridLR[0], gridLR[1], K);
+          enc.add('lk_zstep', [{ buffer: z.buf }, { buffer: x.buf }, { buffer: acc.buf },
+            { buffer: q }], gridHR1);
+        }
+      } else {
+        enc.add('lk_resid_adj', [{ buffer: z.buf }, { buffer: y }, { buffer: p },
+          { buffer: acc.buf }, { buffer: dloc.buf }, { buffer: wtb.buf }, { buffer: q }],
+          gridLR[0], gridLR[1], K);
+        enc.add('lk_zstep', [{ buffer: z.buf }, { buffer: x.buf }, { buffer: acc.buf },
+          { buffer: q }], gridHR1);
+      }
+    }
+
+    // ---- motion step (Eq. 7): affine + local blocks ----
+    const refineNow = prm.motionEvery <= 1 || t < prm.motionWarmup
+      || ((t - prm.motionWarmup) % prm.motionEvery) === prm.motionEvery - 1;
+    if (prm.refineMotion && K > 1 && refineNow) {
+      enc.add('lk_jac', [{ buffer: z.buf }, { buffer: y }, { buffer: p },
+        { buffer: part.buf }, { buffer: wtb.buf }, { buffer: dloc.buf },
+        { buffer: P({ mode: 0, mu, eta, f2: prm.clip, robK: prm.robustK, robOn, G }) }],
+        G, K - 1, 1);
+      enc.add('lk_solve', [{ buffer: part.buf }, { buffer: p },
+        { buffer: P({ mode: 0, f0: 1e-9, G }) }], K - 1, 1, 1);
+      if (B > 0) {
+        enc.add('lk_jacblk', [{ buffer: z.buf }, { buffer: y }, { buffer: p },
+          { buffer: blk.buf }, { buffer: wtb.buf }, { buffer: dloc.buf },
+          { buffer: P({ mode: 0, mu, eta, f2: prm.clip, robK: prm.robustK, robOn }) }],
+          nbx, nby, K - 1);
+        enc.add('lk_solveblk', [{ buffer: blk.buf }, { buffer: dloc.buf }, { buffer: dtmp.buf },
+          { buffer: P({ mode: 0, K: K, f0: prm.localLambda, f1: prm.localFloor }) }],
+          cdiv(K * nb, 64), 1, 1);
+        enc.copy(dtmp.buf, dloc.buf, K * nb * 8);   // Jacobi ping-pong
+      }
+      temporalStale = true;
+    }
+
+    // ---- prior x-step (sliding DCT) ----
+    const usePrior = priorHere(t);
+    if (usePrior && prm.prior) {
+      priorCalls++;
+      // equalization: weighted coverage → per-pixel noise factor (GPU → ns)
+      const covNow = prm.equalizeNoise && robOn > 0.5;
+      if (covNow) {
+        enc.add('lk_scatter', [{ buffer: wvb.buf }, { buffer: p }, { buffer: acc2.buf },
+          { buffer: dloc.buf }, { buffer: q }], gridLR[0], gridLR[1], K);
+        enc.add('lk_zstep', [{ buffer: cw.buf }, { buffer: x.buf }, { buffer: acc2.buf },
+          { buffer: P({ mode: 1 }) }], gridHR1);
+        enc.add('lk_nscale', [{ buffer: cov.buf }, { buffer: cw.buf }, { buffer: ns.buf },
+          { buffer: P({ K }) }], cdiv(cdiv(HN * HN, 4), 64), 1, 1);
+        nsUsed = true;
+      }
+      // mean preservation: x += lowpass(z - x) BEFORE the prior overwrites x
+      // (the C++ applies it to the prior OUTPUT after each prior call — same
+      // net effect: the next iteration and the final image see a
+      // mean-preserved x; doing it on the running x avoids a z readback).
+      // Encoded AFTER the prior below, on the prior's output.
+      enc.flush();
+
+      // DCT x-step: x starts at 0, accumulates the Hann-weighted blocks
+      dev.queue.writeBuffer(x.buf, 0, env.zeroHR);
+      const dctEnc = new LkBatcher(gpu);
+      const denom = prm.noiseA * 0.18 + prm.noiseB;
+      const d = {
+        H, W, ny: (H - 8) / 4 + 1, nx: (W - 8) / 4 + 1,
+        ixo: H, hasNs: covNow ? 1 : 0,
+        sigma2: (sig[t] * prm.priorGain) ** 2,
+        lvA: denom > 0 ? prm.noiseA / denom : 0,
+        lvB: denom > 0 ? prm.noiseB / denom : 1,
+        kY2: prm.dctLuma ** 2, kC2: prm.dctChroma ** 2,
+        wbR: prm.wb[0], wbG: prm.wb[1], wbB: prm.wb[2],
+        darkLevel: prm.dctDarkLevel, darkCap: prm.dctDarkCap, darkLuma: prm.dctDarkLuma,
+      };
+      const gx2 = cdiv(cdiv(d.nx, 2), 4), gy2 = cdiv(cdiv(d.ny, 2), 4);
+      for (const entry of ['lk_dct_y', 'lk_dct_u', 'lk_dct_v']) {
+        for (const py of [0, 1]) {
+          for (const px of [0, 1]) {
+            dctEnc.add(entry, [{ buffer: z.buf }, { buffer: x.buf }, { buffer: ns.buf },
+              { buffer: env.iw.buf }, { buffer: env.nv.buf }, { buffer: dctParams({ ...d, py, px }) }],
+              gx2, gy2, 1);
+          }
+        }
+      }
+      dctEnc.add('lk_dct_yuv', [{ buffer: x.buf }, { buffer: dctParams({ ...d, py: 0, px: 0 }) }],
+        cdiv(W / 4, 16), cdiv(H, 16), 1);
+      dctEnc.flush();
+
+      // mean-preserve the prior's output on the GPU (x += lowpass²(z − x))
+      const bp = packUniforms(['i32', 'i32', 'i32', 'i32'], [W, H, MEAN_PRESERVE, 0]);
+      const bpV = packUniforms(['i32', 'i32', 'i32', 'i32'], [W, H, MEAN_PRESERVE, 1]);
+      enc.add('lk_dzsub', [{ buffer: z.buf }, { buffer: x.buf }, { buffer: dz.buf },
+        { buffer: packUniforms(['u32'], [HR]) }], cdiv(HR, 256), 1, 1);
+      enc.add('lk_boxblur', [{ buffer: dz.buf }, { buffer: dzb.buf }, { buffer: bp }],
+        cdiv(W, 16), cdiv(H, 16), 3);
+      enc.add('lk_boxblur', [{ buffer: dzb.buf }, { buffer: dz.buf }, { buffer: bpV }],
+        cdiv(W, 16), cdiv(H, 16), 3);
+      enc.add('lk_boxblur', [{ buffer: dz.buf }, { buffer: dzb.buf }, { buffer: bp }],
+        cdiv(W, 16), cdiv(H, 16), 3);
+      enc.add('lk_boxblur', [{ buffer: dzb.buf }, { buffer: dz.buf }, { buffer: bpV }],
+        cdiv(W, 16), cdiv(H, 16), 3);
+      enc.add('lk_dadd', [{ buffer: dz.buf }, { buffer: x.buf },
+        { buffer: packUniforms(['u32'], [HR]) }], cdiv(HR, 256), 1, 1);
+    }
+    enc.flush();
+  }
+
+  // ---- final readback -------------------------------------------------
+  // No prior on: the data fit z IS the result (the C++ copies x = z at the
+  // scheduled "identity" prior iterations; the last one is the final one).
+  if (!prm.prior) {
+    const fin = new LkBatcher(gpu);
+    fin.copy(z.buf, x.buf, HR * 4);
+    fin.flush();
+  }
+  const xOut = new Float32Array(await gpu.readBack(x.buf, HR * 4));
+  const zOut = prm.prior ? new Float32Array(await gpu.readBack(z.buf, HR * 4)) : xOut;
+  const nsOut = nsUsed ? new Float32Array(await gpu.readBack(ns.buf, HN * HN * 4)) : null;
+  const motionsOut = new Float32Array(await gpu.readBack(p, K * 6 * 4));
+
+  // y and p are plain GPUBuffers (storageFromData), the rest are Planes
+  y.destroy();
+  p.destroy();
+  for (const b of [z, x, z0, acc, acc2, cov, cw, ns, rr, rrt, rwb, wtb, wvb,
+    wrawb, wtr, ebuf, wmtmp, rwt2, tdetb, tdrow, dloc, dtmp, part, blk, dz, dzb]) b.buf.destroy();
+
+  return { x: xOut, z: zOut, ns: nsOut, motions: motionsOut, L: env.L, priorCalls };
+}
+
+/**
+ * LK-Reloaded align+merge. Same signature as the other merge modules.
+ */
+export async function alignMergeLkr(gpu, frames, options, onProgress) {
+  const t0 = performance.now();
+  const nImages = frames.length;
+  const { width: W, height: H } = frames[0];
+  if (W % 2 || H % 2) throw new Error(`LK-Reloaded needs even frame dimensions, got ${W}×${H}`);
+  const s = Math.max(1, Math.min(2, Math.round(options.zoom ?? 1)));
+  const prior = options.dctPrior !== false;
+
+  const cfa = Array.isArray(frames[0].cfa) && frames[0].cfa.length === 4 ? frames[0].cfa : [0, 1, 1, 2];
+  const black = frames[0].blackLevel;
+  const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
+  // luminance weights use the as-shot gains unless the samples are already
+  // white-balanced in-file (sNEF etc.)
+  const wbRaw = frames[0].whiteBalance;
+  const wb = (wbRaw && !frames[0].whiteBalanceApplied) ? [wbRaw[0], 1, wbRaw[2]] : [1, 1, 1];
+
+  // per-channel mean black pedestal for the output DNG (like the SR path)
+  const blackSum = [0, 0, 0], blackCnt = [0, 0, 0];
+  for (let i = 0; i < 4; i++) {
+    const c = Math.min(2, Math.max(0, cfa[i] | 0));
+    blackSum[c] += black[i]; blackCnt[c] += 1;
+  }
+  const black3 = blackSum.map((v, c) => v / Math.max(1, blackCnt[c]));
+
+  // ---- 1) the burst's own noise fit (whole reference frame) ------------
+  onProgress?.({ stage: 'noise', frame: 0, total: nImages });
+  const refNorm = new Float32Array(W * H);
+  {
+    const data = frames[0].data;
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      for (let xx = 0; xx < W; xx++) {
+        const cell = ((y & 1) << 1) | (xx & 1);
+        refNorm[row + xx] = (data[row + xx] - black[cell]) / Math.max(1, white - black[cell]);
+      }
+    }
+  }
+  const sigma = Math.max(noiseSigma(refNorm, H, W, cfa), 1e-6);
+  const { a: noiseA, b: noiseB } = noiseAB(refNorm, H, W, cfa);
+  // Degenerate fit (too few unclipped flat blocks): fall back to the
+  // level-independent MAD sigma as read noise.
+  let noiseBFit = noiseB;
+  if (noiseA <= 0 && noiseB < 0.25 * sigma * sigma) noiseBFit = sigma * sigma;
+  // auto look level 0 (clean daylight) .. 1 (night) from the noise model at
+  // mid-grey; blends the robustness / equalization / prior endpoints.
+  const sl = noiseA > 0 ? Math.sqrt(noiseA * 0.18 + noiseBFit) : sigma;
+  const look = Math.min(1, Math.max(0, (Math.log(Math.max(sl, 1e-6)) - Math.log(0.0025))
+    / (Math.log(0.012) - Math.log(0.0025))));
+  const priorGain = (LOOK_DAY_PRIOR + look * (LOOK_NIGHT_PRIOR - LOOK_DAY_PRIOR))
+    * lkrPriorScale(options.noiseReduction);
+  const robustK = ROBUST_K_DAY + look * (ROBUST_K_NIGHT - ROBUST_K_DAY);
+  const robustPow = ROBUST_POW_DAY + look * (ROBUST_POW_NIGHT - ROBUST_POW_DAY);
+  const equalizeStrength = EQUALIZE_DAY + look * (EQUALIZE_NIGHT - EQUALIZE_DAY);
+  const shadowChroma = SHADOW_CHROMA * (1 - look);
+  const localLambda = Math.min(5, LOCAL_LAMBDA * Math.max(1, (sl / 0.0025) ** 2));
+
+  // ---- 2) per-frame exposure gain (AE steps inside a burst) ------------
+  const bin = Math.max(W, H) >= 2048 ? 4 : 2;
+  const gw = Math.floor(W / bin), gh = Math.floor(H / bin);
+  const gain = new Array(nImages).fill(1.0);
+  {
+    const refGrey = binnedGrey(frames[0].data, W, 0, 0, gw, gh, bin, black, white);
+    const mref = greyMedian(refGrey);
+    if (mref > 0) {
+      for (let k = 1; k < nImages; k++) {
+        const mg = greyMedian(binnedGrey(frames[k].data, W, 0, 0, gw, gh, bin, black, white));
+        if (mg > 0) {
+          const gk = mref / mg;
+          if (gk > 0.8 && gk < 1.25 && Math.abs(gk - 1.0) > 0.002) gain[k] = gk;
+        }
+      }
+    }
+  }
+
+  // ---- 3) coarse alignment: block-matching grids → per-frame affines ---
+  onProgress?.({ stage: 'coarse-align', frame: 0, total: nImages });
+  const { tileSize, searchDistance } = options;
+  const alignment = deriveAlignmentSetup(W, H, tileSize, searchDistance);
+  const { padX, padY } = alignment;
+  const gridGeom = alignmentGridGeometry(
+    Math.floor((W + 2 * padX) / 2), Math.floor((H + 2 * padY) / 2),
+    alignment.downscaleFactorArray, alignment.tileSizeArray);
+  const { nTilesX, nTilesY, downscale } = gridGeom;
+  const tileSensor = alignment.tileSizeArray[0];
+  const halfTile = tileSensor / 2;
+
+  const grids = new Array(nImages).fill(null);
+  let alignMs = 0;
+  {
+    const ta = performance.now();
+    const prealigned = options.prealigned ?? null;
+    const compBlackMean = (f) => f.blackLevel.reduce((p, q) => p + q, 0) / 4;
+    if (prealigned) {
+      // the inspection already aligned every frame on the same grid geometry
+      for (let f = 1; f < nImages; f++) {
+        const pre = prealigned[f];
+        if (!pre) throw new Error('LK-Reloaded: incomplete prealigned grid set');
+        if (pre.w !== nTilesX || pre.h !== nTilesY) {
+          throw new Error(`LK-Reloaded: prealigned grid ${pre.w}×${pre.h} does not match the derived tile grid ${nTilesX}×${nTilesY}`);
+        }
+        grids[f] = pre.texels;
+      }
+    } else {
+      const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
+      const refPyramid = buildPyramid(gpu, refPadded, alignment.downscaleFactorArray, compBlackMean(frames[0]));
+      refPadded.buf.destroy();
+      for (let f = 1; f < nImages; f++) {
+        const cp = await prepareFrame(gpu, frames[f], padX, padY);
+        const { warped, alignment: grid32 } = alignTextureEx(gpu, refPyramid, cp, {
+          nLevels: alignment.nLevels, downscaleFactorArray: alignment.downscaleFactorArray,
+          tileSizeArray: alignment.tileSizeArray, compBlackMean: compBlackMean(frames[f]),
+        });
+        warped.buf.destroy();
+        grids[f] = new Int32Array(await gpu.readBack(grid32.buf, nTilesX * nTilesY * 8));
+        grid32.buf.destroy();
+        cp.buf.destroy();
+      }
+      for (const p of refPyramid) p.buf.destroy();
+    }
+    alignMs = performance.now() - ta;
+  }
+
+  // affine per comparison frame: robust LS over the grid's tile flows
+  // (q = u − d from the warp convention: warped(ref) = comp(ref + d)).
+  const affine = new Array(nImages).fill(null);
+  for (let f = 1; f < nImages; f++) {
+    const tex = grids[f];
+    let samples = [];
+    for (let ty = 0; ty < nTilesY; ty++)
+      for (let tx = 0; tx < nTilesX; tx++) {
+        const o = (ty * nTilesX + tx) * 2;
+        const fx = tex[o], fy = tex[o + 1];
+        if (Math.abs(fx) > 1e6 || Math.abs(fy) > 1e6) continue;   // unset texel
+        const ux = (tx + 1) * halfTile - 0.5 - padX;
+        const uy = (ty + 1) * halfTile - 0.5 - padY;
+        samples.push([[ux, uy], [ux - fx * downscale, uy - fy * downscale]]);
+      }
+    let A = fitAffine(samples);
+    // reject outliers (flat-tile garbage) and refit
+    const keep = [];
+    for (const [u, q] of samples) {
+      const qx = A[0] * u[0] + A[1] * u[1] + A[2];
+      const qy = A[3] * u[0] + A[4] * u[1] + A[5];
+      if (Math.hypot(qx - q[0], qy - q[1]) < 4) keep.push([u, q]);
+    }
+    if (keep.length >= 6) A = fitAffine(keep);
+    affine[f] = A;
+  }
+
+  // ---- 4) tile schedule ------------------------------------------------
+  let tileEdge = Math.min(TILE, W, H);
+  tileEdge &= prior && s === 1 ? ~3 : ~1;   // DCT needs H,W % 4 at 1x
+  const ov = Math.min(OVERLAP, tileEdge >> 2) & ~1;
+  const step = tileEdge - ov;
+  const starts = (len) => {
+    const v = [];
+    if (len <= tileEdge) { v.push(0); return v; }
+    for (let p = 0; p + tileEdge < len; p += step) v.push(p);
+    v.push(len - tileEdge);
+    return v;
+  };
+  const xs = starts(W), ys = starts(H);
+  const jobs = [];
+  for (let yi = 0; yi < ys.length; yi++)
+    for (let xi = 0; xi < xs.length; xi++)
+      jobs.push({ gx: xs[xi], gy: ys[yi], L: xi > 0, R: xi + 1 < xs.length, T: yi > 0, B: yi + 1 < ys.length });
+
+  const outW = s * W, outH = s * H;
+  const rgb = new Float32Array(outW * outH * 3);
+  const HN = s * tileEdge, ovh = s * ov;
+  const wgt = (v, lo, hi) => {
+    let w = 1.0;
+    if (lo && ovh > 0) w = Math.min(w, (v + 0.5) / ovh);
+    if (hi && ovh > 0) w = Math.min(w, (HN - v - 0.5) / ovh);
+    return Math.max(w, 1e-4);
+  };
+
+  // shared DCT scratch (inverse Hann window + per-block noise level)
+  const ny = (HN - 8) / 4 + 1, nx = (HN - 8) / 4 + 1;
+  const iw = new Plane(gpu.zeros('lkr-iw', (2 * HN + 8) * 4), (2 * HN + 8) / 4, 1);
+  const nv = new Plane(gpu.zeros('lkr-nv', ny * nx * 4), nx, ny);
+  {
+    // inverse Hann overlap sum per row, then per column (vec4 slots)
+    const win = [0.03806023, 0.30865828, 0.69134172, 0.96193977, 0.96193977, 0.69134172, 0.30865828, 0.03806023];
+    const iwData = new Float32Array(2 * HN + 8);
+    const axis = (nLen, blocks, out, off) => {
+      const sum = new Float32Array(nLen);
+      for (let b = 0; b < blocks; b++)
+        for (let i = 0; i < 8; i++) sum[b * 4 + i] += win[i];
+      for (let i = 0; i < nLen; i++) out[off + i] = 1 / sum[i];
+    };
+    axis(HN, ny, iwData, 0);
+    axis(HN, nx, iwData, HN);
+    gpu.device.queue.writeBuffer(iw.buf, 0, iwData);
+  }
+  const zeroHR = new Uint8Array(HN * HN * 12);
+
+  const prm = {
+    T: T_ITERATIONS, zSteps: Z_STEPS,
+    priorAt: prior ? [1, 3, 5, 7] : [],
+    prior,
+    sigmaNoise: sigma, sigmaMax: SCHEDULE_MAX * sigma, sigmaEnd: SCHEDULE_END * sigma,
+    lam: 1.0, stepScale: STEP_SCALE,
+    refineMotion: true, motionEvery: MOTION_EVERY, motionWarmup: MOTION_WARMUP,
+    robust: true, robustK, robustPow, robustTau: ROBUST_TAU, robustSpread: ROBUST_SPREAD,
+    temporalK: TEMPORAL_K, temporalTau: TEMPORAL_TAU,
+    equalizeNoise: true, equalizeStrength,
+    localBlock: LOCAL_BLOCK, localLambda, localFloor: LOCAL_FLOOR,
+    meanPreserveR: MEAN_PRESERVE,
+    notch: true, grain: 0.0, clip: CLIP, highlightDesat: true, shadowChroma, shadowBoost: 0.0,
+    priorGain, dctLuma: DCT_LUMA, dctChroma: DCT_CHROMA,
+    dctDarkLevel: DCT_DARK_LEVEL, dctDarkCap: DCT_DARK_CAP, dctDarkLuma: DCT_DARK_LUMA,
+    noiseA, noiseB: noiseBFit, sigma, look, wb, cfa, gain,
+  };
+
+  // per-tile scratch reused across tiles
+  const tileFrames = new Float32Array(nImages * tileEdge * tileEdge);
+  const motions = new Float32Array(nImages * 6);
+  const nblocks = cdiv(tileEdge, LOCAL_BLOCK);
+  const dlocInit = new Float32Array(nImages * nblocks * nblocks * 2);
+  let priorMsTotal = 0;
+  let maxL = 0;
+  let lastMotions = null;
+
+  // ---- 5) tiles --------------------------------------------------------
+  for (let ji = 0; ji < jobs.length; ji++) {
+    const tt = performance.now();
+    const job = jobs[ji];
+    const { gx, gy } = job;
+    // 5a. load + normalize the K tile crops (clipped samples stay clipped)
+    const tLoad0 = performance.now();
+    for (let k = 0; k < nImages; k++) {
+      const data = frames[k].data;
+      const base = k * tileEdge * tileEdge;
+      const gk = gain[k];
+      for (let i = 0; i < tileEdge; i++) {
+        const y = gy + i;
+        const row = y * W;
+        const rb = ((y & 1) << 1);
+        for (let j = 0; j < tileEdge; j++) {
+          const x = gx + j;
+          const cell = rb | (x & 1);
+          const v = (data[row + x] - black[cell]) / Math.max(1, white - black[cell]);
+          tileFrames[base + i * tileEdge + j] = v >= CLIP ? 1.0 : v * gk;
+        }
+      }
+    }
+    const loadMs = performance.now() - tLoad0;
+    // 5b. start image: coherent MHC (or bilinear) of the reference tile
+    const startRGB = prm.mhcInit === false
+      ? demosaicBilinear(tileFrames.subarray(0, tileEdge * tileEdge), tileEdge, tileEdge, cfa)
+      : mhcCoherent(tileFrames.subarray(0, tileEdge * tileEdge), tileEdge, tileEdge, cfa);
+    const initImage = upsampleBilinear(startRGB, 3, tileEdge, tileEdge, s);
+
+    // 5c. motions: the frame's global affine re-expressed in tile coords
+    // (t' = A o + t - o), like lkr_full.cpp's per-tile setup.
+    for (let k = 0; k < nImages; k++) {
+      if (k === 0 || !affine[k]) {
+        motions.set([1, 0, 0, 0, 1, 0], k * 6);
+      } else {
+        const A = affine[k];
+        const tx = A[0] * gx + A[1] * gy + A[2] - gx;
+        const ty = A[3] * gx + A[4] * gy + A[5] - gy;
+        motions.set([A[0], A[1], tx, A[3], A[4], ty], k * 6);
+      }
+    }
+    // 5d. local-field seed from the block grid residuals (replaces the
+    // desktop's per-tile LkAffine pre-refinement; solver GN does the rest).
+    dlocInit.fill(0);
+    if (LOCAL_BLOCK > 0) {
+      for (let k = 1; k < nImages; k++) {
+        const tex = grids[k];
+        const A = affine[k];
+        for (let by = 0; by < nblocks; by++)
+          for (let bx = 0; bx < nblocks; bx++) {
+            const ulx = (bx + 0.5) * LOCAL_BLOCK, uly = (by + 0.5) * LOCAL_BLOCK;
+            const usx = ulx + gx, usy = uly + gy;
+            // predicted shift of this block under the tile affine (LR px)
+            const px_ = (A[0] - 1) * ulx + A[1] * uly + (A[0] * gx + A[1] * gy + A[2] - gx);
+            const py_ = A[3] * ulx + (A[4] - 1) * uly + (A[3] * gx + A[4] * gy + A[5] - gy);
+            // nearest grid texel at this position (padded half-res coords)
+            const gxf = Math.round((usx + padX + 0.5) / halfTile - 1);
+            const gyf = Math.round((usy + padY + 0.5) / halfTile - 1);
+            const cx = Math.min(nTilesX - 1, Math.max(0, gxf));
+            const cy = Math.min(nTilesY - 1, Math.max(0, gyf));
+            const o = (cy * nTilesX + cx) * 2;
+            let dx = tex[o] * downscale - px_;
+            let dy = tex[o + 1] * downscale - py_;
+            dx = Math.min(4, Math.max(-4, dx));
+            dy = Math.min(4, Math.max(-4, dy));
+            const bi = (k * nblocks + by) * nblocks + bx;
+            dlocInit[bi * 2] = dx;
+            dlocInit[bi * 2 + 1] = dy;
+          }
+      }
+    }
+
+    // 5e. solve
+    const res = await solveTile(gpu, {
+      tileFrames, initImage, motions, dlocInit,
+      K: nImages, n: tileEdge, s,
+      prm: { ...prm, mhcInit: true },
+      zeroHR,
+      iw, nv,
+    });
+    maxL = Math.max(maxL, res.L);
+    priorMsTotal += res.priorCalls;
+    lastMotions = res.motions;
+
+    // 5f. finishing: shadow weight from the final data fit, then FinishLook
+    const shadow = shadowWeight(res.z, HN, HN, { noiseA, noiseB: noiseBFit, wb });
+    const nsHR = res.ns ? unpackNs(res.ns, HN * HN) : null;
+    finishLook(res.z, res.x, HN, HN, {
+      notch: prm.notch, grain: prm.grain, clip: prm.clip, highlightDesat: prm.highlightDesat,
+      shadowChroma: prm.shadowChroma, shadowBoost: prm.shadowBoost, wb,
+      equalizeStrength,
+    }, nsHR, shadow);
+
+    // 5g. feather-blend into the output (raw code units: the DNG's per-
+    // channel black pedestal is re-added here, once)
+    const HWt = HN * HN;
+    for (let Y = 0; Y < HN; Y++) {
+      const wy = wgt(Y, job.T, job.B);
+      const oyy = s * gy + Y;
+      if (oyy < 0 || oyy >= outH) continue;
+      const orow = oyy * outW;
+      for (let X = 0; X < HN; X++) {
+        const oxx = s * gx + X;
+        if (oxx < 0 || oxx >= outW) continue;
+        const w = wy * wgt(X, job.L, job.R);
+        const i = Y * HN + X;
+        const o = (orow + oxx) * 3;
+        rgb[o] += w * (black3[0] + res.x[i] * (white - black3[0]));
+        rgb[o + 1] += w * (black3[1] + res.x[HWt + i] * (white - black3[1]));
+        rgb[o + 2] += w * (black3[2] + res.x[2 * HWt + i] * (white - black3[2]));
+      }
+    }
+    onProgress?.({
+      stage: 'lkr', frame: ji + 1, total: jobs.length,
+      // field-compatible with the other merges' per-frame progress log
+      // (prepare = tile load+normalize, align = coarse affine, merge = solve+finish)
+      timings: { prepareMs: loadMs, alignMs: 0, mergeMs: performance.now() - tt - loadMs, totalMs: performance.now() - tt },
+    });
+    await gpu.device.queue.onSubmittedWorkDone();
+  }
+
+  iw.buf.destroy();
+  nv.buf.destroy();
+
+  // ---- 6) output: clamp to 16-bit raw code units -----------------------
+  const pixels = new Uint16Array(outW * outH * 3);
+  const lim = Math.min(white, 65535);
+  for (let i = 0; i < pixels.length; i++) {
+    pixels[i] = Math.max(0, Math.min(lim, Math.round(rgb[i])));
+  }
+
+  // per-frame motion summary for the log (mean |t| of the final affines of
+  // the last-solved tile)
+  const motionSummary = [];
+  if (lastMotions) {
+    for (let k = 1; k < nImages; k++) {
+      const o = k * 6;
+      motionSummary.push({ tx: lastMotions[o + 2], ty: lastMotions[o + 5] });
+    }
+  }
+
+  const tEnd = performance.now();
+  return {
+    width: outW,
+    height: outH,
+    pixels,
+    timings: {
+      prepareMs: 0,
+      alignMs,
+      finalizeMs: tEnd - t0,
+      totalMs: tEnd - t0,
+      frames: [],
+    },
+    zoom: s,
+    noise: { sigma, a: noiseA, b: noiseBFit, look, L: maxL },
+    params: {
+      iterations: prm.T, zSteps: prm.zSteps, prior, localBlock: prm.localBlock,
+      tiles: jobs.length, tile: tileEdge, overlap: ov, priorCalls: priorMsTotal,
+      robustK, equalizeStrength, priorGain,
+    },
+    motions: motionSummary,
+  };
+}
+
+// Unpack the vec4-packed per-pixel noise map to a plain HN*HN array.
+function unpackNs(packed, count) {
+  const out = new Float32Array(count);
+  for (let q = 0; q * 4 < count; q++) {
+    const b = q * 4;
+    for (let t = 0; t < 4 && b + t < count; t++) out[b + t] = packed[q * 4 + t];
+  }
+  return out;
+}

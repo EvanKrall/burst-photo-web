@@ -12,6 +12,7 @@ import { WGSL } from './kernels.js';
 import { alignMergeSpatial } from './pipeline.js';
 import { alignMergeFrequencyDomain } from './merge_frequency.js';
 import { alignMergeSuperres } from './merge_superres.js';
+import { alignMergeLkr } from './merge_lkreloaded.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
 import { decodeRaw } from './raw.js';
@@ -72,6 +73,7 @@ const DEFAULT_TIMINGS = { // ms, used until localStorage has real measurements
   alignMergePerShot: 900,
   alignMergePerShotHQ: 3600,
   alignMergePerShotSR: 2600,
+  alignMergePerShotLKR: 1400,
   dng: 500,
   preview: 500,
 };
@@ -110,13 +112,14 @@ function recordTiming(key, ms) {
 
 // Re-weight the bar for a burst of nShots: scale the per-shot stages by shot
 // count, keep the constant stages fixed, normalize the widths to [0, 1].
-// algorithm: 'fast' | 'hq' | 'sr' (all super-res zoom levels share one estimate).
+// algorithm: 'fast' | 'hq' | 'sr' | 'lkr' (zoom levels share one estimate each)
 function planStageWidths(nShots, algorithm = 'fast') {
   const est = loadTimingEstimates();
   const weight = {
     decode: est.decodePerShot * nShots,
     alignMerge: (algorithm === 'hq' ? est.alignMergePerShotHQ
       : algorithm === 'sr' ? est.alignMergePerShotSR
+      : algorithm === 'lkr' ? est.alignMergePerShotLKR
       : est.alignMergePerShot) * nShots,
     dng: est.dng,
     preview: est.preview,
@@ -131,10 +134,12 @@ function planStageWidths(nShots, algorithm = 'fast') {
 }
 
 // Merge-algorithm select value → the keys used for planning/timings/logging.
-// 'sr1' | 'sr2' | 'sr3' select the super-resolution merge at a zoom factor.
+// 'sr1' | 'sr2' | 'sr3' select the super-resolution merge at a zoom factor;
+// 'lk1' | 'lk2' select the LK-Reloaded merge at a scale factor.
 function algorithmSetting() {
   const value = document.getElementById('mergeAlgorithm').value;
   if (value.startsWith('sr')) return { algorithm: 'sr', zoom: Number(value.slice(2)) || 1 };
+  if (value.startsWith('lk')) return { algorithm: 'lkr', zoom: Number(value.slice(2)) || 1 };
   return { algorithm: value === 'hq' ? 'hq' : 'fast', zoom: 1 };
 }
 
@@ -460,6 +465,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     tileSize: Number(document.getElementById('tileSize').value),
     searchDistance: Number(document.getElementById('searchDistance').value),
     noiseReduction: overrides?.noiseReduction ?? Number(document.getElementById('noiseReduction').value),
+    dctPrior: document.getElementById('lkrPrior').checked,
   };
   // validate the reuse offer (grid presence is guaranteed — the inspection aligned
   // every frame — but stay defensive)
@@ -481,7 +487,9 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     ? 'frequency domain (higher quality)'
     : algorithm === 'sr'
       ? `super-resolution ${zoom}× (Wronski 2019) — RGB output, linear DNG`
-      : 'spatial domain (fast)';
+      : algorithm === 'lkr'
+        ? `LK-Reloaded ${zoom}× (Lecouat 2021) — RGB output, linear DNG${options.dctPrior ? ', DCT prior' : ', no prior'}`
+        : 'spatial domain (fast)';
   if (!quiet) {
     log(`${prealigned ? 'Merging' : 'Aligning & merging'} ${frames.length} frames (${algoName}, tile=${options.tileSize}, search=${options.searchDistance}, noise=${options.noiseReduction})${prealigned ? ' — reusing the inspection alignment' : ''}…`);
     if (prealigned) log(`reference: frame ${String(refIdxCapture).padStart(2, '0')} (inspection reference) — the per-frame pyramid search is skipped.`);
@@ -489,6 +497,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
 
   const mergeFn = algorithm === 'hq' ? alignMergeFrequencyDomain
     : algorithm === 'sr' ? alignMergeSuperres
+    : algorithm === 'lkr' ? alignMergeLkr
     : alignMergeSpatial;
   const result = await mergeFn(gpu, frames, { ...options, zoom, prealigned }, (p) => {
     if (quiet) return;
@@ -518,6 +527,14 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
         for (let k = 0; k < fl.texels.length; k += 2) { mx.push(fl.texels[k]); my.push(fl.texels[k + 1]); }
         log(`frame ${i + 1}: LK flow median (${med(mx).toFixed(2)}, ${med(my).toFixed(2)}) level-0 px`);
       }
+    } else if (algorithm === 'lkr') {
+      log(`align+merge: ${result.timings.totalMs.toFixed(0)} ms — ` +
+          `${result.zoom}× → ${result.width}×${result.height} RGB, ${result.params.tiles} tiles of ${result.params.tile} px ` +
+          `(${result.params.iterations} HQS iterations × ${result.params.zSteps} image steps${result.params.prior ? ', sliding-DCT prior' : ', no prior'})`);
+      log(`noise: σ=${result.noise.sigma.toFixed(5)}, a=${result.noise.a.toExponential(2)}, b=${result.noise.b.toExponential(2)} ` +
+          `(look ${Math.round(result.noise.look * 100)}% night), operator bound L=${result.noise.L.toFixed(1)}`);
+      const sm = result.motions.map((m) => `(${m.tx.toFixed(2)}, ${m.ty.toFixed(2)})`).join(' ');
+      if (sm) log(`refined tile translations (last tile, px): ${sm}`);
     } else {
       log(`align+merge: ${result.timings.alignMergeMs.toFixed(0)} ms ` +
           `(prepare ${result.timings.prepareMs.toFixed(0)} ms, finalize ${result.timings.finalizeMs.toFixed(0)} ms) — noise_sd=${result.noiseSd.toFixed(2)}`);
@@ -529,15 +546,16 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   // enqueueing long before the GPU drains, and the drain lands in the final
   // readBack.
   const timingKey = algorithm === 'hq' ? 'alignMergePerShotHQ'
-    : algorithm === 'sr' ? 'alignMergePerShotSR' : 'alignMergePerShot';
+    : algorithm === 'sr' ? 'alignMergePerShotSR'
+    : algorithm === 'lkr' ? 'alignMergePerShotLKR'
+    : 'alignMergePerShot';
   recordTiming(timingKey, result.timings.totalMs / frames.length);
 
   // ---- inspector payload (DNG write + download link stay with the UI-flow caller) ----
   const refMeta = frames[0];
   const n = frames.length;
-  const isSr = algorithm === 'sr';
-  // super-resolution output is full RGB (linear DNG) — black level per channel
-  const srBlack3 = isSr
+  const isLinear = algorithm === 'sr' || algorithm === 'lkr';   // full RGB (linear DNG) — black level per channel
+  const srBlack3 = isLinear
     ? (() => {
         const sum = [0, 0, 0], cnt = [0, 0, 0];
         const cfa = Array.isArray(refMeta.cfa) && refMeta.cfa.length === 4 ? refMeta.cfa : [0, 1, 1, 2];
@@ -564,8 +582,8 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     pixels: result.pixels,
     width: result.width,
     height: result.height,
-    blackLevel: isSr ? srBlack3 : refMeta.blackLevel,
-    linear: isSr,
+    blackLevel: isLinear ? srBlack3 : refMeta.blackLevel,
+    linear: isLinear,
     whiteLevel: refMeta.whiteLevel,
     cfa: refMeta.cfa,
     colorMatrix: refMeta.colorMatrix,
@@ -688,7 +706,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     recordTiming('dng', performance.now() - tDng);
     log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB)${payload.linear ? ' — linear RGB (pre-demosaicked, PhotometricInterpretation 34892)' : ''}`);
     const blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
-    const filename = payload.name.replace(/\.dng$/i, '') + (payload.linear ? `_superres${payload.mergeContext.zoom}x_web.dng` : '_merged_web.dng');
+    const filename = payload.name.replace(/\.dng$/i, '') + (payload.linear ? (payload.mergeContext.algorithm === 'lkr' ? `_lkreloaded${payload.mergeContext.zoom}x_web.dng` : `_superres${payload.mergeContext.zoom}x_web.dng`) : '_merged_web.dng');
     downloadLink.href = URL.createObjectURL(blob);
     downloadLink.download = filename;
     downloadLink.classList.remove('disabled');
@@ -746,7 +764,7 @@ function updateProcessBtn() {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior'];
 
 function loadSettings() {
   let saved;

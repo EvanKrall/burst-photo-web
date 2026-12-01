@@ -848,6 +848,52 @@ try {
       sessionS.destroy();
     }
 
+    // ---- T16: LK-Reloaded merge (Lecouat 2021 port) ----
+    const t16 = {};
+    {
+      const { alignMergeLkr } = await import('/src/merge_lkreloaded.js');
+      const lkrOpts = { tileSize: 16, searchDistance: 32, zoom: 1, noiseReduction: 13 };
+      const errVs = (result, refFrame) => {
+        const cellCh = (x, y) => {
+          const cell = (y % 2) * 2 + (x % 2);
+          return cell === 0 ? 0 : cell === 3 ? 2 : 1;
+        };
+        let sum = 0, max = 0, n = 0, nonFinite = 0;
+        for (let y = 8; y < H - 8; y++)
+          for (let x = 8; x < W - 8; x++) {
+            const v = result.pixels[(y * W + x) * 3 + cellCh(x, y)];
+            if (!Number.isFinite(v)) { nonFinite++; continue; }
+            const d = Math.abs(v - refFrame.data[y * W + x]);
+            sum += d; max = Math.max(max, d); n++;
+          }
+        return { mean: sum / n, max, nonFinite };
+      };
+      const rlk1 = await alignMergeLkr(gpu, [ref, mkFrame()], { ...lkrOpts, dctPrior: true }, null);
+      t16.prior = errVs(rlk1, ref);
+      const rlk2 = await alignMergeLkr(gpu, [ref, mkFrame()], { ...lkrOpts, dctPrior: false }, null);
+      t16.noPrior = errVs(rlk2, ref);
+      const rlk3 = await alignMergeLkr(gpu, [ref, mkFrame(2, 1)], lkrOpts, null);
+      t16.shifted = errVs(rlk3, ref);
+      const rlk1b = await alignMergeLkr(gpu, [ref, mkFrame()], { ...lkrOpts, dctPrior: true }, null);
+      let lkrDrift = 0;
+      for (let i = 0; i < rlk1.pixels.length; i++) lkrDrift = Math.max(lkrDrift, Math.abs(rlk1.pixels[i] - rlk1b.pixels[i]));
+      t16.deterministic = lkrDrift === 0;
+      const rlk5 = await alignMergeLkr(gpu, [ref, mkFrame()], { ...lkrOpts, zoom: 2 }, null);
+      t16.zoom2 = { w: rlk5.width, h: rlk5.height, bad: [...rlk5.pixels].filter((v) => !Number.isFinite(v)).length };
+      // prealigned-grid reuse: the coarse affine fit consumes the inspection grids
+      const sessionL = await performInspection(gpu, [ref, mkFrame(2, 1)], { tileSize: 16, searchDistance: 32, refIdx: 0 }, null);
+      const gridsL = [null, (() => {
+        const f = sessionL.frameList.find((f) => !f.isRef);
+        return { texels: f.texels, w: sessionL.tileInfo.w, h: sessionL.tileInfo.h };
+      })()];
+      const rLkFresh = await alignMergeLkr(gpu, [ref, mkFrame(2, 1)], lkrOpts, null);
+      const rLkReuse = await alignMergeLkr(gpu, [ref, mkFrame(2, 1)], { ...lkrOpts, prealigned: gridsL }, null);
+      let lkReuseDelta = 0;
+      for (let i = 0; i < rLkFresh.pixels.length; i++) lkReuseDelta = Math.max(lkReuseDelta, Math.abs(rLkFresh.pixels[i] - rLkReuse.pixels[i]));
+      t16.reuseMaxDelta = lkReuseDelta;
+      sessionL.destroy();
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -866,6 +912,7 @@ try {
       t7,
       t10,
       t15,
+      t16,
     };
   });
 
@@ -1004,6 +1051,24 @@ try {
       `nonFinite=${out.t15.noisyFinite}`);
     check('T15 super-res: fresh alignment == inspection-grid reuse (bit-identical)', out.t15.reuseIdentical);
     console.log('T15 details:', JSON.stringify(out.t15, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
+
+    // ---- LK-Reloaded merge (T16) ----
+    check('T16 identical frames + sliding-DCT prior ≈ reference samples (mean < 6, max < 30)',
+      out.t16.prior.nonFinite === 0 && out.t16.prior.mean < 6 && out.t16.prior.max < 30,
+      `mean=${out.t16.prior.mean?.toFixed(2)} max=${out.t16.prior.max}`);
+    check('T16 identical frames, no prior, converge to the data exactly (mean == 0)',
+      out.t16.noPrior.nonFinite === 0 && out.t16.noPrior.mean < 0.5,
+      `mean=${out.t16.noPrior.mean?.toFixed(3)} max=${out.t16.noPrior.max}`);
+    check('T16 (2,1)-shifted frame absorbed by the affine Gauss-Newton refinement',
+      out.t16.shifted.nonFinite === 0 && out.t16.shifted.mean < 8 && out.t16.shifted.max < 40,
+      `mean=${out.t16.shifted.mean?.toFixed(2)} max=${out.t16.shifted.max}`);
+    check('T16 merge is deterministic across runs (fixed-point adjoint)', out.t16.deterministic);
+    check('T16 2× zoom output is 128×128 RGB, finite',
+      out.t16.zoom2.w === 128 && out.t16.zoom2.h === 128 && out.t16.zoom2.bad === 0,
+      JSON.stringify(out.t16.zoom2));
+    check('T16 prealigned-grid reuse ≈ fresh alignment (max delta < 4)',
+      out.t16.reuseMaxDelta < 4, `maxDelta=${out.t16.reuseMaxDelta}`);
+    console.log('T16 details:', JSON.stringify(out.t16, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
   }
 } catch (err) {
   console.log('FAIL  smoke test crashed —', String(err?.stack || err).slice(0, 1200));

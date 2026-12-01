@@ -2343,4 +2343,1224 @@ fn sr_finalize(@builtin(global_invocation_id) gid3: vec3<u32>) {
     fn_out[o + 2] = u32(clampi(i32(round(rgb.z)), 0, lim));
 }
 
+
+// =====================================================================
+// == LK-Reloaded solver (Lecouat, Ponce, Mairal, ICCV 2021) — port of  ==
+// == matthew777777/LK-Reloaded-Super-Resolution tools/lkr-pipeline    ==
+// == src/main/cpp/shaders/*.comp (Vulkan GLSL → WGSL). One solve tile ==
+// == at a time: LR raw mosaic (K frames) → HR linear camera RGB.      ==
+// =====================================================================
+//
+// Conventions (identical to the Vulkan original's lkr_common.glsl):
+//   * LR raw is black/white-normalized [0,1], h x w per frame; the HR image
+//     is 3 planar channel planes, H = s*h, W = s*w (plane c = Bayer channel
+//     c, so a vec4 view of the same buffer packs 4 consecutive px of a plane).
+//   * Pixel centres at integer + 0.5. p_k = (a11 a12 tx a21 a22 ty) maps a
+//     point u of frame k (LR coords) to the reference LR frame: A u + t.
+//   * U_k = D B W_{p_k}: each LR pixel averages s*s sub-samples at
+//     u = (j + (ox+.5)/s, i + (oy+.5)/s), each bilinearly sampled from its
+//     own Bayer channel of the HR image at q = s * (A u + t).
+//   * An LR sample is valid only if every sub-sample has all 4 bilinear
+//     taps inside the HR image; invalid/clip samples contribute nothing.
+//   * The adjoint accumulates into a FIXED-POINT int32 buffer (scale 2^25):
+//     integer atomicAdd is associative, so the accumulation is independent
+//     of GPU invocation order (the Vulkan original relies on the same trick).
+//
+// Differences from the Vulkan original (equivalent results unless noted):
+//   * Push constants → one uniform block per kernel (WebGPU has none).
+//   * RGGB hard-coding → the 2x2 CFA arrives in the param block (lkChanOf).
+//   * Subgroup reductions (jac/jacblk) → workgroup shared-memory trees.
+//   * Classic frame-outer dispatch (z = K); the Vulkan original's optional
+//     frame-inner cache-order trick is dropped (same result either way).
+//   * The fused gather adjoint paths (zstep_gather/zstep_gw), quad variants,
+//     packed/half taps, guide-confidence (guide_stats/weight_guide) and the
+//     deep-shadow wide temporal window (weight_tv/weight_td) are not ported;
+//     the scatter + residual-confidence path is used instead — see
+//     merge_lkreloaded.js for the complete deviation list.
+
+// Shared param block: field-for-field the Vulkan Push struct, with the four
+// CFA cells (0=R,1=G,2=B) and the jac chunk count G added as integers.
+// Packed by lkPackParams() in merge_lkreloaded.js.
+struct LkSolverParams {
+    h: i32, w: i32, s: i32, K: i32,
+    H: i32, W: i32, kOff: i32, mode: i32,
+    cfa0: i32, cfa1: i32, cfa2: i32, cfa3: i32,
+    G: i32,
+    eta: f32, mu: f32, scale: f32, invScale: f32,
+    f0: f32, f1: f32, f2: f32, f3: f32,
+    rob_a: f32, rob_b: f32, rob_k: f32, rob_on: f32,
+};
+
+// ---------------------------------------------------------------- helpers
+// Bayer channel (0=R, 1=G, 2=B) of LR sample (i, j) under the burst CFA.
+fn lkChanOf(cfa: vec4<i32>, i: i32, j: i32) -> i32 {
+    let q = ((i & 1) << 1) | (j & 1);
+    if (q == 0) { return cfa.x; }
+    if (q == 1) { return cfa.y; }
+    if (q == 2) { return cfa.z; }
+    return cfa.w;
+}
+
+// Bilinear tap setup for HR pixel-centre coordinate q:
+// returns (x0, y0, ax, ay); validity via lkTapValid (python rule).
+fn lkTaps(q: vec2<f32>) -> vec4<f32> {
+    let f = q - vec2<f32>(0.5);
+    let fl = floor(f);
+    return vec4<f32>(fl.x, fl.y, f.x - fl.x, f.y - fl.y);
+}
+fn lkTapValid(t: vec4<f32>, W: i32, H: i32) -> bool {
+    let x0 = i32(t.x);
+    let y0 = i32(t.y);
+    return x0 >= 0 && y0 >= 0 && x0 + 1 < W && y0 + 1 < H;
+}
+
+fn lkSubPos(i: i32, j: i32, ox: i32, oy: i32, s: i32) -> vec2<f32> {
+    let sf = f32(s);
+    return vec2<f32>(f32(j) + (f32(ox) + 0.5) / sf, f32(i) + (f32(oy) + 0.5) / sf);
+}
+
+// Local motion (beyond the tile affine): per-frame translation per BxB LR
+// block on top of the affine, B = kOff (0 = off). Port of lkr_common.glsl's
+// localD() (LKR_LOCAL_BINDING buffer).
+fn lkLocalD(dloc: ptr<storage, array<vec2<f32>>, read>, k: i32, u: vec2<f32>, B: i32, w: i32, h: i32) -> vec2<f32> {
+    if (B <= 0) { return vec2<f32>(0.0); }
+    let nbx = (w + B - 1) / B;
+    let nby = (h + B - 1) / B;
+    let bx = clampi(i32(u.x) / B, 0, nbx - 1);
+    let by = clampi(i32(u.y) / B, 0, nby - 1);
+    return (*dloc)[(k * nby + by) * nbx + bx];
+}
+
+// ---------------------------------------------------------- lk_resid
+// Residual r_k = m (U_k z - y_k) for all K frames into a float buffer
+// (mode 0); mode 1: r = U z; mode 2: r = 1 on valid samples (coverage
+// adjoint input). Invalid and clipped samples get 0. Port of resid.comp.
+@group(0) @binding(0) var<storage, read>       lkR_z:    array<f32>;
+@group(0) @binding(1) var<storage, read>       lkR_y:    array<f32>;
+@group(0) @binding(2) var<storage, read>       lkR_p:    array<f32>;
+@group(0) @binding(3) var<storage, read_write> lkR_r:    array<f32>;
+@group(0) @binding(4) var<storage, read>       lkR_dloc: array<vec2<f32>>;
+@group(0) @binding(5) var<uniform>             lkP_resid: LkSolverParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_resid(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    if (j >= lkP_resid.w || i >= lkP_resid.h) { return; }
+    let P = lkP_resid;
+    let o = (k * P.h + i) * P.w + j;
+    let yv = lkR_y[o];
+    if (P.mode == 0 && yv >= P.f2) { lkR_r[o] = 0.0; return; }   // clipped: no data
+    let base = lkChanOf(vec4<i32>(P.cfa0, P.cfa1, P.cfa2, P.cfa3), i, j) * P.H * P.W;
+    let a0 = lkR_p[k * 6 + 0]; let a1 = lkR_p[k * 6 + 1]; let a2 = lkR_p[k * 6 + 2];
+    let a3 = lkR_p[k * 6 + 3]; let a4 = lkR_p[k * 6 + 4]; let a5 = lkR_p[k * 6 + 5];
+    let sf = f32(P.s);
+    var sum = 0.0;
+    var ok = true;
+    for (var oy = 0; oy < P.s; oy++) {
+        for (var ox = 0; ox < P.s; ox++) {
+            let u = lkSubPos(i, j, ox, oy, P.s);
+            let q = sf * (vec2<f32>(a0 * u.x + a1 * u.y + a2, a3 * u.x + a4 * u.y + a5) + lkLocalD(&lkR_dloc, k, u, P.kOff, P.w, P.h));
+            let t = lkTaps(q);
+            if (!lkTapValid(t, P.W, P.H)) { ok = false; }
+            if (!ok) { continue; }
+            let x0 = i32(t.x); let y0 = i32(t.y); let ax = t.z; let ay = t.w;
+            let tp = base + y0 * P.W + x0;
+            sum = sum + (lkR_z[tp] * (1.0 - ax) + lkR_z[tp + 1] * ax) * (1.0 - ay)
+                      + (lkR_z[tp + P.W] * (1.0 - ax) + lkR_z[tp + P.W + 1] * ax) * ay;
+        }
+    }
+    if (!ok) { lkR_r[o] = 0.0; return; }   // invalid LR sample
+    let v = sum / (sf * sf);
+    lkR_r[o] = select(select(v - yv, v, P.mode == 1), 1.0, P.mode == 2);
+}
+
+// -------------------------------------------------- lk_resid_adj(_w)
+// Fused residual + adjoint: U^T (m (U z - y)) scattered onto the SAME
+// bilinear taps as fixed-point int32 atomics. lk_resid_adj applies no
+// weights (non-robust data steps, coverage / L-bound); lk_resid_adj_w
+// multiplies by this iteration's robust weights wt (z-steps 2..n).
+// Ports of resid_adj.comp / resid_adj_w.comp. One shared body; the weight
+// arrives through the wt binding and useW selects it (1.0 when unused).
+fn lkFusedBody(z: ptr<storage, array<f32>, read>,
+               y: ptr<storage, array<f32>, read>,
+               p: ptr<storage, array<f32>, read>,
+               acc: ptr<storage, array<atomic<i32>>, read_write>,
+               dloc: ptr<storage, array<vec2<f32>>, read>,
+               wt: ptr<storage, array<f32>, read>,
+               P: LkSolverParams, k: i32, i: i32, j: i32, useW: bool) {
+    let o = (k * P.h + i) * P.w + j;
+    // Clipped samples break the linear model y = U x (the true value is
+    // above white): leave them out of the data term like invalid samples.
+    if (P.mode == 0 && (*y)[o] >= P.f2) { return; }
+    let wk = select(1.0, (*wt)[o], useW);
+    if (wk == 0.0) { return; }   // fully rejected
+    let base = lkChanOf(vec4<i32>(P.cfa0, P.cfa1, P.cfa2, P.cfa3), i, j) * P.H * P.W;
+    let a0 = (*p)[k * 6 + 0]; let a1 = (*p)[k * 6 + 1]; let a2 = (*p)[k * 6 + 2];
+    let a3 = (*p)[k * 6 + 3]; let a4 = (*p)[k * 6 + 4]; let a5 = (*p)[k * 6 + 5];
+    let sf = f32(P.s);
+    let invn = 1.0 / (sf * sf);
+    var sum = 0.0;
+    var ok = true;
+    for (var oy = 0; oy < P.s; oy++) {
+        for (var ox = 0; ox < P.s; ox++) {
+            let u = lkSubPos(i, j, ox, oy, P.s);
+            let q = sf * (vec2<f32>(a0 * u.x + a1 * u.y + a2, a3 * u.x + a4 * u.y + a5) + lkLocalD(dloc, k, u, P.kOff, P.w, P.h));
+            let t = lkTaps(q);
+            if (!lkTapValid(t, P.W, P.H)) { ok = false; }
+            if (!ok) { continue; }
+            let x0 = i32(t.x); let y0 = i32(t.y); let ax = t.z; let ay = t.w;
+            let tp = base + y0 * P.W + x0;
+            sum = sum + ((*z)[tp] * (1.0 - ax) + (*z)[tp + 1] * ax) * (1.0 - ay)
+                      + ((*z)[tp + P.W] * (1.0 - ax) + (*z)[tp + P.W + 1] * ax) * ay;
+        }
+    }
+    if (!ok) { return; }   // invalid LR sample
+    var r = sum * invn;
+    if (P.mode == 2) { r = 1.0; }          // coverage: U^T 1
+    if (P.mode == 0) { r = r - (*y)[o]; }
+    let rs = r * wk * invn * P.scale;
+    for (var oy = 0; oy < P.s; oy++) {
+        for (var ox = 0; ox < P.s; ox++) {
+            let u = lkSubPos(i, j, ox, oy, P.s);
+            let q = sf * (vec2<f32>(a0 * u.x + a1 * u.y + a2, a3 * u.x + a4 * u.y + a5) + lkLocalD(dloc, k, u, P.kOff, P.w, P.h));
+            let t = lkTaps(q);
+            let x0 = i32(t.x); let y0 = i32(t.y); let ax = t.z; let ay = t.w;
+            let tp = base + y0 * P.W + x0;
+            // A sample landing exactly on an HR pixel (every reference sample
+            // under identity motion) puts its whole weight on one tap.
+            if (ax == 0.0 && ay == 0.0) {
+                atomicAdd(&(*acc)[tp], i32(round(rs)));
+            } else {
+                atomicAdd(&(*acc)[tp], i32(round(rs * (1.0 - ax) * (1.0 - ay))));
+                atomicAdd(&(*acc)[tp + 1], i32(round(rs * ax * (1.0 - ay))));
+                atomicAdd(&(*acc)[tp + P.W], i32(round(rs * (1.0 - ax) * ay)));
+                atomicAdd(&(*acc)[tp + P.W + 1], i32(round(rs * ax * ay)));
+            }
+        }
+    }
+}
+
+@group(0) @binding(0) var<storage, read>       lkF_z:    array<f32>;
+@group(0) @binding(1) var<storage, read>       lkF_y:    array<f32>;
+@group(0) @binding(2) var<storage, read>       lkF_p:    array<f32>;
+@group(0) @binding(3) var<storage, read_write> lkF_acc:  array<atomic<i32>>;
+@group(0) @binding(4) var<storage, read>       lkF_dloc: array<vec2<f32>>;
+@group(0) @binding(5) var<storage, read>       lkF_wt:   array<f32>;
+@group(0) @binding(6) var<uniform>             lkP_adj:  LkSolverParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_resid_adj(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    if (j >= lkP_adj.w || i >= lkP_adj.h) { return; }
+    lkFusedBody(&lkF_z, &lkF_y, &lkF_p, &lkF_acc, &lkF_dloc, &lkF_wt, lkP_adj, k, i, j, false);
+}
+
+@compute @workgroup_size(16, 16)
+fn lk_resid_adj_w(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    if (j >= lkP_adj.w || i >= lkP_adj.h) { return; }
+    lkFusedBody(&lkF_z, &lkF_y, &lkF_p, &lkF_acc, &lkF_dloc, &lkF_wt, lkP_adj, k, i, j, true);
+}
+
+// ------------------------------------------------------- lk_scatter
+// Exact adjoint U^T rw of PRECOMPUTED weighted residuals (robust first
+// z-step; the weighted-coverage pass binds wv instead). Port of scatter.comp.
+@group(0) @binding(0) var<storage, read>       lkS_rw:   array<f32>;
+@group(0) @binding(1) var<storage, read>       lkS_p:    array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkS_acc:  array<atomic<i32>>;
+@group(0) @binding(3) var<storage, read>       lkS_dloc: array<vec2<f32>>;
+@group(0) @binding(4) var<uniform>             lkP_scat: LkSolverParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_scatter(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    if (j >= lkP_scat.w || i >= lkP_scat.h) { return; }
+    let P = lkP_scat;
+    let r = lkS_rw[(k * P.h + i) * P.w + j];
+    if (r == 0.0) { return; }   // invalid / clipped / fully rejected
+    let base = lkChanOf(vec4<i32>(P.cfa0, P.cfa1, P.cfa2, P.cfa3), i, j) * P.H * P.W;
+    let a0 = lkS_p[k * 6 + 0]; let a1 = lkS_p[k * 6 + 1]; let a2 = lkS_p[k * 6 + 2];
+    let a3 = lkS_p[k * 6 + 3]; let a4 = lkS_p[k * 6 + 4]; let a5 = lkS_p[k * 6 + 5];
+    let sf = f32(P.s);
+    let invn = 1.0 / (sf * sf);
+    let rs = r * invn * P.scale;
+    for (var oy = 0; oy < P.s; oy++) {
+        for (var ox = 0; ox < P.s; ox++) {
+            let u = lkSubPos(i, j, ox, oy, P.s);
+            let q = sf * (vec2<f32>(a0 * u.x + a1 * u.y + a2, a3 * u.x + a4 * u.y + a5) + lkLocalD(&lkS_dloc, k, u, P.kOff, P.w, P.h));
+            let t = lkTaps(q);
+            if (!lkTapValid(t, P.W, P.H)) { continue; }   // out of frame under the CURRENT motion
+            let x0 = i32(t.x); let y0 = i32(t.y); let ax = t.z; let ay = t.w;
+            let o = base + y0 * P.W + x0;
+            if (ax == 0.0 && ay == 0.0) {
+                atomicAdd(&lkS_acc[o], i32(round(rs)));
+            } else {
+                atomicAdd(&lkS_acc[o], i32(round(rs * (1.0 - ax) * (1.0 - ay))));
+                atomicAdd(&lkS_acc[o + 1], i32(round(rs * ax * (1.0 - ay))));
+                atomicAdd(&lkS_acc[o + P.W], i32(round(rs * (1.0 - ax) * ay)));
+                atomicAdd(&lkS_acc[o + P.W + 1], i32(round(rs * ax * ay)));
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------- lk_zstep
+// HQS z-update: z <- z - eta [U^T(Uz - y) + mu (z - x)], reading U^T(...)
+// from the fixed-point accumulator (cleared for the next adjoint pass).
+// mode 1: z <- acc * invScale (coverage reads). Port of zstep.comp.
+@group(0) @binding(0) var<storage, read_write> lkZ_z:   array<f32>;
+@group(0) @binding(1) var<storage, read>       lkZ_x:   array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkZ_acc: array<atomic<i32>>;
+@group(0) @binding(3) var<uniform>             lkP_zst: LkSolverParams;
+
+@compute @workgroup_size(256)
+fn lk_zstep(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let idx = i32(gid3.x);
+    if (idx >= 3 * lkP_zst.H * lkP_zst.W) { return; }
+    let g = f32(atomicLoad(&lkZ_acc[idx])) * lkP_zst.invScale;
+    atomicStore(&lkZ_acc[idx], 0);
+    if (lkP_zst.mode == 1) {
+        lkZ_z[idx] = g;
+    } else {
+        let zi = lkZ_z[idx];
+        lkZ_z[idx] = zi - lkP_zst.eta * (g + lkP_zst.mu * (zi - lkZ_x[idx]));
+    }
+}
+
+// ------------------------------------------------------- lk_weight_e
+// Per-sample normalized squared residual e = r^2 / (a y + b + (tau*grad)^2)
+// for the robust weights (the tau term tolerates edge misregistration; the
+// same-colour 3x3 range also covers thin ridges with ~0 central gradient).
+// Port of weight_e.comp.
+@group(0) @binding(0) var<storage, read>       lkE_r:  array<f32>;
+@group(0) @binding(1) var<storage, read>       lkE_y:  array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkE_e:  array<f32>;
+@group(0) @binding(3) var<uniform>             lkP_we: LkSolverParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_weight_e(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let jj = i32(gid3.x);
+    let ii = i32(gid3.y);
+    let k = i32(gid3.z);
+    if (jj >= lkP_we.w || ii >= lkP_we.h) { return; }
+    let P = lkP_we;
+    let base = k * P.h * P.w;
+    let t = base + ii * P.w + jj;
+    let jl = clampi(jj - 2, 0, P.w - 1);
+    let jr = clampi(jj + 2, 0, P.w - 1);
+    let iu = clampi(ii - 2, 0, P.h - 1);
+    let id = clampi(ii + 2, 0, P.h - 1);
+    let gx = (lkE_y[base + ii * P.w + jr] - lkE_y[base + ii * P.w + jl]) * 0.25;
+    let gy = (lkE_y[base + id * P.w + jj] - lkE_y[base + iu * P.w + jj]) * 0.25;
+    var lo = lkE_y[t];
+    var hi = lo;
+    for (var di = -2; di <= 2; di = di + 2) {
+        for (var dj = -2; dj <= 2; dj = dj + 2) {
+            let v = lkE_y[base + clampi(ii + di, 0, P.h - 1) * P.w + clampi(jj + dj, 0, P.w - 1)];
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+    }
+    let rg = (hi - lo) * 0.25;
+    let edge = P.f3 * P.f3 * max(gx * gx + gy * gy, rg * rg);
+    let varn = max(P.rob_a * max(lkE_y[t], 0.0) + P.rob_b + edge, 1e-12);
+    let rv = lkE_r[t];
+    lkE_e[t] = rv * rv / varn;
+}
+
+// -------------------------------------------------------- lk_weight
+// Robust data-term weights from a 3x3 NEIGHBOURHOOD of normalized residuals
+// (all colours of a Bayer area share one decision, so rejecting a moving
+// object never mixes colours from different frames). w = 1/(1 + xe^p) with
+// steepness p = rob_on (1 = Cauchy, 2 = steep: no half-weight blending of
+// moving foliage). Writes rw = w r (scatter input), wt = w (Gauss-Newton),
+// wv = valid*w (coverage). f0 < 0: raw weights for the spread min-filter
+// only (rw/wv are rewritten by lk_weight_min). Port of weight.comp.
+@group(0) @binding(0) var<storage, read>       lkW_r:  array<f32>;
+@group(0) @binding(1) var<storage, read>       lkW_ev: array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkW_rw: array<f32>;
+@group(0) @binding(3) var<storage, read_write> lkW_wt: array<f32>;
+@group(0) @binding(4) var<storage, read_write> lkW_wv: array<f32>;
+@group(0) @binding(5) var<uniform>             lkP_w:  LkSolverParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_weight(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    if (j >= lkP_w.w || i >= lkP_w.h) { return; }
+    let P = lkP_w;
+    let base = k * P.h * P.w;
+    let o = base + i * P.w + j;
+    var w = 1.0;
+    if (P.rob_on > 0.5 && k != 0) {
+        var e = 0.0;
+        var n = 0.0;
+        for (var di = -1; di <= 1; di++) {
+            for (var dj = -1; dj <= 1; dj++) {
+                let ii = clampi(i + di, 0, P.h - 1);
+                let jj = clampi(j + dj, 0, P.w - 1);
+                e = e + lkW_ev[base + ii * P.w + jj];
+                n = n + 1.0;
+            }
+        }
+        let xr = (e / n) / (P.rob_k * P.rob_k);
+        w = 1.0 / (1.0 + pow(xr, max(P.rob_on, 1.0)));
+    }
+    lkW_wt[o] = w;
+    if (P.f0 < 0.0) { return; }   // raw weights only (spread min-filter input)
+    let r = lkW_r[o];
+    lkW_rw[o] = r * w;
+    lkW_wv[o] = select(0.0, w, r != 0.0);   // r == 0 exactly: invalid / clipped sample
+}
+
+// ------------------------------------------- lk_weight_minh / lk_weight_min
+// Spread rejection (Wronski-style minimum filter): a frame that disagrees
+// anywhere in a (2R+1)^2 LR neighbourhood is rejected across it — without
+// this, the low-contrast interior of a moving object next to its rejected
+// edges kept other frames (ghosted object). Separable: rows first
+// (lk_weight_minh: min over |dj|<=R of min(wraw, wtr)), then columns
+// (lk_weight_min). Ports of weight_minh.comp / weight_min.comp.
+@group(0) @binding(0) var<storage, read>       lkMH_wraw: array<f32>;
+@group(0) @binding(1) var<storage, read>       lkMH_wtr:  array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkMH_tmp:  array<f32>;
+@group(0) @binding(3) var<uniform>             lkP_mh:    LkSolverParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_weight_minh(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    if (j >= lkP_mh.w || i >= lkP_mh.h) { return; }
+    let P = lkP_mh;
+    let row = (k * P.h + i) * P.w;
+    let R = i32(P.f3);
+    var w = 1.0;
+    if (k != 0 && P.rob_on > 0.5) {
+        for (var dj = -R; dj <= R; dj++) {
+            let t = row + clampi(j + dj, 0, P.w - 1);
+            w = min(w, min(lkMH_wraw[t], lkMH_wtr[t]));
+        }
+    }
+    lkMH_tmp[row + j] = w;
+}
+
+@group(0) @binding(0) var<storage, read>       lkMN_r:  array<f32>;
+@group(0) @binding(1) var<storage, read>       lkMN_wr: array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkMN_rw: array<f32>;
+@group(0) @binding(3) var<storage, read_write> lkMN_wt: array<f32>;
+@group(0) @binding(4) var<storage, read_write> lkMN_wv: array<f32>;
+@group(0) @binding(5) var<uniform>             lkP_mn:  LkSolverParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_weight_min(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    if (j >= lkP_mn.w || i >= lkP_mn.h) { return; }
+    let P = lkP_mn;
+    let base = k * P.h * P.w;
+    let o = base + i * P.w + j;
+    let R = i32(P.f3);
+    var w = 1.0;
+    if (k != 0 && P.rob_on > 0.5) {
+        for (var di = -R; di <= R; di++) {
+            let ii = clampi(i + di, 0, P.h - 1);
+            w = min(w, lkMN_wr[base + ii * P.w + j]);
+        }
+    }
+    let r = lkMN_r[o];
+    lkMN_rw[o] = r * w;
+    lkMN_wt[o] = w;
+    lkMN_wv[o] = select(0.0, w, r != 0.0);
+}
+
+// -------------------------------------------- lk_tdet / lk_wth / lk_wtemp
+// Temporal weight of frame k: residual r = U_k z0 - y_k against the
+// REFERENCE-ONLY start image z0 (not the running merge, which already holds
+// the average of e.g. moving water). Both the mean and the energy of a 5x5
+// LR neighbourhood are tested: var(mean) = 2 (a y + b) / n (frame k +
+// reference noise) plus a misregistration term (tau * gradient)^2 that does
+// not average out. Separable: lk_tdet (per-sample model-error tolerance,
+// computed once per sample instead of per row tap), lk_wth (5-wide row
+// sums), lk_wtemp (5-tall column sums -> weight). The Vulkan original's
+// deep-shadow wide window (weight_tv/weight_td) is not ported (PoC scope).
+// Ports of weight_tdet.comp / weight_th.comp / weight_t.comp.
+@group(0) @binding(0) var<storage, read>       lkTD_r:   array<f32>;
+@group(0) @binding(1) var<storage, read>       lkTD_y:   array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkTD_det: array<f32>;
+@group(0) @binding(3) var<uniform>             lkP_td:   LkSolverParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_tdet(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let c = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    if (c >= lkP_td.w || i >= lkP_td.h) { return; }
+    let P = lkP_td;
+    let row = (k * P.h + i) * P.w;
+    let t = row + c;
+    let cl = row + max(c - 2, 0);
+    let cr = row + min(c + 2, P.w - 1);
+    let cu = (k * P.h + max(i - 2, 0)) * P.w + c;
+    let cd = (k * P.h + min(i + 2, P.h - 1)) * P.w + c;
+    let yh = lkTD_y[t] - 0.5 * (lkTD_y[cl] + lkTD_y[cr]);
+    let yv = lkTD_y[t] - 0.5 * (lkTD_y[cu] + lkTD_y[cd]);
+    let rh = lkTD_r[t] - 0.5 * (lkTD_r[cl] + lkTD_r[cr]);
+    let rv = lkTD_r[t] - 0.5 * (lkTD_r[cu] + lkTD_r[cd]);
+    let dy = yh * yh + yv * yv;
+    let dp = (yh + rh) * (yh + rh) + (yv + rv) * (yv + rv);
+    lkTD_det[t] = 0.5 * min(dy, dp);
+}
+
+@group(0) @binding(0) var<storage, read>       lkTH_r:   array<f32>;
+@group(0) @binding(1) var<storage, read>       lkTH_y:   array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkTH_tm:  array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> lkTH_td:  array<f32>;
+@group(0) @binding(4) var<storage, read>       lkTH_det: array<f32>;
+@group(0) @binding(5) var<uniform>             lkP_th:   LkSolverParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_wth(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    if (j >= lkP_th.w || i >= lkP_th.h) { return; }
+    let P = lkP_th;
+    let row = (k * P.h + i) * P.w;
+    var acc = vec4<f32>(0.0);
+    var det = 0.0;
+    for (var dj = -2; dj <= 2; dj++) {
+        let t = row + clampi(j + dj, 0, P.w - 1);
+        if (lkTH_r[t] == 0.0) { continue; }   // invalid / clipped
+        acc = acc + vec4<f32>(lkTH_r[t], P.rob_a * max(lkTH_y[t], 0.0) + P.rob_b, 1.0, lkTH_r[t] * lkTH_r[t]);
+        det = det + lkTH_det[t];
+    }
+    lkTH_tm[row + j] = acc;
+    lkTH_td[row + j] = det;
+}
+
+@group(0) @binding(0) var<storage, read>       lkTW_r:  array<f32>;
+@group(0) @binding(1) var<storage, read>       lkTW_y:  array<f32>;
+@group(0) @binding(2) var<storage, read>       lkTW_tm: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> lkTW_wt: array<f32>;
+@group(0) @binding(4) var<storage, read>       lkTW_td: array<f32>;
+@group(0) @binding(5) var<uniform>             lkP_tw:  LkSolverParams;
+
+// Mean + energy test of one window (sums of r, a y + b, count, r^2, model error).
+fn lkWindowWeight(sr: f32, sv: f32, n: f32, ss: f32, sd: f32, g2: f32, kk: f32) -> f32 {
+    let m = sr / n;
+    let varn = max(2.0 * sv / (n * n) + lkP_tw.f3 * lkP_tw.f3 * g2, 1e-12);
+    let e = m * m / varn;
+    let k2 = kk * kk;
+    let w = 1.0 / (1.0 + max(e - k2, 0.0) / k2);
+    let energyVar = max(2.0 * sv / n + lkP_tw.f3 * lkP_tw.f3 * g2 + lkP_tw.f0 * sd / n, 1e-12);
+    let energy = ss / n / energyVar;
+    let limit = 1.0 + kk * sqrt(2.0 / n);
+    let support = clamp(2.0 - energy / limit, 0.0, 1.0);
+    return min(w, support * support);
+}
+
+@compute @workgroup_size(16, 16)
+fn lk_wtemp(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    if (j >= lkP_tw.w || i >= lkP_tw.h) { return; }
+    let P = lkP_tw;
+    let base = k * P.h * P.w;
+    var w = 1.0;
+    if (k != 0) {
+        var sr = 0.0;
+        var sv = 0.0;
+        var n = 0.0;
+        var ss = 0.0;
+        var sd = 0.0;
+        for (var di = -2; di <= 2; di++) {   // columns over the row sums
+            let rowt = base + clampi(i + di, 0, P.h - 1) * P.w + j;
+            let q = lkTW_tm[rowt];
+            sd = sd + lkTW_td[rowt];
+            sr = sr + q.x;
+            sv = sv + q.y;
+            n = n + q.z;
+            ss = ss + q.w;
+        }
+        if (n > 0.0) {
+            let jl = clampi(j - 2, 0, P.w - 1);
+            let jr = clampi(j + 2, 0, P.w - 1);
+            let iu = clampi(i - 2, 0, P.h - 1);
+            let id = clampi(i + 2, 0, P.h - 1);
+            let gx = (lkTW_y[base + i * P.w + jr] - lkTW_y[base + i * P.w + jl]) * 0.25;
+            let gy = (lkTW_y[base + id * P.w + j] - lkTW_y[base + iu * P.w + j]) * 0.25;
+            let g2 = gx * gx + gy * gy;
+            w = lkWindowWeight(sr, sv, n, ss, sd, g2, P.rob_k);
+        }
+    }
+    lkTW_wt[base + i * P.w + j] = w;
+}
+
+// ---------------------------------------------------------- lk_jac
+// Gauss-Newton normal-equation partials per frame (one workgroup row per
+// non-reference frame): J = dU/dp from the HR gradients sampled at the same
+// bilinear taps; 8 pixels per lane accumulate 27 sums (J^T W J upper
+// triangle + J^T W r) in registers, then one shared-memory tree per term.
+// The Vulkan original used subgroup adds; the per-pixel (Jx, Jy, r) cache
+// for jacblk (jac_fuse) is not ported — lk_jacblk recomputes its taps.
+// Port of jac.comp. f2 = clip level; rob_on carries the curve steepness.
+@group(0) @binding(0) var<storage, read>       lkJ_z:    array<f32>;
+@group(0) @binding(1) var<storage, read>       lkJ_y:    array<f32>;
+@group(0) @binding(2) var<storage, read>       lkJ_p:    array<f32>;
+@group(0) @binding(3) var<storage, read_write> lkJ_part: array<f32>;
+@group(0) @binding(4) var<storage, read>       lkJ_wt:   array<f32>;
+@group(0) @binding(5) var<storage, read>       lkJ_dloc: array<vec2<f32>>;
+@group(0) @binding(6) var<uniform>             lkP_j:    LkSolverParams;
+
+var<workgroup> lkJacSh: array<array<f32, 64>, 27>;
+
+@compute @workgroup_size(64)
+fn lk_jac(@builtin(local_invocation_id) lid: vec3<u32>,
+          @builtin(workgroup_id) wid: vec3<u32>) {
+    let P = lkP_j;
+    let k = i32(wid.y) + 1;
+    let HW = P.H * P.W;
+    let a0 = lkJ_p[k * 6 + 0]; let a1 = lkJ_p[k * 6 + 1]; let a2 = lkJ_p[k * 6 + 2];
+    let a3 = lkJ_p[k * 6 + 3]; let a4 = lkJ_p[k * 6 + 4]; let a5 = lkJ_p[k * 6 + 5];
+    let sf = f32(P.s);
+    let invn = 1.0 / (sf * sf);
+    var acc: array<f32, 27>;
+    for (var t = 0; t < 27; t++) { acc[t] = 0.0; }
+    for (var t = 0; t < 8; t++) {   // PPT = 8 pixels per lane
+        let pix = (i32(wid.x) * 8 + t) * 64 + i32(lid.x);
+        if (pix >= P.h * P.w) { break; }
+        let i = pix / P.w;
+        let j = pix - i * P.w;
+        let lr = (k * P.h + i) * P.w + j;
+        let yv = lkJ_y[lr];
+        if (yv >= P.f2) { continue; }   // clipped: no data
+        let base = lkChanOf(vec4<i32>(P.cfa0, P.cfa1, P.cfa2, P.cfa3), i, j) * HW;
+        var sum = 0.0;
+        var J0 = 0.0; var J1 = 0.0; var J2 = 0.0;
+        var J3 = 0.0; var J4 = 0.0; var J5 = 0.0;
+        var ok = true;
+        for (var oy = 0; oy < P.s; oy++) {
+            for (var ox = 0; ox < P.s; ox++) {
+                let u = lkSubPos(i, j, ox, oy, P.s);
+                let q = sf * (vec2<f32>(a0 * u.x + a1 * u.y + a2, a3 * u.x + a4 * u.y + a5) + lkLocalD(&lkJ_dloc, k, u, P.kOff, P.w, P.h));
+                let tv = lkTaps(q);
+                if (!lkTapValid(tv, P.W, P.H)) { ok = false; }
+                if (!ok) { continue; }
+                let x0 = i32(tv.x); let y0 = i32(tv.y); let ax = tv.z; let ay = tv.w;
+                let o = base + y0 * P.W + x0;
+                let w00 = (1.0 - ax) * (1.0 - ay);
+                let w01 = ax * (1.0 - ay);
+                let w10 = (1.0 - ax) * ay;
+                let w11 = ax * ay;
+                sum = sum + lkJ_z[o] * w00 + lkJ_z[o + 1] * w01 + lkJ_z[o + P.W] * w10 + lkJ_z[o + P.W + 1] * w11;
+                // Exact derivative of the bilinear warp, same four taps.
+                let sx = ((lkJ_z[o + 1] - lkJ_z[o]) * (1.0 - ay) + (lkJ_z[o + P.W + 1] - lkJ_z[o + P.W]) * ay) * sf;
+                let sy = ((lkJ_z[o + P.W] - lkJ_z[o]) * (1.0 - ax) + (lkJ_z[o + P.W + 1] - lkJ_z[o + 1]) * ax) * sf;
+                J0 = J0 + sx * u.x; J1 = J1 + sx * u.y; J2 = J2 + sx;
+                J3 = J3 + sy * u.x; J4 = J4 + sy * u.y; J5 = J5 + sy;
+            }
+        }
+        if (!ok) { continue; }
+        var r = sum * invn - yv;
+        // IRLS normal equations J^T W J, J^T W r: scale J and r by sqrt(w).
+        let sw = select(1.0, sqrt(lkJ_wt[lr]), P.rob_on > 0.5);
+        r = r * sw;
+        J0 = J0 * invn * sw; J1 = J1 * invn * sw; J2 = J2 * invn * sw;
+        J3 = J3 * invn * sw; J4 = J4 * invn * sw; J5 = J5 * invn * sw;
+        acc[0] = acc[0] + J0 * J0; acc[1] = acc[1] + J0 * J1; acc[2] = acc[2] + J0 * J2;
+        acc[3] = acc[3] + J0 * J3; acc[4] = acc[4] + J0 * J4; acc[5] = acc[5] + J0 * J5;
+        acc[6] = acc[6] + J1 * J1; acc[7] = acc[7] + J1 * J2; acc[8] = acc[8] + J1 * J3;
+        acc[9] = acc[9] + J1 * J4; acc[10] = acc[10] + J1 * J5;
+        acc[11] = acc[11] + J2 * J2; acc[12] = acc[12] + J2 * J3; acc[13] = acc[13] + J2 * J4; acc[14] = acc[14] + J2 * J5;
+        acc[15] = acc[15] + J3 * J3; acc[16] = acc[16] + J3 * J4; acc[17] = acc[17] + J3 * J5;
+        acc[18] = acc[18] + J4 * J4; acc[19] = acc[19] + J4 * J5;
+        acc[20] = acc[20] + J5 * J5;
+        acc[21] = acc[21] + J0 * r; acc[22] = acc[22] + J1 * r; acc[23] = acc[23] + J2 * r;
+        acc[24] = acc[24] + J3 * r; acc[25] = acc[25] + J4 * r; acc[26] = acc[26] + J5 * r;
+    }
+    for (var t = 0; t < 27; t++) { lkJacSh[t][lid.x] = acc[t]; }
+    workgroupBarrier();
+    for (var st = 32u; st >= 1u; st = st >> 1u) {
+        if (lid.x < st) {
+            for (var t = 0; t < 27; t++) { lkJacSh[t][lid.x] = lkJacSh[t][lid.x] + lkJacSh[t][lid.x + st]; }
+        }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u) {
+        let o = (i32(wid.y) * P.G + i32(wid.x)) * 27;
+        for (var t = 0; t < 27; t++) { lkJ_part[o + t] = lkJacSh[t][0]; }
+    }
+}
+
+// --------------------------------------------------------- lk_solve
+// One Gauss-Newton step per frame: p_k <- p_k - (J^T J)^-1 J^T r. One
+// workgroup per non-reference frame: 64 lanes sum the lk_jac partials
+// (strided), lane 0 solves the 6x6 system with Jacobi (diagonal) scaling +
+// Gaussian elimination with partial pivoting. f0 = Tikhonov term (1e-9),
+// G = number of partial chunks. Port of solve.comp.
+@group(0) @binding(0) var<storage, read>       lkSV_part: array<f32>;
+@group(0) @binding(1) var<storage, read_write> lkSV_p:    array<f32>;
+@group(0) @binding(2) var<uniform>             lkP_sv:    LkSolverParams;
+
+var<workgroup> lkSolveSh: array<array<f32, 64>, 27>;
+
+@compute @workgroup_size(64)
+fn lk_solve(@builtin(local_invocation_id) lid: vec3<u32>,
+            @builtin(workgroup_id) wid: vec3<u32>) {
+    let P = lkP_sv;
+    let k = i32(wid.x) + 1;
+    var acc: array<f32, 27>;
+    for (var t = 0; t < 27; t++) { acc[t] = 0.0; }
+    for (var gi = i32(lid.x); gi < P.G; gi = gi + 64) {
+        let o = ((k - 1) * P.G + gi) * 27;
+        for (var t = 0; t < 27; t++) { acc[t] = acc[t] + lkSV_part[o + t]; }
+    }
+    for (var t = 0; t < 27; t++) { lkSolveSh[t][lid.x] = acc[t]; }
+    workgroupBarrier();
+    for (var st = 32u; st >= 1u; st = st >> 1u) {
+        if (lid.x < st) {
+            for (var t = 0; t < 27; t++) { lkSolveSh[t][lid.x] = lkSolveSh[t][lid.x] + lkSolveSh[t][lid.x + st]; }
+        }
+        workgroupBarrier();
+    }
+    if (lid.x != 0u) { return; }
+    var A: array<array<f32, 7>, 6>;
+    var m = 0;
+    for (var a = 0; a < 6; a++) {
+        for (var b = a; b < 6; b++) { A[a][b] = lkSolveSh[m][0]; A[b][a] = lkSolveSh[m][0]; m = m + 1; }
+    }
+    for (var a = 0; a < 6; a++) { A[a][a] = A[a][a] + P.f0; A[a][6] = lkSolveSh[21 + a][0]; }
+    // Jacobi scaling: columns of J differ by ~W in magnitude (ux vs 1).
+    var d: array<f32, 6>;
+    for (var a = 0; a < 6; a++) { d[a] = select(1.0, inverseSqrt(A[a][a]), A[a][a] > 0.0); }
+    for (var a = 0; a < 6; a++) {
+        for (var b = 0; b < 6; b++) { A[a][b] = A[a][b] * d[a] * d[b]; }
+        A[a][6] = A[a][6] * d[a];
+    }
+    for (var col = 0; col < 6; col++) {
+        var piv = col;
+        for (var rr = col + 1; rr < 6; rr++) { if (abs(A[rr][col]) > abs(A[piv][col])) { piv = rr; } }
+        if (piv != col) {
+            for (var cc = 0; cc < 7; cc++) { let t = A[col][cc]; A[col][cc] = A[piv][cc]; A[piv][cc] = t; }
+        }
+        let pv = A[col][col];
+        if (abs(pv) < 1e-20) { return; }   // singular: keep p
+        for (var rr = col + 1; rr < 6; rr++) {
+            let f = A[rr][col] / pv;
+            for (var cc = col; cc < 7; cc++) { A[rr][cc] = A[rr][cc] - f * A[col][cc]; }
+        }
+    }
+    var x: array<f32, 6>;
+    for (var a = 5; a >= 0; a--) {
+        var v = A[a][6];
+        for (var b = a + 1; b < 6; b++) { v = v - A[a][b] * x[b]; }
+        x[a] = v / A[a][a];
+    }
+    for (var a = 0; a < 6; a++) { lkSV_p[k * 6 + a] = lkSV_p[k * 6 + a] - x[a] * d[a]; }
+}
+
+// ------------------------------------------------------- lk_jacblk
+// Gauss-Newton normal equations of the LOCAL per-block translation d (on
+// top of the tile affine): one workgroup = one BxB LR block of frame k
+// (B = 16 = workgroup size). dq/dd = s I, so J = s * (sampled HR gradient),
+// the translation columns of lk_jac; same robust weights when on.
+// Writes blk[((k-1)*nby + by)*nbx + bx] = {JxJx, JxJy, JyJy, Jx r, Jy r, n}.
+// Port of jacblk.comp (recompute path — the fused jb cache is not ported).
+@group(0) @binding(0) var<storage, read>       lkJB_z:    array<f32>;
+@group(0) @binding(1) var<storage, read>       lkJB_y:    array<f32>;
+@group(0) @binding(2) var<storage, read>       lkJB_p:    array<f32>;
+@group(0) @binding(3) var<storage, read_write> lkJB_blk:  array<f32>;
+@group(0) @binding(4) var<storage, read>       lkJB_wt:   array<f32>;
+@group(0) @binding(5) var<storage, read>       lkJB_dloc: array<vec2<f32>>;
+@group(0) @binding(6) var<uniform>             lkP_jb:    LkSolverParams;
+
+var<workgroup> lkBlkSh: array<array<f32, 256>, 6>;
+
+@compute @workgroup_size(16, 16)
+fn lk_jacblk(@builtin(local_invocation_index) lix: u32,
+             @builtin(workgroup_id) wid: vec3<u32>) {
+    let P = lkP_jb;
+    let k = i32(wid.z) + 1;
+    let j = i32(wid.x) * 16 + i32(lix % 16u);
+    let i = i32(wid.y) * 16 + i32(lix / 16u);
+    var v0 = 0.0; var v1 = 0.0; var v2 = 0.0;
+    var v3 = 0.0; var v4 = 0.0; var v5 = 0.0;
+    if (j < P.w && i < P.h) {
+        let yv = lkJB_y[(k * P.h + i) * P.w + j];
+        if (yv < P.f2) {
+            let HW = P.H * P.W;
+            let base = lkChanOf(vec4<i32>(P.cfa0, P.cfa1, P.cfa2, P.cfa3), i, j) * HW;
+            let a0 = lkJB_p[k * 6 + 0]; let a1 = lkJB_p[k * 6 + 1]; let a2 = lkJB_p[k * 6 + 2];
+            let a3 = lkJB_p[k * 6 + 3]; let a4 = lkJB_p[k * 6 + 4]; let a5 = lkJB_p[k * 6 + 5];
+            let sf = f32(P.s);
+            let invn = 1.0 / (sf * sf);
+            var sum = 0.0; var Jx = 0.0; var Jy = 0.0;
+            var ok = true;
+            for (var oy = 0; oy < P.s; oy++) {
+                for (var ox = 0; ox < P.s; ox++) {
+                    let u = lkSubPos(i, j, ox, oy, P.s);
+                    let q = sf * (vec2<f32>(a0 * u.x + a1 * u.y + a2, a3 * u.x + a4 * u.y + a5) + lkLocalD(&lkJB_dloc, k, u, P.kOff, P.w, P.h));
+                    let tv = lkTaps(q);
+                    if (!lkTapValid(tv, P.W, P.H)) { ok = false; }
+                    if (!ok) { continue; }
+                    let x0 = i32(tv.x); let y0 = i32(tv.y); let ax = tv.z; let ay = tv.w;
+                    let o = base + y0 * P.W + x0;
+                    let w00 = (1.0 - ax) * (1.0 - ay); let w01 = ax * (1.0 - ay);
+                    let w10 = (1.0 - ax) * ay; let w11 = ax * ay;
+                    sum = sum + lkJB_z[o] * w00 + lkJB_z[o + 1] * w01 + lkJB_z[o + P.W] * w10 + lkJB_z[o + P.W + 1] * w11;
+                    Jx = Jx + ((lkJB_z[o + 1] - lkJB_z[o]) * (1.0 - ay) + (lkJB_z[o + P.W + 1] - lkJB_z[o + P.W]) * ay) * sf;
+                    Jy = Jy + ((lkJB_z[o + P.W] - lkJB_z[o]) * (1.0 - ax) + (lkJB_z[o + P.W + 1] - lkJB_z[o + 1]) * ax) * sf;
+                }
+            }
+            if (ok) {
+                var r = sum * invn - yv;
+                let sw = select(1.0, sqrt(lkJB_wt[(k * P.h + i) * P.w + j]), P.rob_on > 0.5);
+                r = r * sw; Jx = Jx * invn * sw; Jy = Jy * invn * sw;
+                v0 = Jx * Jx; v1 = Jx * Jy; v2 = Jy * Jy;
+                v3 = Jx * r; v4 = Jy * r; v5 = 1.0;
+            }
+        }
+    }
+    lkBlkSh[0][lix] = v0; lkBlkSh[1][lix] = v1; lkBlkSh[2][lix] = v2;
+    lkBlkSh[3][lix] = v3; lkBlkSh[4][lix] = v4; lkBlkSh[5][lix] = v5;
+    workgroupBarrier();
+    if (lix == 0u) {
+        var s0 = 0.0; var s1 = 0.0; var s2 = 0.0;
+        var s3 = 0.0; var s4 = 0.0; var s5 = 0.0;
+        for (var t = 0u; t < 256u; t++) {
+            s0 = s0 + lkBlkSh[0][t]; s1 = s1 + lkBlkSh[1][t]; s2 = s2 + lkBlkSh[2][t];
+            s3 = s3 + lkBlkSh[3][t]; s4 = s4 + lkBlkSh[4][t]; s5 = s5 + lkBlkSh[5][t];
+        }
+        let B = P.kOff;
+        let nbx = (P.w + B - 1) / B;
+        let nby = (P.h + B - 1) / B;
+        let b = i32(wid.y) * nbx + i32(wid.x);
+        let o = ((k - 1) * nbx * nby + b) * 6;
+        lkJB_blk[o + 0] = s0; lkJB_blk[o + 1] = s1; lkJB_blk[o + 2] = s2;
+        lkJB_blk[o + 3] = s3; lkJB_blk[o + 4] = s4; lkJB_blk[o + 5] = s5;
+    }
+}
+
+// ------------------------------------------------------- lk_solveblk
+// One regularized Gauss-Newton step of the local block translations:
+//   (J^T J + lam I) delta = -(J^T r + lam (d - dbar)),  d <- d + delta
+// dbar = mean of the 4-neighbour blocks (Jacobi; reads din, writes dout), so
+// flat blocks (J^T J ~ 0) follow their neighbours instead of drifting.
+// lam = f0 * (trace + f1). Step clamped to +-1 LR px. Frame 0 fixed.
+// Port of solveblk.comp.
+@group(0) @binding(0) var<storage, read>       lkSB_blk:  array<f32>;
+@group(0) @binding(1) var<storage, read>       lkSB_din:  array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> lkSB_dout: array<vec2<f32>>;
+@group(0) @binding(3) var<uniform>             lkP_sb:    LkSolverParams;
+
+@compute @workgroup_size(64)
+fn lk_solveblk(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let P = lkP_sb;
+    let B = P.kOff;
+    let nbx = (P.w + B - 1) / B;
+    let nby = (P.h + B - 1) / B;
+    let nb = nbx * nby;
+    let idx = i32(gid3.x);
+    if (idx >= P.K * nb) { return; }
+    let k = idx / nb;
+    let b = idx - k * nb;
+    if (k == 0) { lkSB_dout[idx] = vec2<f32>(0.0); return; }
+    let by = b / nbx;
+    let bx = b - by * nbx;
+    let d = lkSB_din[idx];
+    var dbar = vec2<f32>(0.0);
+    var nn = 0.0;
+    if (bx > 0) { dbar = dbar + lkSB_din[idx - 1]; nn = nn + 1.0; }
+    if (bx + 1 < nbx) { dbar = dbar + lkSB_din[idx + 1]; nn = nn + 1.0; }
+    if (by > 0) { dbar = dbar + lkSB_din[idx - nbx]; nn = nn + 1.0; }
+    if (by + 1 < nby) { dbar = dbar + lkSB_din[idx + nbx]; nn = nn + 1.0; }
+    dbar = select(dbar / nn, d, nn <= 0.0);
+    let o = ((k - 1) * nb + b) * 6;
+    let a = lkSB_blk[o]; let c = lkSB_blk[o + 1]; let e = lkSB_blk[o + 2];
+    let jr = vec2<f32>(lkSB_blk[o + 3], lkSB_blk[o + 4]);
+    let lam = P.f0 * (a + e + P.f1);
+    let A00 = a + lam; let A01 = c; let A11 = e + lam;
+    let rhs = -(jr + lam * (d - dbar));
+    let det = A00 * A11 - A01 * A01;
+    var delta = select(vec2<f32>(A11 * rhs.x - A01 * rhs.y, -A01 * rhs.x + A00 * rhs.y) / det, vec2<f32>(0.0), det <= 1e-20);
+    delta = clamp(delta, vec2<f32>(-1.0), vec2<f32>(1.0));
+    lkSB_dout[idx] = d + delta;
+}
+
+// ------------------------------------------- lk_max_partials / lk_max_final
+// Two-stage max reduction — the Schur bound ||U^T U|| <= max(U^T 1) over the
+// coverage vector (each LR row of U sums to 1, so the bound never lies below
+// the true norm and eta = c/(L+mu) is stable for any c < 2). Same shape as
+// the sum_partials/sum_final pair above, with max instead of +.
+struct LkMaxParams { n: u32, };
+@group(0) @binding(0) var<storage, read>       lkMX_in:  array<f32>;
+@group(0) @binding(1) var<storage, read_write> lkMX_out: array<f32>;
+@group(0) @binding(2) var<uniform>             lkP_mx:   LkMaxParams;
+
+var<workgroup> lkMaxAux: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn lk_max_partials(@builtin(local_invocation_id) lid: vec3<u32>,
+                   @builtin(workgroup_id) wid: vec3<u32>,
+                   @builtin(num_workgroups) nw: vec3<u32>) {
+    let n = lkP_mx.n;
+    let chunk = (n + nw.x - 1u) / nw.x;
+    let start = wid.x * chunk;
+    let end = min(start + chunk, n);
+    var s = -3.4e38;
+    for (var i = start + lid.x; i < end; i += 256u) { s = max(s, lkMX_in[i]); }
+    lkMaxAux[lid.x] = s;
+    workgroupBarrier();
+    for (var stride = 128u; stride >= 1u; stride = stride >> 1u) {
+        if (lid.x < stride) { lkMaxAux[lid.x] = max(lkMaxAux[lid.x], lkMaxAux[lid.x + stride]); }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u) { lkMX_out[wid.x] = lkMaxAux[0]; }
+}
+
+@compute @workgroup_size(256)
+fn lk_max_final(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = lkP_mx.n;
+    var s = -3.4e38;
+    for (var i = lid.x; i < n; i += 256u) { s = max(s, lkMX_in[i]); }
+    lkMaxAux[lid.x] = s;
+    workgroupBarrier();
+    for (var stride = 128u; stride >= 1u; stride = stride >> 1u) {
+        if (lid.x < stride) { lkMaxAux[lid.x] = max(lkMaxAux[lid.x], lkMaxAux[lid.x + stride]); }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u) { lkMX_out[0] = lkMaxAux[0]; }
+}
+
+// -------------------------------------------------------- lk_nscale
+// Noise-equalization map: per HR pixel, f = sqrt(cov / cov_w) where cov is
+// the plain coverage U^T 1 and cov_w the robust-weighted coverage. 1 where
+// every frame contributed (static areas stay untouched), up to sqrt(K) where
+// only the reference did (rho < 0.8 counts as reduced). Output is VEC4-
+// PACKED (4 consecutive HR px per slot) — exactly the layout the DCT x-step's
+// per-pixel noise buffer reads. Port of the host loop in lkr_solver.cpp
+// (turned into a kernel so no HR-sized readback is needed per prior call).
+@group(0) @binding(0) var<storage, read>       lkNS_cov:  array<f32>;
+@group(0) @binding(1) var<storage, read>       lkNS_covw: array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkNS_ns:   array<vec4<f32>>;
+@group(0) @binding(3) var<uniform>             lkP_ns:    LkSolverParams;
+
+@compute @workgroup_size(64)
+fn lk_nscale(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let q = i32(gid3.x);   // one invocation per 4 HR pixels
+    let HW = lkP_ns.H * lkP_ns.W;
+    if (q * 4 >= HW) { return; }
+    var out4 = vec4<f32>(1.0);
+    for (var t = 0; t < 4; t++) {
+        let p = q * 4 + t;
+        if (p >= HW) { break; }
+        let a = lkNS_cov[p] + lkNS_cov[HW + p] + lkNS_cov[2 * HW + p];
+        let b = lkNS_covw[p] + lkNS_covw[HW + p] + lkNS_covw[2 * HW + p];
+        let rho = min(select(b / a, 1.0, a <= 0.0), 1.0);
+        out4[t] = min(sqrt(max(0.8 / max(rho, 1e-3), 1.0)), sqrt(f32(lkP_ns.K)));
+    }
+    lkNS_ns[q] = out4;
+}
+
+// --------------------------------------------------- sliding-DCT prior
+// Non-learned x-step: sliding 8x8 orthonormal DCT (stride 4), empirical-
+// Wiener coefficient shrinkage in luma / colour-difference space, Hann
+// overlap-add. Port of dct_x.glsl: the CH preprocessor specializations
+// become a channel parameter; the block grid is dispatched in four phases
+// (blocks of one phase never overlap, so x accumulates with plain
+// read-modify-write, in place, without atomics). Requires H, W % 4 == 0.
+struct DctParams {
+    H: i32, W: i32, ny: i32, nx: i32,
+    py: i32, px: i32, ixo: i32, has_ns: i32,
+    sigma2: f32, lv_a: f32, lv_b: f32, k_y2: f32,
+    k_c2: f32, wb_r: f32, wb_g: f32, wb_b: f32,
+    dark_level: f32, dark_cap: f32, dark_luma: f32,
+};
+
+@group(0) @binding(0) var<storage, read>       dct_z:  array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dct_x:  array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       dct_ns: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read>       dct_iw: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> dct_nv:  array<f32>;
+@group(0) @binding(5) var<uniform>             dctP:   DctParams;
+
+const DCT_C4 = 0.35355339;
+const DCT_C1 = 0.98078528;
+const DCT_C2 = 0.92387953;
+const DCT_C3 = 0.83146961;
+const DCT_C5 = 0.55557023;
+const DCT_C6 = 0.38268343;
+const DCT_C7 = 0.19509032;
+const DCT_WIN_A = vec4<f32>(0.03806023, 0.30865828, 0.69134172, 0.96193977);
+
+// The 1D DCT pair across the 8 "rows" of a block. The GLSL original passed
+// the 8 packed vec4s as inout parameters; Tint's pointer-aliasing rule
+// rejects multiple element pointers of one matrix, so the rows arrive as two
+// mat4x4 (columns = rows 0..3 / 4..7) — same arithmetic.
+fn dctFwdM(m0: ptr<function, mat4x4<f32>>, m1: ptr<function, mat4x4<f32>>) {
+    var v0 = (*m0)[0]; var v1 = (*m0)[1]; var v2 = (*m0)[2]; var v3 = (*m0)[3];
+    var v4 = (*m1)[0]; var v5 = (*m1)[1]; var v6 = (*m1)[2]; var v7 = (*m1)[3];
+    let s07 = v0 + v7; let d07 = v0 - v7;
+    let s16 = v1 + v6; let d16 = v1 - v6;
+    let s25 = v2 + v5; let d25 = v2 - v5;
+    let s34 = v3 + v4; let d34 = v3 - v4;
+    let a = s07 + s34; let b = s16 + s25; let c = s16 - s25; let d = s07 - s34;
+    v0 = DCT_C4 * (a + b);
+    v4 = DCT_C4 * (a - b);
+    v2 = 0.5 * (DCT_C2 * d + DCT_C6 * c);
+    v6 = 0.5 * (DCT_C6 * d - DCT_C2 * c);
+    v1 = 0.5 * (DCT_C1 * d07 + DCT_C3 * d16 + DCT_C5 * d25 + DCT_C7 * d34);
+    v3 = 0.5 * (DCT_C3 * d07 - DCT_C7 * d16 - DCT_C1 * d25 - DCT_C5 * d34);
+    v5 = 0.5 * (DCT_C5 * d07 - DCT_C1 * d16 + DCT_C7 * d25 + DCT_C3 * d34);
+    v7 = 0.5 * (DCT_C7 * d07 - DCT_C5 * d16 + DCT_C3 * d25 - DCT_C1 * d34);
+    (*m0)[0] = v0; (*m0)[1] = v1; (*m0)[2] = v2; (*m0)[3] = v3;
+    (*m1)[0] = v4; (*m1)[1] = v5; (*m1)[2] = v6; (*m1)[3] = v7;
+}
+
+fn dctInvM(m0: ptr<function, mat4x4<f32>>, m1: ptr<function, mat4x4<f32>>) {
+    var v0 = (*m0)[0]; var v1 = (*m0)[1]; var v2 = (*m0)[2]; var v3 = (*m0)[3];
+    var v4 = (*m1)[0]; var v5 = (*m1)[1]; var v6 = (*m1)[2]; var v7 = (*m1)[3];
+    let o0 = 0.5 * (DCT_C1 * v1 + DCT_C3 * v3 + DCT_C5 * v5 + DCT_C7 * v7);
+    let o1 = 0.5 * (DCT_C3 * v1 - DCT_C7 * v3 - DCT_C1 * v5 - DCT_C5 * v7);
+    let o2 = 0.5 * (DCT_C5 * v1 - DCT_C1 * v3 + DCT_C7 * v5 + DCT_C3 * v7);
+    let o3 = 0.5 * (DCT_C7 * v1 - DCT_C5 * v3 + DCT_C3 * v5 - DCT_C1 * v7);
+    let p = DCT_C4 * (v0 + v4); let q = DCT_C4 * (v0 - v4);
+    let r = 0.5 * (DCT_C2 * v2 + DCT_C6 * v6); let s = 0.5 * (DCT_C6 * v2 - DCT_C2 * v6);
+    let e0 = p + r; let e3 = p - r; let e1 = q + s; let e2 = q - s;
+    v0 = e0 + o0; v7 = e0 - o0;
+    v1 = e1 + o1; v6 = e1 - o1;
+    v2 = e2 + o2; v5 = e2 - o2;
+    v3 = e3 + o3; v4 = e3 - o3;
+    (*m0)[0] = v0; (*m0)[1] = v1; (*m0)[2] = v2; (*m0)[3] = v3;
+    (*m1)[0] = v4; (*m1)[1] = v5; (*m1)[2] = v6; (*m1)[3] = v7;
+}
+
+fn dctShrink(c: vec4<f32>, t: f32) -> vec4<f32> {
+    let c2 = c * c;
+    return c * c2 / max(c2 + vec4<f32>(t), vec4<f32>(1e-20));
+}
+
+// Full 8x8 forward DCT -> empirical-Wiener shrinkage -> inverse DCT on one
+// block held as four mat4x4 (columns = packed pixel rows, as in the GLSL
+// original's filt()). gate > 0 (luma only): dark blocks may raise their
+// noise level to the block's measured AC energy, up to dark_cap x the model;
+// returns the factor applied, which the colour passes reuse through nv.
+fn dctFilt(a0: ptr<function, mat4x4<f32>>, a1: ptr<function, mat4x4<f32>>,
+           b0: ptr<function, mat4x4<f32>>, b1: ptr<function, mat4x4<f32>>,
+           tIn: f32, sm2: f32, gate: f32) -> f32 {
+    var t = tIn;
+    dctFwdM(a0, a1);
+    dctFwdM(b0, b1);
+    var p0 = transpose((*a0)); var q0 = transpose((*a1));
+    var p1 = transpose((*b0)); var q1 = transpose((*b1));
+    dctFwdM(&p0, &p1);
+    dctFwdM(&q0, &q1);
+    let dc = p0[0].x;
+    var boost = 1.0;
+    if (gate > 0.0 && sm2 > 0.0) {
+        let e = p0[0] * p0[0] + p0[1] * p0[1] + p0[2] * p0[2] + p0[3] * p0[3]
+              + p1[0] * p1[0] + p1[1] * p1[1] + p1[2] * p1[2] + p1[3] * p1[3]
+              + q0[0] * q0[0] + q0[1] * q0[1] + q0[2] * q0[2] + q0[3] * q0[3]
+              + q1[0] * q1[0] + q1[1] * q1[1] + q1[2] * q1[2] + q1[3] * q1[3];
+        let ac = (dot(e, vec4<f32>(1.0)) - dc * dc) / 63.0;
+        boost = mix(1.0, clamp(ac / sm2, 1.0, dctP.dark_cap), gate);
+        t = t * mix(1.0, boost, dctP.dark_luma);   // colour passes always get the full boost (through nv)
+    }
+    for (var i = 0; i < 4; i++) {
+        p0[i] = dctShrink(p0[i], t); p1[i] = dctShrink(p1[i], t);
+        q0[i] = dctShrink(q0[i], t); q1[i] = dctShrink(q1[i], t);
+    }
+    p0[0] = vec4<f32>(dc, p0[0].y, p0[0].z, p0[0].w);
+    dctInvM(&p0, &p1);
+    dctInvM(&q0, &q1);
+    (*a0) = transpose(p0); (*a1) = transpose(q0); (*b0) = transpose(p1); (*b1) = transpose(q1);
+    dctInvM(a0, a1);
+    dctInvM(b0, b1);
+    return boost;
+}
+
+// One DCT block per invocation: 2x2 block-of-blocks phase (px, py) so blocks
+// of one phase never overlap and x accumulates race-free.
+fn dctMain(ch: i32, gid: vec3<u32>) {
+    let iy = i32(gid.y) * 2 + dctP.py;
+    let ix = i32(gid.x) * 2 + dctP.px;
+    if (iy >= dctP.ny || ix >= dctP.nx) { return; }
+    let row = dctP.W / 4;
+    let plane = dctP.H * row;
+    let o0 = iy * 4 * row + ix;
+    var a0 = mat4x4<f32>(); var a1 = mat4x4<f32>();
+    var b0 = mat4x4<f32>(); var b1 = mat4x4<f32>();
+    var acc = 0.0;
+    // LOAD rows 0..7: mat column C carries row C (a0/b0) and row C+4 (a1/b1);
+    // a* = first 4-px vec4 of the row, b* = second.
+    for (var C = 0; C < 4; C++) {
+        let o = o0 + C * row;
+        if (ch == 0) {
+            let ya = 0.25 * (dct_z[o] * dctP.wb_r + dct_z[o + 2 * plane] * dctP.wb_b) + 0.5 * dct_z[o + plane] * dctP.wb_g;
+            let yb = 0.25 * (dct_z[o + 1] * dctP.wb_r + dct_z[o + 2 * plane + 1] * dctP.wb_b) + 0.5 * dct_z[o + plane + 1] * dctP.wb_g;
+            a0[C] = ya; b0[C] = yb;
+            var la = max(dctP.lv_a * max(ya, vec4<f32>(0.0)) + vec4<f32>(dctP.lv_b), vec4<f32>(0.0));
+            var lb = max(dctP.lv_a * max(yb, vec4<f32>(0.0)) + vec4<f32>(dctP.lv_b), vec4<f32>(0.0));
+            if (dctP.has_ns != 0) {
+                let na = dct_ns[o];
+                let nb = dct_ns[o + 1];
+                la = la * (na * na);
+                lb = lb * (nb * nb);
+            }
+            acc = acc + dot(la, vec4<f32>(1.0)) + dot(lb, vec4<f32>(1.0));
+        } else {
+            a0[C] = select(dct_z[o] * dctP.wb_r, dct_z[o + 2 * plane] * dctP.wb_b, ch == 2) - dct_z[o + plane] * dctP.wb_g;
+            b0[C] = select(dct_z[o + 1] * dctP.wb_r, dct_z[o + 2 * plane + 1] * dctP.wb_b, ch == 2) - dct_z[o + plane + 1] * dctP.wb_g;
+        }
+    }
+    for (var C = 0; C < 4; C++) {
+        let o = o0 + (C + 4) * row;
+        if (ch == 0) {
+            let ya = 0.25 * (dct_z[o] * dctP.wb_r + dct_z[o + 2 * plane] * dctP.wb_b) + 0.5 * dct_z[o + plane] * dctP.wb_g;
+            let yb = 0.25 * (dct_z[o + 1] * dctP.wb_r + dct_z[o + 2 * plane + 1] * dctP.wb_b) + 0.5 * dct_z[o + plane + 1] * dctP.wb_g;
+            a1[C] = ya; b1[C] = yb;
+            var la = max(dctP.lv_a * max(ya, vec4<f32>(0.0)) + vec4<f32>(dctP.lv_b), vec4<f32>(0.0));
+            var lb = max(dctP.lv_a * max(yb, vec4<f32>(0.0)) + vec4<f32>(dctP.lv_b), vec4<f32>(0.0));
+            if (dctP.has_ns != 0) {
+                let na = dct_ns[o];
+                let nb = dct_ns[o + 1];
+                la = la * (na * na);
+                lb = lb * (nb * nb);
+            }
+            acc = acc + dot(la, vec4<f32>(1.0)) + dot(lb, vec4<f32>(1.0));
+        } else {
+            a1[C] = select(dct_z[o] * dctP.wb_r, dct_z[o + 2 * plane] * dctP.wb_b, ch == 2) - dct_z[o + plane] * dctP.wb_g;
+            b1[C] = select(dct_z[o + 1] * dctP.wb_r, dct_z[o + 2 * plane + 1] * dctP.wb_b, ch == 2) - dct_z[o + plane + 1] * dctP.wb_g;
+        }
+    }
+    if (ch == 0) {
+        let level = acc / 64.0;
+        let ymean = (dot(a0[0] + a0[1] + a0[2] + a0[3] + a1[0] + a1[1] + a1[2] + a1[3], vec4<f32>(1.0))
+                   + dot(b0[0] + b0[1] + b0[2] + b0[3] + b1[0] + b1[1] + b1[2] + b1[3], vec4<f32>(1.0))) / 64.0;
+        let gate = select(0.0, 1.0 - smoothstep(0.25 * dctP.dark_level, dctP.dark_level, ymean), dctP.dark_cap > 1.0);
+        let sm2 = dctP.sigma2 * level;
+        let boost = dctFilt(&a0, &a1, &b0, &b1, dctP.k_y2 * sm2, sm2, gate);
+        dct_nv[iy * dctP.nx + ix] = level * boost;
+    } else {
+        dctFilt(&a0, &a1, &b0, &b1, dctP.k_c2 * dctP.sigma2 * dct_nv[iy * dctP.nx + ix], 0.0, 0.0);
+    }
+    // Hann overlap-add: wxa/wxb scale the two 4-px column windows of the
+    // block pair, wya/wyb the two 4-row windows.
+    let wxa = dct_iw[dctP.ixo + ix] * DCT_WIN_A;
+    let wxb = dct_iw[dctP.ixo + ix + 1] * DCT_WIN_A.wzyx;
+    let wya = dct_iw[iy] * DCT_WIN_A;
+    let wyb = dct_iw[iy + 1] * DCT_WIN_A.wzyx;
+    for (var I = 0; I < 8; I++) {
+        let wyv = select(wya, wyb, I >= 4);
+        let wy = wyv[u32(I & 3)];
+        let C = select(I, I - 4, I >= 4);
+        let o = o0 + I * row + ch * plane;
+        let am = select(a0[C], a1[C], I >= 4);
+        let bm = select(b0[C], b1[C], I >= 4);
+        dct_x[o] = dct_x[o] + wxa * wy * am;
+        dct_x[o + 1] = dct_x[o + 1] + wxb * wy * bm;
+    }
+}
+
+@compute @workgroup_size(4, 4)
+fn lk_dct_y(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    dctMain(0, gid3);
+}
+@compute @workgroup_size(4, 4)
+fn lk_dct_u(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    dctMain(1, gid3);
+}
+@compute @workgroup_size(4, 4)
+fn lk_dct_v(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    dctMain(2, gid3);
+}
+
+// Final step of the DCT x-step: planes (Y, R-G, B-G) in white-balanced space
+// to planar camera RGB, in place. Port of dct_yuv.comp.
+@group(0) @binding(0) var<storage, read_write> dctY_x: array<vec4<f32>>;
+@group(0) @binding(1) var<uniform>             dctYP:  DctParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_dct_yuv(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let row = dctYP.W / 4;
+    if (j >= row || i >= dctYP.H) { return; }
+    let plane = dctYP.H * row;
+    let o = i * row + j;
+    let y = dctY_x[o];
+    let u = dctY_x[o + plane];
+    let v = dctY_x[o + 2 * plane];
+    let g = y - 0.25 * (u + v);
+    dctY_x[o] = (u + g) / dctYP.wb_r;
+    dctY_x[o + plane] = g / dctYP.wb_g;
+    dctY_x[o + 2 * plane] = (v + g) / dctYP.wb_b;
+}
+
+// -------------------------------------------------- lk_dzsub / lk_boxblur / lk_dadd
+// Mean preservation after each prior call: d = z - x; d <- boxblur_r^2(d)
+// (two separable passes ~ Gaussian); x += d. The C++ host loop (MeanPreserve)
+// turned into kernels so no HR-sized readback is needed mid-solve.
+struct LkBlurParams { w: i32, h: i32, r: i32, dir: i32, };
+
+@group(0) @binding(0) var<storage, read>       lkD_z:  array<f32>;
+@group(0) @binding(1) var<storage, read>       lkD_x:  array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkD_d:  array<f32>;
+@group(0) @binding(3) var<uniform>             lkD_p:  LkMaxParams;
+
+@compute @workgroup_size(256)
+fn lk_dzsub(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let idx = i32(gid3.x);
+    if (idx >= i32(lkD_p.n)) { return; }
+    lkD_d[idx] = lkD_z[idx] - lkD_x[idx];
+}
+
+// Separable box blur (radius r), direction 0 = rows / 1 = columns, clamped
+// edges. The dispatch z walks the 3 channel planes.
+@group(0) @binding(0) var<storage, read>       lkBB_in:  array<f32>;
+@group(0) @binding(1) var<storage, read_write> lkBB_out: array<f32>;
+@group(0) @binding(2) var<uniform>             lkBB_bp:  LkBlurParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_boxblur(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    let P = lkBB_bp;
+    if (x >= P.w || y >= P.h) { return; }
+    let plane = i32(gid3.z);
+    let HW = P.w * P.h;
+    let o = plane * HW + y * P.w + x;
+    var s = 0.0;
+    if (P.dir == 0) {
+        for (var d = -P.r; d <= P.r; d++) { s = s + lkBB_in[o + clampi(d, -x, P.w - 1 - x)]; }
+    } else {
+        for (var d = -P.r; d <= P.r; d++) { s = s + lkBB_in[o + clampi(d, -y, P.h - 1 - y) * P.w]; }
+    }
+    lkBB_out[o] = s / f32(2 * P.r + 1);
+}
+
+@group(0) @binding(0) var<storage, read>       lkA_d:  array<f32>;
+@group(0) @binding(1) var<storage, read_write> lkA_x:  array<f32>;
+@group(0) @binding(2) var<uniform>             lkA_p:  LkMaxParams;
+
+@compute @workgroup_size(256)
+fn lk_dadd(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let idx = i32(gid3.x);
+    if (idx >= i32(lkA_p.n)) { return; }
+    lkA_x[idx] = lkA_x[idx] + lkA_d[idx];
+}
+
+
+
 `;

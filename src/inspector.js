@@ -33,6 +33,12 @@
 import { renderAlignmentField, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA } from './viz.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
+// View modes that visualize the block-matching alignment grids (the alignment
+// field) or the selected merge algorithm's per-frame robustness weights.
+// LK-Reloaded computes its own affine alignment and robust weights inside the
+// solver (the block grids only seed it), so these views would not describe
+// its merge — they are removed while an LK-Reloaded algorithm is selected.
+const LKR_HIDDEN_MODES = ['alignment', 'mask'];
 const MODE_IS_ALIGNMENT = (m) => m === 'alignment';
 const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === 'merged'; // thumbnails keep previous mode
 
@@ -587,7 +593,8 @@ export class InspectorUI {
       this.el.diffShared.disabled = !s.matchExposure;
     }
     if (carried.mode && (MODES.includes(carried.mode) || carried.mode === 'merged')) {
-      s.mode = MODES.includes(carried.mode) ? carried.mode : 'alignment';
+      const known = this.modesForAlgorithm();
+      s.mode = known.includes(carried.mode) ? carried.mode : known[0];
     }
     this.refreshToolbar();
     this.refreshIncluded();
@@ -596,7 +603,7 @@ export class InspectorUI {
   }
 
   setMode(mode) {
-    const known = this.mergedResult ? [...MODES, 'merged'] : MODES;
+    const known = this.modesForAlgorithm();
     if (!known.includes(mode) || mode === this.state.mode) return;
     this.state.mode = mode;
     this.refreshToolbar();
@@ -620,12 +627,34 @@ export class InspectorUI {
   setMergeContext({ algorithm, noiseReduction }) {
     if (algorithm !== undefined) this.state.algorithm = algorithm;
     if (noiseReduction !== undefined) this.state.noiseReduction = noiseReduction;
+    this.applyAlgorithmModes();
     this.lastThumbKey = null;
     this.scheduleRender();
   }
 
-  moveMode(delta) {
+  /** View modes currently offered: the merged result adds the last tab, and
+   *  LK-Reloaded algorithms drop the grid-dependent ones. */
+  modesForAlgorithm(algorithm = this.state.algorithm) {
     const known = this.mergedResult ? [...MODES, 'merged'] : MODES;
+    return algorithm === 'lkr' ? known.filter((m) => !LKR_HIDDEN_MODES.includes(m)) : known;
+  }
+
+  /** Show/hide the grid-dependent tabs + manual refinement for the algorithm. */
+  applyAlgorithmModes() {
+    const lkr = this.state.algorithm === 'lkr';
+    for (const b of this.el.modes.querySelectorAll('button')) {
+      if (LKR_HIDDEN_MODES.includes(b.dataset.mode)) b.hidden = lkr;
+    }
+    this.el.refine.hidden = lkr;   // manual refinement edits the block grids
+    if (lkr) {
+      this.state.refineMode = false;
+      this.el.refine.classList.remove('active');
+      if (!this.modesForAlgorithm('lkr').includes(this.state.mode)) this.setMode('difference');
+    }
+  }
+
+  moveMode(delta) {
+    const known = this.modesForAlgorithm();
     const next = clamp(known.indexOf(this.state.mode) + delta, 0, known.length - 1);
     this.setMode(known[next]);
   }
@@ -898,6 +927,7 @@ export class InspectorUI {
     el.alignControls.hidden = !MODE_IS_ALIGNMENT(mode);
     el.diffControls.hidden = mode !== 'difference';
     el.clearAnchor.hidden = !this.state.anchor;
+    el.refine.hidden = this.state.algorithm === 'lkr';   // no block grids to refine
     el.alignScaleLabel.hidden = this.state.alignShared;
     el.alignScale.hidden = this.state.alignShared;
     el.alignScaleLabel.textContent = `±${Math.round(this.state.alignManualScale)} px`;

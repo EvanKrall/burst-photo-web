@@ -7,11 +7,12 @@
     "start": "node server.mjs",
     "dev": "node server.mjs",
     "build": "node scripts/build.mjs",
-    "test": "node test/roundtrip.mjs && node test/preview.mjs && node test/downsample.mjs && node test/formats.mjs",
+    "test": "node test/roundtrip.mjs && node test/preview.mjs && node test/downsample.mjs && node test/formats.mjs && node test/lkr.mjs",
     "vendor": "node scripts/vendor.mjs",
     "postinstall": "node scripts/vendor.mjs",
     "smoke": "node test/smoke.browser.mjs",
-    "e2e": "node test/e2e.inspector.mjs"
+    "e2e": "node test/e2e.inspector.mjs",
+    "test:lkr": "node test/lkr.gpu.mjs"
   },
   "dependencies": {
     "@uswriting/exiftool": "^1.0.9",

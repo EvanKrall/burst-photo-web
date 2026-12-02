@@ -28,8 +28,12 @@
 //      (σ² = a·y + b, fitted from the reference frame — no per-camera
 //      calibration), a 3-px minimum-filter spread, and a temporal test of
 //      every frame against the reference-only start image. Where frames were
-//      rejected, the prior noise map is raised accordingly (equalization).
-//   4. Finishing. Bayer-period notch (zipper/maze removal), mean
+//      rejected, the per-pixel noise map is raised accordingly (equalization;
+//      computed from the final weights even when the prior is off — it also
+//      gates FinishLook's Bayer-site notch).
+//   4. Finishing. Bayer-period notch (zipper/maze removal) plus a chroma
+//      pass at the sensor-SITE scale on the 2x grid (green/magenta site
+//      checker), mean
 //      preservation after prior calls, luminance grain re-injection, shadow
 //      chroma cleanup and clipped-highlight neutralization (FinishLook).
 //
@@ -80,6 +84,7 @@ import {
 import {
   noiseSigma, noiseAB, mhcCoherent, demosaicBilinear, upsampleBilinear,
   meanPreserve, shadowWeight, finishLook, binnedGrey, greyMedian, fitAffine,
+  notchBayerPeriod,
 } from './lkr_host.js';
 
 const TILE = 512;        // LR solve-tile edge (desktop default)
@@ -536,12 +541,14 @@ async function solveTile(gpu, env) {
 
   let temporalStale = true;
   let nsUsed = false;
+  // robust weighting on/off (iteration-independent; gates the temporal test,
+  // the Cauchy weights and the equalization map below)
+  const robOn = prm.robust && prm.noiseB > 0 ? Math.max(1, prm.robustPow) : 0;
 
   // ---- the HQS loop ---------------------------------------------------
   for (let t = 0; t < prm.T; t++) {
     const mu = prm.lam * prm.sigmaNoise ** 2 / sig[t] ** 2;
     const eta = prm.stepScale / (env.L + mu);
-    const robOn = prm.robust && prm.noiseB > 0 ? Math.max(1, prm.robustPow) : 0;
     const q = P({ mode: 0, mu, eta, f0: 1e-9, f2: prm.clip, f3: prm.robustTau, robK: prm.robustK, robOn });
 
     if (temporal && robOn > 0.5 && temporalStale) {
@@ -690,6 +697,27 @@ async function solveTile(gpu, env) {
     enc.flush();
   }
 
+  // ---- equalization map from the FINAL weights (also without the prior) ----
+  // ns = sqrt(0.8 / rho) per HR pixel, rho = weighted / plain coverage — the
+  // per-pixel noise factor of the prior's equalization AND the gate of
+  // finishLook's Bayer-site notch ("each Bayer site measured by a different
+  // subset of frames"). Without the prior it was never computed, so the
+  // notch was dead in the default prior-off path. Weights predate the last
+  // motion refinement (sub-pixel); the map is a smooth per-pixel gate, so
+  // the one-step staleness is immaterial — the in-loop prior path has the
+  // same character.
+  if (!nsUsed && prm.equalizeNoise && robOn > 0.5) {
+    const eq = new LkBatcher(gpu);
+    eq.add('lk_scatter', [{ buffer: wvb.buf }, { buffer: p }, { buffer: acc2.buf },
+      { buffer: dloc.buf }, { buffer: P({ mode: 0 }) }], gridLR[0], gridLR[1], K);
+    eq.add('lk_zstep', [{ buffer: cw.buf }, { buffer: x.buf }, { buffer: acc2.buf },
+      { buffer: P({ mode: 1 }) }], gridHR1);
+    eq.add('lk_nscale', [{ buffer: cov.buf }, { buffer: cw.buf }, { buffer: ns.buf },
+      { buffer: P({}) }], cdiv(cdiv(HN * HN, 4), 64), 1, 1);
+    eq.flush();
+    nsUsed = true;
+  }
+
   // ---- final readback -------------------------------------------------
   // No prior on: the data fit z IS the result (the C++ copies x = z at the
   // scheduled "identity" prior iterations; the last one is the final one).
@@ -756,6 +784,13 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     blackSum[c] += black[i]; blackCnt[c] += 1;
   }
   const black3 = blackSum.map((v, c) => v / Math.max(1, blackCnt[c]));
+  // Per-channel white-scale denominators for the tile load: black is
+  // subtracted per CFA cell, but scaled per CHANNEL so the two green cells
+  // (blackLevel[1] vs [2] often differ slightly) normalize identically —
+  // otherwise the solver sees a static site-scale green gain checker, and
+  // the output stage's black3 + x·(white − black3[c]) (5g) is not the exact
+  // inverse of the load (the residual per-channel scale is absorbed by WB).
+  const ws = [0, 1, 2, 3].map((cell) => Math.max(1, white - black3[Math.min(2, cfa[cell])]));
 
   // ---- 1) the burst's own noise fit (whole reference frame) ------------
   onProgress?.({ stage: 'noise', frame: 0, total: nImages });
@@ -1005,7 +1040,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     equalizeNoise: true, equalizeStrength,
     localBlock: LOCAL_BLOCK, localLambda, localFloor: LOCAL_FLOOR,
     meanPreserveR: MEAN_PRESERVE,
-    notch: true, grain: 0.0, clip: CLIP, highlightDesat: true, shadowChroma, shadowBoost: 0.0,
+    notch: options.lkrNotch !== false, grain: 0.0, clip: CLIP, highlightDesat: true, shadowChroma, shadowBoost: 0.0,
     priorGain, dctLuma: DCT_LUMA, dctChroma: DCT_CHROMA,
     dctDarkLevel: DCT_DARK_LEVEL, dctDarkCap: DCT_DARK_CAP, dctDarkLuma: DCT_DARK_LUMA,
     noiseA, noiseB: noiseBFit, sigma, look, wb, cfa, gain,
@@ -1056,7 +1091,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
         for (let j = 0; j < tileEdge; j++) {
           const x = gx + j;
           const cell = rb | (x & 1);
-          const v = (data[row + x] - black[cell]) / Math.max(1, white - black[cell]);
+          const v = (data[row + x] - black[cell]) / ws[cell];
           tileFrames[base + i * tileEdge + j] = v >= CLIP ? 1.0 : v * gk;
         }
       }
@@ -1067,6 +1102,26 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
       ? demosaicBilinear(tileFrames.subarray(0, tileEdge * tileEdge), tileEdge, tileEdge, cfa)
       : mhcCoherent(tileFrames.subarray(0, tileEdge * tileEdge), tileEdge, tileEdge, cfa);
     const initImage = upsampleBilinear(startRGB, 3, tileEdge, tileEdge, s);
+    // Clean the start image's SITE-SCALE chroma (period = s output px per
+    // CFA site square): with zero-ish subpixel motion every frame's sample
+    // lands exactly on its own CFA site, so the complementary sites of each
+    // chroma plane carry no data term and hold this demosaic's Bayer-phase
+    // chroma error for the whole solve — the green/magenta site checker.
+    // Chroma only: the luma site scale is real measured detail. Also makes
+    // the temporal test compare against chroma-cleaning rather than the
+    // demosaic's error.
+    {
+      const HNI = HN * HN;
+      const q = [0.25 * wb[0], 0.5 * wb[1], 0.25 * wb[2]];
+      const Li = new Float32Array(HNI), Ci = new Float32Array(HNI);
+      for (let i = 0; i < HNI; i++)
+        Li[i] = q[0] * initImage[i] + q[1] * initImage[HNI + i] + q[2] * initImage[2 * HNI + i];
+      for (let c = 0; c < 3; c++) {
+        for (let i = 0; i < HNI; i++) Ci[i] = wb[c] * initImage[c * HNI + i] - Li[i];
+        notchBayerPeriod(Ci, HN, HN, s);
+        for (let i = 0; i < HNI; i++) initImage[c * HNI + i] = (Li[i] + Ci[i]) / wb[c];
+      }
+    }
 
     // 5c. motions: the frame's global affine re-expressed in tile coords
     // (t' = A o + t - o), like lkr_full.cpp's per-tile setup.
@@ -1113,7 +1168,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     finishLook(res.z, res.x, HN, HN, {
       notch: prm.notch, grain: prm.grain, clip: prm.clip, highlightDesat: prm.highlightDesat,
       shadowChroma: prm.shadowChroma, shadowBoost: prm.shadowBoost, wb,
-      equalizeStrength,
+      equalizeStrength, site: s,
     }, nsHR, shadow);
 
     // 5g. feather-blend into the output (raw code units: the DNG's per-

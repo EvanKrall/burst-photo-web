@@ -344,16 +344,30 @@ export function shadowWeight(z, H, W, { noiseA, noiseB, wb }) {
 // plane: demodulate, B3 low-pass (local amplitude), remodulate, subtract.
 // Random grain and real texture are barely touched; periodic zipper/maze
 // structure left by the CFA sampling is removed. Port of NotchBayerPeriod.
-function notchBayerPeriod(P, H, W) {
-  const k5 = [1 / 16, 4 / 16, 6 / 16, 4 / 16, 1 / 16];
+// `period` (1 or the zoom factor s) sets the square size of the alternating
+// sign: 1 = per-pixel Bayer period; s = the sensor-SITE scale on an s×
+// upsampled grid (2×2 output px per CFA site at 2×).
+export function notchBayerPeriod(P, H, W, period = 1) {
+  // Demodulate by the carrier, lowpass the local amplitude, remodulate,
+  // subtract. The lowpass MUST be zero on the carrier's harmonic comb: a
+  // response ε at the comb leaks ε·|sg| of ANY constant signal into the
+  // estimate, and subtracting sg·ε·A cuts that signal's DC by ε (sg² = 1)
+  // — reusing the B3 binomial at the site scale (H(π/2) = 0.25) desaturated
+  // chroma ~25% per stripe mode. Period 1 (per-pixel carrier, comb at π):
+  // B3, H(π) = 0. Site scale (comb at π/2, π, 3π/2): [1,2,2,2,1]/8, zero
+  // on the whole comb, centered, DC-preserving.
+  const k = period === 1
+    ? [1 / 16, 4 / 16, 6 / 16, 4 / 16, 1 / 16]
+    : [1 / 8, 2 / 8, 2 / 8, 2 / 8, 1 / 8];
   const refl = (i, n) => (i < 0 ? -i : (i >= n ? 2 * n - 2 - i : i));
-  const m = new Float32Array(H * W), t = new Float32Array(H * W);
-  const box5 = (a) => {
+  const HW = H * W;
+  const t = new Float32Array(HW);
+  const box = (a) => {
     for (let y = 0; y < H; y++) {
       const row = y * W;
       for (let x = 0; x < W; x++) {
         let s = 0;
-        for (let d = -2; d <= 2; d++) s += k5[d + 2] * a[row + refl(x + d, W)];
+        for (let d = -2; d <= 2; d++) s += k[d + 2] * a[row + refl(x + d, W)];
         t[row + x] = s;
       }
     }
@@ -361,18 +375,70 @@ function notchBayerPeriod(P, H, W) {
       const rows = [-2, -1, 0, 1, 2].map((d) => refl(y + d, H) * W);
       for (let x = 0; x < W; x++) {
         let s = 0;
-        for (let d = 0; d < 5; d++) s += k5[d] * t[rows[d] + x];
+        for (let d = 0; d < 5; d++) s += k[d] * t[rows[d] + x];
         a[y * W + x] = s;
       }
     }
   };
-  for (let mode = 0; mode < 3; mode++) {
-    const sg = (x, y) => (((mode === 0 ? x : mode === 1 ? y : x + y) & 1) ? -1 : 1);
-    for (let y = 0; y < H; y++)
-      for (let x = 0; x < W; x++) m[y * W + x] = P[y * W + x] * sg(x, y);
-    box5(m);
-    for (let y = 0; y < H; y++)
-      for (let x = 0; x < W; x++) P[y * W + x] -= m[y * W + x] * sg(x, y);
+  if (period === 1) {
+    // Per-pixel Bayer carrier: the artifact is hard phase-locked to the CFA
+    // grid, so square-wave demodulation suffices (and touches only the
+    // square-wave-aligned projection of the spectrum).
+    const m = new Float32Array(HW);
+    for (let mode = 0; mode < 3; mode++) {
+      const sg = (x, y) => {
+        const px = (x / period) | 0, py = (y / period) | 0;
+        return ((mode === 0 ? px : mode === 1 ? py : px + py) & 1) ? -1 : 1;
+      };
+      for (let y = 0; y < H; y++)
+        for (let x = 0; x < W; x++) m[y * W + x] = P[y * W + x] * sg(x, y);
+      box(m);
+      for (let y = 0; y < H; y++)
+        for (let x = 0; x < W; x++) P[y * W + x] -= m[y * W + x] * sg(x, y);
+    }
+    return;
+  }
+  // Site scale: complex (quadrature) demodulation at the site carrier
+  // ω = π/period, per mode (x, y, diagonal). Square-wave demodulation only
+  // removes the carrier's IN-PHASE projection: a period-4 pattern at
+  // arbitrary phase φ demodulates to ∝cos φ, which vanishes at φ = 90° —
+  // exactly the phase that half-pixel-shifted demosaic interpolation leaves
+  // on the start image's complementary sites (cosine through a half-pixel
+  // delay comes out as sine). Complex demodulation shifts the carrier to DC
+  // in both quadratures (2·Re[v·e^{-iφ}] → amplitude A e^{iφ}), while every
+  // other component lands on the kernel's H(ω) = 0: P's DC → −ω, the other
+  // two modes' carriers → (0,ω)/(ω,0) or their sum — all killed by the
+  // separable kernel, so each mode removes only its own carrier in any
+  // phase.
+  const w = Math.PI / period;
+  const cosX = new Float32Array(W), sinX = new Float32Array(W);
+  const cosY = new Float32Array(H), sinY = new Float32Array(H);
+  for (let x = 0; x < W; x++) { cosX[x] = Math.cos(w * x); sinX[x] = Math.sin(w * x); }
+  for (let y = 0; y < H; y++) { cosY[y] = Math.cos(w * y); sinY[y] = Math.sin(w * y); }
+  const dr = new Float32Array(HW), di = new Float32Array(HW);
+  // Four carrier phases: x, y, and BOTH diagonals. At period 1 the anti-
+  // diagonal (ω,−ω) coincides with the diagonal (π ≡ −π), so three modes
+  // suffice there; at the site frequency ω = π/2 they are distinct — and
+  // both are real: the quincunx green lattice's reciprocal vectors lie on
+  // both diagonals, so its sampling artifacts appear in either.
+  const NM = 4;
+  const cosP = [], sinP = [];
+  for (let m = 0; m < NM; m++) { cosP.push(new Float32Array(HW)); sinP.push(new Float32Array(HW)); }
+  for (let y = 0; y < H; y++) {
+    const cy = cosY[y], sy = sinY[y], row = y * W;
+    for (let x = 0; x < W; x++) {
+      const cx = cosX[x], sx = sinX[x], i = row + x;
+      cosP[0][i] = cx; sinP[0][i] = sx;                          // φ = wx
+      cosP[1][i] = cy; sinP[1][i] = sy;                          // φ = wy
+      cosP[2][i] = cx * cy - sx * sy; sinP[2][i] = sx * cy + cx * sy; // wx+wy
+      cosP[3][i] = cx * cy + sx * sy; sinP[3][i] = sx * cy - cx * sy; // wx−wy
+    }
+  }
+  for (let mode = 0; mode < NM; mode++) {
+    const C = cosP[mode], S = sinP[mode];
+    for (let i = 0; i < HW; i++) { const v = P[i]; dr[i] = 2 * v * C[i]; di[i] = -2 * v * S[i]; }
+    box(dr); box(di);
+    for (let i = 0; i < HW; i++) P[i] -= dr[i] * C[i] - di[i] * S[i]; // Re(â·e^{iφ}) = Re·cos − Im·sin
   }
 }
 
@@ -420,6 +486,12 @@ export function finishLook(z, x, H, W, p, noiseScale = null, shadow = null) {
     for (let c = 0; c < 3; c++) {
       for (let i = 0; i < HW; i++) C[i] = p.wb[c] * x[c * HW + i] - L[i];
       notchBayerPeriod(C, H, W);
+      // Site-scale pass (2×): at the sensor-site scale each channel's plane
+      // is measured only on its own CFA sites — the complementary sites hold
+      // interpolated/solver-carried chroma whose Bayer-phase error reads as
+      // a green/magenta site checker. Real chroma has no sensor-Nyquist
+      // energy through real optics, so this is safe where luma is not.
+      if (p.site > 1) notchBayerPeriod(C, H, W, p.site);
       for (let i = 0; i < HW; i++) x[c * HW + i] = (L[i] + C[i]) / p.wb[c];
     }
   }

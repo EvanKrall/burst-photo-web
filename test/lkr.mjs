@@ -241,5 +241,128 @@ function gauss(rnd) {   // Box-Muller
     && lkrPriorScale(13) > lkrPriorScale(20));
 }
 
+// ---- gridAffineSeed / localFieldSeed: coarse motion seeds -----------------
+// Geometry mirrors a padded 768×768 frame at tileSize 16 (searchDistance ≥ 32):
+// node pitch 16 sensor px, flows stored in half-res texels (downscale 2). Big
+// enough that a 512-px solve tile at gx=gy=128 stays inside the grid.
+{
+  const { gridAffineSeed, localFieldSeed } =
+    await import('../src/merge_lkreloaded.js');
+  const padX = 16, padY = 16;
+  const geom = { nTilesX: 47, nTilesY: 47, halfTile: 16, downscale: 2 };
+  const TILE = { gx: 128, gy: 128, tileEdge: 512, block: 16, nblocks: 32 };
+
+  // seeded TOTAL motion at a block = affine prediction p(u) + dloc(u), and the
+  // model needs q = u − d ⟺ p(u) + dloc(u) = −d(u). That invariant is what
+  // every check below asserts (block-wise), plus the decomposition sanity of
+  // the affine itself for the clean cases.
+  const totalAt = (field, A, bx, by) => {
+    const ulx = (bx + 0.5) * TILE.block, uly = (by + 0.5) * TILE.block;
+    const px = (A[0] - 1) * ulx + A[1] * uly + (A[0] * TILE.gx + A[1] * TILE.gy + A[2] - TILE.gx);
+    const py = A[3] * ulx + (A[4] - 1) * uly + (A[3] * TILE.gx + A[4] * TILE.gy + A[5] - TILE.gy);
+    const o = (by * TILE.nblocks + bx) * 2;
+    return [px + field[o], py + field[o + 1]];
+  };
+  const seed = (tex, A, extra = {}) =>
+    localFieldSeed(tex, A, geom, { ...TILE, padX, padY, localSeedMax: 32, ...extra });
+
+  // (a) pure translation d = (6, −2): affine seed must be I − d and the local
+  // seed must vanish (the affine already explains uniform motion).
+  const texT = new Int32Array(geom.nTilesX * geom.nTilesY * 2);
+  for (let i = 0; i < geom.nTilesX * geom.nTilesY; i++) {
+    texT[i * 2] = 3; texT[i * 2 + 1] = -1;   // texels: 6px, −2px at downscale 2
+  }
+  const AT = gridAffineSeed(texT, geom, padX, padY);
+  check('gridAffineSeed: pure translation → I − d (±1e-6)',
+    Math.abs(AT[0] - 1) < 1e-6 && Math.abs(AT[1]) < 1e-6 && Math.abs(AT[2] + 6) < 1e-6
+    && Math.abs(AT[3]) < 1e-6 && Math.abs(AT[4] - 1) < 1e-6 && Math.abs(AT[5] - 2) < 1e-6,
+    `A=[${AT.map((v) => v.toFixed(4)).join(', ')}]`);
+  const dT = seed(texT, AT);
+  let dmax = 0;
+  for (const v of dT) dmax = Math.max(dmax, Math.abs(v));
+  check('localFieldSeed: uniform motion seeds a ZERO field (sign + node pitch correct)',
+    dmax < 1e-6, `max |dloc|=${dmax.toExponential(2)} (bug regime seeded 2d = 12px)`);
+
+  // (b) rotation: flow field of a rigid −θ comp→ref map about the frame
+  // center, d = (I − R⁻¹)·u (warp convention). The affine seed must recover θ
+  // and the per-block seeds stay at grid-quantization level.
+  const theta = 2 * Math.PI / 180;
+  const c = Math.cos(theta), s = Math.sin(theta);
+  const cx = 383.5, cy = 383.5;   // unpadded frame center
+  const texR = new Int32Array(geom.nTilesX * geom.nTilesY * 2);
+  for (let ty = 0; ty < geom.nTilesY; ty++)
+    for (let tx = 0; tx < geom.nTilesX; tx++) {
+      const ux = (tx + 1) * geom.halfTile - 0.5 - padX;
+      const uy = (ty + 1) * geom.halfTile - 0.5 - padY;
+      const dx0 = ux - cx, dy0 = uy - cy;
+      // q = R⁻¹ u ⇒ u − d = R⁻¹ u ⇒ d = (I − R⁻¹)u; R⁻¹ = [c, s; −s, c]
+      const dx = (1 - c) * dx0 - s * dy0;
+      const dy = s * dx0 + (1 - c) * dy0;
+      const o = (ty * geom.nTilesX + tx) * 2;
+      texR[o] = Math.round(dx / geom.downscale);
+      texR[o + 1] = Math.round(dy / geom.downscale);
+    }
+  const AR = gridAffineSeed(texR, geom, padX, padY);
+  const rotDeg = Math.atan2(AR[3], AR[0]) * 180 / Math.PI;   // comp→ref map: −θ
+  check('gridAffineSeed: rotation seed recovers −θ (±0.15°, no pitch doubling)',
+    Math.abs(rotDeg + 2) < 0.15, `rot=${rotDeg.toFixed(3)}° (bug regime gave −3.35°)`);
+  const dR = seed(texR, AR);
+  let rmax = 0, rtot = 0;
+  for (let by = 0; by < TILE.nblocks; by++)
+    for (let bx = 0; bx < TILE.nblocks; bx++) {
+      const [tx_, ty_] = totalAt(dR, AR, bx, by);
+      rmax = Math.max(rmax, Math.abs(dR[(by * TILE.nblocks + bx) * 2]),
+        Math.abs(dR[(by * TILE.nblocks + bx) * 2 + 1]));
+      rtot = Math.max(rtot, Math.abs(tx_), Math.abs(ty_));
+    }
+  check('localFieldSeed: rotation field mostly absorbed by the affine (|seed| ≤ 2 px)',
+    rmax <= 2.0, `max |dloc|=${rmax.toFixed(3)} px`);
+  // total seeded motion must reproduce −d = (R⁻¹ − I)u up to quantization
+  let rotTotal = 0;
+  for (let by = 0; by < TILE.nblocks; by += 4)
+    for (let bx = 0; bx < TILE.nblocks; bx += 4) {
+      const ulx = (bx + 0.5) * 16 + TILE.gx, uly = (by + 0.5) * 16 + TILE.gy;
+      const wx = (c - 1) * (ulx - cx) + s * (uly - cy);   // (R⁻¹ − I)u .x
+      const wy = -s * (ulx - cx) + (c - 1) * (uly - cy);
+      const [ex, ey] = totalAt(dR, AR, bx, by);
+      rotTotal = Math.max(rotTotal, Math.hypot(ex - wx, ey - wy));
+    }
+  check('localFieldSeed: rotation total seeded motion = −d everywhere (±2 px quantization)',
+    rotTotal <= 2.0, `max err=${rotTotal.toFixed(3)} px`);
+
+  // (c) tracked subject: background 0, subject rows (node ty ≥ 4) +14 px.
+  // Whatever constant/linear mix the LS affine lands on, the seeded TOTAL
+  // motion must be −d per block: ≈ 0 in the background, ≈ −14 in the subject.
+  const shiftX = 14;
+  const subjY0 = 4;
+  const texS = new Int32Array(geom.nTilesX * geom.nTilesY * 2);
+  for (let ty = 0; ty < geom.nTilesY; ty++)
+    for (let tx = 0; tx < geom.nTilesX; tx++) {
+      const o = (ty * geom.nTilesX + tx) * 2;
+      texS[o] = ty >= subjY0 ? Math.round(shiftX / geom.downscale) : 0;
+    }
+  const AS = gridAffineSeed(texS, geom, padX, padY);
+  check('gridAffineSeed: subject/background mix stays a small perturbation of I',
+    Math.abs(AS[0] - 1) < 0.2 && Math.abs(AS[4] - 1) < 0.2 && Math.abs(AS[2]) < shiftX,
+    `A=[${AS.map((v) => +v.toFixed(3)).join(', ')}]`);
+  // whichever way the LS splits the step field, the seeded TOTAL motion must
+  // be −d per block: ≈ 0 inside the background, ≈ −14 inside the subject.
+  const dSbg = seed(texS, AS, { gx: 128, gy: 0 });    // tile fully in background rows
+  const dSsj = seed(texS, AS, { gx: 128, gy: 128 });  // tile fully in subject rows
+  const bgErr = Math.hypot(...totalAt(dSbg, AS, 8, 1));     // sensor y ≈ 40 → background
+  const subjErr = Math.hypot(...totalAt(dSsj, AS, 16, 28)); // sensor y ≈ 568 → subject
+  check('localFieldSeed: background blocks seed ≈ −0 (total motion)', bgErr < 1.5, `err=${bgErr.toFixed(3)} px`);
+  check('localFieldSeed: subject blocks seed ≈ −14 (total motion — full differential reaches the solver)',
+    Math.abs(subjErr - shiftX) < 1.5, `|err|=${subjErr.toFixed(3)} px (sign-flip regime seeded the wrong way)`);
+
+  // (d) localSeedMax clamps pathological flows
+  const texX = new Int32Array(geom.nTilesX * geom.nTilesY * 2).fill(1000); // 2000 px
+  const dX = localFieldSeed(texX, [1, 0, 0, 0, 1, 0], geom,
+    { ...TILE, padX, padY, localSeedMax: 12, nblocks: 32 });
+  let xmax = 0;
+  for (const v of dX) xmax = Math.max(xmax, Math.abs(v));
+  check('localFieldSeed: clamps to ±localSeedMax', xmax <= 12 && xmax > 0, `max=${xmax}`);
+}
+
 console.log(failures === 0 ? '\nAll LK-Reloaded CPU checks passed.' : `\n${failures} check(s) FAILED.`);
 process.exit(failures === 0 ? 0 : 1);

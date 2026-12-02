@@ -48,10 +48,16 @@ upscaling against a true sub-pixel scene, determinism, noise robustness, and
 bit-identical grid reuse; the LK-Reloaded merge additionally verifies
 identical-frame convergence (exact without the prior), a (2,1) shift absorbed
 by the affine Gauss-Newton refinement, determinism of the fixed-point adjoint,
-2× output dims, CFA handling, and prealigned-grid reuse; `npm run test:lkr`
+2× output dims, CFA handling, prealigned-grid reuse, and — the coarse-seed
+regressions — a 12-px uniform shift and a 14-px subject-vs-background split
+that must end up aligned (measured by noise averaging and the solver's final
+motion field, not just output error, so a reference-only fallback cannot
+pass); `npm run test:lkr`
 runs the same LK-Reloaded GPU checks standalone). The LK-Reloaded CPU-side
 port (noise fit, MHC start image, affine fit, finishing) is checked headlessly
-in `test/lkr.mjs` (part of `npm test`).
+in `test/lkr.mjs` (part of `npm test`), including the grid→affine/field seed
+helpers (RANSAC consensus, node pitch, seed sign, subject-differential
+seeding, clamping).
 `npm run e2e` additionally drives the real page (decode → inspector → frame
 selection → merge → preview) with a synthetic DNG burst, including re-merges
 through the UI with the frequency-domain, super-resolution and LK-Reloaded
@@ -513,7 +519,7 @@ a linear DNG (PhotometricInterpretation 34892, one black level per channel,
 ColorMatrix1/AsShotNeutral preserved) that both flashraw (in-app preview) and
 desktop RAW converters decode directly.
 
-### LK-Reloaded merge (25 new WGSL kernels, `lk_*` prefix + sliding-DCT prior)
+### LK-Reloaded merge (26 new WGSL kernels, `lk_*` prefix + sliding-DCT prior)
 
 A port of [LK-Reloaded Super-Resolution](https://github.com/matthew777777/LK-Reloaded-Super-Resolution)
 (the Vulkan implementation used by RawLens) of **Lucas-Kanade Reloaded**
@@ -527,18 +533,20 @@ algorithm menu; output is camera-linear RGB written as a linear DNG, like
 super-res.
 
 **When to use it**: the motion model is one smooth affine per 512-px solve
-tile plus small (±4 px-seeded, smoothness-regularized) 16-px block
-corrections, and the robustness is sub-pixel-strict (0.1 px edge tolerance)
-— the paper's premise is *small handheld shifts of a mostly-rigid scene*.
-It is the wrong tool for bursts where the camera tracks a moving subject
-through a large pan: the relative subject/background motion (measured ~65
-level-0 px across such a burst) exceeds what the model can represent, the
-robustness then rejects most pixels of most frames, and the merge falls
-back to reference-dominated output. The grid-based merges align with
-independent per-tile translations at 16-32 px granularity and handle
-tracked-subject pans far better — the inspector's Alignment tab makes the
-difference visible (their per-tile fields show the subject moving against
-the background; LK-Reloaded's field stays smooth by construction).
+tile plus a smoothness-regularized 16-px block correction field seeded from
+the block-matching grid at its full range (±`localSeedMax`, default 32 sensor
+px), and the robustness is sub-pixel-strict (0.1 px edge tolerance). The
+course-to-fine pyramid alignment is what carries large motion into the model:
+uniform shifts, rotation, and tracked-subject motion up to the grid's search
+range are seeded into the affine + field before the solver's Gauss-Newton
+polishes sub-pixel (regression-tested: 12-px shifts and 14-px
+subject-vs-background splits end up aligned, not rejected). Bursts beyond the
+pyramid's own alignment quality — shakes larger than the search distance, or
+content the coarse levels can't lock onto — still fall back to
+reference-dominated output there; the inspector's Alignment tab shows what
+the grid managed. The grid-based merges remain the safer default for wild
+bursts (their per-tile fields need no consensus), but LK-Reloaded no longer
+collapses to the reference the moment motion grows.
 
 The solver (one 512-px tile at a time, 32-px overlap, feather-blended — the
 desktop CLI's tiling) alternates, per HQS iteration on a DPIR-style noise
@@ -573,19 +581,21 @@ cleanup, and clipped-highlight neutralization.
 
 Deviations from the Vulkan original (all scoped in `src/merge_lkreloaded.js`
 and `src/kernels.js` headers): the coarse initialization reuses this repo's
-pyramid block matcher — a robust least-squares affine per frame plus a
-grid-derived local-field seed — instead of the CLI's binned-grey global
-Lucas-Kanade (the solver's own Gauss-Newton does the sub-pixel refinement
-either way, and inspection alignment reuse works unchanged); the
-guide-confidence weight path and the deep-shadow wide temporal window are not
-ported (the residual-confidence weights and base 5×5 temporal test are used,
-as in the repo's `--paper 1` ablation); one GPU worker (the browser is
-single-threaded), tiles blended deterministically in job order. The
-inspector's **Alignment** and **Robustness** tabs and *Refine alignment* are
-hidden while an LK-Reloaded algorithm is selected — they visualize the block-
-matching grids, which the solver only consumes as a starting point, not the
-affine motion and robust weights it computes itself; Difference, Original,
-Warped, Reference and Merged remain.
+pyramid block matcher — a RANSAC-consensus least-squares affine per frame
+plus a median-filtered, sub-pixel-refined (Gauss-Newton on the level-0
+pyramid greys, `lk_grid_refine`) grid-derived local-field seed at the full
+alignment range — instead of the CLI's binned-grey global Lucas-Kanade. The
+solver's own Gauss-Newton does the sub-pixel refinement from there, and
+inspection alignment reuse works unchanged (`refineGrids: false` skips the
+sub-pixel pass). The guide-confidence weight path and the deep-shadow wide
+temporal window are not ported (the residual-confidence weights and base
+5×5 temporal test are used, as in the repo's `--paper 1` ablation); one GPU
+worker (the browser is single-threaded), tiles blended deterministically in
+job order. The inspector's **Alignment** and **Robustness** tabs and *Refine
+alignment* are hidden while an LK-Reloaded algorithm is selected — they
+visualize the block-matching grids, which the solver only consumes as a
+starting point, not the affine motion and robust weights it computes itself;
+Difference, Original, Warped, Reference and Merged remain.
 
 | Kernel | Purpose (port of) |
 |---|---|
@@ -598,6 +608,7 @@ Warped, Reference and Merged remain.
 | `lk_tdet` / `lk_wth` / `lk_wtemp` | temporal test vs the reference-only start image (weight_tdet/th/t.comp) |
 | `lk_jac` / `lk_solve` | affine Gauss-Newton partials + 6×6 solve (jac/solve.comp) |
 | `lk_jacblk` / `lk_solveblk` | 16-px local translation field (jacblk/solveblk.comp) |
+| `lk_grid_refine` | sub-pixel GN polish of the coarse grid, seeded at the integer pyramid flows (new — no Vulkan counterpart; the port's seeds need better-than-texel precision for the strict robustness stage) |
 | `lk_max_partials` / `lk_max_final` | Schur bound L = max Uᵀ1 |
 | `lk_nscale` | noise-equalization map (host loop → kernel) |
 | `lk_dzsub` / `lk_boxblur` / `lk_dadd` | mean preservation (MeanPreserve → kernels) |

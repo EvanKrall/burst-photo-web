@@ -213,6 +213,136 @@ try {
     t.reuseMaxDelta = reuseDelta;
     session.destroy();
 
+    // ---- large-motion regressions (the seed-fix tests; 128x128 burst with
+    // searchDistance 16 → 3 pyramid levels, alignment range ±28 px). The
+    // texture has energy at every pyramid scale (periods ~128/57/30 px) so
+    // the coarse levels lock on instead of sliding on the smooth ramp — a
+    // low-contrast fine-only texture makes the pyramid itself fail, which is
+    // a fixture artifact, not a solver property.
+    const W2 = 128, H2 = 128;
+    const base2 = (x, y) =>
+      128 + 0.3 * x + 0.2 * y
+      + 60 * Math.sin(x * 0.049 + 1.3) * Math.sin(y * 0.053 + 0.7)
+      + 30 * Math.sin(x * 0.11 + 0.5) * Math.cos(y * 0.13 + 2.1)
+      + 15 * Math.sin((x + y) * 0.21);
+    const mk2 = (sample) => {
+      const data = new Uint16Array(W2 * H2);
+      for (let y = 0; y < H2; y++)
+        for (let x = 0; x < W2; x++) {
+          const cell = (y % 2) * 2 + (x % 2);
+          data[y * W2 + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[cell] + sample(x, y))));
+        }
+      return { width: W2, height: H2, data, blackLevel: BLACK, whiteLevel: WHITE, cfa: [0, 1, 1, 2] };
+    };
+    const at2 = (x, y) => base2(Math.min(Math.max(x, 0), W2 - 1), Math.min(Math.max(y, 0), H2 - 1));
+    const ref2 = mk2(base2);
+    const opts2 = { tileSize: 16, searchDistance: 16, zoom: 1, noiseReduction: 13 };
+    const errVs = (result, region) => {
+      let sum = 0, max = 0, n = 0, nonFinite = 0;
+      const cellCh = (x, y) => { const c = (y % 2) * 2 + (x % 2); return c === 0 ? 0 : c === 3 ? 2 : 1; };
+      for (let y = region.y0; y < region.y1; y++)
+        for (let x = region.x0; x < region.x1; x++) {
+          const v = result.pixels[(y * W2 + x) * 3 + cellCh(x, y)];
+          if (!Number.isFinite(v)) { nonFinite++; continue; }
+          const d = Math.abs(v - ref2.data[y * W2 + x]);
+          sum += d; max = Math.max(max, d); n++;
+        }
+      return { mean: sum / n, max, nonFinite };
+    };
+    // final solver motion (sensor px) per 16-px block: (A−I)·u + t + dloc of
+    // the last-solved tile — the same quantity lkrMotionAt computes
+    const blockMotions = (diag, k) => {
+      const nb = Math.ceil(diag.tileEdge / diag.block);
+      const out = [];
+      const t0 = 0; // 128-px frame → exactly one solve tile
+      for (let by = 0; by < nb; by++)
+        for (let bx = 0; bx < nb; bx++) {
+          const ux = (bx + 0.5) * diag.block, uy = (by + 0.5) * diag.block;
+          const o = (t0 * 2 + k) * 6;
+          const dx = (diag.affine[o] - 1) * ux + diag.affine[o + 1] * uy + diag.affine[o + 2];
+          const dy = diag.affine[o + 3] * ux + (diag.affine[o + 4] - 1) * uy + diag.affine[o + 5];
+          const bi = (t0 * 2 + k) * nb * nb + by * nb + bx;
+          const seedMag = Math.hypot(diag.seedDloc[bi * 2], diag.seedDloc[bi * 2 + 1]);
+          out.push({ bx, by, seedMag, dx: dx + diag.dloc[bi * 2], dy: dy + diag.dloc[bi * 2 + 1] });
+        }
+      return out;
+    };
+
+    // T9: large uniform shift (12, −6) — the seeds must start the solve
+    // aligned; GN only polishes sub-pixel residue. Both frames carry real
+    // noise so a rejected comparison (reference-only fallback) is measurable:
+    // a used comparison halves the noise, a rejected one leaves it standing.
+    const mkNoisy = (sample, seed) => {
+      const f = mk2(sample);
+      let st = seed >>> 0 || 1;
+      const rnd = () => { st |= 0; st = (st + 0x6D2B79F5) | 0; let t = Math.imul(st ^ (st >>> 15), 1 | st); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+      for (let y = 0; y < H2; y++)
+        for (let x = 0; x < W2; x++) {
+          const cell = (y % 2) * 2 + (x % 2);
+          const n = (rnd() + rnd() + rnd() + rnd() - 2) * 40; // ~N(0, 40²/3)
+          f.data[y * W2 + x] = Math.max(0, Math.min(WHITE - 1, Math.round(f.data[y * W2 + x] + n)));
+        }
+      return f;
+    };
+    const noiseMean = (() => { // mean |noise| of one noisy frame vs the clean scene
+      const f = mkNoisy(base2, 555);
+      let s = 0;
+      for (let y = 16; y < H2 - 16; y++) for (let x = 16; x < W2 - 16; x++) s += Math.abs(f.data[y * W2 + x] - Math.round(BLACK[(y % 2) * 2 + (x % 2)] + base2(x, y)));
+      return s / ((H2 - 32) * (W2 - 32));
+    })();
+    const errVsClean = (result, region) => {
+      let sum = 0, n = 0;
+      const cellCh = (x, y) => { const c = (y % 2) * 2 + (x % 2); return c === 0 ? 0 : c === 3 ? 2 : 1; };
+      for (let y = region.y0; y < region.y1; y++)
+        for (let x = region.x0; x < region.x1; x++) {
+          sum += Math.abs(result.pixels[(y * W2 + x) * 3 + cellCh(x, y)] - Math.round(BLACK[(y % 2) * 2 + (x % 2)] + base2(x, y)));
+          n++;
+        }
+      return sum / n;
+    };
+    const r9 = await alignMergeLkr(gpu,
+      [mkNoisy(base2, 11), mkNoisy((x, y) => at2(x - 12, y + 6), 22)],
+      { ...opts2, dctPrior: false }, null);
+    t.noiseFloor = noiseMean;
+    t.largeShiftMerged = errVsClean(r9, { x0: 16, y0: 16, x1: W2 - 16, y1: H2 - 16 });
+    t.largeShift = errVs(r9, { x0: 16, y0: 16, x1: W2 - 16, y1: H2 - 16 });
+    t.largeShiftMotion = (() => {
+      const ms = blockMotions(r9.lkrDiagnostics, 1);
+      let maxDev = 0, sum = 0, n = 0;
+      for (const m of ms) {
+        if (m.seedMag > 3) continue;   // non-consensus band: junk edge nodes / motion boundaries
+        maxDev = Math.max(maxDev, Math.hypot(m.dx + 12, m.dy - 6));
+        sum += Math.hypot(m.dx + 12, m.dy - 6); n++;
+      }
+      return { max: maxDev, mean: sum / n };
+    })();
+
+    // T10: tracked subject — bottom half of the comparison frame moved +14 px
+    // against the background. Both halves must end up aligned (the failure
+    // mode this fixes: the subject rejected → reference-dominated output).
+    const r10 = await alignMergeLkr(gpu,
+      [mkNoisy(base2, 33), mkNoisy((x, y) => y >= 64 ? at2(x - 14, y) : at2(x, y), 44)],
+      { ...opts2, dctPrior: false }, null);
+    t.subjectTopMerged = errVsClean(r10, { x0: 16, y0: 20, x1: W2 - 16, y1: 54 });
+    t.subjectBottomMerged = errVsClean(r10, { x0: 16, y0: 74, x1: W2 - 16, y1: 108 });
+    t.subjectTop = errVs(r10, { x0: 16, y0: 20, x1: W2 - 16, y1: 54 });
+    t.subjectBottom = errVs(r10, { x0: 16, y0: 74, x1: W2 - 16, y1: 108 });
+    t.subjectMotion = (() => {
+      const ms = blockMotions(r10.lkrDiagnostics, 1);
+      const dev = (want) => {
+        let m = 0, sum = 0, n = 0;
+        for (const b of ms) {
+          if (b.seedMag > 3) continue;   // non-consensus band
+          if (b.by >= want.lo && b.by < want.hi) {
+            m = Math.max(m, Math.abs(b.dx - want.dx), Math.abs(b.dy - want.dy));
+            sum += Math.hypot(b.dx - want.dx, b.dy - want.dy); n++;
+          }
+        }
+        return { max: m, mean: n ? sum / n : 99 };
+      };
+      return { top: dev({ lo: 1, hi: 4, dx: 0, dy: 0 }), bottom: dev({ lo: 4, hi: 7, dx: -14, dy: 0 }) };
+    })();
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -252,6 +382,21 @@ try {
       `mean=${t.gbrg.mean?.toFixed(2)} max=${t.gbrg.max}`);
     check('T8 prealigned-grid reuse ≈ fresh alignment (max delta < 4 code values)',
       t.reuseMaxDelta < 4, `maxDelta=${t.reuseMaxDelta}`);
+    check('T9 large uniform shift (12, −6): merged output beats the noise floor (noise averaging proves the frame was used)',
+      t.largeShiftMerged < t.noiseFloor * 0.97,
+      `merged=${t.largeShiftMerged?.toFixed(2)} vs noiseFloor=${t.noiseFloor?.toFixed(2)}`);
+    check('T9 solver motion converges to −d at consensus blocks (mean dev < 3.5 px, max < 7 px)',
+      t.largeShiftMotion.mean < 3.5 && t.largeShiftMotion.max < 7,
+      `mean=${t.largeShiftMotion.mean?.toFixed(3)} max=${t.largeShiftMotion.max?.toFixed(3)} px`);
+    check('T10 tracked subject, top half: merged output beats the noise floor',
+      t.subjectTopMerged < t.noiseFloor * 0.97,
+      `merged=${t.subjectTopMerged?.toFixed(2)} vs noiseFloor=${t.noiseFloor?.toFixed(2)}`);
+    check('T10 tracked subject, bottom half merged too (beats the noise floor)',
+      t.subjectBottomMerged < t.noiseFloor * 0.97,
+      `merged=${t.subjectBottomMerged?.toFixed(2)} vs noiseFloor=${t.noiseFloor?.toFixed(2)}`);
+    check('T10 solver motion field splits subject/background (top < 3.5 px, bottom < 3.5 px mean dev)',
+      t.subjectMotion.top.mean < 3.5 && t.subjectMotion.bottom.mean < 3.5,
+      `top=${t.subjectMotion.top.mean?.toFixed(3)} bottom=${t.subjectMotion.bottom.mean?.toFixed(3)} px`);
     check('T7b solver diagnostics: identity motion + full weights on identical frames',
       t.diag.present && t.diag.affDev < 5e-3 && t.diag.dlocMax < 0.5 && t.diag.wtMin > 0.9,
       `affDev=${t.diag.affDev?.toExponential(2)} dlocMax=${t.diag.dlocMax?.toFixed(3)} wtMin=${t.diag.wtMin?.toFixed(3)}`);

@@ -37,10 +37,18 @@
 // DNG (like the Wronski super-resolution path).
 //
 // Deviations from the Vulkan original (all scoped, none cosmetic):
-//   * Coarse init: block-grid LS affine instead of binned-grey LkAffine
-//     (the desktop's per-tile CPU LkAffine pre-refinement is replaced by the
-//     grid-derived local-field seed — the solver's own Gauss-Newton does the
-//     sub-pixel refinement either way).
+//   * Coarse init: this repo's pyramid block matcher (the HDR+ coarse-to-fine
+//     grid) seeds BOTH motion levels — a robust per-frame LS affine plus the
+//     per-block local-field seed at the grid's full motion range (clamped to
+//     ±localSeedMax, default 32 sensor px) — instead of the desktop CLI's
+//     binned-grey global Lucas-Kanade. The solver's own Gauss-Newton does the
+//     sub-pixel refinement from there; the pyramid alignment is what carries
+//     large motion (pans, tracked subjects) into the model. (Earlier versions
+//     seeded the field with a ±4 px clamp and had two seed bugs — a half-
+//     pitch node lookup that doubled rotation/scale in the affine seed, and a
+//     sign-flipped local seed that started the solve at twice the motion —
+//     which is why this port used to handle far less motion than the
+//     grid-based merges.)
 //   * The guide-confidence weight path (guide_stats/weight_guide) is not
 //     ported; the older residual-confidence path (weight_e → weight →
 //     min-spread) is used, as in the repo's `--paper 1` ablation.
@@ -56,6 +64,8 @@
 // options: { zoom: 1|2, noiseReduction: 0..23 (scales the prior strength,
 //            13 = the repo's tuned value), dctPrior: bool (default true),
 //            tileSize/searchDistance (feed the coarse block matcher),
+//            localSeedMax: sensor-px clamp on the local-field seed
+//            (default 32, bounded by searchDistance),
 //            prealigned?: grids from an inspection session (used for the
 //            coarse affine fit; the solver refines them regardless) }
 //
@@ -64,8 +74,8 @@
 
 import { packUniforms } from './gpu.js';
 import {
-  Plane, prepareFrame, buildPyramid, alignTextureEx,
-  deriveAlignmentSetup, alignmentGridGeometry,
+  Plane, prepareFrame, alignTextureEx,
+  deriveAlignmentSetup, alignmentGridGeometry, avgPool, blurPlane,
 } from './pipeline.js';
 import {
   noiseSigma, noiseAB, mhcCoherent, demosaicBilinear, upsampleBilinear,
@@ -102,6 +112,127 @@ const DCT_LUMA = 1.0, DCT_CHROMA = 16.0;   // shrinkage thresholds (× noise lev
 const DCT_DARK_LEVEL = 0.02, DCT_DARK_CAP = 8.0, DCT_DARK_LUMA = 0.25;
 
 const cdiv = (a, b) => Math.ceil(a / b);
+
+// ---- coarse-seed helpers (unit-tested in test/lkr.mjs) --------------------
+// Conventions (all positions in sensor px, flows from the level-0 alignment
+// grid in half-res texels):
+//  * The warp kernel's grid-node pitch is `halfTile` sensor px (= tileSize for
+//    Bayer); node (tx,ty) covers [tx·halfTile, (tx+1)·halfTile) with center
+//    (tx+1)·halfTile − 0.5 (warp_bayer's x_grid = (x + 0.5)/halfTile − 1).
+//  * The grid flow d satisfies warped(ref) = comp(ref + d), i.e. the content
+//    at ref position x appears in the comparison frame at x + d. The solver's
+//    forward model samples the HR estimate at q = A·u + dloc(u) for the
+//    comparison sample u, which needs q = u − d, so the local-field seed is
+//    the comp→ref residual −(d − p) with p = (A − I)u the affine prediction.
+
+/**
+ * Robust LS affine (comp→ref, 6 params) over the grid's per-node flows.
+ * RANSAC over node triplets first (deterministic PRNG): the pyramid's integer
+ * argmin flips ±1-2 texels on a sizable fraction of nodes under noise — too
+ * many for median/MAD gates to hold — while the dominant rigid motion still
+ * gathers a large consensus. The winning inlier set gets a least-squares fit,
+ * then one tightening round. Small grids fall back to plain LS + gates.
+ */
+export function gridAffineSeed(tex, { nTilesX, nTilesY, halfTile, downscale }, padX, padY) {
+  const samples = [];
+  for (let ty = 0; ty < nTilesY; ty++)
+    for (let tx = 0; tx < nTilesX; tx++) {
+      const o = (ty * nTilesX + tx) * 2;
+      const fx = tex[o], fy = tex[o + 1];
+      if (Math.abs(fx) > 1e6 || Math.abs(fy) > 1e6) continue;   // unset texel
+      const ux = (tx + 1) * halfTile - 0.5 - padX;
+      const uy = (ty + 1) * halfTile - 0.5 - padY;
+      samples.push([[ux, uy], [ux - fx * downscale, uy - fy * downscale]]);
+    }
+  const inliers = (A, gate) => {
+    const keep = [];
+    for (const [u, q] of samples) {
+      const qx = A[0] * u[0] + A[1] * u[1] + A[2];
+      const qy = A[3] * u[0] + A[4] * u[1] + A[5];
+      if (Math.hypot(qx - q[0], qy - q[1]) < gate) keep.push([u, q]);
+    }
+    return keep;
+  };
+
+  let A;
+  if (samples.length >= 12) {
+    // deterministic PRNG (mulberry32) so the same grid gives the same seed
+    let st = (0x9E3779B9 ^ samples.length) >>> 0;
+    const rnd = () => {
+      st |= 0; st = (st + 0x6D2B79F5) | 0;
+      let t = Math.imul(st ^ (st >>> 15), 1 | st);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const affineFrom3 = (i, j, k) => {
+      const [p1, q1] = samples[i], [p2, q2] = samples[j], [p3, q3] = samples[k];
+      // exact 6-param solve: two 3×3 systems sharing one design matrix
+      const det = p1[0] * (p2[1] - p3[1]) - p1[1] * (p2[0] - p3[0]) + (p2[0] * p3[1] - p3[0] * p2[1]);
+      if (Math.abs(det) < 1e-6) return null;   // collinear triplet
+      const solve = (b1, b2, b3) => [
+        (b1 * (p2[1] - p3[1]) - p1[1] * (b2 - b3) + (b2 * p3[1] - b3 * p2[1])) / det,
+        (p1[0] * (b2 - b3) - b1 * (p2[0] - p3[0]) + (p2[0] * b3 - p3[0] * b2)) / det,
+        (p1[0] * (p2[1] * b3 - p3[1] * b2) - p1[1] * (p2[0] * b3 - p3[0] * b2) + b1 * (p2[0] * p3[1] - p3[0] * p2[1])) / det,
+      ];
+      const ax = solve(q1[0], q2[0], q3[0]);
+      const ay = solve(q1[1], q2[1], q3[1]);
+      return [ax[0], ax[1], ax[2], ay[0], ay[1], ay[2]];
+    };
+    let best = null, bestN = 0;
+    for (let iter = 0; iter < 64; iter++) {
+      const i = (rnd() * samples.length) | 0;
+      let j = (rnd() * samples.length) | 0, k = (rnd() * samples.length) | 0;
+      if (i === j || j === k || i === k) continue;
+      const cand = affineFrom3(i, j, k);
+      if (!cand) continue;
+      const n = inliers(cand, 1.5).length;
+      if (n > bestN) { bestN = n; best = cand; }
+    }
+    A = bestN >= 6 ? fitAffine(inliers(best, 1.5)) : fitAffine(samples);
+  } else {
+    A = fitAffine(samples);
+  }
+  // two tightening rounds on the consensus set
+  for (const gate of [2.5, 1.5]) {
+    const keep = inliers(A, gate);
+    if (keep.length >= 6) A = fitAffine(keep);
+  }
+  return A;
+}
+
+/**
+ * Per-block local translation field seed for one solve tile: for each BxB
+ * block, the grid flow at the nearest node minus the tile affine's predicted
+ * displacement, in solver sign convention (−(d − p), see above). Clamped to
+ * ±localSeedMax — the full alignment range, not the GN convergence radius:
+ * the pyramid matcher is what carries large motion into the solver.
+ */
+export function localFieldSeed(tex, A, { nTilesX, nTilesY, halfTile, downscale },
+  { gx, gy, tileEdge, block, padX, padY, localSeedMax, nblocks }) {
+  const out = new Float32Array(nblocks * nblocks * 2);
+  for (let by = 0; by < nblocks; by++)
+    for (let bx = 0; bx < nblocks; bx++) {
+      const ulx = (bx + 0.5) * block, uly = (by + 0.5) * block;
+      const usx = ulx + gx, usy = uly + gy;
+      // predicted displacement of this block under the tile affine (LR px)
+      const px_ = (A[0] - 1) * ulx + A[1] * uly + (A[0] * gx + A[1] * gy + A[2] - gx);
+      const py_ = A[3] * ulx + (A[4] - 1) * uly + (A[3] * gx + A[4] * gy + A[5] - gy);
+      // nearest grid node at this position (padded half-res coords)
+      const gxf = Math.round((usx + padX + 0.5) / halfTile - 1);
+      const gyf = Math.round((usy + padY + 0.5) / halfTile - 1);
+      const cx = Math.min(nTilesX - 1, Math.max(0, gxf));
+      const cy = Math.min(nTilesY - 1, Math.max(0, gyf));
+      const o = (cy * nTilesX + cx) * 2;
+      let dx = -(tex[o] * downscale) - px_;
+      let dy = -(tex[o + 1] * downscale) - py_;
+      dx = Math.min(localSeedMax, Math.max(-localSeedMax, dx));
+      dy = Math.min(localSeedMax, Math.max(-localSeedMax, dy));
+      const bi = (by * nblocks + bx) * 2;
+      out[bi] = dx;
+      out[bi + 1] = dy;
+    }
+  return out;
+}
 
 // "Noise reduction" select (0..23, 13 = repo-tuned) → prior strength scale:
 // higher NR = stronger shrinkage (lower σ handed to the prior), the same
@@ -587,16 +718,73 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   const gridGeom = alignmentGridGeometry(
     Math.floor((W + 2 * padX) / 2), Math.floor((H + 2 * padY) / 2),
     alignment.downscaleFactorArray, alignment.tileSizeArray);
-  const { nTilesX, nTilesY, downscale } = gridGeom;
-  const tileSensor = alignment.tileSizeArray[0];
-  const halfTile = tileSensor / 2;
+  const { nTilesX, nTilesY, downscale, halfTile } = gridGeom;
+  // halfTile = the warp kernel's node pitch in sensor px (tileSize for Bayer);
+  // the seed helpers below must use the same pitch as warp_bayer.
+
+  // how far the pyramid matcher's flows are allowed to seed the local field:
+  // the full alignment range (bounded), so large local motion reaches the
+  // solver instead of being left to the ±1 px Gauss-Newton steps.
+  const localSeedMax = Math.max(4, Math.min(searchDistance,
+    Number.isFinite(options.localSeedMax) ? options.localSeedMax : 32));
+  // Huber scale for the sub-pixel grid refinement (normalized grey units):
+  // a few × the burst noise, clamped so both silent and noisy bursts behave.
+  const refineHuber = Math.min(0.05, Math.max(0.004, 4 * sigma));
+
+  // Sub-pixel refinement of one frame's integer grid (see lk_grid_refine):
+  // GN translation steps of each node's tile window against that frame's
+  // level-0 pyramid plane, seeded at the integer flows. Returns float texels.
+  // A 3×3 component-wise median runs first: under noise the pyramid's integer
+  // argmin flips by ±1 texel on a fraction of nodes, and Gauss-Newton only
+  // polishes the basin it lands in — the neighbourhood consensus outvotes the
+  // isolated flips (a genuine motion edge two-plus nodes wide survives).
+  const median3 = (v) => v.sort((a, b) => a - b)[4];
+  const compBlackMean = (f) => f.blackLevel.reduce((p, q) => p + q, 0) / 4;
+  const refineGrid = async (tex, frameIdx, refL0) => {
+    const w = nTilesX, h = nTilesY;
+    const med = tex instanceof Float32Array ? tex : new Int32Array(tex.length);
+    if (!(tex instanceof Float32Array)) {
+      for (let ty = 0; ty < h; ty++)
+        for (let tx = 0; tx < w; tx++) {
+          const o = (ty * w + tx) * 2;
+          for (let c = 0; c < 2; c++) {
+            const v = [];
+            for (let dy = -1; dy <= 1; dy++)
+              for (let dx = -1; dx <= 1; dx++) {
+                const yy = Math.min(h - 1, Math.max(0, ty + dy));
+                const xx = Math.min(w - 1, Math.max(0, tx + dx));
+                v.push(tex[(yy * w + xx) * 2 + c]);
+              }
+            med[o + c] = median3(v);
+          }
+        }
+    }
+    const cp = await prepareFrame(gpu, frames[frameIdx], padX, padY);
+    const compL0 = avgPool(gpu, cp, 2, compBlackMean(frames[frameIdx]));
+    cp.buf.destroy();
+    const gridBuf = gpu.storageFromData('lkr-grid-int', med);
+    const out = new Plane(gpu.zeros('lkr-grid-sp', nTilesX * nTilesY * 8), nTilesX, nTilesY);
+    gpu.dispatch('lk_grid_refine',
+      [{ buffer: refL0.buf }, { buffer: compL0.buf }, { buffer: gridBuf }, { buffer: out.buf },
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
+         [refL0.w, refL0.h, nTilesX, nTilesY, alignment.tileSizeArray[0], 3, refineHuber]) }],
+      [nTilesX, nTilesY, 1]);
+    const f = new Float32Array(await gpu.readBack(out.buf, nTilesX * nTilesY * 8));
+    out.buf.destroy();
+    compL0.buf.destroy();
+    gridBuf.destroy();
+    return f;
+  };
 
   const grids = new Array(nImages).fill(null);
   let alignMs = 0;
   {
     const ta = performance.now();
     const prealigned = options.prealigned ?? null;
-    const compBlackMean = (f) => f.blackLevel.reduce((p, q) => p + q, 0) / 4;
+    // the refinement matches against the reference's level-0 pyramid plane
+    const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
+    const refL0 = avgPool(gpu, refPadded, 2, compBlackMean(frames[0]));
+    refPadded.buf.destroy();
     if (prealigned) {
       // the inspection already aligned every frame on the same grid geometry
       for (let f = 1; f < nImages; f++) {
@@ -608,9 +796,14 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
         grids[f] = pre.texels;
       }
     } else {
-      const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
-      const refPyramid = buildPyramid(gpu, refPadded, alignment.downscaleFactorArray, compBlackMean(frames[0]));
-      refPadded.buf.destroy();
+      const refPyramid = [refL0];
+      let cur = refL0;
+      for (let i = 1; i < alignment.downscaleFactorArray.length; i++) {
+        const b1 = blurPlane(gpu, cur, 2, 1);
+        cur = avgPool(gpu, b1, alignment.downscaleFactorArray[i], 0.0);
+        b1.buf.destroy();
+        refPyramid.push(cur);
+      }
       for (let f = 1; f < nImages; f++) {
         const cp = await prepareFrame(gpu, frames[f], padX, padY);
         const { warped, alignment: grid32 } = alignTextureEx(gpu, refPyramid, cp, {
@@ -618,40 +811,29 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
           tileSizeArray: alignment.tileSizeArray, compBlackMean: compBlackMean(frames[f]),
         });
         warped.buf.destroy();
-        grids[f] = new Int32Array(await gpu.readBack(grid32.buf, nTilesX * nTilesY * 8));
+        const tex = new Int32Array(await gpu.readBack(grid32.buf, nTilesX * nTilesY * 8));
         grid32.buf.destroy();
+        grids[f] = await refineGrid(tex, f, refL0);
         cp.buf.destroy();
       }
-      for (const p of refPyramid) p.buf.destroy();
+      for (const p of refPyramid.slice(1)) p.buf.destroy();
     }
+    if (options.refineGrids !== false) {
+      // refine the integer grids (prealigned path; the fresh path refined
+      // inline) — sub-pixel seeds are what the strict robustness stage needs
+      for (let f = 1; f < nImages; f++) {
+        if (!(grids[f] instanceof Int32Array)) continue;   // already refined
+        grids[f] = await refineGrid(grids[f], f, refL0);
+      }
+    }
+    refL0.buf.destroy();
     alignMs = performance.now() - ta;
   }
 
-  // affine per comparison frame: robust LS over the grid's tile flows
-  // (q = u − d from the warp convention: warped(ref) = comp(ref + d)).
+  // affine per comparison frame: robust LS over the grid's per-node flows
   const affine = new Array(nImages).fill(null);
   for (let f = 1; f < nImages; f++) {
-    const tex = grids[f];
-    let samples = [];
-    for (let ty = 0; ty < nTilesY; ty++)
-      for (let tx = 0; tx < nTilesX; tx++) {
-        const o = (ty * nTilesX + tx) * 2;
-        const fx = tex[o], fy = tex[o + 1];
-        if (Math.abs(fx) > 1e6 || Math.abs(fy) > 1e6) continue;   // unset texel
-        const ux = (tx + 1) * halfTile - 0.5 - padX;
-        const uy = (ty + 1) * halfTile - 0.5 - padY;
-        samples.push([[ux, uy], [ux - fx * downscale, uy - fy * downscale]]);
-      }
-    let A = fitAffine(samples);
-    // reject outliers (flat-tile garbage) and refit
-    const keep = [];
-    for (const [u, q] of samples) {
-      const qx = A[0] * u[0] + A[1] * u[1] + A[2];
-      const qy = A[3] * u[0] + A[4] * u[1] + A[5];
-      if (Math.hypot(qx - q[0], qy - q[1]) < 4) keep.push([u, q]);
-    }
-    if (keep.length >= 6) A = fitAffine(keep);
-    affine[f] = A;
+    affine[f] = gridAffineSeed(grids[f], gridGeom, padX, padY);
   }
 
   // ---- 4) tile schedule ------------------------------------------------
@@ -720,7 +902,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     prior,
     sigmaNoise: sigma, sigmaMax: SCHEDULE_MAX * sigma, sigmaEnd: SCHEDULE_END * sigma,
     lam: 1.0, stepScale: STEP_SCALE,
-    refineMotion: true, motionEvery: MOTION_EVERY, motionWarmup: MOTION_WARMUP,
+    refineMotion: options.motionRefine !== false, motionEvery: MOTION_EVERY, motionWarmup: MOTION_WARMUP,
     robust: true, robustK, robustPow, robustTau: ROBUST_TAU, robustSpread: ROBUST_SPREAD,
     temporalK: TEMPORAL_K, temporalTau: TEMPORAL_TAU,
     equalizeNoise: true, equalizeStrength,
@@ -750,7 +932,14 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     affine: new Float32Array(nTiles * nImages * 6),
     dloc: new Float32Array(nTiles * nImages * nblocks * nblocks * 2),
     wt: new Float32Array(nTiles * nImages * nblocks * nblocks),
+    // the coarse seeds this solve started from (seed affine per frame + the
+    // first tile's local-field seed) — what the grid→affine/field pipeline
+    // produced before the solver's own Gauss-Newton touched anything
+    seedAffine: new Float32Array(nImages * 6),
+    seedDloc: new Float32Array(nImages * nblocks * nblocks * 2),
   };
+  for (let k = 1; k < nImages; k++)
+    if (affine[k]) diag.seedAffine.set(affine[k], k * 6);
 
   // ---- 5) tiles --------------------------------------------------------
   for (let ji = 0; ji < jobs.length; ji++) {
@@ -799,29 +988,10 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     dlocInit.fill(0);
     if (LOCAL_BLOCK > 0) {
       for (let k = 1; k < nImages; k++) {
-        const tex = grids[k];
-        const A = affine[k];
-        for (let by = 0; by < nblocks; by++)
-          for (let bx = 0; bx < nblocks; bx++) {
-            const ulx = (bx + 0.5) * LOCAL_BLOCK, uly = (by + 0.5) * LOCAL_BLOCK;
-            const usx = ulx + gx, usy = uly + gy;
-            // predicted shift of this block under the tile affine (LR px)
-            const px_ = (A[0] - 1) * ulx + A[1] * uly + (A[0] * gx + A[1] * gy + A[2] - gx);
-            const py_ = A[3] * ulx + (A[4] - 1) * uly + (A[3] * gx + A[4] * gy + A[5] - gy);
-            // nearest grid texel at this position (padded half-res coords)
-            const gxf = Math.round((usx + padX + 0.5) / halfTile - 1);
-            const gyf = Math.round((usy + padY + 0.5) / halfTile - 1);
-            const cx = Math.min(nTilesX - 1, Math.max(0, gxf));
-            const cy = Math.min(nTilesY - 1, Math.max(0, gyf));
-            const o = (cy * nTilesX + cx) * 2;
-            let dx = tex[o] * downscale - px_;
-            let dy = tex[o + 1] * downscale - py_;
-            dx = Math.min(4, Math.max(-4, dx));
-            dy = Math.min(4, Math.max(-4, dy));
-            const bi = (k * nblocks + by) * nblocks + bx;
-            dlocInit[bi * 2] = dx;
-            dlocInit[bi * 2 + 1] = dy;
-          }
+        const seed = localFieldSeed(grids[k], affine[k], gridGeom,
+          { gx, gy, tileEdge, block: LOCAL_BLOCK, padX, padY, localSeedMax, nblocks });
+        dlocInit.set(seed, k * nblocks * nblocks * 2);
+        if (ji === 0) diag.seedDloc.set(seed, k * nblocks * nblocks * 2);
       }
     }
 

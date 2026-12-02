@@ -388,6 +388,87 @@ fn refine_tile_alignment(@builtin(global_invocation_id) gid3: vec3<u32>) {
     rf_out[k] = vec4<i32>(best.x, best.y, bitcast<i32>(best_diff), bitcast<i32>(prior_diff));
 }
 
+// ================================================== lk_grid_refine
+// Sub-pixel refinement of a level-0 alignment grid (LK-Reloaded coarse-seed
+// stage): per grid node, N Gauss-Newton translation steps of the
+// node's tile window against the comparison's level-0 pyramid plane, seeded
+// at the integer pyramid flow. Tile geometry matches compute_tile_differences
+// (window origin tx·tile/2, edge = tile_size level-0 px). This removes the
+// pyramid's ±downscale sensor-px quantization before the flows feed the
+// robust affine fit and the local-field seed — with only integer flows the
+// seeds carry ~1 px of error, which a strict robustness stage turns into
+// rejected frames. Comparison taps clamp to the plane; the refined flow is
+// clamped to ±3 texels from the integer seed (a GN divergence must not
+// invent motion the pyramid never saw).
+// Params: level_w, level_h, n_tiles_x, n_tiles_y, tile_size, iters, huber
+struct LgrParams {
+    level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
+    tile_size: i32, iters: i32, huber: f32,
+};
+@group(0) @binding(0) var<storage, read>       lgr_ref:  array<f32>;
+@group(0) @binding(1) var<storage, read>       lgr_comp: array<f32>;
+@group(0) @binding(2) var<storage, read>       lgr_grid: array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read_write> lgr_out:  array<vec2<f32>>;
+@group(0) @binding(4) var<uniform>             lgr_p:    LgrParams;
+
+// Bilinear tap of a pyramid plane at continuous level-0 coords: (value, gx, gy)
+fn lgr_tap(pl: ptr<storage, array<f32>, read>, x: f32, y: f32) -> vec3<f32> {
+    let fx = clamp(x, 0.0, f32(lgr_p.level_w - 1));
+    let fy = clamp(y, 0.0, f32(lgr_p.level_h - 1));
+    let x0 = i32(floor(fx)); let y0 = i32(floor(fy));
+    let x1 = min(x0 + 1, lgr_p.level_w - 1);
+    let y1 = min(y0 + 1, lgr_p.level_h - 1);
+    let ax = fx - f32(x0); let ay = fy - f32(y0);
+    let v00 = (*pl)[y0 * lgr_p.level_w + x0]; let v01 = (*pl)[y0 * lgr_p.level_w + x1];
+    let v10 = (*pl)[y1 * lgr_p.level_w + x0]; let v11 = (*pl)[y1 * lgr_p.level_w + x1];
+    let v = v00 * (1.0 - ax) * (1.0 - ay) + v01 * ax * (1.0 - ay)
+          + v10 * (1.0 - ax) * ay + v11 * ax * ay;
+    let gx = (v01 - v00) * (1.0 - ay) + (v11 - v10) * ay;
+    let gy = (v10 - v00) * (1.0 - ax) + (v11 - v01) * ax;
+    return vec3<f32>(v, gx, gy);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn lk_grid_refine(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= lgr_p.n_tiles_x || ty >= lgr_p.n_tiles_y) { return; }  // exact-dispatch guard
+    let x0 = tx * lgr_p.tile_size / 2;
+    let y0 = ty * lgr_p.tile_size / 2;
+    let seed = lgr_grid[ty * lgr_p.n_tiles_x + tx];
+    var f = vec2<f32>(seed);
+
+    for (var it = 0; it < lgr_p.iters; it++) {
+        var a00 = 0.0; var a01 = 0.0; var a11 = 0.0;
+        var b0 = 0.0; var b1 = 0.0;
+        for (var dy1 = 0; dy1 < lgr_p.tile_size; dy1++) {
+            for (var dx1 = 0; dx1 < lgr_p.tile_size; dx1++) {
+                let rx = f32(x0 + dx1);
+                let ry = f32(y0 + dy1);
+                let refv = lgr_ref[i32(ry) * lgr_p.level_w + i32(rx)];
+                let t = lgr_tap(&lgr_comp, rx + f.x, ry + f.y);
+                var r = t.x - refv;
+                // Huber IRLS: occlusions and moving objects must not drag the node
+                let ar = abs(r);
+                let hw = select(1.0, lgr_p.huber / max(ar, 1e-12), ar > lgr_p.huber);
+                r = r * hw;
+                let gx = t.y * hw; let gy = t.z * hw;
+                a00 = a00 + gx * gx; a01 = a01 + gx * gy; a11 = a11 + gy * gy;
+                b0 = b0 + gx * r; b1 = b1 + gy * r;
+            }
+        }
+        let det = a00 * a11 - a01 * a01;
+        if (abs(det) < 1e-20) { break; }   // flat window: keep the integer seed
+        var delta = vec2<f32>(-(a11 * b0 - a01 * b1) / det, -(a00 * b1 - a01 * b0) / det);
+        delta = clamp(delta, vec2<f32>(-1.0), vec2<f32>(1.0));
+        f = f + delta;
+    }
+    // never stray more than 3 texels from the pyramid's integer answer
+    let lo = vec2<f32>(seed) - vec2<f32>(3.0);
+    let hi = vec2<f32>(seed) + vec2<f32>(3.0);
+    lgr_out[ty * lgr_p.n_tiles_x + tx] = clamp(f, lo, hi);
+}
+
 // ============================================================== warp_bayer
 // Port of align.metal:warp_texture_bayer (verbatim; reads clamped to bounds).
 // Params: in_w, in_h, half_tile, n_tiles_x, n_tiles_y, downscale

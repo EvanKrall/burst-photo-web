@@ -2470,6 +2470,7 @@ struct LkSolverParams {
     eta: f32, mu: f32, scale: f32, invScale: f32,
     f0: f32, f1: f32, f2: f32, f3: f32,
     rob_a: f32, rob_b: f32, rob_k: f32, rob_on: f32,
+    hf_mode: i32, _pad0: i32, _pad1: i32,
 };
 
 // ---------------------------------------------------------------- helpers
@@ -2691,6 +2692,65 @@ fn lk_scatter(@builtin(global_invocation_id) gid3: vec3<u32>) {
             }
         }
     }
+}
+
+// ------------------------------------------------------------- lk_rhf
+// HF-only data term (lkrSplitHF): high-pass the residual buffer r = U z - y
+// in place, per LR frame, with the 5-tap binomial [1,4,6,4,1]/16 so that the
+// robust weights, the Jacobian and the scatter all see HF(y_k) - HF(U_k z).
+// Rationale: per-frame inconsistencies that survive the global gain gate
+// (AE steps below 0.2%, flicker, vignetting drift) are LOW-frequency; they
+// enter the site pattern not through the warp but through the site-dependent
+// weighting as (frame brightness) x (local gradient). Removing them from the
+// data term makes the merge of detail immune to them, while the LF of the
+// result still comes from the reference via the z-step's mu (z - x) anchor
+// to the start image. The low-pass is applied on the LR grid of each frame
+// separately, so it never mixes CFA channels. Not in the Vulkan original.
+@group(0) @binding(0) var<storage, read_write> lkHF_r:   array<f32>;
+@group(0) @binding(1) var<uniform>             lkP_hf:  LkSolverParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_rhf(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    let P = lkP_hf;
+    if (j >= P.w || i >= P.h) { return; }
+    let base = k * P.h * P.w;
+    // separable [1,4,6,4,1]/16 (2D = outer product / 256), clamped at the
+    // frame border. Written as the explicit 5x5 sum: 25 taps, no temps.
+    var acc = 0.0;
+    let w = array<f32, 5>(1.0, 4.0, 6.0, 4.0, 1.0);
+    for (var dy = -2; dy <= 2; dy++) {
+        let ii = clampi(i + dy, 0, P.h - 1);
+        for (var dx = -2; dx <= 2; dx++) {
+            let jj = clampi(j + dx, 0, P.w - 1);
+            acc = acc + w[dy + 2] * w[dx + 2] * lkHF_r[base + ii * P.w + jj];
+        }
+    }
+    lkHF_r[base + i * P.w + j] = lkHF_r[base + i * P.w + j] - acc / 256.0;
+}
+
+// Apply EXISTING robust weights (the step-0 min-filtered wtb) to the
+// high-passed residual: rw = w * r_hf. The split-mode z-steps 1..n recompute
+// the residual (it changes with z) but must NOT re-estimate the weights
+// (IRLS: weights are fixed within an iteration); lk_weight would both
+// re-estimate them and read the step-0 e-buffer. Invalid samples (r == 0
+// exactly from lk_resid) stay 0, so lk_scatter skips them.
+@group(0) @binding(0) var<storage, read>       lkRW_r:  array<f32>;
+@group(0) @binding(1) var<storage, read>       lkRW_wt: array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkRW_rw: array<f32>;
+@group(0) @binding(3) var<uniform>             lkP_rw:  LkSolverParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_rwt(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    let k = i32(gid3.z);
+    let P = lkP_rw;
+    if (j >= P.w || i >= P.h) { return; }
+    let o = (k * P.h + i) * P.w + j;
+    lkRW_rw[o] = lkRW_r[o] * lkRW_wt[o];
 }
 
 // --------------------------------------------------------- lk_zstep
@@ -3005,6 +3065,12 @@ fn lk_wtemp(@builtin(global_invocation_id) gid3: vec3<u32>) {
 @group(0) @binding(4) var<storage, read>       lkJ_wt:   array<f32>;
 @group(0) @binding(5) var<storage, read>       lkJ_dloc: array<vec2<f32>>;
 @group(0) @binding(6) var<uniform>             lkP_j:    LkSolverParams;
+// hf_mode (split data term): the residual r is taken from the high-passed
+// buffer written by lk_rhf at step 0 of this iteration (stale by the z-steps,
+// like the weights) instead of the full-band sum/s - y recomputed here — so
+// the motion step is driven by detail, not by frame brightness. The taps
+// are still computed for J = dU/dp.
+@group(0) @binding(7) var<storage, read>       lkJ_rh:   array<f32>;
 
 var<workgroup> lkJacSh: array<array<f32, 64>, 27>;
 
@@ -3033,6 +3099,8 @@ fn lk_jac(@builtin(local_invocation_id) lid: vec3<u32>,
         var J0 = 0.0; var J1 = 0.0; var J2 = 0.0;
         var J3 = 0.0; var J4 = 0.0; var J5 = 0.0;
         var ok = true;
+        let useHf = P.hf_mode == 1;
+        if (useHf && lkJ_rh[lr] == 0.0) { continue; }   // invalid / clipped / rejected under the HF residual too
         for (var oy = 0; oy < P.s; oy++) {
             for (var ox = 0; ox < P.s; ox++) {
                 let u = lkSubPos(i, j, ox, oy, P.s);
@@ -3055,7 +3123,7 @@ fn lk_jac(@builtin(local_invocation_id) lid: vec3<u32>,
             }
         }
         if (!ok) { continue; }
-        var r = sum * invn - yv;
+        var r = select(sum * invn - yv, lkJ_rh[lr], useHf);
         // IRLS normal equations J^T W J, J^T W r: scale J and r by sqrt(w).
         let sw = select(1.0, sqrt(lkJ_wt[lr]), P.rob_on > 0.5);
         r = r * sw;
@@ -3167,6 +3235,7 @@ fn lk_solve(@builtin(local_invocation_id) lid: vec3<u32>,
 @group(0) @binding(4) var<storage, read>       lkJB_wt:   array<f32>;
 @group(0) @binding(5) var<storage, read>       lkJB_dloc: array<vec2<f32>>;
 @group(0) @binding(6) var<uniform>             lkP_jb:    LkSolverParams;
+@group(0) @binding(7) var<storage, read>       lkJB_rh:   array<f32>;   // hf_mode: high-passed residual (see lk_jac)
 
 var<workgroup> lkBlkSh: array<array<f32, 256>, 6>;
 
@@ -3207,7 +3276,7 @@ fn lk_jacblk(@builtin(local_invocation_index) lix: u32,
                 }
             }
             if (ok) {
-                var r = sum * invn - yv;
+                var r = select(sum * invn - yv, lkJB_rh[(k * P.h + i) * P.w + j], P.hf_mode == 1);
                 let sw = select(1.0, sqrt(lkJB_wt[(k * P.h + i) * P.w + j]), P.rob_on > 0.5);
                 r = r * sw; Jx = Jx * invn * sw; Jy = Jy * invn * sw;
                 v0 = Jx * Jx; v1 = Jx * Jy; v2 = Jy * Jy;

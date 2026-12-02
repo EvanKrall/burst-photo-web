@@ -491,6 +491,13 @@ try {
     // C3b: same shape but ±0.15% — below the auto-gain estimator's 0.2% gate,
     // i.e. the residual that survives correction in a real burst
     out.runs.push(await run('C3b ±0.15% luminance ∥ phase (sub-gate)', mkBurst((k, [fx]) => ({ gG: 1 + 0.0015 * Math.sign(fx || 1) })), { dctPrior: false }));
+    // C3c: ±0.05% — far below any global-gain estimator's noise floor; the
+    // decomposition experiment (lkrSplitHF) must still neutralize this
+    out.runs.push(await run('C3c ±0.05% luminance ∥ phase (far sub-gate)', mkBurst((k, [fx]) => ({ gG: 1 + 0.0005 * Math.sign(fx || 1) })), { dctPrior: false }));
+    // C3d/C3e: C3b/C3c with the LF/HF decomposition on — if the brightness
+    // inconsistency is low-frequency, an HF-only data term should not see it
+    out.runs.push(await run('C3d C3b + HF-only data term (split)', mkBurst((k, [fx]) => ({ gG: 1 + 0.0015 * Math.sign(fx || 1) })), { dctPrior: false, lkrSplitHF: true }));
+    out.runs.push(await run('C3e C3c + HF-only data term (split)', mkBurst((k, [fx]) => ({ gG: 1 + 0.0005 * Math.sign(fx || 1) })), { dctPrior: false, lkrSplitHF: true }));
     // C4: flicker bands (spatially varying, uncorrectable by a global gain)
     out.runs.push(await run('C4 flicker bands', mkBurst((k) => ({ flick: 0.008 * ((k % 2) ? 1 : -1) })), { dctPrior: false }));
     // C5: no motion at all + WB drift — isolates the phase interaction

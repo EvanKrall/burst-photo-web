@@ -355,7 +355,7 @@ function lkParams(o) {
     [o.h, o.w, o.s, o.K, o.H, o.W, o.kOff, o.mode,
      o.cfa0, o.cfa1, o.cfa2, o.cfa3, o.G,
      o.eta, o.mu, o.scale, o.invScale, o.f0, o.f1, o.f2, o.f3,
-     o.robA, o.robB, o.robK, o.robOn, 0, 0, 0]);
+     o.robA, o.robB, o.robK, o.robOn, o.hfMode ?? 0, 0, 0]);
 }
 
 // Pack DctParams (20 × 4 = 80 bytes). Field order matches struct DctParams.
@@ -574,6 +574,13 @@ async function solveTile(gpu, env) {
         if (zs === 0) {
           enc.add('lk_resid', [{ buffer: z.buf }, { buffer: y }, { buffer: p },
             { buffer: rr.buf }, { buffer: dloc.buf }, { buffer: q }], gridLR[0], gridLR[1], K);
+          // HF-only data term: high-pass r in place; everything downstream
+          // (weights, Jacobian, scatter) then sees HF(y) - HF(U z). rr also
+          // persists for the motion step's Jacobian (lk_jac reads rr in
+          // split mode instead of recomputing a full-band residual).
+          if (prm.splitHF) {
+            enc.add('lk_rhf', [{ buffer: rr.buf }, { buffer: q }], gridLR[0], gridLR[1], K);
+          }
           enc.add('lk_weight_e', [{ buffer: rr.buf }, { buffer: y }, { buffer: ebuf.buf },
             { buffer: q }], gridLR[0], gridLR[1], K);
           enc.add('lk_weight', [{ buffer: rr.buf }, { buffer: ebuf.buf }, { buffer: rwb.buf },
@@ -585,6 +592,20 @@ async function solveTile(gpu, env) {
             { buffer: qm }], gridLR[0], gridLR[1], K);
           enc.add('lk_weight_min', [{ buffer: rr.buf }, { buffer: wmtmp.buf }, { buffer: rwb.buf },
             { buffer: wtb.buf }, { buffer: wvb.buf }, { buffer: qm }], gridLR[0], gridLR[1], K);
+          enc.add('lk_scatter', [{ buffer: rwb.buf }, { buffer: p }, { buffer: acc.buf },
+            { buffer: dloc.buf }, { buffer: q }], gridLR[0], gridLR[1], K);
+          enc.add('lk_zstep', [{ buffer: z.buf }, { buffer: x.buf }, { buffer: acc.buf },
+            { buffer: q }], gridHR1);
+        } else if (prm.splitHF) {
+          // The fused resid_adj_w computes r inline and scatters immediately
+          // (no neighbourhood access); in split mode take the unfused route:
+          // residual, high-pass, scatter with the step-0 weights held fixed
+          // (IRLS: the weights are only re-estimated at step 0 anyway).
+          enc.add('lk_resid', [{ buffer: z.buf }, { buffer: y }, { buffer: p },
+            { buffer: rr.buf }, { buffer: dloc.buf }, { buffer: q }], gridLR[0], gridLR[1], K);
+          enc.add('lk_rhf', [{ buffer: rr.buf }, { buffer: q }], gridLR[0], gridLR[1], K);
+          enc.add('lk_rwt', [{ buffer: rr.buf }, { buffer: wtb.buf }, { buffer: rwb.buf },
+            { buffer: q }], gridLR[0], gridLR[1], K);
           enc.add('lk_scatter', [{ buffer: rwb.buf }, { buffer: p }, { buffer: acc.buf },
             { buffer: dloc.buf }, { buffer: q }], gridLR[0], gridLR[1], K);
           enc.add('lk_zstep', [{ buffer: z.buf }, { buffer: x.buf }, { buffer: acc.buf },
@@ -609,16 +630,19 @@ async function solveTile(gpu, env) {
     const refineNow = prm.motionEvery <= 1 || t < prm.motionWarmup
       || ((t - prm.motionWarmup) % prm.motionEvery) === prm.motionEvery - 1;
     if (prm.refineMotion && K > 1 && refineNow) {
+      const hf = prm.splitHF ? 1 : 0;
       enc.add('lk_jac', [{ buffer: z.buf }, { buffer: y }, { buffer: p },
         { buffer: part.buf }, { buffer: wtb.buf }, { buffer: dloc.buf },
-        { buffer: P({ mode: 0, mu, eta, f2: prm.clip, robK: prm.robustK, robOn, G }) }],
+        { buffer: P({ mode: 0, mu, eta, f2: prm.clip, robK: prm.robustK, robOn, G, hfMode: hf }) },
+        { buffer: rr.buf }],
         G, K - 1, 1);
       enc.add('lk_solve', [{ buffer: part.buf }, { buffer: p },
         { buffer: P({ mode: 0, f0: 1e-9, G }) }], K - 1, 1, 1);
       if (B > 0) {
         enc.add('lk_jacblk', [{ buffer: z.buf }, { buffer: y }, { buffer: p },
           { buffer: blk.buf }, { buffer: wtb.buf }, { buffer: dloc.buf },
-          { buffer: P({ mode: 0, mu, eta, f2: prm.clip, robK: prm.robustK, robOn }) }],
+          { buffer: P({ mode: 0, mu, eta, f2: prm.clip, robK: prm.robustK, robOn, hfMode: hf }) },
+          { buffer: rr.buf }],
           nbx, nby, K - 1);
         enc.add('lk_solveblk', [{ buffer: blk.buf }, { buffer: dloc.buf }, { buffer: dtmp.buf },
           { buffer: P({ mode: 0, K: K, f0: prm.localLambda, f1: prm.localFloor }) }],
@@ -1038,6 +1062,17 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     robust: true, robustK, robustPow, robustTau: ROBUST_TAU, robustSpread: ROBUST_SPREAD,
     temporalK: TEMPORAL_K, temporalTau: TEMPORAL_TAU,
     equalizeNoise: true, equalizeStrength,
+    // HF-only data term (see lk_rhf). EXPERIMENT — default OFF: measured on
+    // the synthetic harness (test/lkr.checkerboard.mjs C3b-e), the frame-
+    // brightness-correlated checker is only ~0.03-0.12 DN of the -0.4..-0.5
+    // DN luma site pattern (C0, identical frames, shows -0.40: the rest is
+    // phase-model error intrinsic to site sampling). Making the data term
+    // LF-blind lets the start image's own luma site error (x is the LF
+    // anchor) through unopposed: the checker FLIPPED to +0.64..+0.75 DN.
+    // detailCorr rose 0.42 -> 0.49 (more detail) — a future version that
+    // anchors LF to a merged, gain-compensated average instead of x may
+    // yet turn this into a win; kept for that experiment.
+    splitHF: options.lkrSplitHF === true,
     localBlock: LOCAL_BLOCK, localLambda, localFloor: LOCAL_FLOOR,
     meanPreserveR: MEAN_PRESERVE,
     notch: options.lkrNotch !== false, grain: 0.0, clip: CLIP, highlightDesat: true, shadowChroma, shadowBoost: 0.0,

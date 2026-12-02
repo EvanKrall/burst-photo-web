@@ -52,7 +52,8 @@ by the affine Gauss-Newton refinement, determinism of the fixed-point adjoint,
 regressions — a 12-px uniform shift and a 14-px subject-vs-background split
 that must end up aligned (measured by noise averaging and the solver's final
 motion field, not just output error, so a reference-only fallback cannot
-pass); `npm run test:lkr`
+pass), plus solver-warped content thumbnails (the LKR Warped view) verified
+to land on the reference scene; `npm run test:lkr`
 runs the same LK-Reloaded GPU checks standalone). The LK-Reloaded CPU-side
 port (noise fit, MHC start image, affine fit, finishing) is checked headlessly
 in `test/lkr.mjs` (part of `npm test`), including the grid→affine/field seed
@@ -595,7 +596,12 @@ job order. The inspector's **Alignment** and **Robustness** tabs and *Refine
 alignment* are hidden while an LK-Reloaded algorithm is selected — they
 visualize the block-matching grids, which the solver only consumes as a
 starting point, not the affine motion and robust weights it computes itself;
-Difference, Original, Warped, Reference and Merged remain.
+LK-Reloaded-specific **lkr-alignment**/**lkr-weights** tabs take their place
+(the solver's final motion field and robust weights from the merge result's
+diagnostics), and the **Warped** view switches to solver-warped thumbnails —
+each comparison frame resampled through the solver's final motion (available
+after the first merge; before that it shows the seed grid's warp). Difference,
+Original, Reference and Merged remain.
 
 | Kernel | Purpose (port of) |
 |---|---|

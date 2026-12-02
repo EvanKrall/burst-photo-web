@@ -113,6 +113,103 @@ const DCT_DARK_LEVEL = 0.02, DCT_DARK_CAP = 8.0, DCT_DARK_LUMA = 0.25;
 
 const cdiv = (a, b) => Math.ceil(a / b);
 
+// ---- solver motion queries (rendered by viz.js's lkr-* views; see below) --
+
+/**
+ * Index of the solve tile whose center is nearest to sensor position (x, y) —
+ * the motion field is piecewise-affine per tile; overlapping tiles are assigned
+ * Voronoi-style. Mirrors viz.js's view of the diagnostics.
+ */
+export function lkrFindTile(diag, x, y) {
+  const cx = diag.tileEdge / 2, cy = diag.tileEdge / 2;
+  let best = 0, bestD = Infinity;
+  for (let ty = 0; ty < diag.ys.length; ty++) {
+    const dy = diag.ys[ty] + cy - y;
+    for (let tx = 0; tx < diag.xs.length; tx++) {
+      const dx = diag.xs[tx] + cx - x;
+      const d = dx * dx + dy * dy;
+      if (d < bestD) { bestD = d; best = ty * diag.xs.length + tx; }
+    }
+  }
+  return best;
+}
+
+/**
+ * The solver's final displacement (sensor px) of merge frame `frameIdx` at
+ * sensor position (x, y): (A − I)·u + t + dloc(u) with u tile-local — i.e.
+ * q − u for the model q = A·u + dloc(u). Sign convention: this is the NEGATIVE
+ * of the block grids' flow (grid d means comp(x + d) = ref(x), while the model
+ * samples z at u + total for comp sample u, so total = −d when the seed was
+ * exact). frameIdx is the MERGE-frame slot (0 = reference), not the capture
+ * index — translate via mergeContext.frameIndices at the call site.
+ */
+export function lkrMotionAt(diag, frameIdx, x, y) {
+  const t = lkrFindTile(diag, x, y);
+  const nbx = Math.ceil(diag.tileEdge / diag.block);
+  const K = diag.affine.length / (diag.tiles.length * 6);
+  const ux = x - diag.tiles[t].gx, uy = y - diag.tiles[t].gy;
+  const o = (t * K + frameIdx) * 6;
+  const dx = (diag.affine[o] - 1) * ux + diag.affine[o + 1] * uy + diag.affine[o + 2];
+  const dy = diag.affine[o + 3] * ux + (diag.affine[o + 4] - 1) * uy + diag.affine[o + 5];
+  const bx = Math.min(nbx - 1, Math.max(0, Math.floor(ux / diag.block)));
+  const by = Math.min(nbx - 1, Math.max(0, Math.floor(uy / diag.block)));
+  const nb = nbx * nbx;
+  const dobj = ((t * K + frameIdx) * nb + by * nbx + bx) * 2;
+  return { dx: dx + diag.dloc[dobj], dy: dy + diag.dloc[dobj + 1] };
+}
+
+/**
+ * Solver-warped content thumbnails — the LKR equivalent of the grid-based
+ * Warped view: for each comparison frame, the frame resampled through the
+ * SOLVER'S FINAL motion (the lkrMotionAt quantity above), W(x) =
+ * comp(x − total(x)). The grid-based Warped view can only show the seed's
+ * warp (the inspection session retains the raw integer grids); this shows
+ * what the solver's own motion model actually contributed geometrically.
+ * Bilinear taps on the raw mosaic mirror the forward model's sampling;
+ * fractional positions mix CFA channels slightly, as they do in the solver
+ * (handled there by robustness, here invisible at thumbnail scale). Slot 0
+ * (the reference) is null — it is unwarped by definition.
+ */
+export function buildLkrWarpedThumbnails(diag, frames, { width = 64 } = {}) {
+  const K = diag.affine.length / (diag.tiles.length * 6);
+  const out = new Array(K).fill(null);
+  const W = diag.W, H = diag.H;
+  const height = Math.max(8, Math.round((H * width) / W));
+  const sample = (frame, x, y) => {
+    const fx = Math.min(Math.max(x, 0), W - 1.001);
+    const fy = Math.min(Math.max(y, 0), H - 1.001);
+    const x0 = Math.floor(fx), y0 = Math.floor(fy);
+    const x1 = Math.min(x0 + 1, W - 1), y1 = Math.min(y0 + 1, H - 1);
+    const ax = fx - x0, ay = fy - y0;
+    const d = frame.data;
+    return d[y0 * W + x0] * (1 - ax) * (1 - ay) + d[y0 * W + x1] * ax * (1 - ay)
+         + d[y1 * W + x0] * (1 - ax) * ay + d[y1 * W + x1] * ax * ay;
+  };
+  for (let k = 1; k < K; k++) {
+    const frame = frames[k];
+    if (!frame) break;
+    const values = new Float32Array(width * height);
+    let max = 0;
+    for (let ty = 0; ty < height; ty++) {
+      const sy = ((ty + 0.5) * H) / height - 0.5;
+      for (let tx = 0; tx < width; tx++) {
+        const sx = ((tx + 0.5) * W) / width - 0.5;
+        const m = lkrMotionAt(diag, k, sx, sy);
+        // 2×2 subsamples across the thumbnail cell (cheap anti-alias)
+        const acc = sample(frame, sx - m.dx - 0.25 * (W / width), sy - m.dy - 0.25 * (H / height))
+          + sample(frame, sx - m.dx + 0.25 * (W / width), sy - m.dy - 0.25 * (H / height))
+          + sample(frame, sx - m.dx - 0.25 * (W / width), sy - m.dy + 0.25 * (H / height))
+          + sample(frame, sx - m.dx + 0.25 * (W / width), sy - m.dy + 0.25 * (H / height));
+        const v = acc / 4;
+        values[ty * width + tx] = v;
+        if (v > max) max = v;
+      }
+    }
+    out[k] = { values, width, height, max };
+  }
+  return out;
+}
+
 // ---- coarse-seed helpers (unit-tested in test/lkr.mjs) --------------------
 // Conventions (all positions in sensor px, flows from the level-0 alignment
 // grid in half-res texels):
@@ -1099,6 +1196,8 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     },
     motions: motionSummary,
     lkrDiagnostics: options.diagnostics !== false ? diag : undefined,
+    // solver-warped content thumbnails (the LKR equivalent of the Warped view)
+    lkrWarped: options.diagnostics !== false ? buildLkrWarpedThumbnails(diag, frames) : undefined,
   };
 }
 

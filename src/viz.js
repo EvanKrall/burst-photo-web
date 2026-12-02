@@ -8,6 +8,12 @@
 //    the inspector's ROI column and for automatic frame rejection).
 //
 // All functions are DOM-free and run in Node too (unit-testable).
+//
+// The solver-motion queries (lkrFindTile/lkrMotionAt) live in merge_lkreloaded.js
+// — that module owns the diagnostics shape — and are re-exported here for the
+// inspector's LK-Reloaded views.
+import { lkrFindTile, lkrMotionAt } from './merge_lkreloaded.js';
+export { lkrFindTile, lkrMotionAt };
 
 // ---------------------------------------------------------------- alignment field
 
@@ -91,44 +97,6 @@ function flowColor(rgba, o, dx, dy, scale) {
 /**
  * Index of the tile whose center is nearest to sensor position (x, y) — the
  * field is piecewise-affine per tile; overlapping tiles are assigned Voronoi-style.
- */
-export function lkrFindTile(diag, x, y) {
-  const cx = diag.tileEdge / 2, cy = diag.tileEdge / 2;
-  let best = 0, bestD = Infinity;
-  for (let ty = 0; ty < diag.ys.length; ty++) {
-    const dy = diag.ys[ty] + cy - y;
-    for (let tx = 0; tx < diag.xs.length; tx++) {
-      const dx = diag.xs[tx] + cx - x;
-      const d = dx * dx + dy * dy;
-      if (d < bestD) { bestD = d; best = ty * diag.xs.length + tx; }
-    }
-  }
-  return best;
-}
-
-/**
- * The solver-refined displacement (sensor px) of frame `frameIdx` at sensor
- * position (x, y): (A − I)·u + t + d(u) with u tile-local. This is q − u for
- * the model q = A·u + t + d — the same quantity the block grids store.
- */
-export function lkrMotionAt(diag, frameIdx, x, y) {
-  const t = lkrFindTile(diag, x, y);
-  const nbx = Math.ceil(diag.tileEdge / diag.block);
-  const K = diag.affine.length / (diag.tiles.length * 6);
-  const ux = x - diag.tiles[t].gx, uy = y - diag.tiles[t].gy;
-  const o = (t * K + frameIdx) * 6;
-  const dx = (diag.affine[o] - 1) * ux + diag.affine[o + 1] * uy + diag.affine[o + 2];
-  const dy = diag.affine[o + 3] * ux + (diag.affine[o + 4] - 1) * uy + diag.affine[o + 5];
-  const bx = Math.min(nbx - 1, Math.max(0, Math.floor(ux / diag.block)));
-  const by = Math.min(nbx - 1, Math.max(0, Math.floor(uy / diag.block)));
-  const nb = nbx * nbx;
-  const dobj = ((t * K + frameIdx) * nb + by * nbx + bx) * 2;
-  return { dx: dx + diag.dloc[dobj], dy: dy + diag.dloc[dobj + 1] };
-}
-
-/**
- * Shared color scale for the LKR field: 2 × the median frame's mean |motion|
- * in level-0 px (half sensor px — the same convention as the grid views).
  */
 export function lkrFieldScale(diag) {
   const nbx = Math.ceil(diag.tileEdge / diag.block);

@@ -1343,6 +1343,18 @@ export class InspectorUI {
         if (f.isRef) {
           const d = this.session.refThumbnailData;
           bitmap = d && grayBitmapFromValues(d.values, d.width, d.height, Math.max(d.max, 1e-6));
+        } else if (s.algorithm === 'lkr' && this.mergedResult?.lkrWarped) {
+          // LK-Reloaded: the solver's own final motion resampling the comparison —
+          // the grid-warped thumbnails below show only the seed's warp. Slot =
+          // merge-frame order (frameIndices[0] is the reference); absent until the
+          // first LKR merge, or when the frame didn't participate.
+          const slot = this.mergedResult.mergeContext?.frameIndices?.indexOf(f.idx) ?? -1;
+          const lw = slot >= 1 ? this.mergedResult.lkrWarped[slot] : null;
+          if (lw) bitmap = grayBitmapFromValues(lw.values, lw.width, lw.height, Math.max(lw.max, 1e-6));
+          else {
+            const data = this.session.frameData.get(f.idx);
+            if (data) bitmap = grayBitmapFromValues(data.warped48.values, data.warped48.width, data.warped48.height, Math.max(data.warpedMax, 1e-6));
+          }
         } else {
           const data = this.session.frameData.get(f.idx);
           if (data) bitmap = grayBitmapFromValues(data.warped48.values, data.warped48.width, data.warped48.height, Math.max(data.warpedMax, 1e-6));
@@ -1363,21 +1375,23 @@ export class InspectorUI {
         // rendering, cheap at thumbnail size); absent until the first merge
         const diag = this.mergedResult?.lkrDiagnostics;
         if (diag) {
+          // diag slots are merge-frame order — translate the capture index
+          const slot = this.mergedResult?.mergeContext?.frameIndices?.indexOf(f.idx) ?? -1;
           const lkrScale = lkrFieldScale(diag);
           const anchor = s.anchor;
           if (s.mode === 'lkr-alignment') {
             let ox = 0, oy = 0;
-            if (anchor && !f.isRef) {
-              const v = lkrMotionAtWrap(diag, f.idx, anchor.u * this.session.width, anchor.v * this.session.height);
+            if (anchor && slot >= 1) {
+              const v = lkrMotionAtWrap(diag, slot, anchor.u * this.session.width, anchor.v * this.session.height);
               ox = v.dx / 2; oy = v.dy / 2;
             }
-            bitmap = f.isRef
+            bitmap = f.isRef || slot < 1
               ? { rgba: new Uint8ClampedArray(44 * 30 * 4), width: 44, height: 30 }
-              : renderLkrMotionField(diag, f.idx, 44, 30, { scale: lkrScale, offsetX: ox, offsetY: oy });
+              : renderLkrMotionField(diag, slot, 44, 30, { scale: lkrScale, offsetX: ox, offsetY: oy });
           } else {
-            bitmap = f.isRef
+            bitmap = f.isRef || slot < 1
               ? { rgba: new Uint8ClampedArray(44 * 30 * 4).fill(255), width: 44, height: 30 }
-              : renderLkrWeights(diag, f.idx, 44, 30);
+              : renderLkrWeights(diag, slot, 44, 30);
           }
         }
       }

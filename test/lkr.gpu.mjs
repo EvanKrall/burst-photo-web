@@ -306,6 +306,27 @@ try {
     t.noiseFloor = noiseMean;
     t.largeShiftMerged = errVsClean(r9, { x0: 16, y0: 16, x1: W2 - 16, y1: H2 - 16 });
     t.largeShift = errVs(r9, { x0: 16, y0: 16, x1: W2 - 16, y1: H2 - 16 });
+
+    // T11: solver-warped thumbnails — frame 1's content resampled through the
+    // solver's final motion must land on the reference scene (this is the sign
+    // check: a flipped total would sample comp at twice the displacement and
+    // miss by ~2·12 px of texture). Compared against the CLEAN scene analytic.
+    t.lkrWarped = (() => {
+      const lw = r9.lkrWarped;
+      if (!lw || lw.length !== 2 || lw[0] !== null) return { present: false };
+      const th = lw[1];
+      if (!th || !th.values.every(Number.isFinite)) return { present: true, finite: false };
+      let sum = 0, n = 0;
+      for (let ty = 0; ty < th.height; ty++)
+        for (let tx = 0; tx < th.width; tx++) {
+          const sx = ((tx + 0.5) * W2) / th.width - 0.5;
+          const sy = ((ty + 0.5) * H2) / th.height - 0.5;
+          const clean = Math.round(BLACK[(Math.round(sy) % 2) * 2 + (Math.round(sx) % 2)] + base2(sx, sy));
+          sum += Math.abs(th.values[ty * th.width + tx] - clean); n++;
+        }
+      return { present: true, finite: true, w: th.width, h: th.height, max: th.max > 0,
+               meanErr: sum / n };
+    })();
     t.largeShiftMotion = (() => {
       const ms = blockMotions(r9.lkrDiagnostics, 1);
       let maxDev = 0, sum = 0, n = 0;
@@ -388,6 +409,9 @@ try {
     check('T9 solver motion converges to −d at consensus blocks (mean dev < 3.5 px, max < 7 px)',
       t.largeShiftMotion.mean < 3.5 && t.largeShiftMotion.max < 7,
       `mean=${t.largeShiftMotion.mean?.toFixed(3)} max=${t.largeShiftMotion.max?.toFixed(3)} px`);
+    check('T11 solver-warped thumbnail: present, finite, and lands on the reference scene (mean err < noise floor)',
+      t.lkrWarped.present && t.lkrWarped.finite && t.lkrWarped.max && t.lkrWarped.meanErr < t.noiseFloor,
+      `dims=${t.lkrWarped.w}×${t.lkrWarped.h} meanErr=${t.lkrWarped.meanErr?.toFixed(2)} vs floor=${t.noiseFloor?.toFixed(2)}`);
     check('T10 tracked subject, top half: merged output beats the noise floor',
       t.subjectTopMerged < t.noiseFloor * 0.97,
       `merged=${t.subjectTopMerged?.toFixed(2)} vs noiseFloor=${t.noiseFloor?.toFixed(2)}`);

@@ -526,6 +526,20 @@ visibly where the robust weights are low). Select *LK-Reloaded 1×/2×* in the
 algorithm menu; output is camera-linear RGB written as a linear DNG, like
 super-res.
 
+**When to use it**: the motion model is one smooth affine per 512-px solve
+tile plus small (±4 px-seeded, smoothness-regularized) 16-px block
+corrections, and the robustness is sub-pixel-strict (0.1 px edge tolerance)
+— the paper's premise is *small handheld shifts of a mostly-rigid scene*.
+It is the wrong tool for bursts where the camera tracks a moving subject
+through a large pan: the relative subject/background motion (measured ~65
+level-0 px across such a burst) exceeds what the model can represent, the
+robustness then rejects most pixels of most frames, and the merge falls
+back to reference-dominated output. The grid-based merges align with
+independent per-tile translations at 16-32 px granularity and handle
+tracked-subject pans far better — the inspector's Alignment tab makes the
+difference visible (their per-tile fields show the subject moving against
+the background; LK-Reloaded's field stays smooth by construction).
+
 The solver (one 512-px tile at a time, 32-px overlap, feather-blended — the
 desktop CLI's tiling) alternates, per HQS iteration on a DPIR-style noise
 schedule 10σ → 1σ:

@@ -112,12 +112,15 @@ try {
   });
   await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
 
-  const result = await page.evaluate(async () => {
+  // The synthetic lives on window so a second evaluate (the crop round-trip)
+  // can rerun it at a different grid size. `keep` also returns the C0 burst
+  // and its full merge for the crop comparison.
+  await page.evaluate(async () => {
     const { initGPU, GPUContext } = await import('/src/gpu.js');
     const { WGSL } = await import('/src/kernels.js');
     const { alignMergeLkr } = await import('/src/merge_lkreloaded.js');
     const { mhcCoherent, upsampleBilinear } = await import('/src/lkr_host.js');
-
+    window.__lkrSynthetic = async ({ W, H }, { runs = true, keep = false } = {}) => {
     const { adapter, device } = await initGPU();
     const gpu = new GPUContext(device);
     gpu.setShaderModule(WGSL);
@@ -127,7 +130,6 @@ try {
     if (errors.length) return { stage: 'wgsl-compile', errors };
 
     // ---- continuous scene on the HR grid (2W x 2H), smooth + detail patches
-    const W = 144, H = 108;                    // sensor grid
     const HW = 2 * W, HH = 2 * H;              // HR grid
     const BLACK = [64, 64, 64, 64], WHITE = 4095;
     const clamp01 = (v) => Math.max(0.02, Math.min(0.95, v));
@@ -479,8 +481,7 @@ try {
     const mkBurst = (per) => PHASES.map((ph, k) => mkFrame({ fx: ph[0], fy: ph[1], ...(per ? per(k, ph) : {}) }));
 
     // C0 baseline: equal exposure
-    out.runs.push(await run('C0 baseline (equal exposure)', mkBurst(), { dctPrior: false }));
-    // C0p: same with DCT prior on
+    out.runs.push(await run('C0 baseline (equal exposure)', mkBurst(), { dctPrior: false }));    // C0p: same with DCT prior on
     out.runs.push(await run('C0p baseline + DCT prior', mkBurst(), { dctPrior: true }));
     // C1: ±2% global luminance steps (the per-frame gain estimator should absorb)
     out.runs.push(await run('C1 ±2% luminance steps', mkBurst((k) => ({ gG: 1 + 0.02 * ((k % 2) ? 1 : -1) })), { dctPrior: false }));
@@ -503,10 +504,51 @@ try {
     // C5: no motion at all + WB drift — isolates the phase interaction
     out.runs.push(await run('C5 zero motion + WB drift', PHASES.map((_, k) => mkFrame({ gR: 1 + 0.01 * ((k % 2) ? 1 : -1), gB: 1 - 0.01 * ((k % 2) ? 1 : -1) })), { dctPrior: false }));
     // C6: zero motion, equal exposure — pure identity sanity (must be flat)
-    out.runs.push(await run('C6 zero motion, equal exposure', PHASES.map(() => mkFrame({})), { dctPrior: false }));
+    if (runs) out.runs.push(await run('C6 zero motion, equal exposure', PHASES.map(() => mkFrame({})), { dctPrior: false }));
 
+    if (keep) {
+      out.gpu = gpu;
+      out.burst = mkBurst();
+      out.full = await alignMergeLkr(gpu, out.burst, { tileSize: 32, searchDistance: 32, zoom: 2, noiseReduction: 13, dctPrior: false }, null);
+    }
     return out;
+    };
   });
+
+  const result = await page.evaluate(() => window.__lkrSynthetic({ W: 144, H: 108 }));
+
+  // ---- crop round-trip: a merge of CROPPED frames must reproduce the same
+  // region of the full merge (interior; tile edges differ by construction).
+  // Validates the crop geometry (even origin, x4 size, CFA phase intact), that
+  // the pipeline accepts non-full-size frames end to end, and that the result
+  // is a faithful small image of the region. The crop here mirrors raw.js
+  // cropBayerFrame's geometry (unit-tested in test/raw_crop.mjs).
+  const cropResult = await page.evaluate(async () => {
+    const { alignMergeLkr } = await import('/src/merge_lkreloaded.js');
+    const M = await window.__lkrSynthetic({ W: 576, H: 432 }, { runs: false, keep: true });
+    const cropFrame = (f, r) => {
+      const w = r.x1 - r.x0, h = r.y1 - r.y0;
+      const data = new Uint16Array(w * h);
+      for (let y = 0; y < h; y++) data.set(f.data.subarray((r.y0 + y) * f.width + r.x0, (r.y0 + y) * f.width + r.x0 + w), y * w);
+      return { ...f, width: w, height: h, data };
+    };
+    const r = { x0: 192, y0: 120, x1: 384, y1: 312 };   // 192x192, even origin, mid-texture
+    const cropped = M.burst.map((f) => cropFrame(f, r));
+    const cr = await alignMergeLkr(M.gpu, cropped, { tileSize: 32, searchDistance: 32, zoom: 2, noiseReduction: 13, dctPrior: false }, null);
+    const fw = M.full.width, cw = cr.width;
+    let s2 = 0, n = 0, maxAbs = 0;
+    const E = 24;   // skip the crop's own tile-edge band
+    for (let y = E; y < cr.height - E; y++) for (let x = E; x < cw - E; x++) {
+      for (let c = 0; c < 3; c++) {
+        const a = cr.pixels[(y * cw + x) * 3 + c];
+        const b = M.full.pixels[((2 * r.y0 + y) * fw + 2 * r.x0 + x) * 3 + c];
+        const d = a - b; s2 += d * d; n++; if (Math.abs(d) > maxAbs) maxAbs = Math.abs(d);
+      }
+    }
+    return { size: [cw, cr.height], rmsDiff: Math.sqrt(s2 / n), maxAbs, fullSize: [fw, M.full.height] };
+  });
+  log(`\ncrop round-trip: crop ${cropResult.size.join('x')} of ${cropResult.fullSize.join('x')} — interior rms diff vs full merge ${cropResult.rmsDiff.toFixed(2)} DN, max ${cropResult.maxAbs.toFixed(0)} DN  ${cropResult.rmsDiff < 4 ? 'PASS' : 'FAIL'}`);
+  if (cropResult.rmsDiff >= 4) failed = true;
 
   if (result.stage === 'wgsl-compile') {
     log('WGSL COMPILE FAILED'); log(result.errors.join('\n')); failed = true;

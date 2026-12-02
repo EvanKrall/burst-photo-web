@@ -15,7 +15,7 @@ import { alignMergeSuperres } from './merge_superres.js';
 import { alignMergeLkr } from './merge_lkreloaded.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
-import { decodeRaw } from './raw.js';
+import { decodeRaw, cropBayerFrame } from './raw.js';
 import { detectAfAreaRoi } from './af_area.js';
 import { writeDNG } from './dng_writer.js';
 
@@ -371,8 +371,10 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     // extra "Merged" view instead of replacing the whole inspection.
     const mergeIncluded = (includedIndices) => {
       const reuse = alignmentReuse();
+      // crop mode: merge only the subject area (inspector toggle + box)
+      const cropRoi = inspector?.cropMergeRoi() ?? null;
       showPane('progress');
-      return processBurst(includedIndices, { reuse, returnToInspector: true });
+      return processBurst(includedIndices, { reuse, returnToInspector: true, cropRoi });
     };
     inspector = new InspectorUI(session, {
       onMerge: (includedIndices) => mergeIncluded(includedIndices),
@@ -438,7 +440,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
 // zoom / noise reduction to a previous merge's context, because the region update must
 // reproduce THAT merge, not whatever the selects show when the refinement lands.
 // Returns the payload; throws on failure (callers log their own errors).
-async function computeMergedPayload({ frameIndices = null, reuse = null, overrides = null, quiet = false } = {}) {
+async function computeMergedPayload({ frameIndices = null, reuse = null, overrides = null, quiet = false, cropRoi = null } = {}) {
   const indices = frameIndices && frameIndices.length >= 2
     ? frameIndices
     : loadedFrames.map((_, i) => i);
@@ -456,7 +458,31 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   const refPos = pinnedRef >= 0 ? indices.indexOf(pinnedRef) : Math.floor(indices.length / 2);
   const refIdxCapture = indices[refPos];
   const ordered = [indices[refPos], ...indices.slice(0, refPos), ...indices.slice(refPos + 1)];
-  const frames = ordered.map((i) => loadedFrames[i]);
+  let frames = ordered.map((i) => loadedFrames[i]);
+
+  // ---- optional crop: merge only the subject area (normalized rect on the
+  // frame) for fast iteration on LK-Reloaded, whose solve time scales with
+  // the pixel count. Frames are cropped to an even-phase, multiple-of-4 sensor
+  // rect; the result is a small full-resolution image of that region and the
+  // DNG is written at the crop's size. Any pre-aligned grids describe the
+  // WHOLE frames and cannot be reused on a crop.
+  let crop = null;
+  if (cropRoi) {
+    const n = normalizeRoiForCrop(cropRoi);
+    if (!n) throw new Error('crop rectangle is degenerate');
+    const ref = frames[0];
+    const rect = { x0: n.x0 * ref.width, y0: n.y0 * ref.height, x1: n.x1 * ref.width, y1: n.y1 * ref.height };
+    const cropped = frames.map((f) => cropBayerFrame(f, rect));
+    if (cropped[0]) {
+      frames = cropped;
+      crop = { x0: cropped[0].cropOrigin.x, y0: cropped[0].cropOrigin.y, x1: cropped[0].cropOrigin.x + cropped[0].width, y1: cropped[0].cropOrigin.y + cropped[0].height, fullWidth: ref.width, fullHeight: ref.height };
+      if (!quiet) log(`Crop: merging ${frames[0].width}×${frames[0].height} px at (x ${crop.x0}–${crop.x1}, y ${crop.y0}–${crop.y1}) of ${ref.width}×${ref.height}.`);
+      if (reuse) {
+        if (!quiet) log('Not reusing the inspection alignment on a crop: its grids describe the whole frames — aligning from scratch.');
+        reuse = null;
+      }
+    } else if (!quiet) log('Crop covers the whole frame — merging in full.');
+  }
 
   const algoSel = algorithmSetting();
   const algorithm = overrides?.algorithm ?? algoSel.algorithm;
@@ -601,9 +627,20 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     lkrDiagnostics: result.lkrDiagnostics,
     lkrWarped: result.lkrWarped,
     exif,
+    // sensor-px rect of the frame this result covers (null = whole frame); the DNG
+    // writer tags it as a DefaultCrop-origin image and the inspector labels it
+    crop,
     // how this result was produced — the Merged-view region update reproduces it
-    mergeContext: { frameIndices: indices, algorithm, zoom, noiseReduction: options.noiseReduction },
+    mergeContext: { frameIndices: indices, algorithm, zoom, noiseReduction: options.noiseReduction, cropRoi: crop ? { ...cropRoi } : null },
   };
+}
+
+// normalized [0,1] subject-area rect → ordered, finite, non-degenerate rect or null
+function normalizeRoiForCrop(roi) {
+  if (!roi || ![roi.x0, roi.y0, roi.x1, roi.y1].every(Number.isFinite)) return null;
+  const n = { x0: Math.min(roi.x0, roi.x1), x1: Math.max(roi.x0, roi.x1), y0: Math.min(roi.y0, roi.y1), y1: Math.max(roi.y0, roi.y1) };
+  if (n.x1 - n.x0 < 1e-3 || n.y1 - n.y0 < 1e-3) return null;
+  return n;
 }
 
 // ---- background region update of the Merged view after a manual refinement ----
@@ -639,6 +676,10 @@ async function runMergedRegionUpdate(rect) {
   processing = true;
   processBtn.disabled = true;
   try {
+    if (lastMergeContext?.cropRoi) {
+      log('Not updating the Merged view after the refinement: the merge was a crop — merge again to apply the fix.');
+      return;
+    }
     const reuse = inspectionReuse ? inspectionReuse() : null;
     if (!reuse || reuse.reason) {
       log(`Not updating the Merged view after the refinement: ${reuse?.reason ?? 'no inspection alignment available'} — merge manually to apply the fix.`);
@@ -667,7 +708,7 @@ async function runMergedRegionUpdate(rect) {
 // frameIndices: optional list of indices into loadedFrames to merge (inspector selection);
 // defaults to every loaded frame. The reference is the inspection's reference when merging
 // with alignment reuse, otherwise the center frame of the merged list (Burst Photo default).
-async function processBurst(frameIndices = null, { reuse = null, returnToInspector = false } = {}) {
+async function processBurst(frameIndices = null, { reuse = null, returnToInspector = false, cropRoi = null } = {}) {
   if (decoding || processing) {
     log('Still working — wait for the current operation to finish first.');
     return null;
@@ -686,7 +727,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
   processBtn.disabled = true;
   if (!inspectorPane.hidden) showPane('progress'); // merging from the inspector pane
   try {
-    const payload = await computeMergedPayload({ frameIndices: indices, reuse });
+    const payload = await computeMergedPayload({ frameIndices: indices, reuse, cropRoi });
     payload.wallMs = performance.now() - tAll;
     lastMergeContext = payload.mergeContext;
 
@@ -709,13 +750,16 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       exif: payload.exif,
     });
     recordTiming('dng', performance.now() - tDng);
-    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB)${payload.linear ? ' — linear RGB (pre-demosaicked, PhotometricInterpretation 34892)' : ''}`);
+    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB)${payload.linear ? ' — linear RGB (pre-demosaicked, PhotometricInterpretation 34892)' : ''}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
     const blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
     const filename = payload.name.replace(/\.dng$/i, '') + (payload.linear ? (payload.mergeContext.algorithm === 'lkr' ? `_lkreloaded${payload.mergeContext.zoom}x_web.dng` : `_superres${payload.mergeContext.zoom}x_web.dng`) : '_merged_web.dng');
+    const outName = payload.crop
+      ? filename.replace(/\.dng$/i, `_crop${payload.crop.x1 - payload.crop.x0}x${payload.crop.y1 - payload.crop.y0}_${payload.crop.x0}-${payload.crop.y0}.dng`)
+      : filename;
     downloadLink.href = URL.createObjectURL(blob);
-    downloadLink.download = filename;
+    downloadLink.download = outName;
     downloadLink.classList.remove('disabled');
-    if (autoDownload.checked) autoDownloadDng(blob, filename);
+    if (autoDownload.checked) autoDownloadDng(blob, outName);
 
     // hand the result to the inspection view (extra "Merged" tab) or finish on the intro
     // panel. The developed RGB preview is no longer rendered here: the Merged view

@@ -261,6 +261,7 @@
           <li>Drag multiple raw files representing one burst of photos into the box below — once they're loaded, processing starts automatically</li>
           <li>To reprocess with different settings, adjust them and click "Process Burst" or drag-and-drop the same photos again.</li>
           <li>If you're happy with the result, click "Download merged.dng" in the panel on the left</li>
+          <li><strong>Fast iteration on LK-Reloaded:</strong> with "Inspect alignment first" on, drag a box over the area you care about (or "Set subject from autofocus point"), tick <em>Crop to subject</em> in the inspector's merge bar and press <em>Merge</em>. Only that region is solved — a few seconds instead of minutes — and the DNG covers just the crop (its filename records size and position). Untick to merge the whole frame again.</li>
         </ol>
 
         <div id="drop">
@@ -348,6 +349,8 @@
         </div>
         <div id="inspMergeBar">
           <span id="inspMergeText"></span>
+          <label class="insp-ctl" id="inspCropWrap" title="Merge only the subject area (drag a box on the image first; “Set subject from autofocus point” also places one) instead of the whole frame. LK-Reloaded's solve time scales with the pixel count, so a small crop iterates many times faster. The result and its DNG cover just that region; the inspection alignment is not reused (its grids describe the whole frames). The Merged view updates only when you open it after the merge.">
+            <input type="checkbox" id="inspCrop"> Crop to subject</label>
           <button id="inspMakeRef" title="Designate the selected frame as the reference frame and re-align the burst against it (r)">Make reference</button>
           <button id="inspDownloadDng" hidden title="Download the merged DNG">Download DNG</button>
           <button id="inspMerge" class="primary">Merge</button>

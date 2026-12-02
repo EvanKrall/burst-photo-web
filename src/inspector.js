@@ -99,6 +99,7 @@ export class InspectorUI {
       clearAnchor: $('inspClearAnchor'),
       setAfRoi: $('inspSetAfRoi'),
       clearRoi: $('inspClearRoi'),
+      crop: $('inspCrop'),
       roiColor: $('inspRoiColor'),
       colHead: $('inspColHead'),
       frameList: $('inspFrameList'),
@@ -148,6 +149,7 @@ export class InspectorUI {
       renderedInfo: '',
       refineInfo: null, // manual refinement progress/result (survives re-renders)
       refineMode: false, // "Refine alignment" toggle: clicks re-align instead of anchoring
+      cropMerge: false, // "Crop to subject": merge only the subject area (needs a box)
     };
     this.refining = false; // a refinement flood fill is running (button disabled meanwhile)
     this._refineRun = 0;   // run token: in-flight refinements see themselves superseded
@@ -319,9 +321,23 @@ export class InspectorUI {
     const total = this.session.frameList.length;
     this.el.mergeBtn.textContent = `Merge ${included} of ${total} images`;
     this.el.mergeBtn.disabled = included < 2;
-    this.el.mergeText.textContent = included === total
-      ? 'Merging runs the pipeline on the checked images and reuses the inspection alignment; the result appears as the "Merged" view.'
-      : 'Unchecked images are excluded from the merge; the inspection reference stays the reference and its alignment is reused.';
+    // crop mode needs a subject box; reflect that in the checkbox and the hint
+    const hasRoi = !!this.state.roi;
+    this.el.crop.disabled = !hasRoi;
+    this.el.crop.checked = hasRoi && this.state.cropMerge;
+    this.el.crop.parentElement.title = hasRoi
+      ? 'Merge only the subject area instead of the whole frame (LK-Reloaded iterates many times faster on a small crop). The result and its DNG cover just that region; the inspection alignment is not reused. The Merged view updates only when you open it after the merge.'
+      : 'Drag a box on the image (or “Set subject from autofocus point”) to choose the region to merge.';
+    this.el.mergeText.textContent = hasRoi && this.state.cropMerge
+      ? 'Crop mode: only the subject area is merged (fast); the DNG covers that region only and the inspection alignment is not reused.'
+      : included === total
+        ? 'Merging runs the pipeline on the checked images and reuses the inspection alignment; the result appears as the "Merged" view.'
+        : 'Unchecked images are excluded from the merge; the inspection reference stays the reference and its alignment is reused.';
+  }
+
+  /** Normalized subject-area rect to merge when crop mode is on (else null). */
+  cropMergeRoi() {
+    return this.state.cropMerge && this.state.roi ? { ...this.state.roi } : null;
   }
 
   // ------------------------------------------------------------------ events
@@ -410,6 +426,7 @@ export class InspectorUI {
       this.rebuildOrder();
     }, { signal });
     el.clearRoi.addEventListener('click', () => this.setRoi(null), { signal });
+    el.crop.addEventListener('change', () => { this.state.cropMerge = el.crop.checked; this.updateMergeBar(); }, { signal });
     // re-apply the AF-area-derived subject area (hidden until detection reports one). Like
     // the automatic application, the anchor is re-placed at the area's center: hand anchor
     // control back to the automatic placement, then setRoi puts the anchor at the midpoint.
@@ -723,6 +740,7 @@ export class InspectorUI {
     this.refreshScores();
     this.drawOverlay();
     this.scheduleRender();
+    this.updateMergeBar();
     return true;
   }
 
@@ -738,6 +756,7 @@ export class InspectorUI {
     this.refreshScores();
     this.drawOverlay();
     this.scheduleRender();
+    this.updateMergeBar();
   }
 
   setAnchor(u, v) {
@@ -1111,9 +1130,14 @@ export class InspectorUI {
   }
 
   renderTargetSize() {
-    // pooled GPU render size for the photo modes: roughly pane-sized, aspect-preserved
+    // pooled GPU render size for the photo modes: roughly pane-sized, aspect-preserved.
+    // The Merged view shows the merged result, which may be a CROP of the frames and
+    // thus a different shape — use its aspect there so the render resolution is
+    // not wasted on a letterbox (layout fits the actual bitmap either way).
     const wrap = this.el.imageWrap;
-    const aspect = this.session.width / this.session.height;
+    const m = this.mergedResult;
+    const merged = this.state.mode === 'merged' && m;
+    const aspect = merged ? m.width / m.height : this.session.width / this.session.height;
     // device pixels: the canvas backing store must match the on-screen pixel grid, or
     // retina-class displays upscale the bitmap 2× and photo views look soft
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1379,10 +1403,16 @@ export class InspectorUI {
           const slot = this.mergedResult?.mergeContext?.frameIndices?.indexOf(f.idx) ?? -1;
           const lkrScale = lkrFieldScale(diag);
           const anchor = s.anchor;
+          // the diagnostics live in the MERGED image's coordinates: a crop's
+          // origin is offset from the frame's, so the anchor (normalized on
+          // the frame) maps to (u·fullW − crop.x0) in crop px
+          const m0 = this.mergedResult;
+          const ax = m0?.crop ? anchor.u * m0.crop.fullWidth - m0.crop.x0 : anchor.u * this.session.width;
+          const ay = m0?.crop ? anchor.v * m0.crop.fullHeight - m0.crop.y0 : anchor.v * this.session.height;
           if (s.mode === 'lkr-alignment') {
             let ox = 0, oy = 0;
             if (anchor && slot >= 1) {
-              const v = lkrMotionAtWrap(diag, slot, anchor.u * this.session.width, anchor.v * this.session.height);
+              const v = lkrMotionAtWrap(diag, slot, ax, ay);
               ox = v.dx / 2; oy = v.dy / 2;
             }
             bitmap = f.isRef || slot < 1

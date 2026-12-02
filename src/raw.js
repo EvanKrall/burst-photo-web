@@ -159,6 +159,58 @@ export async function developPreview(dngBytes, { demosaic = 'half-size' } = {}) 
   }
 }
 
+// ---- crop ----------------------------------------------------------------
+
+/**
+ * Crop a decoded Bayer frame to a sensor-pixel rectangle, keeping the 2x2 CFA
+ * phase intact: the origin is rounded DOWN to even and the size to a multiple
+ * of 4 (even for the CFA, x2 so the half-res pyramid level stays even too), so
+ * `cfa` and the plane-anchored `blackLevel` carry over unchanged and every
+ * tile/level of the pipelines divides evenly. All interpretation metadata is
+ * copied by reference; `cropOrigin` records where the crop sits in the parent
+ * (sensor px) and `fullWidth/fullHeight` the parent's size.
+ *
+ * `rect` is in sensor px of `frame`. `minSize` is the smallest accepted crop
+ * edge (the alignment pyramid needs a couple of tiles of context); a rect
+ * smaller than that in either dimension is grown around its centre. Returns
+ * null for a rect that covers the whole frame.
+ */
+export function cropBayerFrame(frame, rect, { minSize = 96 } = {}) {
+  const W = frame.width, H = frame.height;
+  const minW = Math.min(minSize, W), minH = Math.min(minSize, H);
+  let x0 = Math.max(0, Math.min(W, Math.round(rect.x0)));
+  let y0 = Math.max(0, Math.min(H, Math.round(rect.y0)));
+  let x1 = Math.max(x0, Math.min(W, Math.round(rect.x1)));
+  let y1 = Math.max(y0, Math.min(H, Math.round(rect.y1)));
+  // too small: grow around the centre
+  if (x1 - x0 < minW) { const c = (x0 + x1) / 2; x0 = c - minW / 2; x1 = c + minW / 2; }
+  if (y1 - y0 < minH) { const c = (y0 + y1) / 2; y0 = c - minH / 2; y1 = c + minH / 2; }
+  // even origin (CFA phase), size a multiple of 4 (CFA + half-res pyramid level)
+  x0 = Math.floor(Math.max(0, x0) / 2) * 2;
+  y0 = Math.floor(Math.max(0, y0) / 2) * 2;
+  x1 = x0 + Math.min(W - x0, Math.ceil((x1 - x0) / 4) * 4);
+  y1 = y0 + Math.min(H - y0, Math.ceil((y1 - y0) / 4) * 4);
+  x1 -= (x1 - x0) % 4;
+  y1 -= (y1 - y0) % 4;
+  const w = x1 - x0, h = y1 - y0;
+  if (w === W && h === H) return null;
+  const src = frame.data;
+  const data = new Uint16Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = (y0 + y) * W + x0;
+    data.set(src.subarray(row, row + w), y * w);
+  }
+  return {
+    ...frame,
+    width: w,
+    height: h,
+    data,
+    cropOrigin: { x: x0, y: y0 },
+    fullWidth: W,
+    fullHeight: H,
+  };
+}
+
 // ---- extraction helpers (also used by test/roundtrip.mjs) ------------------
 
 // BlackLevel { rows, cols, samples, values[], mean } is anchored at sensor-buffer (0,0);

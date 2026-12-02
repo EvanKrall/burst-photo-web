@@ -1203,6 +1203,9 @@ export class InspectionSession {
           return { bitmap: grayBitmapFromValues(new Float32Array(1), 1, 1, 1), info: 'no merged result yet' };
         }
         const outW = params.outWidth, outH = params.outHeight;
+        const cropNote = m.crop
+          ? ` · CROP ${m.width}×${m.height} of ${m.crop.fullWidth}×${m.crop.fullHeight} at (x ${m.crop.x0}, y ${m.crop.y0})`
+          : '';
         let bitmap = null, crop = null, developed = false;
         if (params.crop) {
           // zoomed view: render only the visible region at pane resolution (never cached —
@@ -1254,8 +1257,8 @@ export class InspectionSession {
           bitmap,
           crop,
           info: developed
-            ? `merged result of ${m.count} frames · developed RGB (${m.linear ? 'linear RGB — no demosaic needed' : 'demosaic'}, WB, color matrix, sRGB) · "Download DNG" below`
-            : `merged result of ${m.count} frames · gray tonemap (flashraw develop failed) · "Download DNG" below`,
+            ? `merged result of ${m.count} frames · developed RGB (${m.linear ? 'linear RGB — no demosaic needed' : 'demosaic'}, WB, color matrix, sRGB)${cropNote} · "Download DNG" below`
+            : `merged result of ${m.count} frames · gray tonemap (flashraw develop failed)${cropNote} · "Download DNG" below`,
         };
       }
 

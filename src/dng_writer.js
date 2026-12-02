@@ -262,6 +262,11 @@ function buildDng(pixels, meta, thumb) {
     rawEntries.push(new IFDEntry(50713, SHORT, perCell ? [2, 2] : [1, 1]));  // BlackLevelRepeatDim (0xC619)
   }
   rawEntries.push(new IFDEntry(50717, LONG, [white]));    // WhiteLevel
+  // (A crop of a larger frame is written as a standalone image of its own size;
+  // DefaultCropOrigin/Size are deliberately NOT set — they are defined in the
+  // coordinates of the stored image, and pointing them at the parent frame
+  // would make a processor that honours them read past the buffer. The crop's
+  // place on the sensor travels in the filename and the inspector label.)
 
   if (meta.make) entries.push(new IFDEntry(271, ASCII, strBytes(meta.make)));   // Make
   if (meta.model) entries.push(new IFDEntry(272, ASCII, strBytes(meta.model))); // Model

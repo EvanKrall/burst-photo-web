@@ -513,6 +513,21 @@ export function finishLook(z, x, H, W, p, noiseScale = null, shadow = null) {
   if (halo)
     for (let i = 0; i < HW; i++)
       if (halo[i]) for (let c = 0; c < 3; c++) x[c * HW + i] = keep[c * HW + i];
+  finishLookRest(z, x, H, W, p, noiseScale, shadow);
+}
+
+// The notch-free remainder of FinishLook — luminance grain re-injection
+// (its luma difference is still Bayer-period notched on the host when
+// p.notch is set), shadow chroma cleanup toward the local mean (two box
+// passes r=3, luma untouched), and highlight desaturation of fully clipped
+// pixels. Split from finishLook so the merge can run the Bayer-period
+// notch section on the GPU (lk_notch_* / lk_x_* kernels during solveTile)
+// and only this part on the host; finishLook = notch section + this.
+export function finishLookRest(z, x, H, W, p, noiseScale = null, shadow = null) {
+  if (p.grain <= 0 && !shadow && !p.highlightDesat) return;
+  const HW = H * W;
+  const q = [0.25 * p.wb[0], 0.5 * p.wb[1], 0.25 * p.wb[2]];
+  const L = new Float32Array(HW);
   if (p.grain > 0) {
     for (let i = 0; i < HW; i++)
       L[i] = q[0] * (z[i] - x[i]) + q[1] * (z[HW + i] - x[HW + i]) + q[2] * (z[2 * HW + i] - x[2 * HW + i]);

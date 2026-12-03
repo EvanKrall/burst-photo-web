@@ -60,6 +60,11 @@
 //     ported; the base 5x5 temporal test is.
 //   * meanPreserve and the noise-equalization map run as small WGSL kernels
 //     instead of host loops (identical math, no HR-sized readbacks).
+//   * NotchBayerPeriod (the start image's site-chroma clean and finishLook's
+//     Bayer-period chroma/luma notches, ~800 ms/tile of JS FIRs) is a WGSL
+//     kernel set (lk_notch_* / lk_x_*); finishLook is split so the merge
+//     runs only its notch-free remainder (finishLookRest) on the host.
+//     finishLook itself stays the CPU reference, notch section included.
 //   * One GPU worker (the browser context is single-threaded); tiles run
 //     sequentially, blended deterministically in job order like the original.
 //
@@ -83,8 +88,7 @@ import {
 } from './pipeline.js';
 import {
   noiseSigma, noiseAB, mhcCoherent, demosaicBilinear, upsampleBilinear,
-  meanPreserve, shadowWeight, finishLook, binnedGrey, greyMedian, fitAffine,
-  notchBayerPeriod,
+  meanPreserve, shadowWeight, finishLookRest, binnedGrey, greyMedian, fitAffine,
 } from './lkr_host.js';
 
 const TILE = 512;        // LR solve-tile edge (desktop default)
@@ -373,6 +377,111 @@ function dctParams(o) {
      o.darkLevel, o.darkCap, o.darkLuma, 0]);
 }
 
+// Pack NotchParams / LcParams / HotParams (see the lk_notch_* / lk_x_*
+// kernels — the GPU port of notchBayerPeriod and finishLook's notch section).
+export function notchParams(o) {
+  return packUniforms(
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
+    [o.hw, o.w, o.h, o.mode ?? 0, o.period, o.complex ?? 0, o.axis ?? 0, 0,
+     o.sr ?? 1, o.sq ?? 0]);
+}
+export function lcParams(o) {
+  return packUniforms(
+    ['i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+    [o.hw, o.chan ?? 0, 0, 0, o.q0 ?? 0, o.q1 ?? 0, o.q2 ?? 0, o.wbC ?? 0,
+     o.wb0 ?? 0, o.wb1 ?? 0, o.wb2 ?? 0, 0]);
+}
+export function hotParams(o) {
+  return packUniforms(
+    ['i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
+    [o.hw, o.w, o.h, 0, o.level, 0, 0, 0]);
+}
+
+// Shared GPU scratch for the notch kernels: demod/low-pass temps, the luma
+// plane and per-channel chroma scratch, and the carrier planes (built once
+// per merge, on the first batcher that runs build()). Freshly created
+// WebGPU buffers are zero-initialized, so no zero-fill upload is needed.
+// This replaces ~800 ms/tile of notchBayerPeriod host loops with ~2 ms of
+// GPU dispatches (lk_notch_* / lk_x_* in kernels.js).
+export function makeNotchScratch(gpu, HN, site) {
+  const HW = HN * HN;
+  const mk = (label) => new Plane(
+    gpu.makeBuffer(label, HW * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC), HN, HN);
+  const nsc = { HN, site, HW, built: false };
+  nsc.t0 = mk('lkr-nt0'); nsc.t1 = mk('lkr-nt1');   // demodulated carrier components
+  nsc.t2 = mk('lkr-nt2'); nsc.t3 = mk('lkr-nt3');   // low-pass temps (box H → V)
+  nsc.L = mk('lkr-ntl');                              // luma of the 3-plane image
+  nsc.C = mk('lkr-ntc');                              // chroma of the channel being notched
+  nsc.Ln = mk('lkr-ntln');                            // notched luma (noise-gated re-injection)
+  nsc.c1 = []; nsc.cx = []; nsc.sx = [];
+  for (let m = 0; m < 3; m++) nsc.c1.push(mk('lkr-nc1'));
+  const nCx = site > 1 ? 4 : 0;
+  for (let m = 0; m < nCx; m++) { nsc.cx.push(mk('lkr-ncx')); nsc.sx.push(mk('lkr-nsx')); }
+  nsc.build = (b) => {
+    if (nsc.built) return;
+    nsc.built = true;
+    for (let m = 0; m < 3; m++)
+      b.add('lk_notch_carrier', [{ buffer: nsc.c1[m].buf }, { buffer: nsc.t3.buf },   // S slot unwritten for real modes
+        { buffer: notchParams({ hw: HW, w: HN, h: HN, mode: m, period: 1, complex: 0 }) }], cdiv(HN, 16), cdiv(HN, 16), 1);
+    for (let m = 0; m < nCx; m++)
+      b.add('lk_notch_carrier', [{ buffer: nsc.cx[m].buf }, { buffer: nsc.sx[m].buf },
+        { buffer: notchParams({ hw: HW, w: HN, h: HN, mode: m + 3, period: site, complex: 1 }) }], cdiv(HN, 16), cdiv(HN, 16), 1);
+  };
+  nsc.destroy = () => {
+    for (const p of [nsc.t0, nsc.t1, nsc.t2, nsc.t3, nsc.L, nsc.C, nsc.Ln, ...nsc.c1, ...nsc.cx, ...nsc.sx]) p.buf.destroy();
+  };
+  return nsc;
+}
+
+// Record one notchBayerPeriod pass on batcher `b` for the plane buffer `p`
+// (HN×HN f32): per carrier mode, demodulate → separable box (H then V,
+// reflect boundary) → remodulate + subtract. Period 1: 3 square-wave modes;
+// period s>1: 4 quadrature modes at ω = π/s. Identical math to the CPU
+// reference (same kernels the solve uses; exported for the parity test).
+export function notchPlane(b, nsc, p, period) {
+  const { HW, HN } = nsc;
+  const flat = cdiv(HW, 256), grid = [cdiv(HN, 16), cdiv(HN, 16), 1];
+  const np = (o) => ({ buffer: notchParams({ hw: HW, w: HN, h: HN, period, ...o }) });
+  const box = (src, dst, axis) =>
+    b.add('lk_notch_box', [{ buffer: src }, { buffer: dst }, np({ axis })], grid[0], grid[1], 1);
+  const modes = period === 1 ? [0, 1, 2] : [0, 1, 2, 3];
+  for (const m of modes) {
+    const cx = period !== 1;
+    const C = cx ? nsc.cx[m].buf : nsc.c1[m].buf;
+    const S = cx ? nsc.sx[m].buf : nsc.c1[m].buf;
+    b.add('lk_notch_mod', [{ buffer: p }, { buffer: C }, { buffer: S },
+      { buffer: nsc.t0.buf }, { buffer: nsc.t1.buf },
+      np({ complex: cx ? 1 : 0, sr: cx ? 2 : 1, sq: cx ? -2 : 0 })], flat, 1, 1);
+    box(nsc.t0.buf, nsc.t2.buf, 0);
+    box(nsc.t2.buf, nsc.t0.buf, 1);
+    if (cx) {
+      box(nsc.t1.buf, nsc.t3.buf, 0);
+      box(nsc.t3.buf, nsc.t1.buf, 1);
+    }
+    b.add('lk_notch_sub', [{ buffer: p }, { buffer: nsc.t0.buf }, { buffer: nsc.t1.buf },
+      { buffer: C }, { buffer: S }, np({ complex: cx ? 1 : 0 })], flat, 1, 1);
+  }
+}
+
+// L = q·x for a 3-plane image (q = [wb_r/4, 1/2, wb_b/4], as in finishLook).
+export function xLuma(b, nsc, x, q) {
+  b.add('lk_x_luma', [{ buffer: x }, { buffer: nsc.L.buf },
+    { buffer: lcParams({ hw: nsc.HW, q0: q[0], q1: q[1], q2: q[2] }) }], cdiv(nsc.HW, 256), 1, 1);
+}
+
+// finishLook's chroma-notch stage for one channel: C = wb·x_c − L,
+// notchBayerPeriod(C, period), x_c = (L + C)/wb. Called once per period
+// (first 1, then the site scale) — sequential calls are exactly the CPU's
+// single-split two-notch sequence because wb·x_c − L reproduces the notched
+// chroma C1 after the recombination.
+export function xChromaNotch(b, nsc, x, chan, wbC, period) {
+  b.add('lk_x_chroma', [{ buffer: x }, { buffer: nsc.L.buf }, { buffer: nsc.C.buf },
+    { buffer: lcParams({ hw: nsc.HW, chan, wbC }) }], cdiv(nsc.HW, 256), 1, 1);
+  notchPlane(b, nsc, nsc.C.buf, period);
+  b.add('lk_x_chmerge', [{ buffer: x }, { buffer: nsc.L.buf }, { buffer: nsc.C.buf },
+    { buffer: lcParams({ hw: nsc.HW, chan, wbC }) }], cdiv(nsc.HW, 256), 1, 1);
+}
+
 // Batched command recording: one submit per solver stage (the whole HQS
 // iteration) instead of one per kernel — each add() records its own compute
 // pass, and separate passes synchronize, exactly like the Vulkan original's
@@ -440,6 +549,7 @@ async function solveTile(gpu, env) {
   const K = env.K, n = env.n, s = env.s;
   const H = s * n, W = H;
   const HN = H;   // square tiles
+  const HWn = HN * HN;
   const HR = 3 * HN * HN;
   const LRK = K * n * n;
   const cfa = prm.cfa;
@@ -450,7 +560,9 @@ async function solveTile(gpu, env) {
   const nbx = B > 0 ? cdiv(n, B) : 1, nby = B > 0 ? cdiv(n, B) : 1, nb = nbx * nby;
   const temporal = prm.temporalK > 0 && prm.robustSpread > 0;
 
+  const prof = env.profile;   // optional per-phase timing (options.profile)
   // ---- buffers -------------------------------------------------------
+  const tAlloc = prof ? performance.now() : 0;
   const y = gpu.storageFromData('lkr-y', tileFrames);
   const init = gpu.storageFromData('lkr-init', env.initImage);
   const z = new Plane(gpu.zeros('lkr-z', HR * 4), HN, HN);
@@ -486,7 +598,25 @@ async function solveTile(gpu, env) {
     const ones = new Float32Array(LRK).fill(1);
     dev.queue.writeBuffer(wtr.buf, 0, ones);
   }
+  if (prof) prof.allocMs = performance.now() - tAlloc;
   // DCT buffers (created lazily below when the prior is on)
+
+  // ---- start image: site-chroma clean on the GPU ----------------------
+  // The upsampled MHC start image carries the demosaic's Bayer-phase chroma
+  // error at the sensor-SITE scale (period = s output px per CFA site);
+  // with zero-ish subpixel motion every frame's sample lands exactly on its
+  // own CFA site, so the complementary sites hold this error for the whole
+  // solve — the green/magenta site checker. Chroma only: the luma site
+  // scale is real measured detail. (GPU port of the merge loop's former
+  // notchBayerPeriod cleaning; see lk_x_* / lk_notch_* in kernels.js.)
+  if (env.cleanInit) {
+    const b = new LkBatcher(gpu);
+    env.nsc.build(b);
+    const q = [0.25 * prm.wb[0], 0.5 * prm.wb[1], 0.25 * prm.wb[2]];
+    xLuma(b, env.nsc, init, q);
+    for (let c = 0; c < 3; c++) xChromaNotch(b, env.nsc, init, c, prm.wb[c], s);
+    b.flush();
+  }
 
   // z = x = z0 = the start image (upsampled MHC / bilinear of the reference)
   {
@@ -513,6 +643,9 @@ async function solveTile(gpu, env) {
   let priorCalls = 0;
 
   // ---- L bound (Schur): coverage U^T 1 → v, L = max(v) ---------------
+  // (the readback at the end of this block is the first pipeline sync: it
+  // also absorbs the GPU time of everything submitted above it)
+  const tBound = prof ? performance.now() : 0;
   {
     enc.add('lk_resid_adj', [{ buffer: cov.buf }, { buffer: y }, { buffer: p },
       { buffer: acc.buf }, { buffer: dloc.buf }, { buffer: wtb.buf }, { buffer: P({ mode: 2 }) }],
@@ -535,6 +668,9 @@ async function solveTile(gpu, env) {
     scalar.buf.destroy();
     env.L = Math.max(Number.isFinite(L) ? L : 0, 1e-6);
   }
+  if (prof) prof.boundMs = performance.now() - tBound;
+
+  const tLoop = prof ? performance.now() : 0;
 
   // ---- noise schedule (DPIR-style geometric 10σ → 1σ) -----------------
   const sig = [];
@@ -725,6 +861,7 @@ async function solveTile(gpu, env) {
     }
     enc.flush();
   }
+  if (prof) prof.loopMs = performance.now() - tLoop;
 
   // ---- equalization map from the FINAL weights (also without the prior) ----
   // ns = sqrt(0.8 / rho) per HR pixel, rho = weighted / plain coverage — the
@@ -755,6 +892,45 @@ async function solveTile(gpu, env) {
     fin.copy(z.buf, x.buf, HR * 4);
     fin.flush();
   }
+  // ---- finishing on the GPU: finishLook's Bayer-period notch section --
+  // Chroma notch (period 1 + site scale) and the noise-gated luma notch,
+  // plus the clip-halo keep (pre-notch values restored in the 7×7 halo of
+  // clipped pixels — the notches ring around a clipped point and pull the
+  // clipped core below clip level). Identical math to finishLook's notch
+  // section; the merge runs the remaining CPU parts (grain, shadow chroma,
+  // highlight desaturation) via finishLookRest.
+  if (env.fin) {
+    const b = new LkBatcher(gpu);
+    env.nsc.build(b);
+    const { wb, site, hotLevel, xpre, halo, hotn } = env.fin;
+    b.copy(x.buf, xpre, HR * 4);   // the halo keeps the PRE-notch values
+    b.add('lk_hot_count', [{ buffer: x.buf }, { buffer: hotn },
+      { buffer: hotParams({ hw: HWn, w: HN, h: HN, level: hotLevel }) }], cdiv(HWn, 256), 1, 1);
+    xLuma(b, env.nsc, x.buf, [0.25 * wb[0], 0.5 * wb[1], 0.25 * wb[2]]);
+    for (let c = 0; c < 3; c++) xChromaNotch(b, env.nsc, x.buf, c, wb[c], 1);
+    if (site > 1) for (let c = 0; c < 3; c++) xChromaNotch(b, env.nsc, x.buf, c, wb[c], site);
+    if (nsUsed) {   // luma notch only where frames were rejected (ns gate)
+      // like the CPU, L is the luma of the POST-chroma-notch x (the chroma
+      // recombination shifts luma by the channel average of the notched C)
+      xLuma(b, env.nsc, x.buf, [0.25 * wb[0], 0.5 * wb[1], 0.25 * wb[2]]);
+      b.copy(env.nsc.L.buf, env.nsc.Ln.buf, HWn * 4);
+      notchPlane(b, env.nsc, env.nsc.Ln.buf, 1);
+      b.add('lk_x_lnapply', [{ buffer: x.buf }, { buffer: env.nsc.L.buf }, { buffer: env.nsc.Ln.buf },
+        { buffer: ns.buf }, { buffer: lcParams({ hw: HWn, wb0: wb[0], wb1: wb[1], wb2: wb[2] }) }], cdiv(HWn, 256), 1, 1);
+    }
+    b.flush();
+    const hotCount = new Uint32Array(await gpu.readBack(hotn, 4))[0];
+    if (hotCount > 0) {
+      const hb = new LkBatcher(gpu);
+      hb.add('lk_halo_dilate', [{ buffer: xpre }, { buffer: halo },
+        { buffer: hotParams({ hw: HWn, w: HN, h: HN, level: hotLevel }) }], cdiv(HN, 16), cdiv(HN, 16), 1);
+      hb.add('lk_halo_restore', [{ buffer: xpre }, { buffer: halo }, { buffer: x.buf },
+        { buffer: hotParams({ hw: HWn }) }], cdiv(HWn, 256), 1, 1);
+      hb.flush();
+    }
+  }
+
+  const tRb = prof ? performance.now() : 0;
   const xOut = new Float32Array(await gpu.readBack(x.buf, HR * 4));
   const zOut = prm.prior ? new Float32Array(await gpu.readBack(z.buf, HR * 4)) : xOut;
   const nsOut = nsUsed ? new Float32Array(await gpu.readBack(ns.buf, HN * HN * 4)) : null;
@@ -778,13 +954,15 @@ async function solveTile(gpu, env) {
         }
   }
 
+  if (prof) prof.readbackMs = performance.now() - tRb;
+
   // y and p are plain GPUBuffers (storageFromData), the rest are Planes
   y.destroy();
   p.destroy();
   for (const b of [z, x, z0, acc, acc2, cov, cw, ns, rr, rrt, rwb, wtb, wvb,
     wrawb, wtr, ebuf, wmtmp, rwt2, tdetb, tdrow, dloc, dtmp, part, blk, dz, dzb]) b.buf.destroy();
 
-  return { x: xOut, z: zOut, ns: nsOut, motions: motionsOut, L: env.L, priorCalls, field: fieldOut, wtBlocks: wtOut };
+  return { x: xOut, z: zOut, ns: nsOut, motions: motionsOut, L: env.L, priorCalls, field: fieldOut, wtBlocks: wtOut, profile: prof };
 }
 
 /**
@@ -1095,6 +1273,20 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     noiseA, noiseB: noiseBFit, sigma, look, wb, cfa, gain,
   };
 
+  // Shared GPU scratch for the notch kernels (start-image site-chroma clean
+  // + finishLook's chroma/luma notches): ~800 ms/tile of notchBayerPeriod
+  // host loops replaced by ~2 ms of GPU dispatches.
+  const nsc = makeNotchScratch(gpu, HN, s);
+  // finishLook's notch section runs on the GPU inside solveTile; the clip-
+  // halo keep needs the pre-notch tile, the dilated hot mask and the hot
+  // count (allocated once here, reused by every tile).
+  const fin = prm.notch ? {
+    wb, site: s, hotLevel: 0.92 * prm.clip,
+    xpre: gpu.makeBuffer('lkr-xpre', 3 * HN * HN * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC),
+    halo: gpu.makeBuffer('lkr-halo', HN * HN * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC),
+    hotn: gpu.makeBuffer('lkr-hotn', 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC),
+  } : null;
+
   // per-tile scratch reused across tiles
   const tileFrames = new Float32Array(nImages * tileEdge * tileEdge);
   const motions = new Float32Array(nImages * 6);
@@ -1146,34 +1338,25 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
       }
     }
     const loadMs = performance.now() - tLoad0;
+    const prof = options.profile ? {} : null;
     // 5b. start image: coherent MHC (or bilinear) of the reference tile
+    const tInit0 = prof ? performance.now() : 0;
     const startRGB = prm.mhcInit === false
       ? demosaicBilinear(tileFrames.subarray(0, tileEdge * tileEdge), tileEdge, tileEdge, cfa)
       : mhcCoherent(tileFrames.subarray(0, tileEdge * tileEdge), tileEdge, tileEdge, cfa);
     const initImage = upsampleBilinear(startRGB, 3, tileEdge, tileEdge, s);
-    // Clean the start image's SITE-SCALE chroma (period = s output px per
-    // CFA site square): with zero-ish subpixel motion every frame's sample
-    // lands exactly on its own CFA site, so the complementary sites of each
-    // chroma plane carry no data term and hold this demosaic's Bayer-phase
-    // chroma error for the whole solve — the green/magenta site checker.
-    // Chroma only: the luma site scale is real measured detail. Also makes
-    // the temporal test compare against chroma-cleaning rather than the
-    // demosaic's error.
-    {
-      const HNI = HN * HN;
-      const q = [0.25 * wb[0], 0.5 * wb[1], 0.25 * wb[2]];
-      const Li = new Float32Array(HNI), Ci = new Float32Array(HNI);
-      for (let i = 0; i < HNI; i++)
-        Li[i] = q[0] * initImage[i] + q[1] * initImage[HNI + i] + q[2] * initImage[2 * HNI + i];
-      for (let c = 0; c < 3; c++) {
-        for (let i = 0; i < HNI; i++) Ci[i] = wb[c] * initImage[c * HNI + i] - Li[i];
-        notchBayerPeriod(Ci, HN, HN, s);
-        for (let i = 0; i < HNI; i++) initImage[c * HNI + i] = (Li[i] + Ci[i]) / wb[c];
-      }
-    }
+    // The start image's SITE-SCALE chroma is cleaned on the GPU inside
+    // solveTile (lk_x_* / lk_notch_* kernels): with zero-ish subpixel motion
+    // every frame's sample lands exactly on its own CFA site, so the
+    // complementary sites of each chroma plane carry no data term and hold
+    // this demosaic's Bayer-phase chroma error for the whole solve — the
+    // green/magenta site checker. Chroma only: the luma site scale is real
+    // measured detail. (Was notchBayerPeriod host loops here.)
 
+    if (prof) prof.initMs = performance.now() - tInit0;
     // 5c. motions: the frame's global affine re-expressed in tile coords
     // (t' = A o + t - o), like lkr_full.cpp's per-tile setup.
+    const tSeed0 = prof ? performance.now() : 0;
     for (let k = 0; k < nImages; k++) {
       if (k === 0 || !affine[k]) {
         motions.set([1, 0, 0, 0, 1, 0], k * 6);
@@ -1196,14 +1379,19 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
       }
     }
 
+    if (prof) prof.seedMs = performance.now() - tSeed0;
     // 5e. solve
+    const tSolve0 = performance.now();
     const res = await solveTile(gpu, {
       tileFrames, initImage, motions, dlocInit,
       K: nImages, n: tileEdge, s,
       prm: { ...prm, mhcInit: true, diagnostics: options.diagnostics !== false },
       zeroHR,
       iw, nv,
+      nsc, cleanInit: true, fin,
+      profile: prof,
     });
+    if (prof) prof.solveMs = performance.now() - tSolve0;
     maxL = Math.max(maxL, res.L);
     priorMsTotal += res.priorCalls;
     lastMotions = res.motions;
@@ -1211,17 +1399,22 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     if (res.field) diag.dloc.set(res.field, ji * nImages * nblocks * nblocks * 2);
     if (res.wtBlocks) diag.wt.set(res.wtBlocks, ji * nImages * nblocks * nblocks);
 
-    // 5f. finishing: shadow weight from the final data fit, then FinishLook
+    // 5f. finishing: shadow weight from the final data fit, then the
+    // FinishLook remainder (its Bayer-period notch section ran on the GPU
+    // inside solveTile — lk_notch_* / lk_x_* kernels)
+    const tFin0 = prof ? performance.now() : 0;
     const shadow = shadowWeight(res.z, HN, HN, { noiseA, noiseB: noiseBFit, wb });
     const nsHR = res.ns ? unpackNs(res.ns, HN * HN) : null;
-    finishLook(res.z, res.x, HN, HN, {
+    finishLookRest(res.z, res.x, HN, HN, {
       notch: prm.notch, grain: prm.grain, clip: prm.clip, highlightDesat: prm.highlightDesat,
       shadowChroma: prm.shadowChroma, shadowBoost: prm.shadowBoost, wb,
       equalizeStrength, site: s,
     }, nsHR, shadow);
+    if (prof) prof.finishMs = performance.now() - tFin0;
 
     // 5g. feather-blend into the output (raw code units: the DNG's per-
     // channel black pedestal is re-added here, once)
+    const tBlend0 = prof ? performance.now() : 0;
     const HWt = HN * HN;
     for (let Y = 0; Y < HN; Y++) {
       const wy = wgt(Y, job.T, job.B);
@@ -1239,17 +1432,20 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
         rgb[o + 2] += w * (black3[2] + res.x[2 * HWt + i] * (white - black3[2]));
       }
     }
+    if (prof) prof.blendMs = performance.now() - tBlend0;
     onProgress?.({
       stage: 'lkr', frame: ji + 1, total: jobs.length,
       // field-compatible with the other merges' per-frame progress log
       // (prepare = tile load+normalize, align = coarse affine, merge = solve+finish)
-      timings: { prepareMs: loadMs, alignMs: 0, mergeMs: performance.now() - tt - loadMs, totalMs: performance.now() - tt },
+      timings: { prepareMs: loadMs, alignMs: 0, mergeMs: performance.now() - tt - loadMs, totalMs: performance.now() - tt, phases: prof },
     });
     await gpu.device.queue.onSubmittedWorkDone();
   }
 
   iw.buf.destroy();
   nv.buf.destroy();
+  nsc.destroy();
+  if (fin) { fin.xpre.destroy(); fin.halo.destroy(); fin.hotn.destroy(); }
 
   // ---- 5h. normalize by the total feather weight (Σ w·x / Σ w) ---------
   for (let y = 0; y < outH; y++) {

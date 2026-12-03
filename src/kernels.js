@@ -3720,6 +3720,252 @@ fn lk_dadd(@builtin(global_invocation_id) gid3: vec3<u32>) {
     lkA_x[idx] = lkA_x[idx] + lkA_d[idx];
 }
 
+// ------------------------------------------------------- lk_notch_* / lk_x_*
+// GPU port of lkr_host.js notchBayerPeriod (NotchBayerPeriod) and of
+// finishLook's Bayer-period notch section: remove the three Bayer-period
+// components (-1)^x, (-1)^y, (-1)^(x+y) of a plane (period 1) or the four
+// sensor-site components at ω = π/period (site scale on an s× upsampled
+// grid). Demodulate by the carrier, 5x5 separable low-pass, remodulate,
+// subtract. The low-pass MUST be zero on the carrier's harmonic comb: B3 at
+// the per-pixel period (H(π) = 0), [1,2,2,2,1]/8 at the site scale (zero on
+// the whole comb). Period 1 uses square-wave demodulation (carrier phase
+// locked to the CFA grid); the site scale uses quadrature demodulation (4
+// modes: ωx, ωy, ωx±ωy) so arbitrary carrier phase is removed — see the
+// CPU reference for the full rationale. Identical math to the host loops;
+// run per solve tile for the start image's site-chroma clean and
+// finishLook's chroma/luma notches (~800 ms/tile of JS FIRs → ~2 ms GPU).
+//
+// One notch = per mode: lk_notch_mod (demodulate) → lk_notch_box (H, V)
+// → lk_notch_sub (remodulate + subtract). Carrier planes are built once
+// per merge by lk_notch_carrier. The luma/chroma glue (lk_x_*) mirrors
+// finishLook: L = q·x, C = wb·x_c − L, notch(C), x_c = (L + C)/wb, plus the
+// noise-gated luma notch and the clip-halo keep (hot count, 7×7 dilate,
+// restore of pre-notch values).
+struct NotchParams {
+    hw: i32, w: i32, h: i32, mode: i32,
+    period: i32, complex: i32, axis: i32, _pad0: i32,
+    sr: f32, sq: f32,
+};
+struct LcParams {
+    hw: i32, chan: i32, _pad0: i32, _pad1: i32,
+    q0: f32, q1: f32, q2: f32, wb_c: f32,
+    wb0: f32, wb1: f32, wb2: f32, _pad2: f32,
+};
+struct HotParams {
+    hw: i32, w: i32, h: i32, _pad0: i32,
+    level: f32, _pad1: f32, _pad2: f32, _pad3: f32,
+};
+
+fn nb_refl(i: i32, n: i32) -> i32 {
+    if (i < 0) { return -i; }
+    if (i >= n) { return 2 * n - 2 - i; }
+    return i;
+}
+
+// Carrier planes for one mode: real modes 0..2 (square wave, S unwritten),
+// complex modes 3..6 (quadrature pairs at ω = π/period).
+@group(0) @binding(0) var<storage, read_write> lkNTc_c: array<f32>;
+@group(0) @binding(1) var<storage, read_write> lkNTc_s: array<f32>;
+@group(0) @binding(2) var<uniform>             lkP_nc:  NotchParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_notch_carrier(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    let P = lkP_nc;
+    if (x >= P.w || y >= P.h) { return; }
+    let i = y * P.w + x;
+    if (P.complex == 0) {
+        var sg = 1.0;
+        if (P.mode == 1) { sg = select(1.0, -1.0, (y & 1) == 1); }
+        else if (P.mode == 2) { sg = select(1.0, -1.0, ((x + y) & 1) == 1); }
+        else { sg = select(1.0, -1.0, (x & 1) == 1); }
+        lkNTc_c[i] = sg;
+    } else {
+        let om = 3.14159265 / f32(P.period);
+        let cx = cos(om * f32(x)); let sx = sin(om * f32(x));
+        let cy = cos(om * f32(y)); let sy = sin(om * f32(y));
+        if (P.mode == 3) { lkNTc_c[i] = cx; lkNTc_s[i] = sx; }
+        else if (P.mode == 4) { lkNTc_c[i] = cy; lkNTc_s[i] = sy; }
+        else if (P.mode == 5) { lkNTc_c[i] = cx * cy - sx * sy; lkNTc_s[i] = sx * cy + cx * sy; }
+        else { lkNTc_c[i] = cx * cy + sx * sy; lkNTc_s[i] = sx * cy - cx * sy; }
+    }
+}
+
+// Demodulate: r = sr·P·C, q = sq·P·S (real modes: sq = 0, q ≡ 0).
+@group(0) @binding(0) var<storage, read>       lkNTm_p: array<f32>;
+@group(0) @binding(1) var<storage, read>       lkNTm_c: array<f32>;
+@group(0) @binding(2) var<storage, read>       lkNTm_s: array<f32>;
+@group(0) @binding(3) var<storage, read_write> lkNTm_r: array<f32>;
+@group(0) @binding(4) var<storage, read_write> lkNTm_q: array<f32>;
+@group(0) @binding(5) var<uniform>             lkP_nm:  NotchParams;
+
+@compute @workgroup_size(256)
+fn lk_notch_mod(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = i32(gid3.x);
+    let P = lkP_nm;
+    if (i >= P.hw) { return; }
+    let v = lkNTm_p[i];
+    lkNTm_r[i] = P.sr * v * lkNTm_c[i];
+    lkNTm_q[i] = select(0.0, P.sq * v * lkNTm_s[i], P.complex == 1);
+}
+
+// One axis of the separable low-pass, REFLECT boundary (as the CPU box()).
+@group(0) @binding(0) var<storage, read>       lkNTb_in:  array<f32>;
+@group(0) @binding(1) var<storage, read_write> lkNTb_out: array<f32>;
+@group(0) @binding(2) var<uniform>             lkP_nb:  NotchParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_notch_box(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    let P = lkP_nb;
+    if (x >= P.w || y >= P.h) { return; }
+    var k = array<f32, 5>(0.125, 0.25, 0.25, 0.25, 0.125);
+    if (P.period == 1) { k = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625); }
+    var acc = 0.0;
+    if (P.axis == 0) {
+        for (var d = -2; d <= 2; d++) { acc = acc + k[d + 2] * lkNTb_in[y * P.w + nb_refl(x + d, P.w)]; }
+    } else {
+        for (var d = -2; d <= 2; d++) { acc = acc + k[d + 2] * lkNTb_in[nb_refl(y + d, P.h) * P.w + x]; }
+    }
+    lkNTb_out[y * P.w + x] = acc;
+}
+
+// Remodulate + subtract: P -= box(sr·P·C)·C - box(sq·P·S)·S.
+@group(0) @binding(0) var<storage, read_write> lkNTn2_p: array<f32>;
+@group(0) @binding(1) var<storage, read>       lkNTn2_r: array<f32>;
+@group(0) @binding(2) var<storage, read>       lkNTn2_q: array<f32>;
+@group(0) @binding(3) var<storage, read>       lkNTn2_c: array<f32>;
+@group(0) @binding(4) var<storage, read>       lkNTn2_s: array<f32>;
+@group(0) @binding(5) var<uniform>             lkP_nts:  NotchParams;
+
+@compute @workgroup_size(256)
+fn lk_notch_sub(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = i32(gid3.x);
+    let P = lkP_nts;
+    if (i >= P.hw) { return; }
+    lkNTn2_p[i] = lkNTn2_p[i] - (lkNTn2_r[i] * lkNTn2_c[i] - lkNTn2_q[i] * lkNTn2_s[i]);
+}
+
+// Luma of a 3-plane RGB image: L = q0·x + q1·x_G + q2·x_B (wb-space weights).
+@group(0) @binding(0) var<storage, read>       lkNTl_x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> lkNTl_l: array<f32>;
+@group(0) @binding(2) var<uniform>             lkP_ntl: LcParams;
+
+@compute @workgroup_size(256)
+fn lk_x_luma(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = i32(gid3.x);
+    let P = lkP_ntl;
+    if (i >= P.hw) { return; }
+    lkNTl_l[i] = P.q0 * lkNTl_x[i] + P.q1 * lkNTl_x[P.hw + i] + P.q2 * lkNTl_x[2 * P.hw + i];
+}
+
+// Chroma of channel chan: C = wb·x_c - L.
+@group(0) @binding(0) var<storage, read>       lkNTk_x: array<f32>;
+@group(0) @binding(1) var<storage, read>       lkNTk_l: array<f32>;
+@group(0) @binding(2) var<storage, read_write> lkNTk_c: array<f32>;
+@group(0) @binding(3) var<uniform>             lkP_ntk: LcParams;
+
+@compute @workgroup_size(256)
+fn lk_x_chroma(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = i32(gid3.x);
+    let P = lkP_ntk;
+    if (i >= P.hw) { return; }
+    lkNTk_c[i] = P.wb_c * lkNTk_x[P.chan * P.hw + i] - lkNTk_l[i];
+}
+
+// Recombine channel chan after its chroma notch: x_c = (L + C) / wb.
+@group(0) @binding(0) var<storage, read_write> lkNTg_x: array<f32>;
+@group(0) @binding(1) var<storage, read>       lkNTg_l: array<f32>;
+@group(0) @binding(2) var<storage, read>       lkNTg_c: array<f32>;
+@group(0) @binding(3) var<uniform>             lkP_ntg: LcParams;
+
+@compute @workgroup_size(256)
+fn lk_x_chmerge(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = i32(gid3.x);
+    let P = lkP_ntg;
+    if (i >= P.hw) { return; }
+    lkNTg_x[P.chan * P.hw + i] = (lkNTg_l[i] + lkNTg_c[i]) / P.wb_c;
+}
+
+// Noise-gated luma notch apply: t = clamp((ns-1)/0.4142, 0, 1),
+// x_c += t·(Ln - L)/wb_c. ns is the vec4-packed noise-equalization map
+// (lk_nscale layout: slot q covers pixels 4q..4q+3).
+@group(0) @binding(0) var<storage, read_write> lkNTo_x:  array<f32>;
+@group(0) @binding(1) var<storage, read>       lkNTo_l:  array<f32>;
+@group(0) @binding(2) var<storage, read>       lkNTo_ln: array<f32>;
+@group(0) @binding(3) var<storage, read>       lkNTo_ns: array<vec4<f32>>;
+@group(0) @binding(4) var<uniform>             lkP_nto:  LcParams;
+
+@compute @workgroup_size(256)
+fn lk_x_lnapply(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = i32(gid3.x);
+    let P = lkP_nto;
+    if (i >= P.hw) { return; }
+    let t = clamp((lkNTo_ns[i >> 2][i & 3] - 1.0) / 0.4142, 0.0, 1.0);
+    if (t <= 0.0) { return; }
+    let d = t * (lkNTo_ln[i] - lkNTo_l[i]);
+    lkNTo_x[i] = lkNTo_x[i] + d / P.wb0;
+    lkNTo_x[P.hw + i] = lkNTo_x[P.hw + i] + d / P.wb1;
+    lkNTo_x[2 * P.hw + i] = lkNTo_x[2 * P.hw + i] + d / P.wb2;
+}
+
+// Clip-halo keep: count pixels with max channel ≥ level (0.92·clip), then
+// dilate to the 7×7 halo and restore the PRE-notch values there (the notches
+// ring around a clipped point and pull the clipped core below clip level).
+@group(0) @binding(0) var<storage, read>       lkNTh_x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> lkNTh_n: atomic<u32>;
+@group(0) @binding(2) var<uniform>             lkP_nth: HotParams;
+
+@compute @workgroup_size(256)
+fn lk_hot_count(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = i32(gid3.x);
+    let P = lkP_nth;
+    if (i >= P.hw) { return; }
+    let mx = max(lkNTh_x[i], max(lkNTh_x[P.hw + i], lkNTh_x[2 * P.hw + i]));
+    if (mx >= P.level) { atomicAdd(&lkNTh_n, 1u); }
+}
+
+@group(0) @binding(0) var<storage, read>       lkNTd_x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> lkNTd_h: array<u32>;
+@group(0) @binding(2) var<uniform>             lkP_ntd: HotParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_halo_dilate(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    let P = lkP_ntd;
+    if (x >= P.w || y >= P.h) { return; }
+    var hot = 0u;
+    for (var dy = -3; dy <= 3; dy++) {
+        let yy = clampi(y + dy, 0, P.h - 1);
+        for (var dx = -3; dx <= 3; dx++) {
+            let xx = clampi(x + dx, 0, P.w - 1);
+            let j = yy * P.w + xx;
+            let mx = max(lkNTd_x[j], max(lkNTd_x[P.hw + j], lkNTd_x[2 * P.hw + j]));
+            if (mx >= P.level) { hot = 1u; }
+        }
+    }
+    lkNTd_h[y * P.w + x] = hot;
+}
+
+@group(0) @binding(0) var<storage, read>       lkNTr_k: array<f32>;
+@group(0) @binding(1) var<storage, read>       lkNTr_h: array<u32>;
+@group(0) @binding(2) var<storage, read_write> lkNTr_x: array<f32>;
+@group(0) @binding(3) var<uniform>             lkP_ntr: HotParams;
+
+@compute @workgroup_size(256)
+fn lk_halo_restore(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = i32(gid3.x);
+    let P = lkP_ntr;
+    if (i >= P.hw) { return; }
+    if (lkNTr_h[i] == 0u) { return; }
+    lkNTr_x[i] = lkNTr_k[i];
+    lkNTr_x[P.hw + i] = lkNTr_k[P.hw + i];
+    lkNTr_x[2 * P.hw + i] = lkNTr_k[2 * P.hw + i];
+}
+
 
 
 `;

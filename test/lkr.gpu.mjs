@@ -62,7 +62,9 @@ try {
   const out = await page.evaluate(async () => {
     const { initGPU, GPUContext } = await import('/src/gpu.js');
     const { WGSL } = await import('/src/kernels.js');
-    const { alignMergeLkr } = await import('/src/merge_lkreloaded.js');
+    const { alignMergeLkr, makeNotchScratch, notchPlane, notchParams, hotParams } =
+      await import('/src/merge_lkreloaded.js');
+    const { notchBayerPeriod } = await import('/src/lkr_host.js');
 
     const { adapter, device } = await initGPU();
     const gpu = new GPUContext(device);
@@ -364,6 +366,78 @@ try {
       return { top: dev({ lo: 1, hi: 4, dx: 0, dy: 0 }), bottom: dev({ lo: 4, hi: 7, dx: -14, dy: 0 }) };
     })();
 
+    // T12: the GPU notch kernels (lk_notch_*) reproduce the CPU reference
+    // notchBayerPeriod on a plane carrying smooth content + a Bayer-period
+    // zipper + a diagonal Bayer component + a site-scale stripe — notched at
+    // period 1 and at the site scale. The merge runs its start-image clean
+    // and finishLook's notches through these kernels.
+    {
+      const HNn = 64, HWn = HNn * HNn;
+      const mkPlane = (seed) => {
+        const p = new Float32Array(HWn);
+        for (let y = 0; y < HNn; y++)
+          for (let xx = 0; xx < HNn; xx++) {
+            const i = y * HNn + xx;
+            p[i] = 0.3 + 0.1 * Math.sin(xx * 0.11 + seed) * Math.cos(y * 0.07)
+              + ((xx & 1) ? 0.02 : -0.02)                         // (-1)^x zipper
+              + (((xx + y) & 1) ? 0.013 : -0.013)                 // diagonal Bayer component
+              + (seed > 1 ? ((xx % 4) < 2 ? 0.01 : -0.01) : 0);   // site-scale stripe (period 4)
+          }
+        return p;
+      };
+      const nsc = makeNotchScratch(gpu, HNn, 2);
+      const cmp = async (period) => {
+        const src = mkPlane(period);
+        const want = src.slice();
+        notchBayerPeriod(want, HNn, HNn, period);
+        const buf = gpu.storageFromData('lkr-ntest', src);
+        const b = {   // dispatch shim: same add() surface as LkBatcher
+          add: (entry, res, gx, gy = 1, gz = 1) => gpu.dispatch(entry, res, [gx, gy, gz]),
+        };
+        nsc.build(b);
+        notchPlane(b, nsc, buf, period);
+        const got = new Float32Array(await gpu.readBack(buf, HWn * 4));
+        buf.destroy();
+        let maxD = 0, meanD = 0;
+        for (let i = 0; i < HWn; i++) { const d = Math.abs(got[i] - want[i]); maxD = Math.max(maxD, d); meanD += d; }
+        return { maxD, meanD: meanD / HWn };
+      };
+      t.notchP1 = await cmp(1);
+      t.notchSite = await cmp(2);
+      nsc.destroy();
+    }
+
+    // T13: the clip-halo keep as GPU kernels — hot count, 7×7 dilate, and
+    // restore of the PRE-notch values inside the halo, everything else left
+    // alone (finishLook's halo section; the merge runs this in solveTile).
+    {
+      const HNn = 64, HWn = HNn * HNn, level = 0.92 * 0.98;
+      const pre = new Float32Array(3 * HWn).fill(0.3);
+      pre[30 * HNn + 30] = 0.95; pre[HWn + 30 * HNn + 30] = 0.95;   // one hot pixel
+      const xbuf = gpu.storageFromData('lkr-thalo-x', new Float32Array(3 * HWn).fill(0.1));  // "notched"
+      const kbuf = gpu.storageFromData('lkr-thalo-k', pre);
+      const halo = gpu.makeBuffer('lkr-thalo-h', HWn * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+      const hotn = gpu.makeBuffer('lkr-thalo-n', 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+      const hp = { buffer: hotParams({ hw: HWn, w: HNn, h: HNn, level }) };
+      gpu.dispatch('lk_hot_count', [{ buffer: kbuf }, { buffer: hotn }, hp], [Math.ceil(HWn / 256), 1, 1]);
+      const cnt = new Uint32Array(await gpu.readBack(hotn, 4))[0];
+      gpu.dispatch('lk_halo_dilate', [{ buffer: kbuf }, { buffer: halo }, hp], [HNn / 16, HNn / 16, 1]);
+      gpu.dispatch('lk_halo_restore', [{ buffer: kbuf }, { buffer: halo }, { buffer: xbuf }, hp], [Math.ceil(HWn / 256), 1, 1]);
+      const got = new Float32Array(await gpu.readBack(xbuf, 3 * HWn * 4));
+      const bits = new Uint32Array(await gpu.readBack(halo, HWn * 4));
+      const restF = new Float32Array([0.1])[0];   // f32(0.1) — compare like for like
+      let nHalo = 0, bad = 0;
+      for (let i = 0; i < HWn; i++) {
+        if (bits[i]) nHalo++;
+        for (let c = 0; c < 3; c++) {
+          const want = bits[i] ? pre[c * HWn + i] : restF;
+          if (got[c * HWn + i] !== want) bad++;
+        }
+      }
+      t.halo = { cnt, nHalo, bad };
+      xbuf.destroy(); kbuf.destroy(); halo.destroy(); hotn.destroy();
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -424,6 +498,15 @@ try {
     check('T7b solver diagnostics: identity motion + full weights on identical frames',
       t.diag.present && t.diag.affDev < 5e-3 && t.diag.dlocMax < 0.5 && t.diag.wtMin > 0.9,
       `affDev=${t.diag.affDev?.toExponential(2)} dlocMax=${t.diag.dlocMax?.toFixed(3)} wtMin=${t.diag.wtMin?.toFixed(3)}`);
+    check('T12 GPU notch kernels ≡ CPU notchBayerPeriod at period 1 (mean < 1e-5, max < 5e-5)',
+      t.notchP1.meanD < 1e-5 && t.notchP1.maxD < 5e-5,
+      `mean=${t.notchP1.meanD?.toExponential(2)} max=${t.notchP1.maxD?.toExponential(2)}`);
+    check('T12 GPU notch kernels ≡ CPU notchBayerPeriod at site scale 2 (mean < 1e-5, max < 5e-5)',
+      t.notchSite.meanD < 1e-5 && t.notchSite.maxD < 5e-5,
+      `mean=${t.notchSite.meanD?.toExponential(2)} max=${t.notchSite.maxD?.toExponential(2)}`);
+    check('T13 clip-halo keep: 1 hot pixel, 7×7 = 49 halo pixels, pre-notch values restored exactly',
+      t.halo.cnt === 1 && t.halo.nHalo === 49 && t.halo.bad === 0,
+      `cnt=${t.halo.cnt} nHalo=${t.halo.nHalo} bad=${t.halo.bad}`);
     console.log('timings:', JSON.stringify(out.timings));
     console.log('noise fit:', JSON.stringify(out.noise, (k, v) => typeof v === 'number' ? +v.toPrecision(4) : v));
     console.log('params:', JSON.stringify(out.params));

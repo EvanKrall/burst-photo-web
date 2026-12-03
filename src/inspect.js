@@ -87,13 +87,15 @@ export async function performInspection(gpu, frames, options, onProgress) {
     const { warped, alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
       nLevels, downscaleFactorArray, tileSizeArray,
       compBlackMean: blackMean(frames[i]),
+      skipWarp: true,   // warped views render on demand from the grid — the
+                      // upfront full-frame warp here was destroyed unread
     });
     session.tileInfo.w = alignment.w;
     session.tileInfo.h = alignment.h;
     const texels = new Int32Array(await gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
     alignment.buf.destroy();
     compPadded.buf.destroy();
-    warped.buf.destroy();
+    warped?.buf?.destroy();
     session.addFrame({ idx: i, name: frames[i].name, isRef: false, texels, stats: alignmentStats(texels) });
     perFrameMs.push(performance.now() - t0); // readBack resolves only after the GPU finished
     alignedCount += 1;

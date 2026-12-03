@@ -220,14 +220,20 @@ async function loadFiles(fileList) {
 
   let decodeMsTotal = 0;
   try {
-    for (let i = 0; i < files.length; i++) {
-      const f = files[i];
-      setProgress(stageProgress('decode', i / files.length), `decoding ${i + 1}/${files.length}: ${f.name}`);
+    // Decodes run in parallel: decodeRaw executes flashraw inside a worker pool
+    // (src/raw.js) — every File streams into a free worker and decodes there, so the
+    // whole burst decodes concurrently while this thread stays free for the UI.
+    const decodeT0 = performance.now();
+    let done = 0;
+    const decoded = await Promise.all(files.map(async (f) => {
       const t = performance.now();
-      const frame = await decodeRaw(await f.arrayBuffer(), f.name);
+      const frame = await decodeRaw(f, f.name);
       const ms = Math.round(performance.now() - t);
       decodeMsTotal += ms;
-
+      setProgress(stageProgress('decode', ++done / files.length), `decoding ${done}/${files.length}: ${f.name}`);
+      return { f, frame, ms };
+    }));
+    for (const { f, frame, ms } of decoded) {
       if (loadedFrames.length > 0) {
         const ref = loadedFrames[0];
         if (frame.width !== ref.width || frame.height !== ref.height) {
@@ -236,9 +242,10 @@ async function loadFiles(fileList) {
       }
       loadedFrames.push({ name: f.name, file: f, ...frame });
       log(`${f.name}: ${frame.width}x${frame.height}, black=${JSON.stringify(frame.blackLevel)}, white=${frame.whiteLevel} (${ms} ms)`);
-      await yieldToUI();
     }
-    log(`Loaded ${loadedFrames.length} frames in ${(decodeMsTotal / 1000).toFixed(2)} s (${(decodeMsTotal / files.length).toFixed(0)} ms/frame average). Default reference frame: ${loadedFrames[Math.floor(loadedFrames.length / 2)].name} (burst center — pick another with "Make reference" in the inspector)`);
+    const wallMs = Math.max(1, performance.now() - decodeT0);
+    const parallelism = (decodeMsTotal / wallMs).toFixed(1);
+    log(`Loaded ${loadedFrames.length} frames in ${(wallMs / 1000).toFixed(2)} s (${(decodeMsTotal / files.length).toFixed(0)} ms/frame average, ${parallelism}× parallel). Default reference frame: ${loadedFrames[Math.floor(loadedFrames.length / 2)].name} (burst center — pick another with "Make reference" in the inspector)`);
     recordTiming('decodePerShot', decodeMsTotal / files.length);
     setProgress(stageProgress('decode', 1), 'decoding complete');
   } catch (err) {
@@ -257,8 +264,6 @@ async function loadFiles(fileList) {
   // reprocessing with different settings.
   await runInspection(null, null, !inspectFirst.checked);
 }
-
-const yieldToUI = () => new Promise((r) => setTimeout(r, 0));
 
 // Snapshot of an inspection view's user decisions, for carrying them across a
 // re-inspection triggered by "Make reference".

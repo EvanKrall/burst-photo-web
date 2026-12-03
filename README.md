@@ -78,6 +78,15 @@ pass.
 - `FlashRaw.open(ArrayBuffer)` → `raw.decode({ backend: 'cpu', output: 'raw-u16', crop: 'active' })`
   → `frame.data: Uint16Array` (Bayer mosaic of the DNG ActiveArea), never
   falling back to the embedded preview, keeping raw black-offset sensor values.
+- Burst frames decode in a pool of workers (`createWorkerPool` from
+  `flashraw/worker`: Web Workers in the browser, worker_threads in Node).
+  `pool.open(file)` opens the file inside a free worker and returns a remote
+  handle with `metadata` attached; decode + close happen on that worker, so
+  concurrent files decode N-at-a-time and the main thread stays free. Files
+  are passed as `File`/`Blob` and streamed inside the worker (no main-thread
+  copy). Workers spawn lazily; `src/raw.js` probes the pool once
+  (`getCapabilities()`) and falls back to same-thread decoding if the entry
+  script cannot load (e.g. exotic CDN hosting).
 - `frame.blackLevel: {rows, cols, samples, values[], mean}` is anchored at the
   **sensor buffer** origin while the cropped frame's `cfa.pattern` is anchored
   at the frame origin — `src/raw.js` pre-rotates the black pattern by
@@ -110,7 +119,9 @@ dist/
   excepted).
 - Serve `.wasm` as `application/wasm` (required for streaming compilation;
   GitHub Pages and most hosts do this already).
-- No COOP/COEP headers needed (the single-threaded decode path is used).
+- No COOP/COEP headers needed (the decode workers use the single-threaded
+  WASM build; the threaded build would parallelize one decode instead and
+  needs those headers).
 - Works at a subpath (e.g. `example.com/burst-photo-web/`) — the vendored
   flashraw path is resolved relative to `dist/src/raw.js`.
 - Size: ~24 MB of files on the server; visitors download ~1.5 MB gzipped
@@ -225,7 +236,8 @@ node test/roundtrip.mjs
 ```
 index.html            UI: drop zone, settings, progress, inspector, download
 src/main.js           orchestration: load → decode → inspection → pipeline → DNG output
-src/raw.js            flashraw wrapper: DNG → {Bayer u16, black/white level, CFA, color matrix}
+src/raw.js            flashraw wrapper: DNG → {Bayer u16, black/white level, CFA, color matrix};
+                      decodes burst frames in a flashraw/worker pool (parallel), main-thread fallback
 src/pipeline.js       port of merge/spatial.swift + align/align.swift orchestration
 src/merge_frequency.js port of merge/frequency.swift ("Higher quality" algorithm):
                       FFT-based merge over four displaced merge-tile grids; aligns once
@@ -694,10 +706,11 @@ Original, Reference and Merged remain.
 
 ## Next steps
 
-- Decode in Web Workers (flashraw ships `createWorkerPool` from `flashraw/worker`
-  for exactly this — parallel decode with per-request cancellation) + OPFS caching.
-  Threads need COOP/COEP headers; without them the single-threaded build is used
-  and "nothing else changes".
+- OPFS caching of input files between visits, and per-request decode
+  cancellation (both already supported by the `flashraw/worker` pool
+  `src/raw.js` uses; cancellation additionally needs COOP/COEP for the
+  SharedArrayBuffer cancel flag). Threads need COOP/COEP headers; without
+  them the single-threaded build is used and "nothing else changes".
 - `compute_tile_differences25` (the 25-candidate fast path)
 - Exposure bracketing + exposure correction
 - Hot-pixel suppression

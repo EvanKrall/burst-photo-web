@@ -2,6 +2,10 @@ import { writeDNG } from './dng_writer.js';
 
 // flashraw wrapper: DNG file → raw Bayer frame + interpretation metadata.
 //
+// decodeRaw decodes in a pool of workers (flashraw/worker: module Web Workers in the
+// browser, worker_threads in Node) so burst frames decode in parallel while the main
+// thread stays free — with a same-thread FlashRaw fallback when workers are unavailable.
+//
 // API verified against flashraw v0.5.3 source (npm/src/index.d.ts, npm/README.md):
 //   import { FlashRaw } from "flashraw";
 //   const raw = await FlashRaw.open(arrayBuffer);        // RawInput accepts ArrayBuffer
@@ -10,6 +14,13 @@ import { writeDNG } from './dng_writer.js';
 //   frame.data                                           // Uint16Array for raw-u16 (FrameData['raw-u16'])
 //   frame.{width, height, cfa, blackLevel, whiteLevel, colorMatrices, origin, incomplete, warnings}
 //   frame.zeroCopy / frame.detach() / raw.close()
+//
+// Worker equivalent (flashraw/worker):
+//   import { createWorkerPool } from "flashraw/worker";
+//   const pool = createWorkerPool();                     // size: min(4, hardwareConcurrency - 1)
+//   const remote = await pool.open(input);               // file opens in a worker; remote.metadata arrives eagerly
+//   const frame = await remote.decode({ backend: "cpu", output: "raw-u16", crop: "active" });
+//   await remote.close();                                // FrameFields + standalone `data` (transferred, zeroCopy n/a)
 //
 // Key semantics (DecodeOptions.crop docs):
 //   - `crop: "active"` → frame is the DNG ActiveArea; `frame.origin` is its position in the
@@ -29,7 +40,19 @@ const FLASHRAW_SOURCES = [
   'https://esm.sh/flashraw',                       // esm.sh fallback (best-effort)
 ];
 
+// Worker pool (flashraw/worker): same decode, one worker per file, N files at a time.
+const FLASHRAW_WORKER_SOURCES = [
+  'flashraw/worker',                                                // bare specifier: Node.js / bundlers
+  // vendored copy for static hosting (works at any subpath):
+  //   cp -r node_modules/flashraw/dist  <site>/vendor/flashraw/dist
+  new URL('../vendor/flashraw/dist/worker.browser.js', import.meta.url).href,
+  '/node_modules/flashraw/dist/worker.browser.js',                  // npm install + server.mjs dev flow
+  'https://cdn.jsdelivr.net/npm/flashraw/dist/worker.browser.js',   // raw dist on jsDelivr (best-effort)
+  'https://esm.sh/flashraw/worker',                                 // esm.sh fallback (best-effort)
+];
+
 let modulePromise = null;
+let workerPoolPromise = null;
 
 async function loadFlashraw() {
   if (!modulePromise) {
@@ -51,74 +74,159 @@ async function loadFlashraw() {
   return modulePromise;
 }
 
-export async function decodeRaw(arrayBuffer, name = 'frame') {
+async function loadFlashrawWorker() {
+  let lastErr = null;
+  for (const url of FLASHRAW_WORKER_SOURCES) {
+    try {
+      return { module: await import(/* @vite-ignore */ url), url };
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[raw.js] could not load flashraw/worker from ${url}: ${err.message}`);
+    }
+  }
+  throw new Error(`Failed to load flashraw/worker (${lastErr?.message})`);
+}
+
+// URL of the pool's worker entry script. The browser build's default resolves
+// `./worker-entry.browser.js` against the loaded module URL — correct while the whole
+// flashraw dist directory is served (vendored copy, /node_modules, jsDelivr /dist).
+// Transformed CDN builds (esm.sh) relocate the module, so pin the entry script to the
+// raw dist there. The Node build spawns its own worker_threads entry (null → default).
+function workerEntryUrl(moduleUrl) {
+  if (moduleUrl === 'flashraw/worker') return null;
+  if (moduleUrl === 'https://esm.sh/flashraw/worker') {
+    return 'https://cdn.jsdelivr.net/npm/flashraw/dist/worker-entry.browser.js';
+  }
+  try {
+    return new URL('./worker-entry.browser.js', moduleUrl).href;
+  } catch {
+    return null;
+  }
+}
+
+// Create the worker pool once, or resolve to null when it is unavailable (no Worker
+// support, entry script failed to load) so decodeRaw falls back to the main thread.
+// Workers spawn lazily, so probe with getCapabilities() — it proves a worker can spawn
+// and round-trip messages before any real burst depends on it (a bad entry URL would
+// otherwise only surface at the first decode).
+function getWorkerPool() {
+  if (!workerPoolPromise) {
+    workerPoolPromise = (async () => {
+      try {
+        const { module, url } = await loadFlashrawWorker();
+        const workerUrl = workerEntryUrl(url);
+        // One frame decode per worker; leave one core for the main thread (UI, GPU).
+        // Sane floor of 2 (parallelism is the point), cap 6 (transient decode memory).
+        const hc = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : 0;
+        const size = hc ? Math.min(6, Math.max(2, hc - 1)) : undefined; // Node: library default
+        const pool = module.createWorkerPool({ ...(size ? { size } : {}), ...(workerUrl ? { workerUrl } : {}) });
+        await pool.getCapabilities();
+        return pool;
+      } catch (err) {
+        console.warn(`[raw.js] RAW decoding stays on the main thread (no worker pool: ${err.message})`);
+        return null;
+      }
+    })();
+  }
+  return workerPoolPromise;
+}
+
+export async function decodeRaw(input, name = 'frame') {
   // Works for every format flashraw supports (DNG, NEF, ARW, CR3, RAF, …) —
   // decoding is format-agnostic; flashraw normalizes metadata into the same shape.
-  const { FlashRaw } = await loadFlashraw();
+  // `input` is anything flashraw reads (RawInput): ArrayBuffer/TypedArray, or a
+  // File/Blob — the latter is streamed inside the worker, with no main-thread copy.
 
-  const raw = await FlashRaw.open(arrayBuffer);
-  try {
-    const meta = raw.metadata;
-
-    if (meta.layout !== 'bayer' && meta.layout !== 'quad-bayer') {
-      throw new Error(
-        `${name}: sensor layout "${meta.layout}" is out of scope for this PoC (bayer only)` +
-        (meta.layout === 'x-trans' ? ' — X-Trans is not ported yet.' : '')
+  // Preferred path: open + decode + close inside a pool worker. `pool.open` returns
+  // a remote handle with its RawMetadata attached; the decode result is a plain
+  // FrameFields object whose pixel buffer was copied out of WASM in the worker and
+  // transferred here (detach()/zeroCopy do not apply). Calls on one handle pin to
+  // the worker holding that file, so concurrent decodeRaw calls spread across the pool.
+  const pool = await getWorkerPool();
+  if (pool) {
+    const remote = await pool.open(input);
+    try {
+      return finalizeFrame(
+        await remote.decode({ backend: 'cpu', output: 'raw-u16', crop: 'active' }),
+        remote.metadata,
+        name,
       );
+    } finally {
+      await remote.close();
     }
+  }
 
-    // backend "cpu" keeps decode on flashraw's SIMD WASM path; our WebGPU pipeline stays
-    // the only GPU user. crop:'active' → photographic active area, not the masked sensor.
-    const frame = await raw.decode({ backend: 'cpu', output: 'raw-u16', crop: 'active' });
-
-    const width = frame.width;
-    const height = frame.height;
-    const channels = frame.channels;
-    if (channels !== 1) throw new Error(`${name}: expected 1-channel CFA frame, got ${channels}`);
-
-    // zeroCopy frames view WASM memory directly; copy out before closing the file.
-    const data = frame.zeroCopy ? frame.detach() : frame.data;
-    if (!(data instanceof Uint16Array) || data.length < width * height) {
-      throw new Error(`${name}: unexpected pixel buffer (${data?.constructor?.name}, ${data?.length} samples for ${width}x${height})`);
-    }
-    if (frame.incomplete) {
-      console.warn(`[raw.js] ${name}: incomplete decode:`, frame.warnings?.map((w) => w.message).join('; '));
-    }
-
-    const blackLevel = extractBlack4(frame.blackLevel, frame.origin, name);
-    const whiteLevel = Math.max(...(frame.whiteLevel?.length ? frame.whiteLevel : [65535]));
-    const whiteBalance = frame.whiteBalance ?? meta.whiteBalance ?? null;
-    const whiteBalanceApplied = Boolean(frame.whiteBalanceApplied ?? meta.whiteBalanceApplied ?? false);
-    const cfa = cfaToNumbers(frame.cfa, name);
-    const colorMatrix = pickColorMatrix(frame.colorMatrices ?? meta.colorMatrices, name);
-
-    return {
+  // Fallback: one FlashRaw instance on the calling thread (workers unavailable).
+  const { FlashRaw } = await loadFlashraw();
+  const raw = await FlashRaw.open(input);
+  try {
+    return finalizeFrame(
+      await raw.decode({ backend: 'cpu', output: 'raw-u16', crop: 'active' }),
+      raw.metadata,
       name,
-      width,
-      height,
-      data,                 // Uint16Array, W*H Bayer mosaic (active area, raw black-offset values)
-      blackLevel,           // number[4], plane-anchored (pre-rotated by frame.origin)
-      whiteLevel,
-      cfa,                  // [c0,c1,c2,c3] row-major, 0=R 1=G 2=B
-      colorMatrix,          // number[9] | null  (XYZ→camera, illuminant D65 preferred)
-      whiteBalance,         // [R, G, B, G2] as-shot multipliers normalized to G=1, or null
-      whiteBalanceApplied,  // true when samples are ALREADY white-balanced (sNEF, Sony
-                            // lossless YCbCr): never apply WB gains to these
-      orientation: meta.orientation ?? 1,
-      make: meta.camera?.make ?? null,
-      model: meta.camera?.model ?? null,
-      // EXIF-relevant capture parameters of this frame (null when unknown)
-      exif: {
-        iso: meta.exposure?.iso ?? null,
-        exposureTime: meta.exposure?.exposureTime ?? null,   // seconds
-        fNumber: meta.exposure?.fNumber ?? null,
-        focalLength: meta.exposure?.focalLength ?? null,     // mm
-        captureTime: meta.captureTime ?? null,               // ISO-8601-ish string
-      },
-    };
+    );
   } finally {
     raw.close();
   }
+}
+
+// Post-process a decoded frame (from a pool worker or the main thread) plus its
+// RawMetadata into the app's frame record. `frame` is a DecodedFrame (main thread,
+// may zeroCopy-view WASM memory) or the pool's plain FrameFields object.
+function finalizeFrame(frame, meta, name) {
+  if (meta.layout !== 'bayer' && meta.layout !== 'quad-bayer') {
+    throw new Error(
+      `${name}: sensor layout "${meta.layout}" is out of scope for this PoC (bayer only)` +
+      (meta.layout === 'x-trans' ? ' — X-Trans is not ported yet.' : '')
+    );
+  }
+
+  const width = frame.width;
+  const height = frame.height;
+  const channels = frame.channels;
+  if (channels !== 1) throw new Error(`${name}: expected 1-channel CFA frame, got ${channels}`);
+
+  // zeroCopy frames view WASM memory directly; copy out before closing the file.
+  // Worker frames arrive with a standalone `data` and no detach()/zeroCopy.
+  const data = frame.zeroCopy ? frame.detach() : frame.data;
+  if (!(data instanceof Uint16Array) || data.length < width * height) {
+    throw new Error(`${name}: unexpected pixel buffer (${data?.constructor?.name}, ${data?.length} samples for ${width}x${height})`);
+  }
+  if (frame.incomplete) {
+    console.warn(`[raw.js] ${name}: incomplete decode:`, frame.warnings?.map((w) => w.message).join('; '));
+  }
+
+  const blackLevel = extractBlack4(frame.blackLevel, frame.origin, name);
+  const whiteLevel = Math.max(...(frame.whiteLevel?.length ? frame.whiteLevel : [65535]));
+  const whiteBalance = frame.whiteBalance ?? meta.whiteBalance ?? null;
+  const whiteBalanceApplied = Boolean(frame.whiteBalanceApplied ?? meta.whiteBalanceApplied ?? false);
+  const cfa = cfaToNumbers(frame.cfa, name);
+  const colorMatrix = pickColorMatrix(frame.colorMatrices ?? meta.colorMatrices, name);
+
+  return {
+    name,
+    width,
+    height,
+    data,                 // Uint16Array, W*H Bayer mosaic (active area, raw black-offset values)
+    blackLevel,           // number[4], plane-anchored (pre-rotated by frame.origin)
+    whiteLevel,
+    cfa,                  // [c0,c1,c2,c3] row-major, 0=R 1=G 2=B
+    colorMatrix,          // number[9] | null  (XYZ→camera, illuminant D65 preferred)
+    whiteBalance,         // [R, G, B, G2] as-shot multipliers normalized to G=1, or null
+    whiteBalanceApplied,  // true when samples are ALREADY white-balanced (sNEF, Sony
+                          // lossless YCbCr): never apply WB gains to these
+    orientation: meta.orientation ?? 1,
+    make: meta.camera?.make ?? null,
+    model: meta.camera?.model ?? null,
+    // EXIF-relevant capture parameters of this frame (null when unknown)
+    exif: {
+      iso: meta.exposure?.iso ?? null,
+      exposureTime: meta.exposure?.exposureTime ?? null,   // seconds
+      fNumber: meta.exposure?.fNumber ?? null,
+      focalLength: meta.exposure?.focalLength ?? null,     // mm
+      captureTime: meta.captureTime ?? null,               // ISO-8601-ish string
+    },
+  };
 }
 
 /**

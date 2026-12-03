@@ -192,14 +192,14 @@
           <select id="mergeAlgorithm">
             <option value="fast" selected>Fast (spatial)</option>
             <option value="hq">Higher quality (frequency)</option>
-            <optgroup label="Super-resolution (Wronski 2019)">
-              <option value="sr1">Super-res 1× (RGB, no demosaic)</option>
-              <option value="sr2">Super-res 2× (RGB)</option>
-              <option value="sr3">Super-res 3× (RGB)</option>
-            </optgroup>
-            <optgroup label="LK-Reloaded (Lecouat 2021)">
-              <option value="lk1">LK-Reloaded 1× (RGB, linear DNG)</option>
-              <option value="lk2">LK-Reloaded 2× (RGB, linear DNG)</option>
+            <optgroup label="Super-resolution">
+              <option disabled>Wronski 2019</option>
+              <option value="sr1">&nbsp;&nbsp;Super-res 1× (RGB)</option>
+              <option value="sr2">&nbsp;&nbsp;Super-res 2× (RGB)</option>
+              <option value="sr3">&nbsp;&nbsp;Super-res 3× (RGB)</option>
+              <option disabled>LK-Reloaded (Lecouat 2021)</option>
+              <option value="lk1">&nbsp;&nbsp;LK-Reloaded 1× (RGB)</option>
+              <option value="lk2">&nbsp;&nbsp;LK-Reloaded 2× (RGB)</option>
             </optgroup>
           </select>
         </label>
@@ -246,29 +246,51 @@
     <main id="stage">
       <!-- exactly one of these three sections is visible at a time -->
       <section id="intro">
-        <p>
-          This is a port of <a href="https://github.com/martin-marek/hdr-plus-swift" style="color:#4a9eff">Burst Photo</a> that runs in your browser, using WebGPU for acceleration. See <a href="https://burst.photo/tech/" style="color:#4a9eff">https://burst.photo/tech/</a> for a nice explanation of how the algorithms work.
-          For processing of camera raw files, this uses <a href="https://flashraw.ybouane.com" style="color:#4a9eff">FlashRaw</a>.
-        </p>
-        <p>
-          This port is vibecoded. If you prefer human-written code, I recommend the original Burst Photo, but unfortunately it's Mac-only.
-        </p>
-        <p>
-          Your photos are processed entirely within your browser, rather than being uploaded to the cloud.
-        </p>
-        <h2>Instructions</h2>
-        <ol>
-          <li>Drag multiple raw files representing one burst of photos into the box below — once they're loaded, processing starts automatically</li>
-          <li>To reprocess with different settings, adjust them and click "Process Burst" or drag-and-drop the same photos again.</li>
-          <li>If you're happy with the result, click "Download merged.dng" in the panel on the left</li>
-          <li><strong>Fast iteration on LK-Reloaded:</strong> with "Inspect alignment first" on, drag a box over the area you care about (or "Set subject from autofocus point"), tick <em>Crop to subject</em> in the inspector's merge bar and press <em>Merge</em>. Only that region is solved — a few seconds instead of minutes — and the DNG covers just the crop (its filename records size and position). Untick to merge the whole frame again.</li>
-        </ol>
-
         <div id="drop">
           Drop <strong>RAW burst files</strong> here (.dng, .nef, .arw, .cr3, .raf, … — same camera &amp; size)<br>
           or click to choose files
           <input id="fileInput" type="file" accept=".dng,.nef,.nrw,.arw,.srf,.sr2,.arq,.cr2,.cr3,.crw,.raf,.rwl,.rw2,.orf,.ori,.pef,.srw,.mrw,.iiq,.mos,.3fr,.fff,.kdc,.dcr,.dcs,.erf,.mef,.x3f,.ari" multiple hidden>
         </div>
+
+        <h2>Instructions</h2>
+        <ol>
+          <li>Drag multiple raw files representing one burst of photos into the box above — once they're loaded, processing starts automatically</li>
+          <li>To reprocess with different settings, adjust them and click "Process Burst" or drag-and-drop the same photos again.</li>
+          <li>If you're happy with the result, click "Download merged.dng" in the panel on the left</li>
+          <li><strong>Fast iteration on LK-Reloaded:</strong> with "Inspect alignment first" on, drag a box over the area you care about (or "Set subject from autofocus point"), tick <em>Crop to subject</em> in the inspector's merge bar and press <em>Merge</em>. Only that region is solved — a few seconds instead of minutes — and the DNG covers just the crop (its filename records size and position). Untick to merge the whole frame again.</li>
+        </ol>
+        <h2>Notes</h2>
+        <ul>
+          <li>File sizes:</li>
+          <ul>
+            <li>RGB DNGs (all the super-res algorithms) take up 3x as much space per pixel as Bayer DNGs do.</li>
+            <li>Super-resolution multiplies that by 4x (2<sup>2</sup>) or 9x (3<sup>2</sup>).</li>
+            <li>This means that the Super-res 3x takes <strong>27x</strong> the disk space of a single input file.</li>
+          </ul>
+        </ul>
+        <h2>Credits</h2>
+        <p>
+          This started as a port of <a href="https://github.com/martin-marek/hdr-plus-swift">Burst Photo</a> that runs in your browser, using WebGPU for acceleration. See <a href="https://burst.photo/tech/">Tech - Burst Photo</a> for a nice explanation of how the first two algorithms work. Burst Photo is based on <a href="https://static.googleusercontent.com/media/www.hdrplusdata.org/en//hdrplus.pdf">Hasinoff et al: Burst photography for high dynamic range and low-light imaging on mobile cameras</a>.
+        </p>
+        <p>
+          The super-resolution algorithms come from:
+        </p>
+        <ul>
+          <li><a href="https://ar5iv.labs.arxiv.org/html/2104.06191">Lecouat et al: Lucas-Kanade Reloaded: End-to-End Super-Resolution from Raw Image Bursts</a></li>
+          <ul>
+            <li>With lots of input from <a href="https://github.com/matthew777777/LK-Reloaded-Super-Resolution">matthew777777/LK-Reloaded-Super-Resolution</a>.</li>
+          </ul>
+          <li><a href="https://arxiv.org/abs/1905.03277">Wronski et al: Handheld Multi-Frame Super-Resolution</a></li>
+          <ul>
+            <li>With lots of input from <a href="https://github.com/Jamy-L/Handheld-Multi-Frame-Super-Resolution">Jamy-L/Handheld-Multi-Frame-Super-Resolution</a> and <a href="https://github.com/kunzmi/ImageStackAlignator">kunzmi/ImageStackAlignator</a>.</li>
+          </ul>
+        </ul>
+        <p>
+          For processing of camera raw files, this uses <a href="https://flashraw.ybouane.com">FlashRaw</a> and <a href="https://exiftool.org" target="_blank" rel="noopener">ExifTool</a>.
+        </p>
+        <p>
+          This port is vibecoded. If you prefer human-written code, I recommend the original Burst Photo, but it's Mac-only and doesn't implement the super-resolution algorithms.
+        </p>
       </section>
 
       <section id="progressPane" hidden>

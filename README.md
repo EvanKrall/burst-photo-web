@@ -543,7 +543,7 @@ a linear DNG (PhotometricInterpretation 34892, one black level per channel,
 ColorMatrix1/AsShotNeutral preserved, lossless-JPEG compressed raw) that
 both flashraw (in-app preview) and desktop RAW converters decode directly.
 
-### LK-Reloaded merge (26 new WGSL kernels, `lk_*` prefix + sliding-DCT prior)
+### LK-Reloaded merge (29 new WGSL kernels, `lk_*` prefix + sliding-DCT prior)
 
 A port of [LK-Reloaded Super-Resolution](https://github.com/matthew777777/LK-Reloaded-Super-Resolution)
 (the Vulkan implementation used by RawLens) of **Lucas-Kanade Reloaded**
@@ -639,9 +639,24 @@ Original, Reference and Merged remain.
 | `lk_jacblk` / `lk_solveblk` | 16-px local translation field (jacblk/solveblk.comp) |
 | `lk_grid_refine` | sub-pixel GN polish of the coarse grid, seeded at the integer pyramid flows (new — no Vulkan counterpart; the port's seeds need better-than-texel precision for the strict robustness stage) |
 | `lk_max_partials` / `lk_max_final` | Schur bound L = max Uᵀ1 |
+| `lk_load` | GPU tile load: per-frame crop + normalization straight from full-frame packed raw buffers (the burst uploads once per merge, not K·n² floats per tile) |
+| `lk_fill1` | constant fill (the temporal-weight start state — no K·n² host upload) |
+| `lk_wtpool` | per-block mean of the robust-weight map on the GPU (diagnostics readback is K·nb floats, not K·n²) |
 | `lk_nscale` | noise-equalization map (host loop → kernel) |
 | `lk_dzsub` / `lk_boxblur` / `lk_dadd` | mean preservation (MeanPreserve → kernels) |
 | `lk_dct_y/u/v` / `lk_dct_yuv` | sliding-DCT prior, luma/chroma + YUV→RGB (dct_x.glsl/dct_yuv.comp) |
+
+**Large-burst performance** (M3-class MacBook, 6064×4040 Nikon Z6_3 NEFs,
+117 solve tiles at 1×, DCT prior off — measured with
+`node test/tools/lkr_nef_bench.mjs`): a 20-frame burst merges in ~35–40 s
+(previously ~55 s), and per-tile time now grows with K only through the
+solver's own GPU work — the host↔GPU traffic that used to scale with K
+(per-tile crop uploads, the zero-init uploads of the LR-sized scratch
+buffers, the K·n² diagnostics readback) is either gone or one-time per
+merge. Tiles are solved with a one-tile-deep pipeline (tile N+1's host prep
+and tile N's finish overlap tile N's GPU drain), so the CPU phases are
+hidden whenever the GPU has backlog. Falls back to the host tile-load path
+when the K full frames don't fit the GPU-side budget (~1.5 GB).
 
 ## PoC simplifications (vs Burst Photo / the SR paper)
 
@@ -719,11 +734,12 @@ Original, Reference and Merged remain.
   regions rejected by the robustness mask (paper §7.4), and an optional
   tripod-mode synthetic motion (§7.3).
 - LK-Reloaded polish: port the guide-confidence weight path (guide_stats/
-  weight_guide) and the deep-shadow wide temporal window, a GPU worker pool
-  for overlapping tile solves (WebGPU has one queue, but tile setup — noise
-  fit, MHC start image, tile upload — overlaps fine on the CPU side), a
-  progress surface for the per-tile solves (currently per-tile counts only),
-  and an inspector view of the solver's final robustness/temporal weights.
+  weight_guide) and the deep-shadow wide temporal window; deepen the one-tile
+  solve pipeline (the tile loop already overlaps tile N+1's host prep and
+  tile N's finish with the GPU drain — a deeper pipeline would need two
+  tiles' scratch resident), and a progress surface for the per-tile solves
+  (currently per-tile counts only), and an inspector view of the solver's
+  final robustness/temporal weights.
 - Note on a tempting optimization: flashraw can decode straight to GPU-resident
   buffers (`output: 'gpu-raw-u16'`, `init({ gpu: true })`), but those buffers live
   on **flashraw's own GPUDevice** ("passing in an application-created GPUDevice is

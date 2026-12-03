@@ -296,7 +296,7 @@ function upsampleNearest(gpu, align, outW, outH) {
 // The returned tile geometry describes the level-0 grid: tiles of `tileSize` level-0 px with
 // 50% overlap, grid pitch = tileSize/2, tile (ix, iy) centered at level-0 (ix+1, iy+1)*tileSize/2
 // (see the warp kernel).
-export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean }) {
+export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false }) {
   const compPyramid = buildPyramid(gpu, compPadded, downscaleFactorArray, compBlackMean);
 
   // 1x1 initial alignment (all zeros)
@@ -348,12 +348,19 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
   // Metal passes half_tile_size = (downscale==2 ? 1 : downscale) * tile_size,
   // i.e. tile_size for Bayer, and the level-0 tile grid (computed on the
   // half-resolution pyramid base).
+  // skipWarp: the LK-Reloaded fresh-align path only consumes the grid (its
+  // solver refines motion itself) — skipping the full-resolution warp saves
+  // a 24 MP resample + ~100 MB write per comparison frame.
   const nTilesX = Math.floor(refPyramid[0].w / (tileSizeArray[0] / 2)) - 1;
   const nTilesY = Math.floor(refPyramid[0].h / (tileSizeArray[0] / 2)) - 1;
 
-  const out = warpWithGrid(gpu, refPyramid, compPadded, prevAlign, { downscaleFactorArray, tileSizeArray });
+  const out = skipWarp ? null : warpWithGrid(gpu, refPyramid, compPadded, prevAlign, { downscaleFactorArray, tileSizeArray });
 
   for (const p of compPyramid.slice(1)) p.buf.destroy();
+  // level 0 of the comparison pyramid is dead after the search loop (the
+  // warp reads the padded plane) — no caller ever consumes it, and waiting
+  // for GC left a ~24 MB GPU buffer per comparison frame in flight
+  compPyramid[0].buf.destroy();
   return {
     warped: out,
     alignment: {

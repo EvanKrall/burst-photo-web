@@ -337,11 +337,15 @@ export function localFieldSeed(tex, A, { nTilesX, nTilesY, halfTile, downscale }
 }
 
 // "Noise reduction" select (0..23, 13 = repo-tuned) → prior strength scale:
-// higher NR = stronger shrinkage (lower σ handed to the prior), the same
-// convention the SR merge uses for its kernel widths.
+// higher NR = stronger shrinkage — priorGain scales the σ² the prior hands
+// its Wiener shrink (dctShrink: threshold t ∝ σ², bigger t = more kept-out
+// noise), so a larger scale is a larger threshold. The same convention the
+// SR merge uses for its kernel widths. Until the iw fix this was never
+// exercised (the prior's output was always zero) — and the sign was
+// inverted, which made NR=0 the strongest setting.
 export function lkrPriorScale(noiseReduction) {
   const nr = Number.isFinite(noiseReduction) ? Math.max(0, Math.min(23, noiseReduction)) : 13;
-  return 2 ** ((13 - nr) / 10);
+  return 2 ** ((nr - 13) / 10);
 }
 
 // Pack the shared LkParams uniform (28 × 4 bytes = the WGSL struct's 112-byte

@@ -235,10 +235,10 @@ function gauss(rnd) {   // Box-Muller
 // ---- lkrPriorScale: NR 13 is unity, stronger denoise at higher NR ---------
 {
   check('lkrPriorScale: NR 13 → 1.0', lkrPriorScale(13) === 1);
-  check('lkrPriorScale: higher NR = stronger prior (smaller σ scale), 2× per 10 steps',
-    Math.abs(lkrPriorScale(23) - 0.5) < 1e-9 && Math.abs(lkrPriorScale(3) - 2) < 1e-9
-    && lkrPriorScale(0) > lkrPriorScale(8) && lkrPriorScale(8) > lkrPriorScale(13)
-    && lkrPriorScale(13) > lkrPriorScale(20));
+  check('lkrPriorScale: higher NR = stronger prior (bigger σ² → bigger Wiener threshold), 2× per 10 steps',
+    Math.abs(lkrPriorScale(23) - 2) < 1e-9 && Math.abs(lkrPriorScale(3) - 0.5) < 1e-9
+    && lkrPriorScale(0) < lkrPriorScale(8) && lkrPriorScale(8) < lkrPriorScale(13)
+    && lkrPriorScale(13) < lkrPriorScale(20));
 }
 
 // ---- gridAffineSeed / localFieldSeed: coarse motion seeds -----------------

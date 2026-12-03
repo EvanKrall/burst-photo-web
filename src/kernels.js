@@ -1,6 +1,13 @@
 // WGSL compute kernels — hand-ported from Burst Photo's Metal sources
 // (burstphoto/{align/align.metal, merge/spatial.metal, texture/texture.metal,
-// merge/frequency.metal}).
+// merge/frequency.metal}; GPL-3.0, https://github.com/martin-marek/hdr-plus-swift)
+// and from LK-Reloaded Super-Resolution's Vulkan GLSL shaders
+// (src/main/cpp/shaders/*.comp; Apache-2.0, © 2026 The RawLens Authors,
+// https://github.com/matthew777777/LK-Reloaded-Super-Resolution). The lk_*
+// kernels are that project's work ported to WGSL; changes: storage-buffer
+// accumulator layout, solve-tile scheduling and Bayer CFA handling adapted to
+// this codebase, strip-tiled output accumulation, and the coarse-seed path
+// (grid→affine/field seeding). See THIRD-PARTY-NOTICES.md.
 //
 // Design notes:
 //  - Image planes are storage buffers of array<f32> (row-major, index = y*width + x)

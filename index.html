@@ -28,6 +28,12 @@
     #intro, #progressPane { max-width: 640px; }
     #stage.dropping { outline: 2px dashed #4a9eff; outline-offset: 8px; border-radius: 8px; }
     #stage.dropping #drop { border-color: #4a9eff; background: #16202b; }
+    #licenseFooter {
+      clear: both; margin-top: 2.5rem; padding-top: 0.9rem; border-top: 1px solid #2a3038;
+      font-size: 0.78rem; color: #6b7480; line-height: 1.6;
+    }
+    #licenseFooter a { color: #7aa7cc; text-decoration: none; }
+    #licenseFooter a:hover { text-decoration: underline; }
     @media (max-width: 760px) {
       #app { flex-direction: column; }
       #panel { flex: none; width: auto; }
@@ -380,6 +386,19 @@
       </section>
     </main>
   </div>
+
+  <footer id="licenseFooter">
+    Burst Photo Web is free software under the
+    <a href="LICENSE" target="_blank" rel="noopener">GNU GPL v3</a> — a port of
+    <a href="https://github.com/martin-marek/hdr-plus-swift" target="_blank" rel="noopener">Burst Photo</a>
+    (GPL-3.0) and
+    <a href="https://github.com/matthew777777/LK-Reloaded-Super-Resolution" target="_blank" rel="noopener">LK-Reloaded Super-Resolution</a>
+    (Apache-2.0); RAW decoding by
+    <a href="https://github.com/ybouane/flashraw" target="_blank" rel="noopener">flashraw</a>,
+    metadata by <a href="https://exiftool.org" target="_blank" rel="noopener">ExifTool</a>.
+    <a href="THIRD-PARTY-NOTICES.md" target="_blank" rel="noopener">Third-party notices</a> ·
+    <a id="sourceLink" href="https://github.com/EvanKrall/burst-photo-web" target="_blank" rel="noopener">Source</a>
+  </footer>
 
   <script type="module" src="src/main.js"></script>
 </body>

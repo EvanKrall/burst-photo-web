@@ -4,6 +4,7 @@
 //
 // dist layout:
 //   dist/index.html
+//   dist/LICENSE, dist/THIRD-PARTY-NOTICES.md  (license files)
 //   dist/src/*.js                       (app modules, ES modules — relative imports)
 //   dist/vendor/flashraw/dist/**        (flashraw JS glue + .wasm binaries;
 //                                        resolved relative to dist/src/raw.js)
@@ -32,6 +33,10 @@ async function main() {
   await cp(join(root, 'index.html'), join(dist, 'index.html'));
   await cp(join(root, 'src'), join(dist, 'src'), { recursive: true });
 
+  // license files (GPL-3.0 + third-party notices ship with the served source)
+  await cp(join(root, 'LICENSE'), join(dist, 'LICENSE'));
+  await cp(join(root, 'THIRD-PARTY-NOTICES.md'), join(dist, 'THIRD-PARTY-NOTICES.md'));
+
   // flashraw (vendored: JS glue + .wasm binaries are import.meta.url assets and
   // must sit in the same directory relative to dist/src/raw.js as deployed)
   const flashrawDist = join(root, 'node_modules', 'flashraw', 'dist');
@@ -57,7 +62,7 @@ async function main() {
 
   // summary
   console.log('dist/ built:');
-  for (const entry of ['index.html', 'src', 'vendor/flashraw/dist', 'vendor/exiftool']) {
+  for (const entry of ['index.html', 'src', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'vendor/flashraw/dist', 'vendor/exiftool']) {
     console.log(`  ${entry.padEnd(28)} ${await sizeKB(join(dist, entry))}`);
   }
   const wasm = (await readdir(join(dist, 'vendor', 'flashraw', 'dist'))).filter((f) => f.endsWith('.wasm'));

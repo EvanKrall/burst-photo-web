@@ -486,9 +486,10 @@ apply, computed on demand from the session's retained alignment grids.
 New for the Wronski 2019 port — no Metal originals exist (Google shipped
 OpenGL ES shaders): all kernels written from the paper + its supplemental
 parameters, cross-checked against the two public reference implementations
-(kunzmi/ImageStackAlignator and the numba/cuda re-implementation), which
-document where the paper is ambiguous or wrong (see the WGSL comments for
-the point-by-point list).
+(kunzmi/ImageStackAlignator and
+[Jamy-L/Handheld-Multi-Frame-Super-Resolution](https://github.com/Jamy-L/Handheld-Multi-Frame-Super-Resolution)),
+which document where the paper is ambiguous or wrong (see the WGSL comments
+for the point-by-point list).
 
 | Kernel | Purpose |
 |---|---|
@@ -706,3 +707,41 @@ Original, Reference and Merged remain.
   not supported") — integrating that with this pipeline's device would mean
   restructuring around `getGpuDevice()`. CPU decode + our own upload is fine for now
   (upload is ~50ms per 24MP frame over PCIe).
+
+## License & credits
+
+Burst Photo Web is distributed under the **GNU GPL v3** — it is a derivative
+work of [Burst Photo](https://github.com/martin-marek/hdr-plus-swift)
+(GPL-3.0), whose align/merge pipeline and alignment inspector it ports. See
+the [`LICENSE`](LICENSE) file. The LK-Reloaded kernels are ported from
+[LK-Reloaded Super-Resolution](https://github.com/matthew777777/LK-Reloaded-Super-Resolution)
+by The RawLens Authors (Apache-2.0); the super-resolution kernels are written
+from the Wronski et al. 2019 paper, cross-checked against
+[kunzmi/ImageStackAlignator](https://github.com/kunzmi/ImageStackAlignator)
+(GPL-3.0, reference only).
+
+Third-party components (each with its own license, reproduced in
+[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)):
+
+- [Burst Photo](https://github.com/martin-marek/hdr-plus-swift) — GPL-3.0
+- [LK-Reloaded Super-Resolution](https://github.com/matthew777777/LK-Reloaded-Super-Resolution)
+  — Apache-2.0 (© 2026 The RawLens Authors)
+- [flashraw](https://github.com/ybouane/flashraw) — MIT OR Apache-2.0 (© 2026
+  Yassine Bouanane and FlashRaw contributors)
+- [ExifTool](https://exiftool.org) (© 2003–2026 Phil Harvey, Perl terms) run
+  via [zeroperl](https://github.com/6over3/zeroperl) and wrapped by
+  [@uswriting/exiftool](https://github.com/6over3/exiftool) — Apache-2.0
+- **Lucas-Kanade Reloaded: End-to-End Super-Resolution from Raw Image
+  Bursts** (Lecouat, Ponce & Mairal, ICCV 2021) — the algorithm behind the
+  LK-Reloaded merge
+- **Handheld Multi-Frame Super-Resolution** (Wronski et al., SIGGRAPH 2019) —
+  the algorithm behind the super-res merge
+- reference implementations consulted for the Wronski port (no code used):
+  [kunzmi/ImageStackAlignator](https://github.com/kunzmi/ImageStackAlignator)
+  (GPL-3.0) and
+  [Jamy-L/Handheld-Multi-Frame-Super-Resolution](https://github.com/Jamy-L/Handheld-Multi-Frame-Super-Resolution)
+  (MIT)
+- puppeteer-core (dev-only test harness; not distributed with the app)
+
+The build (`npm run build`) copies `LICENSE` and `THIRD-PARTY-NOTICES.md` into
+`dist/` so the deployed site ships them alongside the source it serves.

@@ -70,7 +70,11 @@ export class GPUContext {
       byteSize,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     );
-    this.device.queue.writeBuffer(buf, 0, new Uint8Array(byteSize));
+    // WebGPU zero-initializes buffers created without mappedAtCreation, so
+    // the host-side zero upload this used to do (writeBuffer of a zeroed
+    // array) was pure bandwidth — at K=20 it cost ~250 MB of copies per
+    // solve tile (every LR-sized scratch buffer is re-created per tile).
+    // The driver's own zero-init is cheaper; semantics are identical.
     return buf;
   }
 

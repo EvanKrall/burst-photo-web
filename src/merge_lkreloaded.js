@@ -377,6 +377,18 @@ function dctParams(o) {
      o.darkLevel, o.darkCap, o.darkLuma, 0]);
 }
 
+// Pack LkLoadParams (20 × 4 = 80 bytes) — the lk_load GPU tile-load kernel.
+function lkLoadParams(o) {
+  return packUniforms(
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32',
+     'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32',
+     'f32', 'f32', 'i32', 'i32', 'i32', 'i32'],
+    [o.W, o.H, o.gx, o.gy, o.n, o.k,
+     o.black0, o.black1, o.black2, o.black3,
+     o.ws0, o.ws1, o.ws2, o.ws3,
+     o.gain, o.clip, 0, 0, 0, 0]);
+}
+
 // Pack NotchParams / LcParams / HotParams (see the lk_notch_* / lk_x_*
 // kernels — the GPU port of notchBayerPeriod and finishLook's notch section).
 export function notchParams(o) {
@@ -563,7 +575,9 @@ async function solveTile(gpu, env) {
   const prof = env.profile;   // optional per-phase timing (options.profile)
   // ---- buffers -------------------------------------------------------
   const tAlloc = prof ? performance.now() : 0;
-  const y = gpu.storageFromData('lkr-y', tileFrames);
+  // y comes pre-created when the tile loaded on the GPU (lk_load wrote the
+  // normalized crops straight into it); the host path uploads tileFrames.
+  const y = env.yBuf ?? gpu.storageFromData('lkr-y', tileFrames);
   const init = gpu.storageFromData('lkr-init', env.initImage);
   const z = new Plane(gpu.zeros('lkr-z', HR * 4), HN, HN);
   const x = new Plane(gpu.zeros('lkr-x', HR * 4), HN, HN);
@@ -594,10 +608,6 @@ async function solveTile(gpu, env) {
   // mean-preserve scratch
   const dz = new Plane(gpu.zeros('lkr-dz', HR * 4), HN, HN);
   const dzb = new Plane(gpu.zeros('lkr-dzb', HR * 4), HN, HN);
-  { // wtr starts at 1 (no temporal test before the first computation)
-    const ones = new Float32Array(LRK).fill(1);
-    dev.queue.writeBuffer(wtr.buf, 0, ones);
-  }
   if (prof) prof.allocMs = performance.now() - tAlloc;
   // DCT buffers (created lazily below when the prior is on)
 
@@ -641,6 +651,11 @@ async function solveTile(gpu, env) {
 
   const enc = new LkBatcher(gpu);
   let priorCalls = 0;
+
+  // wtr starts at 1 (no temporal test before the first computation) — a
+  // GPU fill instead of a K·n²-float host upload (21 MB/tile at K=20)
+  enc.add('lk_fill1', [{ buffer: wtr.buf },
+    { buffer: packUniforms(['u32', 'f32', 'u32', 'u32'], [LRK, 1, 0, 0]) }], cdiv(LRK, 256), 1, 1);
 
   // ---- L bound (Schur): coverage U^T 1 → v, L = max(v) ---------------
   // (the readback at the end of this block is the first pipeline sync: it
@@ -931,17 +946,47 @@ async function solveTile(gpu, env) {
   }
 
   const tRb = prof ? performance.now() : 0;
-  const xOut = new Float32Array(await gpu.readBack(x.buf, HR * 4));
-  const zOut = prm.prior ? new Float32Array(await gpu.readBack(z.buf, HR * 4)) : xOut;
-  const nsOut = nsUsed ? new Float32Array(await gpu.readBack(ns.buf, HN * HN * 4)) : null;
-  const motionsOut = new Float32Array(await gpu.readBack(p, K * 6 * 4));
   // inspector diagnostics: the final local motion field and the robust weights
-  // of the last data step (what the merge actually used), pooled per local block
+  // of the last data step (what the merge actually used), pooled per local
+  // block ON THE GPU (the host pooling read back the full K·n² weight map —
+  // 21 MB/tile at K=20 — to produce K·nb means). The kernel's workgroup covers
+  // one 16×16 block, so it requires the solver's 16-px localBlock.
+  let pooledBuf = null;
+  if (prm.diagnostics && B === 16) {
+    pooledBuf = gpu.zeros('lkr-wtp', K * nb * 4);
+    const pb = new LkBatcher(gpu);
+    pb.add('lk_wtpool', [{ buffer: wtb.buf }, { buffer: pooledBuf },
+      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+        [n, nbx, nby, B, K, 0, 0, 0]) }], nbx, nby, K);
+    pb.flush();
+  }
+  // one staging map for everything read back (x, z?, ns?, motions, field?,
+  // pooled weights?) — each separate readBack was its own submit + mapAsync
+  // round trip
+  const parts = [{ buf: x.buf, bytes: HR * 4 }];
+  if (prm.prior) parts.push({ buf: z.buf, bytes: HR * 4 });
+  if (nsUsed) parts.push({ buf: ns.buf, bytes: HN * HN * 4 });
+  parts.push({ buf: p, bytes: K * 6 * 4 });
+  if (prm.diagnostics) {
+    parts.push({ buf: dloc.buf, bytes: K * nb * 8 });
+    if (pooledBuf) parts.push({ buf: pooledBuf, bytes: K * nb * 4 });
+  }
+  const outs = await readBackMany(gpu, parts);
+  let idx = 0;
+  const xOut = outs[idx++];
+  const zOut = prm.prior ? outs[idx++] : xOut;
+  const nsOut = nsUsed ? outs[idx++] : null;
+  const motionsOut = outs[idx++];
   let fieldOut = null, wtOut = null;
   if (prm.diagnostics) {
-    fieldOut = new Float32Array(await gpu.readBack(dloc.buf, K * nb * 8));
-    const wtFull = new Float32Array(await gpu.readBack(wtb.buf, LRK * 4));
+    fieldOut = outs[idx++];
+    if (pooledBuf) wtOut = outs[idx++];
+  }
+  pooledBuf?.destroy();
+  // host pooling fallback when localBlock ≠ the pooling kernel's 16-px blocks
+  if (prm.diagnostics && !wtOut) {
     wtOut = new Float32Array(K * nb);
+    const wtFull = new Float32Array(await gpu.readBack(wtb.buf, LRK * 4));
     for (let k = 0; k < K; k++)
       for (let by = 0; by < nby; by++)
         for (let bx = 0; bx < nbx; bx++) {
@@ -963,6 +1008,30 @@ async function solveTile(gpu, env) {
     wrawb, wtr, ebuf, wmtmp, rwt2, tdetb, tdrow, dloc, dtmp, part, blk, dz, dzb]) b.buf.destroy();
 
   return { x: xOut, z: zOut, ns: nsOut, motions: motionsOut, L: env.L, priorCalls, field: fieldOut, wtBlocks: wtOut, profile: prof };
+}
+
+// Copy several storage buffers into ONE staging buffer and map it once —
+// every separate readBack was its own submit + mapAsync round trip. Returns
+// Float32Array views over a single copied ArrayBuffer (bytes must be and
+// stay multiples of 4).
+async function readBackMany(gpu, parts) {
+  const dev = gpu.device;
+  let total = 0;
+  const offs = [];
+  for (const pt of parts) { offs.push(total); total += pt.bytes; }
+  const staging = dev.createBuffer({
+    label: 'lkr-readback', size: Math.max(16, total),
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  const enc = dev.createCommandEncoder({ label: 'lkr-readback' });
+  for (let i = 0; i < parts.length; i++)
+    enc.copyBufferToBuffer(parts[i].buf, 0, staging, offs[i], parts[i].bytes);
+  dev.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const all = staging.getMappedRange().slice(0);
+  staging.unmap();
+  staging.destroy();
+  return parts.map((_, i) => new Float32Array(all, offs[i], parts[i].bytes >> 2));
 }
 
 /**
@@ -1070,6 +1139,8 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   // a few × the burst noise, clamped so both silent and noisy bursts behave.
   const refineHuber = Math.min(0.05, Math.max(0.004, 4 * sigma));
 
+  const median3 = (v) => v.sort((a, b) => a - b)[4];
+  const compBlackMean = (f) => f.blackLevel.reduce((p, q) => p + q, 0) / 4;
   // Sub-pixel refinement of one frame's integer grid (see lk_grid_refine):
   // GN translation steps of each node's tile window against that frame's
   // level-0 pyramid plane, seeded at the integer flows. Returns float texels.
@@ -1077,9 +1148,10 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   // argmin flips by ±1 texel on a fraction of nodes, and Gauss-Newton only
   // polishes the basin it lands in — the neighbourhood consensus outvotes the
   // isolated flips (a genuine motion edge two-plus nodes wide survives).
-  const median3 = (v) => v.sort((a, b) => a - b)[4];
-  const compBlackMean = (f) => f.blackLevel.reduce((p, q) => p + q, 0) / 4;
-  const refineGrid = async (tex, frameIdx, refL0) => {
+  // cpIn: a prepared padded plane for this frame the caller already uploaded
+  // (the fresh-align path reuses the alignment search's upload — the frame
+  // otherwise went up to the GPU twice per comparison frame).
+  const refineGrid = async (tex, frameIdx, refL0, cpIn = null) => {
     const w = nTilesX, h = nTilesY;
     const med = tex instanceof Float32Array ? tex : new Int32Array(tex.length);
     if (!(tex instanceof Float32Array)) {
@@ -1098,9 +1170,9 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
           }
         }
     }
-    const cp = await prepareFrame(gpu, frames[frameIdx], padX, padY);
+    const cp = cpIn ?? await prepareFrame(gpu, frames[frameIdx], padX, padY);
     const compL0 = avgPool(gpu, cp, 2, compBlackMean(frames[frameIdx]));
-    cp.buf.destroy();
+    if (!cpIn) cp.buf.destroy();
     const gridBuf = gpu.storageFromData('lkr-grid-int', med);
     const out = new Plane(gpu.zeros('lkr-grid-sp', nTilesX * nTilesY * 8), nTilesX, nTilesY);
     gpu.dispatch('lk_grid_refine',
@@ -1152,7 +1224,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
         warped.buf.destroy();
         const tex = new Int32Array(await gpu.readBack(grid32.buf, nTilesX * nTilesY * 8));
         grid32.buf.destroy();
-        grids[f] = await refineGrid(tex, f, refL0);
+        grids[f] = await refineGrid(tex, f, refL0, cp);   // cp rides the alignment upload
         cp.buf.destroy();
       }
       for (const p of refPyramid.slice(1)) p.buf.destroy();
@@ -1289,6 +1361,9 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
 
   // per-tile scratch reused across tiles
   const tileFrames = new Float32Array(nImages * tileEdge * tileEdge);
+  // (the k ≥ 1 slices stay uninitialized on the GPU-load path — lk_load
+  // writes the solver's y directly; the host only fills the reference slice
+  // for the CPU start image)
   const motions = new Float32Array(nImages * 6);
   const nblocks = cdiv(tileEdge, LOCAL_BLOCK);
   const dlocInit = new Float32Array(nImages * nblocks * nblocks * 2);
@@ -1314,14 +1389,34 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   for (let k = 1; k < nImages; k++)
     if (affine[k]) diag.seedAffine.set(affine[k], k * 6);
 
+  // Full-frame packed raw buffers (two 16-bit samples per u32, a zero-copy
+  // view over each frame's Uint16Array): the burst uploads to the GPU ONCE,
+  // and every tile's K frame crops load on the GPU (lk_load) instead of the
+  // host re-reading K·n² samples and re-uploading K·n² floats per tile —
+  // the dominant K-linear cost at 20+ frames. Gated by a total-size budget
+  // (K full frames live on the GPU in addition to the JS copies) and by
+  // 4-byte alignment of the source buffers (u32 packing view).
+  const frameBytes = W * H * 2;
+  const GPU_FRAME_BUDGET = 1.5e9;
+  const gpuLoad = nImages > 1
+    && frameBytes * nImages <= GPU_FRAME_BUDGET
+    && frames.every((f) => (f.data.byteOffset & 3) === 0 && f.data.byteLength >= frameBytes);
+  const rawBufs = gpuLoad
+    ? frames.map((f) => gpu.storageFromData('lkr-raw', new Uint32Array(f.data.buffer, f.data.byteOffset, (W * H) >> 1)))
+    : null;
+
   // ---- 5) tiles --------------------------------------------------------
   for (let ji = 0; ji < jobs.length; ji++) {
     const tt = performance.now();
     const job = jobs[ji];
     const { gx, gy } = job;
-    // 5a. load + normalize the K tile crops (clipped samples stay clipped)
+    // 5a. load + normalize the K tile crops (clipped samples stay clipped).
+    // GPU path: one lk_load dispatch per frame (per-frame bind groups — WGSL
+    // cannot index bindings dynamically), each reading that frame's crop from
+    // the pre-uploaded full-frame buffer; only the reference tile stays on the
+    // host (the CPU start image needs it).
     const tLoad0 = performance.now();
-    for (let k = 0; k < nImages; k++) {
+    const loadSlice = (k) => {
       const data = frames[k].data;
       const base = k * tileEdge * tileEdge;
       const gk = gain[k];
@@ -1336,6 +1431,23 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
           tileFrames[base + i * tileEdge + j] = v >= CLIP ? 1.0 : v * gk;
         }
       }
+    };
+    let yBuf = null;
+    if (rawBufs) {
+      loadSlice(0);
+      const nEdge = tileEdge;
+      yBuf = gpu.zeros('lkr-y', nImages * nEdge * nEdge * 4);
+      const enc = new LkBatcher(gpu);
+      for (let k = 0; k < nImages; k++) {
+        enc.add('lk_load', [{ buffer: rawBufs[k] }, { buffer: yBuf },
+          { buffer: lkLoadParams({ W, H, gx, gy, n: nEdge, k,
+            black0: black[0], black1: black[1], black2: black[2], black3: black[3],
+            ws0: ws[0], ws1: ws[1], ws2: ws[2], ws3: ws[3], gain: gain[k], clip: CLIP }) }],
+          cdiv(nEdge, 16), cdiv(nEdge, 16), 1);
+      }
+      enc.flush();
+    } else {
+      for (let k = 0; k < nImages; k++) loadSlice(k);
     }
     const loadMs = performance.now() - tLoad0;
     const prof = options.profile ? {} : null;
@@ -1383,7 +1495,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     // 5e. solve
     const tSolve0 = performance.now();
     const res = await solveTile(gpu, {
-      tileFrames, initImage, motions, dlocInit,
+      tileFrames, initImage, motions, dlocInit, yBuf,
       K: nImages, n: tileEdge, s,
       prm: { ...prm, mhcInit: true, diagnostics: options.diagnostics !== false },
       zeroHR,
@@ -1446,6 +1558,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   nv.buf.destroy();
   nsc.destroy();
   if (fin) { fin.xpre.destroy(); fin.halo.destroy(); fin.hotn.destroy(); }
+  if (rawBufs) for (const b of rawBufs) b.destroy();
 
   // ---- 5h. normalize by the total feather weight (Σ w·x / Σ w) ---------
   for (let y = 0; y < outH; y++) {

@@ -3402,6 +3402,104 @@ fn lk_max_final(@builtin(local_invocation_id) lid: vec3<u32>) {
     if (lid.x == 0u) { lkMX_out[0] = lkMaxAux[0]; }
 }
 
+// ------------------------------------------------------------- lk_load
+// GPU tile load: read the tile crop (gx, gy, n×n) of ONE frame's full-frame
+// packed raw buffer (two 16-bit samples per u32, the prepare_bayer layout)
+// and write the solver's normalized LR frame slice k of y:
+//   y = (sample - black[cell]) / ws[cell], clipped at 1.0, × frame gain.
+// Identical math to the host tile-load loop in alignMergeLkr. One dispatch
+// per frame (z slices would need dynamically-indexed bindings), so the
+// whole burst uploads to the GPU ONCE per merge instead of K×n² floats
+// re-uploaded by every tile.
+struct LkLoadParams {
+    W: i32, H: i32, gx: i32, gy: i32,
+    n: i32, k: i32,
+    black0: f32, black1: f32, black2: f32, black3: f32,
+    ws0: f32, ws1: f32, ws2: f32, ws3: f32,
+    gain: f32, clip: f32, _pad0: i32, _pad1: i32,
+    _pad2: i32, _pad3: i32,   // round the struct to the uniform 16-byte stride
+};
+@group(0) @binding(0) var<storage, read>       lkL_raw: array<u32>;
+@group(0) @binding(1) var<storage, read_write> lkL_y:   array<f32>;
+@group(0) @binding(2) var<uniform>             lkL_p:   LkLoadParams;
+
+@compute @workgroup_size(16, 16)
+fn lk_load(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let P = lkL_p;
+    let j = i32(gid3.x);
+    let i = i32(gid3.y);
+    if (j >= P.n || i >= P.n) { return; }
+    let x = P.gx + j;
+    let y = P.gy + i;
+    let idx = y * P.W + x;
+    let word = lkL_raw[idx >> 1];   // W is even: (y*W + x) >> 1 stays in-frame
+    let sample = select(word >> 16u, word & 0xffffu, (idx & 1) == 0);
+    let cell = ((y & 1) << 1) | (x & 1);
+    var black = P.black0;
+    var ws = P.ws0;
+    if (cell == 1) { black = P.black1; ws = P.ws1; }
+    else if (cell == 2) { black = P.black2; ws = P.ws2; }
+    else if (cell == 3) { black = P.black3; ws = P.ws3; }
+    let v = (f32(sample) - black) / ws;
+    lkL_y[(P.k * P.n + i) * P.n + j] = select(v * P.gain, 1.0, v >= P.clip);
+}
+
+// ------------------------------------------------------------- lk_fill1
+// Fill an f32 buffer with a constant. Replaces the per-tile host uploads of
+// the temporal-weight start state (K·n² floats of ones — 21 MB/tile at K=20).
+struct LkFillParams { n: u32, value: f32, _pad0: u32, _pad1: u32, };
+@group(0) @binding(0) var<storage, read_write> lkF1_out: array<f32>;
+@group(0) @binding(1) var<uniform>             lkP_f1:   LkFillParams;
+
+@compute @workgroup_size(256)
+fn lk_fill1(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = gid3.x;
+    if (i >= lkP_f1.n) { return; }
+    lkF1_out[i] = lkP_f1.value;
+}
+
+// ------------------------------------------------------------ lk_wtpool
+// Pool the K·n² robust-weight map into per-B×B-block means (K·nb floats) on
+// the GPU — the inspector's Robustness view reads only the block means, but
+// the host used to read back the full weight map (K·n² floats = 21 MB/tile
+// at K=20) and pool it in JS. B must equal the solver's localBlock (16); the
+// workgroup covers one block, sums in thread order (row-major, like the JS
+// pooling loop it replaces).
+struct LkPoolParams { n: i32, nbx: i32, nby: i32, B: i32, K: i32, _pad0: i32, _pad1: i32, _pad2: i32 };
+@group(0) @binding(0) var<storage, read>       lkWP_wt:  array<f32>;
+@group(0) @binding(1) var<storage, read_write> lkWP_out: array<f32>;
+@group(0) @binding(2) var<uniform>             lkP_wp:   LkPoolParams;
+
+var<workgroup> lkWpAux: array<f32, 256>;
+
+@compute @workgroup_size(16, 16)
+fn lk_wtpool(@builtin(local_invocation_id) lid: vec3<u32>,
+             @builtin(workgroup_id) wid: vec3<u32>) {
+    let P = lkP_wp;
+    let k = i32(wid.z);
+    let bx = i32(wid.x);
+    let by = i32(wid.y);
+    if (bx >= P.nbx || by >= P.nby || k >= P.K) { return; }
+    let x = bx * P.B + i32(lid.x);
+    let y = by * P.B + i32(lid.y);
+    var v = 0.0;
+    if (x < P.n && y < P.n) { v = lkWP_wt[(k * P.n + y) * P.n + x]; }
+    lkWpAux[lid.y * 16u + lid.x] = v;
+    workgroupBarrier();
+    var s = 0.0;
+    var cnt = 0.0;
+    if (lid.x == 0u && lid.y == 0u) {
+        let bw = min(P.B, P.n - bx * P.B);
+        let bh = min(P.B, P.n - by * P.B);
+        for (var t = 0u; t < 256u; t++) {
+            let tx = i32(t % 16u);
+            let ty = i32(t / 16u);
+            if (tx < bw && ty < bh) { s = s + lkWpAux[t]; cnt = cnt + 1.0; }
+        }
+        lkWP_out[(k * P.nby + by) * P.nbx + bx] = s / max(cnt, 1.0);
+    }
+}
+
 // -------------------------------------------------------- lk_nscale
 // Noise-equalization map: per HR pixel, f = sqrt(cov / cov_w) where cov is
 // the plain coverage U^T 1 and cov_w the robust-weighted coverage. 1 where

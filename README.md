@@ -1,4 +1,4 @@
-# Burst Photo Web (proof of concept)
+# Burst Photo Web
 
 Just want to use it? [Click here.](https://www.evankrall.com/burst-photo-web/)
 
@@ -8,8 +8,11 @@ A browser-based proof-of-concept port of [Burst Photo](https://github.com/martin
 - **HTML5** — UI, drag & drop, canvas preview
 - **flashraw** — RAW/DNG decoding to Bayer mosaic pixels (WASM, fast)
 - **WebGPU** — all align+merge compute on the GPU (WGSL compute shaders)
+- **Extra algorithms** - additional super-resolution algorithms.
 
 ## Status
+
+**Warning: 🫟 AI slop ahead 🫟**
 
 This is a **proof of concept**: Bayer sensors, uniform-exposure bursts, no
 hot-pixel suppression, no exposure bracketing. Both of Burst Photo's merging

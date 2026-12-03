@@ -1406,10 +1406,17 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     : null;
 
   // ---- 5) tiles --------------------------------------------------------
-  for (let ji = 0; ji < jobs.length; ji++) {
+  // One tile in flight: while the GPU drains tile N's HQS solve, the host
+  // prepares tile N+1 (load, start image, motion seeds), then finishes tile
+  // N (shadow weight, FinishLook, feather blend) while the GPU works on N+1.
+  // Tiles are independent (own scratch, own output region, every tile's GPU
+  // work ordered before its own readbacks), so the overlap changes no
+  // results — tiles still blend in deterministic job order.
+  const prepTile = (ji) => {
     const tt = performance.now();
     const job = jobs[ji];
     const { gx, gy } = job;
+    const prof = options.profile ? {} : null;
     // 5a. load + normalize the K tile crops (clipped samples stay clipped).
     // GPU path: one lk_load dispatch per frame (per-frame bind groups — WGSL
     // cannot index bindings dynamically), each reading that frame's crop from
@@ -1450,7 +1457,6 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
       for (let k = 0; k < nImages; k++) loadSlice(k);
     }
     const loadMs = performance.now() - tLoad0;
-    const prof = options.profile ? {} : null;
     // 5b. start image: coherent MHC (or bilinear) of the reference tile
     const tInit0 = prof ? performance.now() : 0;
     const startRGB = prm.mhcInit === false
@@ -1492,18 +1498,26 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     }
 
     if (prof) prof.seedMs = performance.now() - tSeed0;
-    // 5e. solve
-    const tSolve0 = performance.now();
-    const res = await solveTile(gpu, {
-      tileFrames, initImage, motions, dlocInit, yBuf,
+    return { ji, job, prof, tt, initImage, yBuf, loadMs };
+  };
+
+  const startSolve = (env) => {
+    env.tSolve0 = performance.now();
+    return solveTile(gpu, {
+      tileFrames, initImage: env.initImage, motions, dlocInit, yBuf: env.yBuf,
       K: nImages, n: tileEdge, s,
       prm: { ...prm, mhcInit: true, diagnostics: options.diagnostics !== false },
       zeroHR,
       iw, nv,
       nsc, cleanInit: true, fin,
-      profile: prof,
+      profile: env.prof,
     });
-    if (prof) prof.solveMs = performance.now() - tSolve0;
+  };
+
+  const finishBlend = (env, res) => {
+    const { ji, job, prof, tt } = env;
+    const { gx, gy } = job;
+    if (prof) prof.solveMs = performance.now() - env.tSolve0;
     maxL = Math.max(maxL, res.L);
     priorMsTotal += res.priorCalls;
     lastMotions = res.motions;
@@ -1549,9 +1563,20 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
       stage: 'lkr', frame: ji + 1, total: jobs.length,
       // field-compatible with the other merges' per-frame progress log
       // (prepare = tile load+normalize, align = coarse affine, merge = solve+finish)
-      timings: { prepareMs: loadMs, alignMs: 0, mergeMs: performance.now() - tt - loadMs, totalMs: performance.now() - tt, phases: prof },
+      timings: { prepareMs: env.loadMs, alignMs: 0, mergeMs: performance.now() - tt - env.loadMs, totalMs: performance.now() - tt, phases: prof },
     });
-    await gpu.device.queue.onSubmittedWorkDone();
+  };
+
+  // prime the pipeline: prep + submit tile 0, then per tile — prep N+1
+  // while N's GPU work drains, await N, submit N+1, finish N
+  let cur = prepTile(0);
+  let solvePromise = startSolve(cur);
+  for (let ji = 0; ji < jobs.length; ji++) {
+    const nxt = ji + 1 < jobs.length ? prepTile(ji + 1) : null;
+    const res = await solvePromise;
+    if (nxt) solvePromise = startSolve(nxt);
+    finishBlend(cur, res);
+    cur = nxt;
   }
 
   iw.buf.destroy();

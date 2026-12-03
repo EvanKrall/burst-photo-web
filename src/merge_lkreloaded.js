@@ -678,6 +678,7 @@ async function solveTile(gpu, env) {
       dev.queue.writeBuffer(x.buf, 0, env.zeroHR);
       const dctEnc = new LkBatcher(gpu);
       const denom = prm.noiseA * 0.18 + prm.noiseB;
+      // sig[t] = the DPIR schedule (10σ → 1σ), as in the C++ original.
       const d = {
         H, W, ny: (H - 8) / 4 + 1, nx: (W - 8) / 4 + 1,
         ixo: H, hasNs: covNow ? 1 : 0,
@@ -1034,12 +1035,21 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
 
   // shared DCT scratch (inverse Hann window + per-block noise level)
   const ny = (HN - 8) / 4 + 1, nx = (HN - 8) / 4 + 1;
-  const iw = new Plane(gpu.zeros('lkr-iw', (2 * HN + 8) * 4), (2 * HN + 8) / 4, 1);
+  // Inverse-overlap tables. dct_iw is an array<vec4<f32>> in the shader: slot s
+  // is floats 4s..4s+3. The luma/colour passes read dct_iw[iy] (row block iy,
+  // floats 4iy..4iy+3 = the per-pixel invSums of that pixel row) and
+  // dct_iw[ixo + ix] (column block ix) with ixo = HN in SLOTS — so the column
+  // table must live at FLOAT offset 4·HN. The port originally wrote it at
+  // float offset HN with a (2HN+8)-float buffer, so every column-weight read
+  // was out of bounds and returned zero — the OLA store added 0, the prior's
+  // output stayed exactly zero, and "DCT prior" only ever ran meanPreserve
+  // (the unusable blur). Buffer sized for rows [0..HN) + cols [4HN..5HN).
+  const iw = new Plane(gpu.zeros('lkr-iw', (5 * HN + 8) * 4), (5 * HN + 8) / 4, 1);
   const nv = new Plane(gpu.zeros('lkr-nv', ny * nx * 4), nx, ny);
   {
     // inverse Hann overlap sum per row, then per column (vec4 slots)
     const win = [0.03806023, 0.30865828, 0.69134172, 0.96193977, 0.96193977, 0.69134172, 0.30865828, 0.03806023];
-    const iwData = new Float32Array(2 * HN + 8);
+    const iwData = new Float32Array(5 * HN + 8);
     const axis = (nLen, blocks, out, off) => {
       const sum = new Float32Array(nLen);
       for (let b = 0; b < blocks; b++)
@@ -1047,7 +1057,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
       for (let i = 0; i < nLen; i++) out[off + i] = 1 / sum[i];
     };
     axis(HN, ny, iwData, 0);
-    axis(HN, nx, iwData, HN);
+    axis(HN, nx, iwData, 4 * HN);
     gpu.device.queue.writeBuffer(iw.buf, 0, iwData);
   }
   const zeroHR = new Uint8Array(HN * HN * 12);

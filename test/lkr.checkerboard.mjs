@@ -98,6 +98,7 @@ await new Promise((r) => server.on('listening', r));
 const browser = await puppeteer.launch({
   executablePath: chromePath,
   headless: false,
+  protocolTimeout: 600000,
   args: ['--window-size=900,700', '--enable-unsafe-webgpu'],
 });
 
@@ -120,6 +121,9 @@ try {
     const { WGSL } = await import('/src/kernels.js');
     const { alignMergeLkr } = await import('/src/merge_lkreloaded.js');
     const { mhcCoherent, upsampleBilinear } = await import('/src/lkr_host.js');
+    window.__gpuErrors = [];
+    const dev = (await initGPU()).device;
+    dev.addEventListener('uncapturederror', (e) => window.__gpuErrors.push(String(e.error?.message || e.message).slice(0, 300)));
     window.__lkrSynthetic = async ({ W, H }, { runs = true, keep = false } = {}) => {
     const { adapter, device } = await initGPU();
     const gpu = new GPUContext(device);
@@ -516,6 +520,8 @@ try {
   });
 
   const result = await page.evaluate(() => window.__lkrSynthetic({ W: 144, H: 108 }));
+  const gpuErrs = await page.evaluate(() => (window.__gpuErrors || []).slice(0, 6));
+  if (gpuErrs.length) { console.log('GPU UNCAPTURED ERRORS:'); for (const e of gpuErrs) console.log('  ' + e); }
 
   // ---- crop round-trip: a merge of CROPPED frames must reproduce the same
   // region of the full merge (interior; tile edges differ by construction).
@@ -535,6 +541,60 @@ try {
     const r = { x0: 192, y0: 120, x1: 384, y1: 312 };   // 192x192, even origin, mid-texture
     const cropped = M.burst.map((f) => cropFrame(f, r));
     const cr = await alignMergeLkr(M.gpu, cropped, { tileSize: 32, searchDistance: 32, zoom: 2, noiseReduction: 13, dctPrior: false }, null);
+    // in-situ prior MTF: same burst merged with and without the DCT prior —
+    // the per-band luma amplitude ratio C0p/C0 IS the prior's effective
+    // transfer function inside the solve (the user-facing question: is it a
+    // uniform Gaussian-like lowpass or a content-adaptive shrinkage?)
+    const cp = await alignMergeLkr(M.gpu, M.burst, { tileSize: 32, searchDistance: 32, zoom: 2, noiseReduction: 13, dctPrior: true }, null);
+    const mtf = () => {
+      // luma of both outputs; radially binned 2D DFT ratio on a 256² interior
+      const Wm = M.full.width, hm = M.full.height;
+      const lum = (px) => { const L = new Float64Array(Wm * hm); for (let i = 0; i < Wm * hm; i++) L[i] = 0.25 * px[3 * i] + 0.5 * px[3 * i + 1] + 0.25 * px[3 * i + 2]; return L; };
+      const La = lum(M.full.pixels), Lb = lum(cp.pixels);
+      const MM = 256, xx0 = (Wm - MM) >> 1, yy0 = (hm - MM) >> 1;
+      const dft2 = (get) => {
+        // separable: Hann-taper in space, then 1D DFT along rows, then columns
+        const t = new Float64Array(MM * MM);
+        for (let y = 0; y < MM; y++) for (let x = 0; x < MM; x++)
+          t[y * MM + x] = get(xx0 + x, yy0 + y) * (0.5 - 0.5 * Math.cos(2 * Math.PI * x / (MM - 1))) * (0.5 - 0.5 * Math.cos(2 * Math.PI * y / (MM - 1)));
+        const rows = new Float64Array(MM * MM * 2);   // [re, im] interleaved per row-DFT
+        for (let y = 0; y < MM; y++) for (let u = 0; u < MM; u++) {
+          let sr = 0, si = 0;
+          for (let x = 0; x < MM; x++) {
+            const a = 2 * Math.PI * u * x / MM;
+            sr += t[y * MM + x] * Math.cos(a); si -= t[y * MM + x] * Math.sin(a);
+          }
+          rows[(y * MM + u) * 2] = sr; rows[(y * MM + u) * 2 + 1] = si;
+        }
+        const re = new Float64Array(MM * MM), im = new Float64Array(MM * MM);
+        for (let u = 0; u < MM; u++) for (let v = 0; v < MM; v++) {
+          let sr = 0, si = 0;
+          for (let y = 0; y < MM; y++) {
+            const a = 2 * Math.PI * v * y / MM;
+            const r = rows[(y * MM + u) * 2], ii = rows[(y * MM + u) * 2 + 1];
+            sr += r * Math.cos(a) - ii * Math.sin(a);
+            si += r * Math.sin(a) + ii * Math.cos(a);
+          }
+          re[v * MM + u] = sr; im[v * MM + u] = si;
+        }
+        return { re, im };
+      };
+      const A = dft2((x, y) => La[y * Wm + x] - 128);   // remove DC before the DFT
+      const B = dft2((x, y) => Lb[y * Wm + x] - 128);
+      const bands = [[1, 4], [4, 8], [8, 16], [16, 32], [32, 64], [64, 128]];
+      return bands.map(([a, b]) => {
+        let ea = 0, eb = 0;
+        for (let v = 0; v < MM; v++) for (let u = 0; u < MM; u++) {
+          const ky = v > MM / 2 ? v - MM : v, kx = u > MM / 2 ? u - MM : u;
+          const k = Math.hypot(kx, ky);
+          if (k < a || k >= b) continue;
+          ea += A.re[v * MM + u] ** 2 + A.im[v * MM + u] ** 2;
+          eb += B.re[v * MM + u] ** 2 + B.im[v * MM + u] ** 2;
+        }
+        return Math.sqrt(eb / ea);
+      });
+    };
+    const bands = mtf();
     const fw = M.full.width, cw = cr.width;
     let s2 = 0, n = 0, maxAbs = 0;
     const E = 24;   // skip the crop's own tile-edge band
@@ -545,10 +605,14 @@ try {
         const d = a - b; s2 += d * d; n++; if (Math.abs(d) > maxAbs) maxAbs = Math.abs(d);
       }
     }
-    return { size: [cw, cr.height], rmsDiff: Math.sqrt(s2 / n), maxAbs, fullSize: [fw, M.full.height] };
+    return { size: [cw, cr.height], rmsDiff: Math.sqrt(s2 / n), maxAbs, fullSize: [fw, M.full.height], mtf: bands };
   });
   log(`\ncrop round-trip: crop ${cropResult.size.join('x')} of ${cropResult.fullSize.join('x')} — interior rms diff vs full merge ${cropResult.rmsDiff.toFixed(2)} DN, max ${cropResult.maxAbs.toFixed(0)} DN  ${cropResult.rmsDiff < 4 ? 'PASS' : 'FAIL'}`);
   if (cropResult.rmsDiff >= 4) failed = true;
+  const bl = ['1-4', '4-8', '8-16', '16-32', '32-64', '64-128'];
+  log(`\nin-situ DCT-prior MTF (luma amplitude ratio prior-on/off; band = cycles per the 256px window, period = 256/k output px):`);
+  log(`  ${bl.map((b) => b.padStart(8)).join('')}`);
+  log(`  ${cropResult.mtf.map((v) => v.toFixed(3).padStart(8)).join('')}`);
 
   if (result.stage === 'wgsl-compile') {
     log('WGSL COMPILE FAILED'); log(result.errors.join('\n')); failed = true;

@@ -750,7 +750,8 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       exif: payload.exif,
     });
     recordTiming('dng', performance.now() - tDng);
-    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB)${payload.linear ? ' — linear RGB (pre-demosaicked, PhotometricInterpretation 34892)' : ''}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
+    const rawMB = (payload.pixels.length * 2 / 1e6).toFixed(1);
+    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB${payload.linear ? `, LJPEG-compressed from ${rawMB} MB raw` : ''})${payload.linear ? ' — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, lossless-JPEG raw)' : ''}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
     const blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
     const filename = payload.name.replace(/\.dng$/i, '') + (payload.linear ? (payload.mergeContext.algorithm === 'lkr' ? `_lkreloaded${payload.mergeContext.zoom}x_web.dng` : `_superres${payload.mergeContext.zoom}x_web.dng`) : '_merged_web.dng');
     const outName = payload.crop

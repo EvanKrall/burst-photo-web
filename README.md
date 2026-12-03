@@ -25,14 +25,17 @@ Photo doesn't have: **Handheld Multi-Frame Super-Resolution** (Wronski et al.
 **LK-Reloaded** (Lecouat, Ponce & Mairal, ICCV 2021 — see below). Super-res
 merges the raw burst straight to a full RGB image — no demosaic step — at 1×,
 2× or 3× the input resolution, and downloads as a **linear DNG**
-(PhotometricInterpretation 34892, pre-demosaicked RGB raw) instead of a Bayer
-DNG. The reference frame can be designated freely from the alignment inspector
+(PhotometricInterpretation 34892, pre-demosaicked RGB raw, lossless-JPEG
+compressed raw data) instead of a Bayer DNG. The reference frame can be designated freely from the alignment inspector
 (its integer alignment grids seed the super-res pipeline's Lucas-Kanade
 subpixel refinement). See "PoC scope" below.
 
 The flashraw integration and the DNG writer are verified headlessly
 (`npm test`: synthetic Bayer frame → DNG → flashraw decode → exact pixel +
-metadata round-trip, plus the same for a linear RGB DNG — 40+ checks). The
+metadata round-trip, plus the same for a linear RGB DNG — including its
+lossless-JPEG raw compression, verified against flashraw's independent decoder
+across restart-interval boundaries, full-range samples and flashraw's
+parallel-decode paths — 270+ checks). The
 WGSL kernels are verified on a real GPU
 (`npm run smoke`: opens a Chrome window, compiles the shader module, then runs
 the full pipeline plus the alignment inspection on synthetic bursts on your
@@ -70,7 +73,7 @@ developed linear-RGB view, and that the grid-dependent inspector tabs are
 removed while an LK-Reloaded algorithm is selected). All suites currently
 pass.
 
-## flashraw integration notes (verified against v0.4.0 source)
+## flashraw integration notes (verified against v0.5.3 source)
 
 - `FlashRaw.open(ArrayBuffer)` → `raw.decode({ backend: 'cpu', output: 'raw-u16', crop: 'active' })`
   → `frame.data: Uint16Array` (Bayer mosaic of the DNG ActiveArea), never
@@ -167,7 +170,9 @@ LK-Reloaded-Super-Resolution — no neural weights), which reconstructs the
 image from all frames' RAW measurements directly (half-quadratic splitting
 with per-tile affine motion refinement and an optional sliding-DCT prior).
 Super-res and LK-Reloaded output download as a linear DNG (RGB raw — no
-demosaic needed downstream). While an LK-Reloaded algorithm is selected the
+demosaic needed downstream; the raw SubIFD is lossless-JPEG compressed,
+ISO/IEC 14495-1, typically 60–75% of the uncompressed size). While an
+LK-Reloaded algorithm is selected the
 inspector drops its grid-dependent views (Alignment, Robustness, manual
 refinement): the solver performs its own affine alignment and robustness
 inside the reconstruction and only uses the block-matching grids as a coarse
@@ -262,8 +267,10 @@ src/inspector.js      inspection UI (port of inspect/AlignmentInspectorView.swif
                       frame list with scores/checkboxes, zoomable image with anchor
                       point + subject-area selection, render queue, merge bar
 src/gpu.js            WebGPU helpers (buffers, dispatch, readback, uniform packing)
-src/dng_writer.js     minimal 16-bit uncompressed DNG writer — Bayer (phone-DNG style)
-                      and linear RGB (PhotometricInterpretation 34892) variants
+src/dng_writer.js     minimal 16-bit DNG writer — uncompressed Bayer
+                      (phone-DNG style) and linear RGB (PhotometricInterpretation
+                      34892) variants; linear raw is lossless-JPEG compressed
+                      (ISO/IEC 14495-1, src/ljpeg.js)
 server.mjs            zero-dependency static server
 ```
 
@@ -521,8 +528,8 @@ and the estimated SNR selects the kernel tuning (§7.2). Output accumulation
 is strip-tiled so the num/den buffers stay bounded even at 3× zoom on 24 MP
 bursts. The result is interleaved 16-bit linear RGB in raw units, written as
 a linear DNG (PhotometricInterpretation 34892, one black level per channel,
-ColorMatrix1/AsShotNeutral preserved) that both flashraw (in-app preview) and
-desktop RAW converters decode directly.
+ColorMatrix1/AsShotNeutral preserved, lossless-JPEG compressed raw) that
+both flashraw (in-app preview) and desktop RAW converters decode directly.
 
 ### LK-Reloaded merge (26 new WGSL kernels, `lk_*` prefix + sliding-DCT prior)
 

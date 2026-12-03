@@ -88,6 +88,7 @@ const rawTags = parseIfd(dv, rawOff);
 check('raw SubIFD: CFA photometric (262=32803)', rawTags.get(262)?.value === 32803);
 check('raw SubIFD: bits per sample (258=16)', rawTags.get(258)?.value === 16);
 check('raw SubIFD: full resolution (254=0)', rawTags.get(254)?.value === 0);
+check('raw SubIFD: Compression = 1 (uncompressed Bayer)', rawTags.get(259)?.value === 1, String(rawTags.get(259)?.value));
 check('raw SubIFD: CFAPattern (33422)', rawTags.get(33422)?.count === 4);
 check('raw dimensions match', rawTags.get(256)?.value === W && rawTags.get(257)?.value === H,
   `${rawTags.get(256)?.value}x${rawTags.get(257)?.value}`);
@@ -202,7 +203,13 @@ check('linear DNG: raw photometric LinearRaw (262=34892)', linRawTags.get(262)?.
 check('linear DNG: samples per pixel 3', linRawTags.get(277)?.value === 3);
 check('linear DNG: BitsPerSample [16,16,16]', linRawTags.get(258)?.count === 3, `count ${linRawTags.get(258)?.count}`);
 check('linear DNG: no CFAPattern tag', !linRawTags.has(33422));
-check('linear DNG: strip bytes = W*H*6', linRawTags.get(279)?.value === W * H * 6, String(linRawTags.get(279)?.value));
+check('linear DNG: compression 7 (lossless JPEG)', linRawTags.get(259)?.value === 7, String(linRawTags.get(259)?.value));
+const linStripOff = linRawTags.get(273)?.value, linStripLen = linRawTags.get(279)?.value;
+check('linear DNG: strip is a lossless JPEG stream, smaller than raw',
+  linDng[linStripOff] === 0xff && linDng[linStripOff + 1] === 0xd8
+  && linDng[linStripOff + linStripLen - 2] === 0xff && linDng[linStripOff + linStripLen - 1] === 0xd9
+  && linStripLen < W * H * 6,
+  `${linStripLen} B vs ${(W * H * 6)} raw`);
 check('linear DNG: thumbnail still present', linTags.get(262)?.value === 2);
 
 const linRaw = await FlashRaw.open(linDng);

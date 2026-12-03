@@ -2,7 +2,7 @@ import { writeDNG } from './dng_writer.js';
 
 // flashraw wrapper: DNG file → raw Bayer frame + interpretation metadata.
 //
-// API verified against flashraw v0.4.0 source (npm/src/index.d.ts, npm/README.md):
+// API verified against flashraw v0.5.3 source (npm/src/index.d.ts, npm/README.md):
 //   import { FlashRaw } from "flashraw";
 //   const raw = await FlashRaw.open(arrayBuffer);        // RawInput accepts ArrayBuffer
 //   raw.metadata                                         // RawMetadata (camera.{make,model}, orientation, …)

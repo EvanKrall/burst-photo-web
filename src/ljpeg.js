@@ -1,0 +1,430 @@
+// Lossless JPEG (ISO/IEC 14495-1 / ITU-T T.87, SOF3) encoder for DNG raw data.
+//
+// DNG supports exactly this flavor of JPEG as raw compression (Compression tag
+// 259 = 7): an interleaved stream with a lossless frame header (SOF3),
+// Huffman-coded prediction residuals (predictors 1..7 per T.87) and point
+// transform 0. Adobe DNG Converter, phone DNGs (Google HDR+ linear raw) and
+// the Burst Photo desktop app all ship raw data this way, and the flashraw
+// decoder this app uses for previews supports it — so compressed linear DNGs
+// round-trip through the same develop chain as uncompressed ones.
+//
+// Stream layout produced here: SOI, SOF3 (P ≤ 16, HiVi = 1×1, one component
+// per sample plane of the interleaved input), one optimized DHT (class 0)
+// per component, DRI + SOS (interleaved, one pixel per MCU, restart intervals
+// every few rows), entropy data with FF → FF 00 byte stuffing and RSTn
+// markers between intervals, EOI. Huffman tables are rebuilt per image from
+// measured residual histograms (Annex K.2 optimal codes, 16-bit length
+// limit); the predictor is chosen per image by cost-estimating all seven
+// predictors on a sampled band of rows ('auto').
+//
+// Encoding is synchronous on a plain Uint16Array of interleaved samples
+// (`components` per pixel) and returns the complete JPEG byte stream.
+//
+// Restart intervals are always emitted (the option only tunes their size):
+// flashraw's restart-free parallel decoder stalls on large streams, and both
+// Adobe DNG Converter and Canon CR2 raw always use restart markers too.
+//
+// References: ITU-T T.81 §H.1.2.1/H.1.2.2 (predictors, first-line rules and
+// restart-interval reset), §B.2.4 (DRI/RST); JPEG Annex K.2 (optimal Huffman
+// procedure); the Adobe DNG SDK dng_lossless_decoder (the de-facto DNG
+// reference decoder, which this stream layout is verified against — see
+// test/ljpeg.mjs).
+
+// T.81 Table H.1 / §H.1.2.1 prediction functions. Ra = left neighbor, Rb =
+// above, Rc = upper-left. The cascade implements the availability rules
+// (§H.1.2.1): the very first sample of a scan or restart interval predicts
+// with 2^(P−1); the first line of the scan and of each restart interval uses
+// Ra for the remaining samples; every other line starts with Rb at x = 0.
+// Predictions are computed at full integer precision WITHOUT masking — §H.1.2.2
+// codes the difference modulo 2^P instead (see scanPass) — and the /2s are
+// arithmetic shifts per the Table H.1 footnote. Encoder/decoder only have to
+// agree on this table (verified per predictor by test/ljpeg.mjs).
+function predict(predictor, hasLeft, hasUp, Ra, Rb, Rc, base) {
+  if (hasLeft) {
+    if (hasUp) {
+      switch (predictor) {
+        case 1: return Ra;
+        case 2: return Rb;
+        case 3: return Rc;
+        case 4: return Ra + Rb - Rc;
+        case 5: return Ra + ((Rb - Rc) >> 1);
+        case 6: return Rb + ((Ra - Rc) >> 1);
+        default: return (Ra + Rb) >> 1; // 7
+      }
+    }
+    return Ra; // first line of the scan / restart interval: only Ra exists
+  }
+  if (hasUp) return Rb; // first column: only Rb exists
+  return base;          // first sample of the scan / restart interval
+}
+
+// Walks the interleaved samples in scan order (per pixel: component 0, 1, 2)
+// over the row range [y0, y1), computing the prediction residual per sample
+// and handing it to sink.diff(). The histogram pass and the encode pass both
+// call this once per restart interval, so each call starts with a fresh
+// history (up rows zeroed, no left context) — exactly the T.81 §H.1.2.1
+// restart rule: the first line of each restart interval is coded
+// like the first line of the scan (this is also how the Adobe DNG SDK's
+// dng_lossless_decoder decodes). `up` doubles as the current-row history
+// (each sample overwrites its slot), so it is exactly the previous row when
+// the next row starts. Residuals are reduced modulo 2^P into signed range
+// (§H.1.2.2 "modulo difference"), which keeps them in [−2^(P−1), 2^(P−1)−1].
+function scanPass(pixels, width, components, predictor, precision, y0, y1, sink) {
+  const base = 1 << (precision - 1);
+  const mask = (1 << precision) - 1;
+  const half = base;
+  const up = [];
+  for (let c = 0; c < components; c++) up.push(new Int32Array(width));
+  const left = new Int32Array(components);
+  for (let y = y0; y < y1; y++) {
+    const row = y * width * components;
+    for (let x = 0; x < width; x++) {
+      const px = row + x * components;
+      const hasLeft = x > 0;
+      const hasUp = y > y0;
+      for (let c = 0; c < components; c++) {
+        const s = pixels[px + c];
+        const u = up[c];
+        const modDiff = (s - predict(predictor, hasLeft, hasUp, left[c], u[x], u[x - 1], base)) & mask;
+        sink.diff(c, modDiff >= half ? modDiff - mask - 1 : modDiff);
+        left[c] = s;
+        u[x] = s;
+      }
+    }
+  }
+}
+
+// Residual histograms, one 17-category counter set per component (magnitude
+// categories 0..16 cover the full ±(2^16 − 1) residual range of 16-bit data).
+class HistSink {
+  constructor(components) {
+    this.freqs = [];
+    for (let c = 0; c < components; c++) this.freqs.push(new Uint32Array(17));
+  }
+  diff(c, d) {
+    if (d === 0) { this.freqs[c][0]++; return; }
+    const sss = 32 - Math.clz32(d < 0 ? -d : d);
+    this.freqs[c][sss]++;
+  }
+}
+
+// Entropy encoder: maps residuals to Huffman codes + modifier bits (T.81
+// Table H.2 mapping: positive residual d emits d's low sss bits, negative
+// emits (~d) low sss bits, sss = bit length of |d|). Residuals arrive in
+// signed mod-2^P range, so the only sss == 16 case is d = −2^15, which every
+// 16-bit lossless decoder decodes from the symbol alone — no modifier bits.
+class EncodeSink {
+  constructor(tables, bw) {
+    this.tables = tables;
+    this.bw = bw;
+  }
+  diff(c, d) {
+    const { codes, lengths } = this.tables[c];
+    const bw = this.bw;
+    if (d === 0) {
+      bw.put(codes[0], lengths[0]);
+      return;
+    }
+    const a = d < 0 ? -d : d;
+    const sss = 32 - Math.clz32(a);
+    bw.put(codes[sss], lengths[sss]);
+    if (d > 0 || sss < 16) {
+      const mask = (1 << sss) - 1;
+      bw.put(d > 0 ? (a & mask) : (~a & mask), sss);
+    }
+  }
+}
+
+// Bit writer with FF → FF 00 stuffing. put() takes at most 16 bits; pending
+// bits are drained below 8 after every call, so the accumulator never holds
+// more than 23 bits and fits a 32-bit int.
+class BitWriter {
+  constructor(sizeHint) {
+    this.buf = new Uint8Array(sizeHint);
+    this.len = 0;
+    this.acc = 0;
+    this.n = 0;
+  }
+  _ensure(extra) {
+    if (this.len + extra <= this.buf.length) return;
+    let cap = this.buf.length * 2;
+    while (cap < this.len + extra) cap *= 2;
+    const bigger = new Uint8Array(cap);
+    bigger.set(this.buf.subarray(0, this.len));
+    this.buf = bigger;
+  }
+  put(code, nBits) {
+    this.acc = ((this.acc << nBits) | code) >>> 0;
+    this.n += nBits;
+    if (this.n >= 8) {
+      this._ensure(8);
+      const buf = this.buf;
+      let p = this.len;
+      while (this.n >= 8) {
+        this.n -= 8;
+        const b = (this.acc >>> this.n) & 0xff;
+        buf[p++] = b;
+        if (b === 0xff) buf[p++] = 0; // entropy-segment byte stuffing
+      }
+      this.len = p;
+    }
+  }
+  flush() { // pad the final partial byte with 1-bits (T.81 B.1.1.5)
+    if (this.n > 0) this.put((1 << (8 - this.n)) - 1, 8 - this.n);
+  }
+  marker(b1, b2) { // byte-aligned marker (call flush() first; 0xFF is NOT stuffed here)
+    this._ensure(2);
+    this.buf[this.len++] = b1;
+    this.buf[this.len++] = b2;
+  }
+}
+
+// Annex K.2-style optimal Huffman code generation for symbols 0..16 (the
+// magnitude categories). Builds an explicit merge tree over the residual
+// frequencies (plus a reserved pseudo-symbol so a single-category histogram
+// still yields a well-formed two-leaf tree — mirroring libjpeg's freq[256] = 1
+// trick), reads off the leaf depths, applies the standard code-length
+// limiting adjustment (Annex K.3 — provably preserves the Kraft sum) when the
+// tree is deeper than the 16-level DHT limit, then assigns canonical codes
+// ordered by (length, symbol value). Verified against an independent decoder
+// including a Kraft-sum check by test/ljpeg.mjs.
+function buildHuffmanTable(freqs) {
+  const NSYM = 17; // real symbols 0..16
+  const maxNodes = 2 * NSYM; // leaves + internal nodes, plus the pseudo leaf
+  const weight = new Float64Array(maxNodes);
+  const parent = new Int32Array(maxNodes).fill(-1);
+
+  const leaves = [];
+  for (let s = 0; s < NSYM; s++) {
+    weight[s] = freqs[s];
+    if (freqs[s] > 0) leaves.push(s);
+  }
+  weight[NSYM] = 1; // reserved pseudo-symbol, always a leaf
+  leaves.push(NSYM);
+
+  let nodeCount = NSYM + 1;
+  const active = [...leaves];
+  while (active.length > 1) {
+    let ai = 0;
+    for (let k = 1; k < active.length; k++) if (weight[active[k]] < weight[active[ai]]) ai = k;
+    const a = active[ai];
+    active.splice(ai, 1);
+    let bi = 0;
+    for (let k = 1; k < active.length; k++) if (weight[active[k]] < weight[active[bi]]) bi = k;
+    const b = active[bi];
+    active.splice(bi, 1);
+    const n = nodeCount++;
+    weight[n] = weight[a] + weight[b];
+    parent[a] = n;
+    parent[b] = n;
+    active.push(n);
+  }
+
+  // leaf depths from the tree
+  const depth = new Int32Array(maxNodes);
+  const counts = new Uint32Array(18); // leaves per depth, 1..17
+  for (const s of leaves) {
+    let d = 0;
+    for (let n = s; parent[n] >= 0; n = parent[n]) d++;
+    depth[s] = d;
+    counts[d]++;
+  }
+
+  // limit code lengths to 16 (DHT counts are per-length bytes): pull the two
+  // deepest leaves up under the nearest shallower leaf, preserving Kraft = 1
+  for (let l = 17; l > 16; l--) {
+    while (counts[l] > 0) {
+      let j = l - 2;
+      while (j > 0 && counts[j] === 0) j--;
+      if (j === 0 && counts[j] === 0) throw new Error('ljpeg: Huffman limiting failed (Kraft invariant broken)');
+      counts[l] -= 2;
+      counts[l - 1] += 1;
+      counts[j + 1] += 2;
+      counts[j] -= 1;
+    }
+  }
+
+  // reassign lengths: least frequent symbols take the longest codes
+  const lengthsList = [];
+  for (let l = 16; l >= 1; l--) for (let k = 0; k < counts[l]; k++) lengthsList.push(l);
+  const byWeight = [...leaves].sort((x, y) => weight[x] - weight[y] || x - y);
+  const lengths = new Map();
+  byWeight.forEach((s, i) => lengths.set(s, lengthsList[i]));
+
+  // collect real symbols per length (ascending), canonical codes
+  const countsOut = new Uint8Array(16);
+  const symbols = [];
+  for (let l = 1; l <= 16; l++) {
+    for (let s = 0; s < NSYM; s++) {
+      if (lengths.get(s) === l) { countsOut[l - 1]++; symbols.push(s); }
+    }
+  }
+  const codes = new Uint16Array(NSYM);
+  const lengthsOut = new Uint8Array(NSYM);
+  let code = 0, si = 0;
+  for (let l = 1; l <= 16; l++) {
+    for (let k = 0; k < countsOut[l - 1]; k++) {
+      const s = symbols[si++];
+      codes[s] = code++;
+      lengthsOut[s] = l;
+    }
+    code <<= 1;
+  }
+  return { counts: countsOut, symbols, codes, lengths: lengthsOut };
+}
+
+// Estimate the entropy-coded size of each predictor on a contiguous band of
+// rows and return the cheapest one. Cost = Σ freq[s] · (codeLen[s] + s) with
+// the optimal table for the band's histogram — a good proxy for the full
+// image, since prediction statistics vary slowly with the row index.
+function pickPredictor(pixels, width, height, components, precision) {
+  if (height < 2 || width < 2) return 1;
+  const band = Math.min(64, height - 1);
+  const y0 = Math.max(1, Math.min(height - band, height >> 2));
+  const y1 = Math.min(height, y0 + band);
+  const costs = [];
+  for (let p = 1; p <= 7; p++) {
+    const sink = new HistSink(components);
+    scanPass(pixels, width, components, p, precision, y0, y1, sink);
+    let cost = 0;
+    for (let c = 0; c < components; c++) {
+      const { lengths } = buildHuffmanTable(sink.freqs[c]);
+      const freq = sink.freqs[c];
+      for (let s = 0; s < 17; s++) cost += freq[s] * (lengths[s] + s);
+    }
+    costs.push(cost);
+  }
+  let best = 1;
+  for (let p = 1; p <= 7; p++) if (costs[p - 1] < costs[best - 1]) best = p;
+  return best;
+}
+
+function u16be(head, v) {
+  head.push((v >> 8) & 0xff, v & 0xff);
+}
+
+function emitDht(head, table, id) {
+  const segLen = 2 + 1 + 16 + table.symbols.length;
+  head.push(0xff, 0xc4, (segLen >> 8) & 0xff, segLen & 0xff, id); // Tc = 0 (DC), Th = id
+  for (let i = 0; i < 16; i++) head.push(table.counts[i]);
+  for (const s of table.symbols) head.push(s);
+}
+
+/**
+ * Encode interleaved samples as a lossless JPEG (SOF3) stream.
+ *
+ * @param {Uint16Array} pixels interleaved samples, width*height*components
+ * @param {object} opts {
+ *   width, height,
+ *   components: samples per pixel (1 = single-channel raw, 3 = linear RGB),
+ *   precision: bits per sample (≤ 16, DNG raw is 16),
+ *   predictor: 1..7 per T.87, or 'auto' (default: cost-estimates all seven;
+ *     DNG raw should use 1 — see src/dng_writer.js),
+ *   restartRows: rows per restart interval (default: min(8, height); restart
+ *     intervals are always emitted — flashraw's restart-free parallel decoder
+ *     stalls on large streams, and interval boundaries are what make its
+ *     multi-threaded path and error recovery possible at all)
+ * }
+ * @returns {Uint8Array} complete JPEG stream (SOI … EOI)
+ */
+export function encodeLosslessJPEG(pixels, { width, height, components = 1, precision = 16, predictor = 'auto', restartRows: restartRowsOpt } = {}) {
+  if (!(Number.isInteger(width) && width >= 1) || !(Number.isInteger(height) && height >= 1)) {
+    throw new Error(`ljpeg: bad dimensions ${width}×${height}`);
+  }
+  if (!(Number.isInteger(components) && components >= 1 && components <= 4)) {
+    throw new Error(`ljpeg: unsupported component count ${components}`);
+  }
+  if (!(Number.isInteger(precision) && precision >= 1 && precision <= 16)) {
+    throw new Error(`ljpeg: unsupported precision ${precision}`);
+  }
+  if (predictor !== 'auto' && !(Number.isInteger(predictor) && predictor >= 1 && predictor <= 7)) {
+    throw new Error(`ljpeg: predictor must be 1..7 or 'auto', got ${predictor}`);
+  }
+  if (pixels.length !== width * height * components) {
+    throw new Error(`ljpeg: expected ${width * height * components} samples, got ${pixels.length}`);
+  }
+
+  const pred = predictor === 'auto' ? pickPredictor(pixels, width, height, components, precision) : predictor;
+
+  // Restart interval: rows per interval, small enough that rows × width (the
+  // MCU count between RST markers) fits the DRI segment's 16-bit Ri field.
+  // Restart intervals are always emitted: flashraw's restart-free parallel
+  // decoder stalls on large streams, and both Adobe DNG Converter and Canon
+  // CR2 raw always use restart markers too.
+  const restartRows = restartRowsOpt > 0
+    ? Math.min(restartRowsOpt, Math.max(1, Math.floor(65535 / width)))
+    : Math.max(1, Math.min(8, Math.floor(65535 / width), height));
+
+  // histogram pass — MUST apply the same restart-interval resets as the
+  // encode pass below: residuals that only occur at interval boundaries (the
+  // base-predicted first sample of each interval) would otherwise be missing
+  // from the histogram, their category would get no Huffman code at all, and
+  // the encoder would emit an undecodable stream (modifier bits without a
+  // code). Also validates the sample range for the given precision.
+  const hist = new HistSink(components);
+  for (let y = 0; y < height; y += restartRows) {
+    scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows), hist);
+  }
+  const maxVal = (1 << precision) - 1;
+  if (precision < 16) {
+    // with full-precision predictions the modulo residual can land in any
+    // category up to P regardless of the samples' range, so histogram
+    // categories alone cannot catch out-of-range samples — check directly
+    for (let i = 0; i < pixels.length; i++) {
+      if (pixels[i] > maxVal) {
+        throw new Error(`ljpeg: samples exceed the ${precision}-bit range (max ${maxVal})`);
+      }
+    }
+  }
+
+  // per-component optimal Huffman tables
+  const tables = [];
+  for (let c = 0; c < components; c++) tables.push(buildHuffmanTable(hist.freqs[c]));
+
+  // ---- markers: SOI | SOF3 | DHT×Nf | SOS ----
+  const head = [];
+  head.push(0xff, 0xd8); // SOI
+  head.push(0xff, 0xc3); // SOF3: lossless, Huffman
+  u16be(head, 8 + 3 * components);
+  head.push(precision);
+  u16be(head, height);
+  u16be(head, width);
+  head.push(components);
+  for (let i = 0; i < components; i++) head.push(i + 1, 0x11, i); // C, H₁V₁ (no subsampling), Tq
+  for (let i = 0; i < components; i++) emitDht(head, tables[i], i);
+  // DRI: restart every few MCU rows (see restartRows above). The interval (in
+  // MCUs = pixels for a 1×1 interleaved stream) lets decoders — flashraw's
+  // parallel lossless JPEG decoder in particular — split the image into
+  // independently decodable row bands; without restart markers its band
+  // workers have no synchronisation point and the decode comes back corrupt.
+  // Between intervals the predictor history resets (first-line rules per
+  // T.81 §H.1.2.1), so each interval starts like a fresh image: negligible
+  // size cost, and what Adobe DNG Converter emits too.
+  const restartInterval = restartRows * width;
+  head.push(0xff, 0xdd); // DRI
+  u16be(head, 4);
+  u16be(head, restartInterval);
+  head.push(0xff, 0xda); // SOS (interleaved: one pixel per MCU)
+  u16be(head, 6 + 2 * components);
+  head.push(components);
+  for (let i = 0; i < components; i++) head.push(i + 1, i << 4); // Cs, Td = i, Ta = 0
+  head.push(pred, 0, 0); // Ss = predictor, Se = 0, AhAl = 0
+
+  // ---- entropy-coded data, one restart interval at a time ----
+  const bw = new BitWriter(Math.max(1 << 16, pixels.length + 4096));
+  for (let y = 0; y < height; y += restartRows) {
+    scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows),
+      new EncodeSink(tables, bw));
+    bw.flush();
+    if (y + restartRows < height) {
+      bw.marker(0xff, 0xd0 + ((y / restartRows) & 7)); // RSTn
+    }
+  }
+
+  const out = new Uint8Array(head.length + bw.len + 2);
+  out.set(head, 0);
+  out.set(bw.buf.subarray(0, bw.len), head.length);
+  out[out.length - 2] = 0xff; // EOI
+  out[out.length - 1] = 0xd9;
+  return out;
+}

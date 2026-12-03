@@ -25,7 +25,13 @@
 // instead of CFA — a "pre-demosaicked DNG" per the DNG spec. All other tags
 // (color matrix, AsShotNeutral, white/black levels, EXIF) are unchanged, so
 // RAW converters treat it like camera raw. blackLevel must be [r, g, b]
-// (one value per channel) for linear output.
+// (one value per channel) for linear output. Linear raw data is compressed
+// with lossless JPEG (ISO/IEC 14495-1, Compression tag 259 = 7, src/ljpeg.js)
+// — the same raw compression Adobe DNG Converter, Google's HDR+ linear DNGs
+// and the Burst Photo desktop app use — typically halving the download size.
+// flashraw decodes it, so the in-app Merged view and thumbnails develop the
+// compressed bytes unchanged. Bayer DNGs stay uncompressed (phone-DNG style);
+// pass compression: 'ljpeg' | 'none' to override.
 //
 // @param {Uint16Array} pixels Bayer mosaic, width*height
 // @param {object} meta {
@@ -39,6 +45,7 @@
 // @returns {Promise<Uint8Array>} DNG file bytes
 
 import { developPreview } from './raw.js'; // lazy cycle: raw.js needs writeDNG for developBayer
+import { encodeLosslessJPEG } from './ljpeg.js';
 
 // TIFF field types
 const BYTE = 1, ASCII = 2, SHORT = 3, LONG = 4, RATIONAL = 5, UNDEFINED = 7, SRATIONAL = 10;
@@ -98,7 +105,7 @@ function tiffDateTime(iso) {
   return /^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}$/.test(s) ? s : null;
 }
 
-export async function writeDNG(pixels, meta, { thumbnail = 'auto' } = {}) {
+export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression = 'auto', predictor, restartRows } = {}) {
   let thumb = ONE_PIXEL_THUMB;
   if (thumbnail === 'auto') {
     try {
@@ -109,7 +116,15 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto' } = {}) {
   } else if (thumbnail) {
     thumb = thumbnail;
   }
-  return buildDng(pixels, meta, thumb);
+  // 'auto': lossless JPEG for linear RGB output (the big pre-demosaicked
+  // downloads), uncompressed phone-DNG style Bayer otherwise.
+  const rawCompression = compression === 'auto'
+    ? (meta.linear === true ? 'ljpeg' : 'none')
+    : compression;
+  if (rawCompression !== 'ljpeg' && rawCompression !== 'none') {
+    throw new Error(`writeDNG: compression must be 'auto' | 'ljpeg' | 'none', got ${compression}`);
+  }
+  return buildDng(pixels, meta, thumb, { compression: rawCompression, predictor, restartRows });
 }
 
 // Pool the Bayer mosaic down by an EVEN factor f: output site (x, y) averages
@@ -179,7 +194,7 @@ async function developThumbnail(pixels, meta) {
   const small = meta.linear
     ? poolRgb(pixels, meta.width, meta.height, sw, sh, factor)
     : poolBayer(pixels, meta.width, meta.height, sw, sh, factor);
-  const temp = buildDng(small, { ...meta, width: sw, height: sh }, ONE_PIXEL_THUMB);
+  const temp = buildDng(small, { ...meta, width: sw, height: sh }, ONE_PIXEL_THUMB, { compression: 'none' });
   const dev = await developPreview(temp, { demosaic: meta.linear ? 'bilinear' : 'half-size' });
   const bytes = new Uint8Array(dev.width * dev.height * 3);
   for (let i = 0, j = 0; i < dev.rgba.length; i += 4) {
@@ -190,7 +205,7 @@ async function developThumbnail(pixels, meta) {
   return { width: dev.width, height: dev.height, bytes };
 }
 
-function buildDng(pixels, meta, thumb) {
+function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restartRows } = {}) {
   const thumbW = thumb.width;
   const thumbH = thumb.height;
   const thumbBytes = thumb.bytes;
@@ -201,6 +216,26 @@ function buildDng(pixels, meta, thumb) {
       : 1;
   const linear = meta.linear === true;
   const bytesPerPixel = linear ? 6 : 2; // interleaved RGB16 vs single-channel Bayer
+  const ljpeg = compression === 'ljpeg';
+  // Compress up front: the JPEG stream length feeds the IFD layout (strip byte
+  // count and file length) below. Single-component for Bayer, 3 for linear RGB.
+  const jpegBytes = ljpeg
+    ? encodeLosslessJPEG(pixels, {
+        width,
+        height,
+        components: linear ? 3 : 1,
+        // Predictor 1 (the default here) is the DNG raw convention (Adobe DNG
+        // Converter, Google HDR+ linear DNGs) and the only predictor whose
+        // restart-interval boundary handling agrees across the spec (T.81
+        // §H.1.2.1), the Adobe DNG SDK and flashraw's decoder — flashraw
+        // continues the row-above context across restarts for predictors ≥ 2
+        // instead of resetting it. Other predictors remain selectable for
+        // single-interval streams via the writeDNG `predictor` option.
+        predictor: predictor ?? 1,
+        restartRows,
+      })
+    : null;
+  const rawByteCount = ljpeg ? jpegBytes.length : width * height * bytesPerPixel;
 
   const blackLevels = Array.isArray(meta.blackLevel) ? meta.blackLevel : [meta.blackLevel];
   const perCell = !linear && blackLevels.length === 4 && blackLevels.every((b) => Number.isFinite(b));
@@ -240,13 +275,13 @@ function buildDng(pixels, meta, thumb) {
     new IFDEntry(256, LONG, [width]),                    // ImageWidth
     new IFDEntry(257, LONG, [height]),                   // ImageLength
     new IFDEntry(258, SHORT, linear ? [16, 16, 16] : [16]), // BitsPerSample
-    new IFDEntry(259, SHORT, [1]),                       // Compression: none
+    new IFDEntry(259, SHORT, [ljpeg ? 7 : 1]),              // Compression: lossless JPEG (ISO 14495-1) / none
     new IFDEntry(262, SHORT, [linear ? 34892 : 32803]),  // PhotometricInterpretation: LinearRaw / CFA
     new IFDEntry(274, SHORT, [orientation]),             // Orientation
     new IFDEntry(273, LONG, [0]),                        // StripOffsets (patched)
     new IFDEntry(277, SHORT, [linear ? 3 : 1]),          // SamplesPerPixel
     new IFDEntry(278, LONG, [height]),                   // RowsPerStrip
-    new IFDEntry(279, LONG, [width * height * bytesPerPixel]), // StripByteCounts
+    new IFDEntry(279, LONG, [rawByteCount]),             // StripByteCounts (JPEG stream when compressed)
     new IFDEntry(284, SHORT, [1]),                       // PlanarConfiguration: chunky
   ];
   if (linear) {
@@ -326,7 +361,7 @@ function buildDng(pixels, meta, thumb) {
   const rawIfdValOff = rawIfdOff + rawIfdSize;
   const thumbOffset = align2(rawIfdValOff + valuesSize(rawEntries));
   const pixelOffset = align2(thumbOffset + thumbBytes.length);
-  const fileLength = pixelOffset + width * height * bytesPerPixel;
+  const fileLength = pixelOffset + rawByteCount;
 
   const buf = new ArrayBuffer(fileLength);
   const dv = new DataView(buf);
@@ -378,12 +413,17 @@ function buildDng(pixels, meta, thumb) {
   // ---- thumbnail pixels: RGB8, display-oriented (flashraw applied the orientation) ----
   u8.set(thumbBytes, thumbOffset);
 
-  // ---- pixel data: little-endian 16-bit samples (Bayer, or interleaved RGB
+  // ---- pixel data: the raw strip — a lossless JPEG stream when compressed,
+  //      otherwise little-endian 16-bit samples (Bayer, or interleaved RGB
   //      for linear DNG output) ----
-  let p = pixelOffset;
-  for (let i = 0; i < pixels.length; i++) {
-    dv.setUint16(p, pixels[i], true);
-    p += 2;
+  if (ljpeg) {
+    u8.set(jpegBytes, pixelOffset);
+  } else {
+    let p = pixelOffset;
+    for (let i = 0; i < pixels.length; i++) {
+      dv.setUint16(p, pixels[i], true);
+      p += 2;
+    }
   }
   return new Uint8Array(buf);
 }

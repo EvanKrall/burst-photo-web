@@ -328,10 +328,19 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     prevUpRaw.buf.destroy();
 
     tileDiff = new Plane(gpu.zeros('tile-diff', nTilesX * nTilesY * nPos2d * 4), nTilesX * nPos2d, nTilesY);
-    gpu.dispatch('compute_tile_differences',
-      [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUp.buf }, { buffer: tileDiff.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-         [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, 2, downscale, useSsd]) }], [Math.ceil(nTilesX / 8), Math.ceil(nTilesY / 8), nPos2d]);
+    const ctdResources = [
+      { buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUp.buf }, { buffer: tileDiff.buf },
+      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+        [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, 2, downscale, useSsd]) },
+    ];
+    if (tile <= 32) {
+      // 25-candidate fast path (one workgroup per tile, shared union loads);
+      // the generic kernel stays for larger tiles / other search distances
+      gpu.dispatch('compute_tile_differences25', ctdResources, [nTilesX, nTilesY, 1]);
+    } else {
+      gpu.dispatch('compute_tile_differences', ctdResources,
+        [Math.ceil(nTilesX / 8), Math.ceil(nTilesY / 8), nPos2d]);
+    }
 
     const curAlign = new Plane(gpu.zeros('align-cur', nTilesX * nTilesY * 8), nTilesX, nTilesY);
     gpu.dispatch('find_best_tile_alignment',

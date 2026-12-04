@@ -291,6 +291,114 @@ fn compute_tile_differences(@builtin(global_invocation_id) gid3: vec3<u32>) {
     ctd_diff[(i32(gid3.y) * ctd_p.n_tiles_x + i32(gid3.x)) * n_pos_2d + i32(gid3.z)] = diff;
 }
 
+// ------------------------------------------------- compute_tile_differences25
+// The 25-candidate fast path (align.metal:compute_tile_differences25). Every
+// level of this pipeline searches 5×5 candidates around the upsampled parent
+// estimate, and the generic kernel above re-evaluates the full tile window
+// per candidate — 25× the pixel reads, with adjacent candidates sharing
+// 15/16 of their columns. This variant runs ONE workgroup per tile: the
+// (tile+4)² union of the 25 candidate windows is loaded into workgroup
+// storage once (out-of-frame slots get the generic kernel's 2·FLOAT16_MIN_VAL
+// sentinel, so the per-pixel score is IDENTICAL — including the OOB penalty),
+// and the 25 candidate scores are accumulated with an in-workgroup reduction.
+// The 16×16 threads each own up to a 2×2 block of tile pixels, so tile sizes
+// 8/16/32 all take this path. Same diff layout and scoring formula as the
+// generic kernel; only the summation order differs, so scores agree to float
+// rounding.
+// Params (32 bytes): level_w, level_h, n_tiles_x, n_tiles_y, tile_size,
+//                    search_dist (unused, kept for layout parity), downscale, weight_ssd
+struct Ctd25Params {
+    level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
+    tile: i32, search_dist: i32, downscale: i32, weight_ssd: i32,
+};
+@group(0) @binding(0) var<storage, read>       ctd25_ref:  array<f32>;
+@group(0) @binding(1) var<storage, read>       ctd25_comp: array<f32>;
+@group(0) @binding(2) var<storage, read>       ctd25_prev: array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read_write> ctd25_diff: array<f32>;
+@group(0) @binding(4) var<uniform>             ctd25_p:    Ctd25Params;
+
+var<workgroup> ctd25_B:   array<f32, 1296>;   // (tile+4)² union, max tile 32
+var<workgroup> ctd25_red: array<f32, 256>;
+
+@compute @workgroup_size(16, 16)
+fn compute_tile_differences25(@builtin(local_invocation_id) lid: vec3<u32>,
+                              @builtin(workgroup_id) wid: vec3<u32>) {
+    let P = ctd25_p;
+    let tx = i32(wid.x);
+    let ty = i32(wid.y);
+    if (tx >= P.n_tiles_x || ty >= P.n_tiles_y) { return; }
+    let tile = P.tile;
+    let U = tile + 4;                 // union region edge (12/20/36 for tile 8/16/32)
+    let lix = lid.y * 16u + lid.x;    // 0..255, row-major
+    let li = i32(lid.y);
+    let lj = i32(lid.x);
+    let wide = tile > 16;             // tile 32: each thread owns a 2×2 pixel block
+
+    let x0 = tx * tile / 2;
+    let y0 = ty * tile / 2;
+    let prev = ctd25_prev[ty * P.n_tiles_x + tx];
+    let D = P.downscale * prev.x;     // candidate base shift from the parent level
+    let E = P.downscale * prev.y;
+
+    // each thread's ref pixels (identical pairing to the generic kernel)
+    var r0 = 0.0; var r1 = 0.0; var r2 = 0.0; var r3 = 0.0;
+    if (li < tile && lj < tile) { r0 = ctd25_ref[(y0 + li) * P.level_w + x0 + lj]; }
+    if (wide) {
+        if (li + 16 < tile && lj < tile) { r1 = ctd25_ref[(y0 + li + 16) * P.level_w + x0 + lj]; }
+        if (li < tile && lj + 16 < tile) { r2 = ctd25_ref[(y0 + li) * P.level_w + x0 + lj + 16]; }
+        if (li + 16 < tile && lj + 16 < tile) { r3 = ctd25_ref[(y0 + li + 16) * P.level_w + x0 + lj + 16]; }
+    }
+
+    // cooperative load of the union comp region; out-of-frame slots take the
+    // sentinel so score(ref, sentinel) == the generic kernel's OOB penalty
+    let U2 = U * U;
+    for (var t = i32(lix); t < U2; t += 256) {
+        let uy = t / U;
+        let ux = t - uy * U;
+        let cx = x0 + D - 2 + ux;
+        let cy = y0 + E - 2 + uy;
+        var v = 2.0 * FLOAT16_MIN_VAL;
+        if (cx >= 0 && cy >= 0 && cx < P.level_w && cy < P.level_h) {
+            v = ctd25_comp[cy * P.level_w + cx];
+        }
+        ctd25_B[t] = v;
+    }
+    workgroupBarrier();
+
+    let w_ssd = f32(P.weight_ssd);
+    for (var c = 0; c < 25; c++) {
+        let dx = c % 5 - 2;
+        let dy = c / 5 - 2;
+        var contrib = 0.0;
+        if (li < tile && lj < tile) {
+            let d = abs(r0 - ctd25_B[(li + dy + 2) * U + (lj + dx + 2)]);
+            contrib = contrib + (1.0 - w_ssd) * d + w_ssd * d * d;
+        }
+        if (wide) {
+            if (li + 16 < tile && lj < tile) {
+                let d = abs(r1 - ctd25_B[(li + 16 + dy + 2) * U + (lj + dx + 2)]);
+                contrib = contrib + (1.0 - w_ssd) * d + w_ssd * d * d;
+            }
+            if (li < tile && lj + 16 < tile) {
+                let d = abs(r2 - ctd25_B[(li + dy + 2) * U + (lj + 16 + dx + 2)]);
+                contrib = contrib + (1.0 - w_ssd) * d + w_ssd * d * d;
+            }
+            if (li + 16 < tile && lj + 16 < tile) {
+                let d = abs(r3 - ctd25_B[(li + 16 + dy + 2) * U + (lj + 16 + dx + 2)]);
+                contrib = contrib + (1.0 - w_ssd) * d + w_ssd * d * d;
+            }
+        }
+        ctd25_red[lix] = contrib;
+        workgroupBarrier();
+        if (lix == 0u) {
+            var s = 0.0;
+            for (var t = 0u; t < 256u; t = t + 1u) { s = s + ctd25_red[t]; }
+            ctd25_diff[(ty * P.n_tiles_x + tx) * 25 + c] = s;
+        }
+        workgroupBarrier();
+    }
+}
+
 // ================================================== find_best_tile_alignment
 // Port of align.metal:find_best_tile_alignment (verbatim).
 // Params: n_tiles_x, n_pos_1d, search_dist, downscale

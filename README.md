@@ -408,7 +408,7 @@ Full Metal kernel census of Burst Photo (52 kernels) and their PoC status:
 | `avg_pool` | 2D average-pooling for pyramid levels | ✅ ported |
 | `avg_pool_normalization` | same + per-channel color-factor normalization (bracketed/non-Bayer) | ❌ not needed |
 | `compute_tile_differences` | per-tile, per-candidate-offset cost (generic search distance), L1/L2 | ✅ ported |
-| `compute_tile_differences25` | optimized variant for the always-25-candidate case | ❌ optimization only |
+| `compute_tile_differences25` | optimized variant for the always-25-candidate case: one workgroup per tile, the (tile+4)² union of candidate windows loaded once into workgroup storage (tile ≤ 32; larger tiles and other search distances take the generic kernel) | ✅ ported |
 | `compute_tile_differences_exposure25` | 25-candidate variant with exposure weighting (bracketing) | ❌ bracketing out of scope |
 | `correct_upsampling_error` | re-tests 3 candidate alignments per tile to fix upsampled borders | ✅ ported |
 | `find_best_tile_alignment` | argmin over candidate costs → alignment vector | ✅ ported |
@@ -660,8 +660,11 @@ when the K full frames don't fit the GPU-side budget (~1.5 GB).
 
 ## PoC simplifications (vs Burst Photo / the SR paper)
 
-1. Generic `compute_tile_differences` instead of the 25-candidate fast path
-   (correct but slower; costs ~25× full-tile evaluations per level).
+1. Generic `compute_tile_differences` remains as the reference/fallback path;
+   every pipeline search now runs the 25-candidate fast path
+   (`compute_tile_differences25`, ported 2025 — one workgroup per tile with
+   shared union-window loads, ~an order of magnitude less memory traffic at
+   the finest pyramid level).
 2. No hot-pixel suppression, no exposure correction, no bracketing.
 3. Out-of-bounds reads clamp to edge (Metal returns 0) — border pixels only.
    Unlike Metal's exact `dispatchThreads`, WebGPU always launches whole
@@ -726,7 +729,6 @@ when the K full frames don't fit the GPU-side budget (~1.5 GB).
   `src/raw.js` uses; cancellation additionally needs COOP/COEP for the
   SharedArrayBuffer cancel flag). Threads need COOP/COEP headers; without
   them the single-threaded build is used and "nothing else changes".
-- `compute_tile_differences25` (the 25-candidate fast path)
 - Exposure bracketing + exposure correction
 - Hot-pixel suppression
 - Super-resolution polish: surface the sub-pixel LK flow in the inspector

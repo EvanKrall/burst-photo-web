@@ -60,7 +60,7 @@ try {
   await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
 
   const out = await page.evaluate(async () => {
-    const { initGPU, GPUContext } = await import('/src/gpu.js');
+    const { initGPU, GPUContext, packUniforms } = await import('/src/gpu.js');
     const { WGSL } = await import('/src/kernels.js');
     const { alignMergeLkr, makeNotchScratch, notchPlane, notchParams, hotParams } =
       await import('/src/merge_lkreloaded.js');
@@ -438,6 +438,66 @@ try {
       xbuf.destroy(); kbuf.destroy(); halo.destroy(); hotn.destroy();
     }
 
+    // T14: compute_tile_differences25 ≡ compute_tile_differences — the
+    // 25-candidate fast path vs the generic kernel on identical inputs, at
+    // tile sizes 8/16/32 (the pipeline's set), with prev shifts that push
+    // many comp windows out of frame (sentinel path) and textured planes.
+    {
+      const Wl = 512, Hl = 384;
+      const rndA = (() => { let s = 987654321 >>> 0; return () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; }; })();
+      const refP = new Float32Array(Wl * Hl), compP = new Float32Array(Wl * Hl);
+      for (let y = 0; y < Hl; y++)
+        for (let x = 0; x < Wl; x++) {
+          const v = 0.25 + 0.2 * Math.sin(x * 0.11) * Math.cos(y * 0.13) + 0.1 * Math.sin((x + y) * 0.31) + rndA() * 0.02;
+          refP[y * Wl + x] = v;
+          const xs = Math.min(Math.max(x - 3, 0), Wl - 1), ys = Math.min(Math.max(y - 2, 0), Hl - 1);
+          compP[y * Wl + x] = 0.25 + 0.2 * Math.sin(xs * 0.11) * Math.cos(ys * 0.13) + 0.1 * Math.sin((xs + ys) * 0.31) + rndA() * 0.02;
+        }
+      const refB = gpu.storageFromData('lkr-a25-ref', refP);
+      const compB = gpu.storageFromData('lkr-a25-comp', compP);
+      const res = { maxAbs: 0, maxRel: 0, argminMismatch: 0, tiles: 0 };
+      for (const tile of [8, 16, 32]) {
+        const nx = Math.floor(Wl / (tile / 2)) - 1, ny = Math.floor(Hl / (tile / 2)) - 1;
+        // prev grid: random small shifts so candidate bases differ per tile;
+        // large values push windows OOB to exercise the sentinel path
+        const prev = new Int32Array(nx * ny * 2);
+        for (let i = 0; i < nx * ny; i++) { prev[2 * i] = Math.round(rndA() * 8 - 4); prev[2 * i + 1] = Math.round(rndA() * 8 - 4); }
+        const prevB = gpu.storageFromData('lkr-a25-prev', prev);
+        const diffBytes = nx * ny * 25 * 4;
+        const diffG = gpu.makeBuffer('lkr-a25-diff-g', diffBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+        const diff25 = gpu.makeBuffer('lkr-a25-diff-25', diffBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+        const uni = { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+          [Wl, Hl, nx, ny, tile, 2, 1, 1]) };   // downscale 1, weight_ssd 1 (L2) — both modes share the formula
+        gpu.dispatch('compute_tile_differences',
+          [{ buffer: refB }, { buffer: compB }, { buffer: prevB }, { buffer: diffG }, uni],
+          [Math.ceil(nx / 8), Math.ceil(ny / 8), 25]);
+        gpu.dispatch('compute_tile_differences25',
+          [{ buffer: refB }, { buffer: compB }, { buffer: prevB }, { buffer: diff25 }, uni],
+          [nx, ny, 1]);
+        const g = new Float32Array(await gpu.readBack(diffG, diffBytes));
+        const f = new Float32Array(await gpu.readBack(diff25, diffBytes));
+        let maxAbs = 0, maxVal = 0, mismatch = 0;
+        for (let ti = 0; ti < nx * ny; ti++) {
+          let gMin = Infinity, gArg = 0, fMin = Infinity, fArg = 0;
+          for (let c = 0; c < 25; c++) {
+            const gv = g[ti * 25 + c], fv = f[ti * 25 + c];
+            maxAbs = Math.max(maxAbs, Math.abs(gv - fv));
+            maxVal = Math.max(maxVal, Math.abs(gv));
+            if (gv < gMin) { gMin = gv; gArg = c; }
+            if (fv < fMin) { fMin = fv; fArg = c; }
+          }
+          if (gArg !== fArg) mismatch++;
+        }
+        res.tiles += nx * ny;
+        res.maxAbs = Math.max(res.maxAbs, maxAbs);
+        res.maxRel = Math.max(res.maxRel, maxAbs / Math.max(maxVal, 1e-9));
+        res.argminMismatch += mismatch;
+        prevB.destroy(); diffG.destroy(); diff25.destroy();
+      }
+      refB.destroy(); compB.destroy();
+      t.align25 = res;
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -507,6 +567,10 @@ try {
     check('T13 clip-halo keep: 1 hot pixel, 7×7 = 49 halo pixels, pre-notch values restored exactly',
       t.halo.cnt === 1 && t.halo.nHalo === 49 && t.halo.bad === 0,
       `cnt=${t.halo.cnt} nHalo=${t.halo.nHalo} bad=${t.halo.bad}`);
+    check('T14 tile-differences25 ≡ generic kernel (scores to float rounding, same argmin)',
+      t.align25.maxRel < 1e-5 && t.align25.argminMismatch === 0,
+      `tiles=${t.align25.tiles} maxAbs=${t.align25.maxAbs?.toExponential(2)} `
+        + `maxRel=${t.align25.maxRel?.toExponential(2)} argminMismatch=${t.align25.argminMismatch}`);
     console.log('timings:', JSON.stringify(out.timings));
     console.log('noise fit:', JSON.stringify(out.noise, (k, v) => typeof v === 'number' ? +v.toPrecision(4) : v));
     console.log('params:', JSON.stringify(out.params));

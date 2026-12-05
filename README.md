@@ -768,9 +768,12 @@ when the K full frames don't fit the GPU-side budget (~1.5 GB).
 `node test/tools/lkr_raf_bench.mjs` runs the same merge end-to-end on a real
 Fujifilm X-Trans burst (RAFs from `~/Downloads/Fuji RAWs/`, decoded through
 the app's flashraw pool, cropped to a workable window): it writes the app's
-linear DNG plus a developed PNG preview and checks the output is finite with
-a near-static solver motion field — the manual end-to-end check behind the
-T18 synthetic guarantees.
+linear DNG plus a developed PNG preview and checks the output is finite and
+that the solver's per-frame affine translations track the independently
+measured inter-frame shifts — the test burst is handheld (~120 px between
+frames), so a static-camera assumption would be vacuous; only a solver that
+actually recovers the measured motion passes. This is the real-data end-to-end
+check behind the T18 synthetic guarantees.
 
 ## PoC simplifications (vs Burst Photo / the SR paper)
 

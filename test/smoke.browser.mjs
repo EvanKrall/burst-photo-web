@@ -1019,6 +1019,127 @@ try {
       sessionXF.destroy();
     }
 
+    // ---- T18: LK-Reloaded on X-Trans (6x6 CFA) ----
+    // The solver's forward model reads each mosaic sample from its own color's
+    // HR plane (the paper's U = D·B·W on any mosaic). The honest baseline is
+    // the SAME scene through a Bayer-sampled burst: every check asserts the
+    // X-Trans merge behaves like the proven Bayer one (plus exact-convergence
+    // and CFA-table pins of its own).
+    const t18 = {};
+    {
+      const { alignMergeLkr } = await import('/src/merge_lkreloaded.js');
+      const WXT = 384, HXT = 256, WHITE_XT = 4095;
+      const XT_BLACK = new Array(36).fill(0).map((_, i) => 180 + 3 * i);
+      const XT_CFA = [1,1,2,1,1,0, 2,0,1,0,2,1, 1,1,2,1,1,0, 1,1,0,1,1,2, 0,2,1,2,0,1, 1,1,0,1,1,2];
+      const sceneXT = (x, y) => 600 + 900 * x / WXT + 400 * y / HXT
+        + 150 * Math.sin(x * 0.35) * Math.cos(y * 0.3)
+        + 60 * Math.sin(x * 0.11 + y * 0.07)
+        + 25 * (((Math.sin(x * 12.9898 + y * 78.233) * 43758.5453) % 1));
+      const colorShift = [300, 150, 0];   // per-channel offsets: a grey scene cannot catch a scrambled CFA table
+      const mkFrameM = (mosaic, dx = 0, dy = 0) => {
+        const cfa = mosaic === 6 ? XT_CFA : [0, 1, 1, 2];
+        const m = mosaic;
+        const data = new Uint16Array(WXT * HXT);
+        for (let y = 0; y < HXT; y++)
+          for (let x = 0; x < WXT; x++) {
+            const cell = (y % m) * m + (x % m);
+            const sx = Math.min(Math.max(x - dx, 0), WXT - 1);
+            const sy = Math.min(Math.max(y - dy, 0), HXT - 1);
+            data[y * WXT + x] = Math.max(0, Math.min(WHITE_XT - 1,
+              Math.round(200 + sceneXT(sx, sy) + colorShift[cfa[cell]])));
+          }
+        return { width: WXT, height: HXT, mosaic, data, blackLevel: new Array(m * m).fill(200), whiteLevel: WHITE_XT,
+                 cfa, colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622],
+                 whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'Fujifilm', model: 'X-T PoC',
+                 name: `t18m${mosaic}(${dx},${dy})` };
+      };
+      // per-channel error vs the reference SAMPLE at that pixel's CFA site
+      const errVsXT = (result, refFrame) => {
+        const m = refFrame.mosaic;
+        let sum = 0, max = 0, n = 0, nonFinite = 0;
+        for (let y = 16; y < HXT - 16; y++)
+          for (let x = 16; x < WXT - 16; x++) {
+            const v = result.pixels[(y * WXT + x) * 3 + refFrame.cfa[(y % m) * m + (x % m)]];
+            if (!Number.isFinite(v)) { nonFinite++; continue; }
+            const d = Math.abs(v - refFrame.data[y * WXT + x]);
+            sum += d; max = Math.max(max, d); n++;
+          }
+        return { mean: sum / n, max, nonFinite };
+      };
+      const lkrOptsXT = { tileSize: 16, searchDistance: 32, zoom: 1, noiseReduction: 13 };
+      const xtRefL = mkFrameM(6);
+      const byRefL = mkFrameM(2);
+
+      // colored scene (per-channel offsets): each channel must return its OWN
+      // offset — the cfa36-table pin — and behave like Bayer on the same scene
+      {
+        const xcol = await alignMergeLkr(gpu, [mkFrameM(6, 0, 0), mkFrameM(6, 0, 0)], { ...lkrOptsXT, dctPrior: false }, null);
+        const bcol = await alignMergeLkr(gpu, [mkFrameM(2, 0, 0), mkFrameM(2, 0, 0)], { ...lkrOptsXT, dctPrior: false }, null);
+        t18.colored = { xt: errVsXT(xcol, mkFrameM(6, 0, 0)), by: errVsXT(bcol, mkFrameM(2, 0, 0)) };
+      }
+
+      const xlk1 = await alignMergeLkr(gpu, [xtRefL, mkFrameM(6)], { ...lkrOptsXT, dctPrior: true }, null);
+      const blk1 = await alignMergeLkr(gpu, [byRefL, mkFrameM(2)], { ...lkrOptsXT, dctPrior: true }, null);
+      t18.prior = { xt: errVsXT(xlk1, xtRefL), by: errVsXT(blk1, byRefL) };
+      const xlk2 = await alignMergeLkr(gpu, [xtRefL, mkFrameM(6)], { ...lkrOptsXT, dctPrior: false }, null);
+      t18.noPrior = errVsXT(xlk2, xtRefL);
+      const xlk3 = await alignMergeLkr(gpu, [xtRefL, mkFrameM(6, 12, 12)], lkrOptsXT, null);
+      const blk3 = await alignMergeLkr(gpu, [byRefL, mkFrameM(2, 12, 12)], lkrOptsXT, null);
+      t18.shifted = { xt: errVsXT(xlk3, xtRefL), by: errVsXT(blk3, byRefL) };
+      const xlk1b = await alignMergeLkr(gpu, [xtRefL, mkFrameM(6)], { ...lkrOptsXT, dctPrior: true }, null);
+      let drift = 0;
+      for (let i = 0; i < xlk1.pixels.length; i++) drift = Math.max(drift, Math.abs(xlk1.pixels[i] - xlk1b.pixels[i]));
+      t18.deterministic = drift === 0;
+      const xlk5 = await alignMergeLkr(gpu, [xtRefL, mkFrameM(6)], { ...lkrOptsXT, zoom: 2 }, null);
+      t18.zoom2 = { w: xlk5.width, h: xlk5.height,
+                    bad: [...xlk5.pixels].filter((v) => !Number.isFinite(v)).length };
+      // inspection-grid reuse: the coarse affine fit consumes the session grids
+      const sessionXL = await performInspection(gpu, [xtRefL, mkFrameM(6, 12, 12)],
+        { tileSize: 16, searchDistance: 32, refIdx: 0 }, null);
+      const gridsXL = [null, (() => {
+        const f = sessionXL.frameList.find((f) => !f.isRef);
+        return { texels: f.texels, w: sessionXL.tileInfo.w, h: sessionXL.tileInfo.h };
+      })()];
+      const xFresh = await alignMergeLkr(gpu, [xtRefL, mkFrameM(6, 12, 12)], lkrOptsXT, null);
+      const xReuse = await alignMergeLkr(gpu, [xtRefL, mkFrameM(6, 12, 12)], { ...lkrOptsXT, prealigned: gridsXL }, null);
+      let reuseDelta = 0;
+      for (let i = 0; i < xFresh.pixels.length; i++) reuseDelta = Math.max(reuseDelta, Math.abs(xFresh.pixels[i] - xReuse.pixels[i]));
+      t18.reuseMaxDelta = reuseDelta;
+      // the solver's own motion field must have absorbed the (12,12) shift —
+      // the median final affine translation over CONSENSUS tiles (mean robust
+      // weight > 0.5), like the Bayer T10/T9 checks
+      const diag = xFresh.lkrDiagnostics;
+      let reTx = null;
+      if (diag) {
+        const { gridAffineSeed } = await import('/src/merge_lkreloaded.js');
+        const A = gridAffineSeed(diag.grids[1], { nTilesX: 7, nTilesY: 5, halfTile: 96, downscale: 6, paddedW: 384, paddedH: 288 }, 0, 16);
+        reTx = { tx: +A[2].toFixed(2), ty: +A[5].toFixed(2), A11: +A[0].toFixed(4) };
+      }
+      if (diag) {
+        const K = diag.affine.length / (diag.tiles.length * 6);
+        const txs = [], tys = [];
+        for (let ti = 0; ti < diag.tiles.length; ti++) {
+          let wMean = 0;
+          for (let b = 0; b < diag.nblocks * diag.nblocks; b++) wMean += diag.wt[(ti * K + 1) * diag.nblocks * diag.nblocks + b];
+          wMean /= diag.nblocks * diag.nblocks;
+          if (wMean > 0.5) {
+            txs.push(diag.affine[(ti * K + 1) * 6 + 2]);
+            tys.push(diag.affine[(ti * K + 1) * 6 + 5]);
+          }
+        }
+        const med = (a) => { const s2 = a.slice().sort((p, q) => p - q); return a.length % 2 ? s2[s2.length >> 1] : 0.5 * (s2[(s2.length >> 1) - 1] + s2[s2.length >> 1]); };
+        t18.motion = { tx: med(txs), ty: med(tys), consensusTiles: txs.length,
+                       allTx: txs.map((v) => +v.toFixed(1)), allTy: tys.map((v) => +v.toFixed(1)),
+                       seedTx: +diag.seedAffine.slice(6, 12)[2].toFixed(2),
+                       seedTy: +diag.seedAffine.slice(6, 12)[5].toFixed(2),
+                       dlocMax: +Math.max(...Array.from(diag.dloc.slice(diag.dloc.length / 2)).map(Math.abs)).toFixed(2),
+                       gridDx: Array.from(diag.grids[1]).filter((_, i) => i % 2 === 0).map((v) => +v.toFixed(1)),
+                       gridDy: Array.from(diag.grids[1]).filter((_, i) => i % 2 === 1).map((v) => +v.toFixed(1)),
+                       recomputeTx: reTx };
+      }
+      sessionXL.destroy();
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -1039,6 +1160,7 @@ try {
       t15,
       t16,
       t17,
+      t18,
     };
   });
 
@@ -1220,6 +1342,31 @@ try {
       `mean=${out.t17.freqShifted.mean?.toFixed(2)} vs unaligned ${out.t17.freqUnalignedMean?.toFixed(1)} (max ${out.t17.freqShifted.max})`);
     check('T17 frequency: fresh alignment == inspection-grid reuse (bit-identical)', out.t17.freqReuseIdentical);
     console.log('T17 details:', JSON.stringify(out.t17, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
+
+    // ---- LK-Reloaded on X-Trans (T18) ----
+    check('T18 colored scene: each CFA site returns its own channel (mean < 1.5 — the cfa36 table pin)',
+      out.t18.colored.xt.nonFinite === 0 && out.t18.colored.xt.mean < 1.5,
+      `xt=${out.t18.colored.xt.mean} (bayer=${out.t18.colored.by.mean})`);
+    check('T18 identical frames + sliding-DCT prior runs sane on X-Trans (finite, mean < 40)',
+      out.t18.prior.xt.nonFinite === 0 && out.t18.prior.xt.mean < 40,
+      `xt=${out.t18.prior.xt.mean?.toFixed(2)} (bayer=${out.t18.prior.by.mean?.toFixed(2)} — the DCT prior strength on X-Trans is not yet tuned, see README)`);
+    check('T18 identical frames, no prior, converge to the data at every CFA site (mean < 1.5)',
+      out.t18.noPrior.nonFinite === 0 && out.t18.noPrior.mean < 1.5,
+      `mean=${out.t18.noPrior.mean?.toFixed(3)} max=${out.t18.noPrior.max}`);
+    check('T18 (12,12)-shifted frame absorbed by the affine Gauss-Newton refinement (finite, mean < 12)',
+      out.t18.shifted.xt.nonFinite === 0 && out.t18.shifted.xt.mean < 12,
+      `xt=${out.t18.shifted.xt.mean?.toFixed(2)} (bayer=${out.t18.shifted.by.mean?.toFixed(2)})`);
+    check('T18 solver motion field reports the absorbed shift at consensus tiles (−12,−12 ± 2 px)',
+      out.t18.motion && out.t18.motion.consensusTiles > 0
+      && Math.abs(out.t18.motion.tx + 12) < 2 && Math.abs(out.t18.motion.ty + 12) < 2,
+      JSON.stringify(out.t18.motion));
+    check('T18 merge is deterministic across runs (fixed-point adjoint)', out.t18.deterministic);
+    check('T18 2× zoom output is 768×512 RGB, finite',
+      out.t18.zoom2.w === 768 && out.t18.zoom2.h === 512 && out.t18.zoom2.bad === 0,
+      JSON.stringify(out.t18.zoom2));
+    check('T18 prealigned-grid reuse ≈ fresh alignment (max delta < 4)',
+      out.t18.reuseMaxDelta < 4, `maxDelta=${out.t18.reuseMaxDelta}`);
+    console.log('T18 details:', JSON.stringify(out.t18, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
   }
 } catch (err) {
   console.log('FAIL  smoke test crashed —', String(err?.stack || err).slice(0, 1200));

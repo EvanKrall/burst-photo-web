@@ -252,21 +252,23 @@ async function loadFiles(fileList) {
         : `${Math.min(...bl)}–${Math.max(...bl)} (${bl.length} values)`;
       log(`${f.name}: ${frame.width}x${frame.height}, black=${blackSummary}, white=${frame.whiteLevel} (${ms} ms)`);
     }
-    // The super-resolution and LK-Reloaded merges demosaic through the Bayer 2x2 quad
-    // structure — they stay Bayer-only. On an X-Trans burst, fall back to the Fast
-    // algorithm and grey the RGB-output options out for this session.
+    // The Wronski super-resolution merge demosaics through the Bayer 2x2 quad
+    // structure — it stays Bayer-only. LK-Reloaded generalizes (its forward
+    // model reads each mosaic sample from its own color's HR plane). On an
+    // X-Trans burst, fall back to the Fast algorithm if a Bayer-only option is
+    // selected and grey just the super-res options out for this session.
     const xtrans = (loadedFrames[0].mosaic ?? 2) === 6;
-    for (const value of ['sr1', 'sr2', 'sr3', 'lk1', 'lk2']) {
+    for (const value of ['sr1', 'sr2', 'sr3']) {
       const opt = document.getElementById('mergeAlgorithm').querySelector(`option[value="${value}"]`);
       if (opt) opt.disabled = xtrans;
     }
     if (xtrans) {
       const sel = document.getElementById('mergeAlgorithm');
-      if (sel.value.startsWith('sr') || sel.value.startsWith('lk')) {
+      if (sel.value.startsWith('sr')) {
         sel.value = 'fast';
         saveSettings();
       }
-      log('Fujifilm X-Trans (6x6 CFA) burst detected — merging with the Fast (spatial) and Higher quality (frequency) algorithms. Super-resolution and LK-Reloaded stay Bayer-only.');
+      log('Fujifilm X-Trans (6x6 CFA) burst detected — merging with the Fast (spatial), Higher quality (frequency) and LK-Reloaded algorithms. The Wronski super-resolution stays Bayer-only.');
     } else {
       // re-enable the RGB-output options a previous X-Trans burst in this session may
       // have disabled
@@ -615,16 +617,18 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   const refMeta = frames[0];
   const n = frames.length;
   const isLinear = algorithm === 'sr' || algorithm === 'lkr';   // full RGB (linear DNG) — black level per channel
-  // The RGB-output merges demosaic through the Bayer 2x2 quad structure: a non-Bayer
-  // mosaic cannot feed them (the UI greys them out; this is the defensive backstop).
-  if (isLinear && (refMeta.mosaic ?? 2) !== 2) {
-    throw new Error('Super-resolution and LK-Reloaded merges need Bayer (2x2 CFA) frames — X-Trans bursts merge with Fast or Higher quality.');
+  // The Wronski super-resolution merge demosaics through the Bayer 2x2 quad
+  // structure: a non-Bayer mosaic cannot feed it (the UI greys it out on
+  // X-Trans; this is the defensive backstop). LK-Reloaded handles any mosaic.
+  if (algorithm === 'sr' && (refMeta.mosaic ?? 2) !== 2) {
+    throw new Error('The Wronski super-resolution merge needs Bayer (2x2 CFA) frames — X-Trans bursts merge with Fast, Higher quality or LK-Reloaded.');
   }
   const srBlack3 = isLinear
     ? (() => {
         const sum = [0, 0, 0], cnt = [0, 0, 0];
-        const cfa = Array.isArray(refMeta.cfa) && refMeta.cfa.length === 4 ? refMeta.cfa : [0, 1, 1, 2];
-        for (let i = 0; i < 4; i++) { const c = Math.min(2, Math.max(0, cfa[i] | 0)); sum[c] += refMeta.blackLevel[i]; cnt[c] += 1; }
+        const m = refMeta.mosaic ?? 2;
+        const cfa = Array.isArray(refMeta.cfa) && refMeta.cfa.length === m * m ? refMeta.cfa : [0, 1, 1, 2];
+        for (let i = 0; i < cfa.length; i++) { const c = Math.min(2, Math.max(0, cfa[i] | 0)); sum[c] += refMeta.blackLevel[i]; cnt[c] += 1; }
         return sum.map((s, c) => s / Math.max(1, cnt[c]));
       })()
     : null;

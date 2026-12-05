@@ -13,10 +13,11 @@
 //   2. Per-tile reconstruction (half-quadratic splitting). Overlapping 512-px
 //      tiles solve 1/2 Σ_k ||y_k − U_pk x||² + λφ(x) by alternating
 //        a) image steps: residual + exact adjoint of the RAW forward model
-//           U = D·B·W (affine warp, box integration, Bayer sampling) with a
-//           gradient step z <- z − η[Uᵀ(Uz−y) + μ(z−x)], η = 1.8/(L+μ), the
-//           L bound from the coverage max (Schur bound), on a fixed-point
-//           int32 accumulation (order-independent);
+//           U = D·B·W (affine warp, box integration, per-sample CFA sampling:
+//           Bayer 2x2 or X-Trans 6x6 — each LR sample reads the HR plane of
+//           its own color) with a gradient step z <- z − η[Uᵀ(Uz−y) + μ(z−x)],
+//           η = 1.8/(L+μ), the L bound from the coverage max (Schur bound),
+//           on a fixed-point int32 accumulation (order-independent);
 //        b) an x-step: the repo's non-learned sliding-DCT prior (8×8 sliding
 //           orthonormal DCT, stride 4, empirical-Wiener shrinkage in
 //           luma/chroma, Hann overlap-add), scheduled on alternating
@@ -68,8 +69,9 @@
 //   * One GPU worker (the browser context is single-threaded); tiles run
 //     sequentially, blended deterministically in job order like the original.
 //
-// frames: [{ width, height, data: Uint16Array (Bayer), blackLevel[4],
-//            whiteLevel, cfa[4], whiteBalance, whiteBalanceApplied }]
+  // frames: [{ width, height, data: Uint16Array (Bayer / X-Trans mosaic),
+  //            blackLevel: number[mosaic²], whiteLevel, cfa: number[mosaic²],
+  //            whiteBalance, whiteBalanceApplied }]
 // options: { zoom: 1|2, noiseReduction: 0..23 (scales the prior strength,
 //            13 = the repo's tuned value), dctPrior: bool (default true),
 //            tileSize/searchDistance (feed the coarse block matcher),
@@ -232,6 +234,40 @@ export function buildLkrWarpedThumbnails(diag, frames, { width = 64 } = {}) {
 //    the comp→ref residual −(d − p) with p = (A − I)u the affine prediction.
 
 /**
+ * Grid-node geometry shared by the seed helpers — the placement of node g's
+ * center in PADDED sensor px, matching the warp kernel that consumes the
+ * grid (warp_bayer vs warp_xtrans, chosen by `xtrans` = downscale !== 2):
+ *  * Bayer: node g sits at (g+1)·halfTile − 0.5 (warp_bayer's bilinear grid,
+ *    pitch halfTile = tileSize sensor px).
+ *  * X-Trans: tile g's CENTER sits at floor(ths + g/(n−1)·(W − tw − 1)) on a
+ *    normalized span (tw = halfTile = 6·tileSize sensor px, ths = tw/2) — a
+ *    pitch of ≈ halfTile/2, NOT halfTile: seed samples pinned at the Bayer
+ *    pitch would attribute flows measured near the frame center to positions
+ *    up to 2× farther out and inflate any rotation/scale in the affine.
+ * `locate` is the inverse: nearest node for a padded sensor position.
+ */
+function gridNodes(nTiles, halfTile, paddedLen, xtrans) {
+  const n = Math.max(1, nTiles);
+  const centers = new Float64Array(n);
+  let locate;
+  if (!xtrans) {
+    for (let g = 0; g < n; g++) centers[g] = (g + 1) * halfTile - 0.5;
+    locate = (x) => Math.round((x + 0.5) / halfTile - 1);
+  } else {
+    const ths = halfTile / 2;
+    // padded frames are multiples of the tile factor, so span ≥ 0 whenever the
+    // grid exists at all; guard anyway (degenerate single-node grids)
+    const span = Math.max(1, paddedLen - halfTile - 1);
+    for (let g = 0; g < n; g++) {
+      centers[g] = Math.floor(ths + (n > 1 ? (g * span) / (n - 1) : 0));
+    }
+    locate = (x) => Math.round(((x - ths) * (n - 1)) / span);
+  }
+  const clamp = (g) => Math.min(n - 1, Math.max(0, g));
+  return { centers, locate: (x) => clamp(locate(x)) };
+}
+
+/**
  * Robust LS affine (comp→ref, 6 params) over the grid's per-node flows.
  * RANSAC over node triplets first (deterministic PRNG): the pyramid's integer
  * argmin flips ±1-2 texels on a sizable fraction of nodes under noise — too
@@ -239,15 +275,17 @@ export function buildLkrWarpedThumbnails(diag, frames, { width = 64 } = {}) {
  * gathers a large consensus. The winning inlier set gets a least-squares fit,
  * then one tightening round. Small grids fall back to plain LS + gates.
  */
-export function gridAffineSeed(tex, { nTilesX, nTilesY, halfTile, downscale }, padX, padY) {
+export function gridAffineSeed(tex, { nTilesX, nTilesY, halfTile, downscale, paddedW, paddedH }, padX, padY) {
+  const nx = gridNodes(nTilesX, halfTile, paddedW ?? (nTilesX + 1) * halfTile / 2, downscale !== 2);
+  const ny = gridNodes(nTilesY, halfTile, paddedH ?? (nTilesY + 1) * halfTile / 2, downscale !== 2);
   const samples = [];
   for (let ty = 0; ty < nTilesY; ty++)
     for (let tx = 0; tx < nTilesX; tx++) {
       const o = (ty * nTilesX + tx) * 2;
       const fx = tex[o], fy = tex[o + 1];
       if (Math.abs(fx) > 1e6 || Math.abs(fy) > 1e6) continue;   // unset texel
-      const ux = (tx + 1) * halfTile - 0.5 - padX;
-      const uy = (ty + 1) * halfTile - 0.5 - padY;
+      const ux = nx.centers[tx] - padX;
+      const uy = ny.centers[ty] - padY;
       samples.push([[ux, uy], [ux - fx * downscale, uy - fy * downscale]]);
     }
   const inliers = (A, gate) => {
@@ -313,8 +351,10 @@ export function gridAffineSeed(tex, { nTilesX, nTilesY, halfTile, downscale }, p
  * ±localSeedMax — the full alignment range, not the GN convergence radius:
  * the pyramid matcher is what carries large motion into the solver.
  */
-export function localFieldSeed(tex, A, { nTilesX, nTilesY, halfTile, downscale },
+export function localFieldSeed(tex, A, { nTilesX, nTilesY, halfTile, downscale, paddedW, paddedH },
   { gx, gy, tileEdge, block, padX, padY, localSeedMax, nblocks }) {
+  const nx = gridNodes(nTilesX, halfTile, paddedW ?? (nTilesX + 1) * halfTile / 2, downscale !== 2);
+  const ny = gridNodes(nTilesY, halfTile, paddedH ?? (nTilesY + 1) * halfTile / 2, downscale !== 2);
   const out = new Float32Array(nblocks * nblocks * 2);
   for (let by = 0; by < nblocks; by++)
     for (let bx = 0; bx < nblocks; bx++) {
@@ -323,11 +363,9 @@ export function localFieldSeed(tex, A, { nTilesX, nTilesY, halfTile, downscale }
       // predicted displacement of this block under the tile affine (LR px)
       const px_ = (A[0] - 1) * ulx + A[1] * uly + (A[0] * gx + A[1] * gy + A[2] - gx);
       const py_ = A[3] * ulx + (A[4] - 1) * uly + (A[3] * gx + A[4] * gy + A[5] - gy);
-      // nearest grid node at this position (padded half-res coords)
-      const gxf = Math.round((usx + padX + 0.5) / halfTile - 1);
-      const gyf = Math.round((usy + padY + 0.5) / halfTile - 1);
-      const cx = Math.min(nTilesX - 1, Math.max(0, gxf));
-      const cy = Math.min(nTilesY - 1, Math.max(0, gyf));
+      // nearest grid node at this position (padded sensor coords)
+      const cx = nx.locate(usx + padX);
+      const cy = ny.locate(usy + padY);
       const o = (cy * nTilesX + cx) * 2;
       let dx = -(tex[o] * downscale) - px_;
       let dy = -(tex[o + 1] * downscale) - py_;
@@ -352,18 +390,34 @@ export function lkrPriorScale(noiseReduction) {
   return 2 ** ((nr - 13) / 10);
 }
 
-// Pack the shared LkParams uniform (28 × 4 bytes = the WGSL struct's 112-byte
-// uniform size). Field order matches struct LkParams in kernels.js.
+// packUniforms with the result padded up to the uniform binding size granule
+// (16 bytes) — some implementations round a struct's min binding size up
+function packPadded(types, values) {
+  const packed = packUniforms(types, values);
+  const size = Math.ceil(packed.byteLength / 16) * 16;
+  if (size === packed.byteLength) return packed;
+  const bytes = new ArrayBuffer(size);
+  new Uint8Array(bytes).set(new Uint8Array(packed), 0);
+  return bytes;
+}
+
+// Pack the shared LkParams uniform: 28 scalar fields + mosaic + the 36-entry
+// CFA table = 65 × 4 bytes. Field order matches struct LkSolverParams in
+// kernels.js; the table is packed TIGHTLY (Chrome's WGSL gives uniform arrays
+// a 4-byte element stride — verified by test/tools/probe_lkr_cfa.mjs).
 function lkParams(o) {
-  return packUniforms(
+  const cfa = o.cfa36;
+  return packPadded(
     ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32',
      'i32', 'i32', 'i32', 'i32', 'i32',
      'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32',
-     'f32', 'f32', 'f32', 'f32', 'i32', 'i32', 'i32'],
+     'f32', 'f32', 'f32', 'f32', 'i32', 'i32', 'i32',
+     'i32', ...Array(36).fill('i32')],
     [o.h, o.w, o.s, o.K, o.H, o.W, o.kOff, o.mode,
      o.cfa0, o.cfa1, o.cfa2, o.cfa3, o.G,
      o.eta, o.mu, o.scale, o.invScale, o.f0, o.f1, o.f2, o.f3,
-     o.robA, o.robB, o.robK, o.robOn, o.hfMode ?? 0, 0, 0]);
+     o.robA, o.robB, o.robK, o.robOn, o.hfMode ?? 0, 0, 0,
+     o.mosaic ?? 2, ...Array.from({ length: 36 }, (_, i) => (cfa?.[i % cfa.length] ?? 0) | 0)]);
 }
 
 // Pack DctParams (20 × 4 = 80 bytes). Field order matches struct DctParams.
@@ -377,16 +431,24 @@ function dctParams(o) {
      o.darkLevel, o.darkCap, o.darkLuma, 0]);
 }
 
-// Pack LkLoadParams (20 × 4 = 80 bytes) — the lk_load GPU tile-load kernel.
+// Pack LkLoadParams: 20 scalar fields + mosaic + 36 per-position black
+// levels + 36 white-scale denominators = 93 × 4 bytes (the two uniform
+// arrays are packed tightly — see lkParams). See struct LkLoadParams in
+// kernels.js.
 function lkLoadParams(o) {
-  return packUniforms(
+  const black = o.black, ws = o.ws;
+  return packPadded(
     ['i32', 'i32', 'i32', 'i32', 'i32', 'i32',
      'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32',
-     'f32', 'f32', 'i32', 'i32', 'i32', 'i32'],
+     'f32', 'f32', 'i32', 'i32', 'i32', 'i32',
+     'i32', ...Array(72).fill('f32')],
     [o.W, o.H, o.gx, o.gy, o.n, o.k,
      o.black0, o.black1, o.black2, o.black3,
      o.ws0, o.ws1, o.ws2, o.ws3,
-     o.gain, o.clip, 0, 0, 0, 0]);
+     o.gain, o.clip, 0, 0, 0, 0,
+     o.mosaic ?? 2,
+     ...Array.from({ length: 36 }, (_, i) => black[i % black.length] ?? 0),
+     ...Array.from({ length: 36 }, (_, i) => ws[i % ws.length] ?? 1)]);
 }
 
 // Pack NotchParams / LcParams / HotParams (see the lk_notch_* / lk_x_*
@@ -498,7 +560,7 @@ export function xChromaNotch(b, nsc, x, chan, wbC, period) {
 // iteration) instead of one per kernel — each add() records its own compute
 // pass, and separate passes synchronize, exactly like the Vulkan original's
 // per-dispatch barriers inside one command buffer.
-class LkBatcher {
+export class LkBatcher {
   constructor(gpu) {
     this.gpu = gpu;
     this.device = gpu.device;
@@ -565,6 +627,7 @@ async function solveTile(gpu, env) {
   const HR = 3 * HN * HN;
   const LRK = K * n * n;
   const cfa = prm.cfa;
+  const mosaic = prm.mosaic ?? 2;
   const dev = gpu.device;
 
   // local-block geometry (0 = off)
@@ -644,6 +707,7 @@ async function solveTile(gpu, env) {
   const base = {
     h: n, w: n, s, K, H, W, kOff: B,
     cfa0: cfa[0], cfa1: cfa[1], cfa2: cfa[2], cfa3: cfa[3],
+    mosaic, cfa36: cfa,
     scale: K_FIXED, invScale: 1 / K_FIXED,
     robA: prm.noiseA, robB: prm.noiseB,
   };
@@ -1045,7 +1109,13 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   const s = Math.max(1, Math.min(2, Math.round(options.zoom ?? 1)));
   const prior = options.dctPrior === true;   // off by default — the desktop CLI's default; the prior trades detail for spatial denoise
 
-  const cfa = Array.isArray(frames[0].cfa) && frames[0].cfa.length === 4 ? frames[0].cfa : [0, 1, 1, 2];
+  // CFA repeat-cell width (2 Bayer / 6 X-Trans) and the row-major per-position
+  // color table (mosaic² entries, 0=R 1=G 2=B). The solver's forward model is
+  // color-blind beyond this table: LR sample (i, j) reads the HR plane OF ITS
+  // OWN COLOR (the paper's U = D·B·W on any mosaic).
+  const mosaic = frames[0].mosaic ?? 2;
+  const cfa = Array.isArray(frames[0].cfa) && frames[0].cfa.length === mosaic * mosaic
+    ? frames[0].cfa : [0, 1, 1, 2];
   const black = frames[0].blackLevel;
   const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
   // luminance weights use the as-shot gains unless the samples are already
@@ -1055,18 +1125,29 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
 
   // per-channel mean black pedestal for the output DNG (like the SR path)
   const blackSum = [0, 0, 0], blackCnt = [0, 0, 0];
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < mosaic * mosaic; i++) {
     const c = Math.min(2, Math.max(0, cfa[i] | 0));
     blackSum[c] += black[i]; blackCnt[c] += 1;
   }
   const black3 = blackSum.map((v, c) => v / Math.max(1, blackCnt[c]));
-  // Per-channel white-scale denominators for the tile load: black is
-  // subtracted per CFA cell, but scaled per CHANNEL so the two green cells
-  // (blackLevel[1] vs [2] often differ slightly) normalize identically —
-  // otherwise the solver sees a static site-scale green gain checker, and
-  // the output stage's black3 + x·(white − black3[c]) (5g) is not the exact
-  // inverse of the load (the residual per-channel scale is absorbed by WB).
-  const ws = [0, 1, 2, 3].map((cell) => Math.max(1, white - black3[Math.min(2, cfa[cell])]));
+  // The tile load normalizes samples against the PER-CHANNEL black pedestal —
+  // the same convention the linear-RGB output inverts (out = black3[chan] +
+  // z·(white − black3[chan])) and the same argument as the ws scale below:
+  // normalizing against per-POSITION blacks instead would bake the position
+  // variation (black[cell] − black3[chan]) into the solved image as a
+  // CFA-pattern offset. Real files vary little per position; the residual
+  // per-position offset folds into the robustness model like any FPN.
+  const loadBlack = Array.from({ length: mosaic * mosaic }, (_, cell) =>
+    black3[Math.min(2, Math.max(0, cfa[cell] | 0))]);
+  // Per-position white-scale denominators for the tile load: black is
+  // subtracted per CHANNEL, and scaled per channel so the two green cells
+  // (blackLevel[1] vs [2] often differ slightly on Bayer) normalize
+  // identically — otherwise the solver sees a static site-scale green gain
+  // checker, and the output stage's black3 + x·(white − black3[c]) (5g) is
+  // not the exact inverse of the load (the residual per-channel scale is
+  // absorbed by WB).
+  const ws = Array.from({ length: mosaic * mosaic }, (_, cell) =>
+    Math.max(1, white - black3[Math.min(2, cfa[cell] | 0)]));
 
   // ---- 1) the burst's own noise fit (whole reference frame) ------------
   onProgress?.({ stage: 'noise', frame: 0, total: nImages });
@@ -1075,14 +1156,15 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     const data = frames[0].data;
     for (let y = 0; y < H; y++) {
       const row = y * W;
+      const ry = (y % mosaic) * mosaic;
       for (let xx = 0; xx < W; xx++) {
-        const cell = ((y & 1) << 1) | (xx & 1);
-        refNorm[row + xx] = (data[row + xx] - black[cell]) / Math.max(1, white - black[cell]);
+        const cell = ry + (xx % mosaic);
+        refNorm[row + xx] = (data[row + xx] - loadBlack[cell]) / ws[cell];
       }
     }
   }
-  const sigma = Math.max(noiseSigma(refNorm, H, W, cfa), 1e-6);
-  const { a: noiseA, b: noiseB } = noiseAB(refNorm, H, W, cfa);
+  const sigma = Math.max(noiseSigma(refNorm, H, W, cfa, mosaic), 1e-6);
+  const { a: noiseA, b: noiseB } = noiseAB(refNorm, H, W, cfa, mosaic);
   // Degenerate fit (too few unclipped flat blocks): fall back to the
   // level-independent MAD sigma as read noise.
   let noiseBFit = noiseB;
@@ -1105,11 +1187,11 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   const gw = Math.floor(W / bin), gh = Math.floor(H / bin);
   const gain = new Array(nImages).fill(1.0);
   {
-    const refGrey = binnedGrey(frames[0].data, W, 0, 0, gw, gh, bin, black, white);
+    const refGrey = binnedGrey(frames[0].data, W, 0, 0, gw, gh, bin, loadBlack, white, mosaic);
     const mref = greyMedian(refGrey);
     if (mref > 0) {
       for (let k = 1; k < nImages; k++) {
-        const mg = greyMedian(binnedGrey(frames[k].data, W, 0, 0, gw, gh, bin, black, white));
+        const mg = greyMedian(binnedGrey(frames[k].data, W, 0, 0, gw, gh, bin, loadBlack, white, mosaic));
         if (mg > 0) {
           const gk = mref / mg;
           if (gk > 0.8 && gk < 1.25 && Math.abs(gk - 1.0) > 0.002) gain[k] = gk;
@@ -1121,14 +1203,24 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   // ---- 3) coarse alignment: block-matching grids → per-frame affines ---
   onProgress?.({ stage: 'coarse-align', frame: 0, total: nImages });
   const { tileSize, searchDistance } = options;
-  const alignment = deriveAlignmentSetup(W, H, tileSize, searchDistance);
+  // the pyramid BASE is the frame downscaled by the mosaic width (Swift's
+  // downscale_factor_array[0]) — level-0 px = mosaic sensor px. gridGeom's
+  // paddedW/paddedH carry the PADDED SENSOR dims (the warp's normalized-span
+  // node centers and the seed helpers need sensor units, not level-0 units).
+  const alignment = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
   const { padX, padY } = alignment;
-  const gridGeom = alignmentGridGeometry(
-    Math.floor((W + 2 * padX) / 2), Math.floor((H + 2 * padY) / 2),
-    alignment.downscaleFactorArray, alignment.tileSizeArray);
+  const downscale0 = alignment.downscaleFactorArray[0];
+  const gridGeom = {
+    ...alignmentGridGeometry(
+      Math.floor((W + 2 * padX) / downscale0), Math.floor((H + 2 * padY) / downscale0),
+      alignment.downscaleFactorArray, alignment.tileSizeArray),
+    paddedW: W + 2 * padX,
+    paddedH: H + 2 * padY,
+  };
   const { nTilesX, nTilesY, downscale, halfTile } = gridGeom;
-  // halfTile = the warp kernel's node pitch in sensor px (tileSize for Bayer);
-  // the seed helpers below must use the same pitch as warp_bayer.
+  // halfTile = the warp kernel's node-pitch parameter in sensor px (tileSize for
+  // Bayer; the X-Trans tile WIDTH 6·tileSize — the seed helpers place node
+  // centers per warp_bayer/warp_xtrans via gridNodes, not from this alone);
 
   // how far the pyramid matcher's flows are allowed to seed the local field:
   // the full alignment range (bounded), so large local motion reaches the
@@ -1140,7 +1232,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   const refineHuber = Math.min(0.05, Math.max(0.004, 4 * sigma));
 
   const median3 = (v) => v.sort((a, b) => a - b)[4];
-  const compBlackMean = (f) => f.blackLevel.reduce((p, q) => p + q, 0) / 4;
+  const compBlackMean = (f) => f.blackLevel.reduce((p, q) => p + q, 0) / f.blackLevel.length;
   // Sub-pixel refinement of one frame's integer grid (see lk_grid_refine):
   // GN translation steps of each node's tile window against that frame's
   // level-0 pyramid plane, seeded at the integer flows. Returns float texels.
@@ -1171,7 +1263,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
         }
     }
     const cp = cpIn ?? await prepareFrame(gpu, frames[frameIdx], padX, padY);
-    const compL0 = avgPool(gpu, cp, 2, compBlackMean(frames[frameIdx]));
+    const compL0 = avgPool(gpu, cp, downscale, compBlackMean(frames[frameIdx]));
     if (!cpIn) cp.buf.destroy();
     const gridBuf = gpu.storageFromData('lkr-grid-int', med);
     const out = new Plane(gpu.zeros('lkr-grid-sp', nTilesX * nTilesY * 8), nTilesX, nTilesY);
@@ -1194,7 +1286,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     const prealigned = options.prealigned ?? null;
     // the refinement matches against the reference's level-0 pyramid plane
     const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
-    const refL0 = avgPool(gpu, refPadded, 2, compBlackMean(frames[0]));
+    const refL0 = avgPool(gpu, refPadded, downscale, compBlackMean(frames[0]));
     refPadded.buf.destroy();
     if (prealigned) {
       // the inspection already aligned every frame on the same grid geometry
@@ -1317,8 +1409,10 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   }
   const zeroHR = new Uint8Array(HN * HN * 12);
 
+  const iterations = Number.isFinite(options.lkrIterations)
+    ? Math.max(1, Math.round(options.lkrIterations)) : T_ITERATIONS;
   const prm = {
-    T: T_ITERATIONS, zSteps: Z_STEPS,
+    T: iterations, zSteps: Z_STEPS,
     priorAt: prior ? [1, 3, 5, 7] : [],
     prior,
     sigmaNoise: sigma, sigmaMax: SCHEDULE_MAX * sigma, sigmaEnd: SCHEDULE_END * sigma,
@@ -1343,7 +1437,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     notch: options.lkrNotch !== false, grain: 0.0, clip: CLIP, highlightDesat: true, shadowChroma, shadowBoost: 0.0,
     priorGain, dctLuma: DCT_LUMA, dctChroma: DCT_CHROMA,
     dctDarkLevel: DCT_DARK_LEVEL, dctDarkCap: DCT_DARK_CAP, dctDarkLuma: DCT_DARK_LUMA,
-    noiseA, noiseB: noiseBFit, sigma, look, wb, cfa, gain,
+    noiseA, noiseB: noiseBFit, sigma, look, wb, cfa, mosaic, gain,
   };
 
   // Shared GPU scratch for the notch kernels (start-image site-chroma clean
@@ -1352,8 +1446,15 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   const nsc = makeNotchScratch(gpu, HN, s);
   // finishLook's notch section runs on the GPU inside solveTile; the clip-
   // halo keep needs the pre-notch tile, the dilated hot mask and the hot
-  // count (allocated once here, reused by every tile).
-  const fin = prm.notch ? {
+  // count (allocated once here, reused by every tile). The whole notch
+  // family (start-image site-chroma clean, chroma notch, noise-gated luma
+  // notch) is BAYER-SPECIFIC finishing: it treats period-1/period-s carrier
+  // energy in each chroma plane as CFA artifact — true where every color is
+  // sampled on a regular half-density lattice, but on X-Trans each color's
+  // solved plane legitimately carries carrier-frequency structure (its sites
+  // are irregular), and the notch measurably damages the result. X-Trans
+  // finishes without the notch section (grain/shadow-chroma/desat stay).
+  const fin = prm.notch && mosaic === 2 ? {
     wb, site: s, hotLevel: 0.92 * prm.clip,
     xpre: gpu.makeBuffer('lkr-xpre', 3 * HN * HN * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC),
     halo: gpu.makeBuffer('lkr-halo', HN * HN * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC),
@@ -1375,7 +1476,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   // robustness views (final affine per frame, final local field, pooled weights)
   const nTiles = jobs.length;
   const diag = {
-    W, H, s, tileEdge, block: LOCAL_BLOCK,
+    W, H, s, tileEdge, block: LOCAL_BLOCK, nblocks,
     xs, ys,
     tiles: jobs.map((j) => ({ gx: j.gx, gy: j.gy })),
     affine: new Float32Array(nTiles * nImages * 6),
@@ -1386,6 +1487,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     // produced before the solver's own Gauss-Newton touched anything
     seedAffine: new Float32Array(nImages * 6),
     seedDloc: new Float32Array(nImages * nblocks * nblocks * 2),
+    grids,   // the refined coarse-alignment grids (level-0 texels, float)
   };
   for (let k = 1; k < nImages; k++)
     if (affine[k]) diag.seedAffine.set(affine[k], k * 6);
@@ -1431,11 +1533,11 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
       for (let i = 0; i < tileEdge; i++) {
         const y = gy + i;
         const row = y * W;
-        const rb = ((y & 1) << 1);
+        const ry = (y % mosaic) * mosaic;
         for (let j = 0; j < tileEdge; j++) {
           const x = gx + j;
-          const cell = rb | (x & 1);
-          const v = (data[row + x] - black[cell]) / ws[cell];
+          const cell = ry + (x % mosaic);
+          const v = (data[row + x] - loadBlack[cell]) / ws[cell];
           tileFrames[base + i * tileEdge + j] = v >= CLIP ? 1.0 : v * gk;
         }
       }
@@ -1449,8 +1551,9 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
       for (let k = 0; k < nImages; k++) {
         enc.add('lk_load', [{ buffer: rawBufs[k] }, { buffer: yBuf },
           { buffer: lkLoadParams({ W, H, gx, gy, n: nEdge, k,
-            black0: black[0], black1: black[1], black2: black[2], black3: black[3],
-            ws0: ws[0], ws1: ws[1], ws2: ws[2], ws3: ws[3], gain: gain[k], clip: CLIP }) }],
+            black0: loadBlack[0], black1: loadBlack[1], black2: loadBlack[2], black3: loadBlack[3],
+            ws0: ws[0], ws1: ws[1], ws2: ws[2], ws3: ws[3], gain: gain[k], clip: CLIP,
+            mosaic, black: loadBlack, ws }) }],
           cdiv(nEdge, 16), cdiv(nEdge, 16), 1);
       }
       enc.flush();
@@ -1458,11 +1561,15 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
       for (let k = 0; k < nImages; k++) loadSlice(k);
     }
     const loadMs = performance.now() - tLoad0;
-    // 5b. start image: coherent MHC (or bilinear) of the reference tile
+    // 5b. start image: coherent MHC (or bilinear) of the reference tile.
+    // MHC's directional green stage assumes the Bayer 2x2 structure (±1
+    // neighbors of a non-green site are green — true only there); X-Trans
+    // starts from the generalized normalized-convolution demosaic instead
+    // (a smooth initialization is fine: the data term drives the detail).
     const tInit0 = prof ? performance.now() : 0;
-    const startRGB = prm.mhcInit === false
-      ? demosaicBilinear(tileFrames.subarray(0, tileEdge * tileEdge), tileEdge, tileEdge, cfa)
-      : mhcCoherent(tileFrames.subarray(0, tileEdge * tileEdge), tileEdge, tileEdge, cfa);
+    const startRGB = mosaic === 2 && prm.mhcInit !== false
+      ? mhcCoherent(tileFrames.subarray(0, tileEdge * tileEdge), tileEdge, tileEdge, cfa)
+      : demosaicBilinear(tileFrames.subarray(0, tileEdge * tileEdge), tileEdge, tileEdge, cfa, mosaic, gx, gy);
     const initImage = upsampleBilinear(startRGB, 3, tileEdge, tileEdge, s);
     // The start image's SITE-SCALE chroma is cleaned on the GPU inside
     // solveTile (lk_x_* / lk_notch_* kernels): with zero-ish subpixel motion
@@ -1510,7 +1617,13 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
       prm: { ...prm, mhcInit: true, diagnostics: options.diagnostics !== false },
       zeroHR,
       iw, nv,
-      nsc, cleanInit: true, fin,
+      nsc, fin,
+      // the start image's site-chroma clean is a BAYER-MHC fix (its directional
+      // interpolation leaves a Bayer-phase chroma checker at the site scale);
+      // the X-Trans start is a green-based interpolation whose chroma is smooth,
+      // and the notch measurably damages that start (the anchor then bakes the
+      // damage into the solve)
+      cleanInit: mosaic === 2,
       profile: env.prof,
     });
   };

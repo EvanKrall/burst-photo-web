@@ -2671,6 +2671,14 @@ fn sr_finalize(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // Shared param block: field-for-field the Vulkan Push struct, with the four
 // CFA cells (0=R,1=G,2=B) and the jac chunk count G added as integers.
 // Packed by lkPackParams() in merge_lkreloaded.js.
+//
+// CFA generalization: cfa0..3 are the Bayer 2x2 cells; the mosaic param
+// (2 Bayer / 6 X-Trans) selects. For mosaic 6 the LR sample's color comes
+// from the cfa36 table, the 36-entry row-major repeat-cell table (packed
+// tightly in the uniform — Chrome's WGSL uses a 4-byte element stride; verified by
+// test/tools/probe_lkr_cfa.mjs). The forward model is color-blind otherwise:
+// LR sample (i,j) reads the HR plane OF ITS OWN COLOR, which is exactly the
+// paper's U = D·B·W on any mosaic.
 struct LkSolverParams {
     h: i32, w: i32, s: i32, K: i32,
     H: i32, W: i32, kOff: i32, mode: i32,
@@ -2680,16 +2688,23 @@ struct LkSolverParams {
     f0: f32, f1: f32, f2: f32, f3: f32,
     rob_a: f32, rob_b: f32, rob_k: f32, rob_on: f32,
     hf_mode: i32, _pad0: i32, _pad1: i32,
+    mosaic: i32,
+    cfa36: array<i32, 36>,
 };
 
 // ---------------------------------------------------------------- helpers
-// Bayer channel (0=R, 1=G, 2=B) of LR sample (i, j) under the burst CFA.
-fn lkChanOf(cfa: vec4<i32>, i: i32, j: i32) -> i32 {
+// Color channel (0=R, 1=G, 2=B) of LR sample (i, j) under the burst CFA:
+// the Bayer 2x2 cells for mosaic 2, the 36-entry repeat-cell table for
+// mosaic 6 (X-Trans).
+fn lkChanOf(P: LkSolverParams, i: i32, j: i32) -> i32 {
+    if (P.mosaic == 6) {
+        return P.cfa36[(i % 6) * 6 + (j % 6)];
+    }
     let q = ((i & 1) << 1) | (j & 1);
-    if (q == 0) { return cfa.x; }
-    if (q == 1) { return cfa.y; }
-    if (q == 2) { return cfa.z; }
-    return cfa.w;
+    if (q == 0) { return P.cfa0; }
+    if (q == 1) { return P.cfa1; }
+    if (q == 2) { return P.cfa2; }
+    return P.cfa3;
 }
 
 // Bilinear tap setup for HR pixel-centre coordinate q:
@@ -2743,7 +2758,7 @@ fn lk_resid(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let o = (k * P.h + i) * P.w + j;
     let yv = lkR_y[o];
     if (P.mode == 0 && yv >= P.f2) { lkR_r[o] = 0.0; return; }   // clipped: no data
-    let base = lkChanOf(vec4<i32>(P.cfa0, P.cfa1, P.cfa2, P.cfa3), i, j) * P.H * P.W;
+    let base = lkChanOf(P, i, j) * P.H * P.W;
     let a0 = lkR_p[k * 6 + 0]; let a1 = lkR_p[k * 6 + 1]; let a2 = lkR_p[k * 6 + 2];
     let a3 = lkR_p[k * 6 + 3]; let a4 = lkR_p[k * 6 + 4]; let a5 = lkR_p[k * 6 + 5];
     let sf = f32(P.s);
@@ -2787,7 +2802,7 @@ fn lkFusedBody(z: ptr<storage, array<f32>, read>,
     if (P.mode == 0 && (*y)[o] >= P.f2) { return; }
     let wk = select(1.0, (*wt)[o], useW);
     if (wk == 0.0) { return; }   // fully rejected
-    let base = lkChanOf(vec4<i32>(P.cfa0, P.cfa1, P.cfa2, P.cfa3), i, j) * P.H * P.W;
+    let base = lkChanOf(P, i, j) * P.H * P.W;
     let a0 = (*p)[k * 6 + 0]; let a1 = (*p)[k * 6 + 1]; let a2 = (*p)[k * 6 + 2];
     let a3 = (*p)[k * 6 + 3]; let a4 = (*p)[k * 6 + 4]; let a5 = (*p)[k * 6 + 5];
     let sf = f32(P.s);
@@ -2877,7 +2892,7 @@ fn lk_scatter(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let P = lkP_scat;
     let r = lkS_rw[(k * P.h + i) * P.w + j];
     if (r == 0.0) { return; }   // invalid / clipped / fully rejected
-    let base = lkChanOf(vec4<i32>(P.cfa0, P.cfa1, P.cfa2, P.cfa3), i, j) * P.H * P.W;
+    let base = lkChanOf(P, i, j) * P.H * P.W;
     let a0 = lkS_p[k * 6 + 0]; let a1 = lkS_p[k * 6 + 1]; let a2 = lkS_p[k * 6 + 2];
     let a3 = lkS_p[k * 6 + 3]; let a4 = lkS_p[k * 6 + 4]; let a5 = lkS_p[k * 6 + 5];
     let sf = f32(P.s);
@@ -3303,7 +3318,7 @@ fn lk_jac(@builtin(local_invocation_id) lid: vec3<u32>,
         let lr = (k * P.h + i) * P.w + j;
         let yv = lkJ_y[lr];
         if (yv >= P.f2) { continue; }   // clipped: no data
-        let base = lkChanOf(vec4<i32>(P.cfa0, P.cfa1, P.cfa2, P.cfa3), i, j) * HW;
+        let base = lkChanOf(P, i, j) * HW;
         var sum = 0.0;
         var J0 = 0.0; var J1 = 0.0; var J2 = 0.0;
         var J3 = 0.0; var J4 = 0.0; var J5 = 0.0;
@@ -3461,7 +3476,7 @@ fn lk_jacblk(@builtin(local_invocation_index) lix: u32,
         let yv = lkJB_y[(k * P.h + i) * P.w + j];
         if (yv < P.f2) {
             let HW = P.H * P.W;
-            let base = lkChanOf(vec4<i32>(P.cfa0, P.cfa1, P.cfa2, P.cfa3), i, j) * HW;
+            let base = lkChanOf(P, i, j) * HW;
             let a0 = lkJB_p[k * 6 + 0]; let a1 = lkJB_p[k * 6 + 1]; let a2 = lkJB_p[k * 6 + 2];
             let a3 = lkJB_p[k * 6 + 3]; let a4 = lkJB_p[k * 6 + 4]; let a5 = lkJB_p[k * 6 + 5];
             let sf = f32(P.s);
@@ -3619,7 +3634,14 @@ struct LkLoadParams {
     black0: f32, black1: f32, black2: f32, black3: f32,
     ws0: f32, ws1: f32, ws2: f32, ws3: f32,
     gain: f32, clip: f32, _pad0: i32, _pad1: i32,
-    _pad2: i32, _pad3: i32,   // round the struct to the uniform 16-byte stride
+    _pad2: i32, _pad3: i32,   // round the scalar block to the uniform 16-byte stride
+    mosaic: i32,
+    // mosaic² per-position black levels and white-scale denominators (indexed
+    // [(y % mosaic) * mosaic + (x % mosaic)]; packed tightly after mosaic —
+    // Chrome's WGSL gives uniform arrays a 4-byte element stride). Bayer keeps
+    // using black0..3 / ws0..3, so its packed layout is unchanged.
+    black: array<f32, 36>,
+    ws: array<f32, 36>,
 };
 @group(0) @binding(0) var<storage, read>       lkL_raw: array<u32>;
 @group(0) @binding(1) var<storage, read_write> lkL_y:   array<f32>;
@@ -3636,12 +3658,18 @@ fn lk_load(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let idx = y * P.W + x;
     let word = lkL_raw[idx >> 1];   // W is even: (y*W + x) >> 1 stays in-frame
     let sample = select(word >> 16u, word & 0xffffu, (idx & 1) == 0);
-    let cell = ((y & 1) << 1) | (x & 1);
     var black = P.black0;
     var ws = P.ws0;
-    if (cell == 1) { black = P.black1; ws = P.ws1; }
-    else if (cell == 2) { black = P.black2; ws = P.ws2; }
-    else if (cell == 3) { black = P.black3; ws = P.ws3; }
+    if (P.mosaic == 6) {   // X-Trans: 36 per-position levels, repeat-cell indexed
+        let cell = (y % 6) * 6 + (x % 6);
+        black = P.black[cell];
+        ws = P.ws[cell];
+    } else {
+        let cell = ((y & 1) << 1) | (x & 1);
+        if (cell == 1) { black = P.black1; ws = P.ws1; }
+        else if (cell == 2) { black = P.black2; ws = P.ws2; }
+        else if (cell == 3) { black = P.black3; ws = P.ws3; }
+    }
     let v = (f32(sample) - black) / ws;
     lkL_y[(P.k * P.n + i) * P.n + j] = select(v * P.gain, 1.0, v >= P.clip);
 }

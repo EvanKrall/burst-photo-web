@@ -27,8 +27,9 @@ algorithms handle **Bayer (2×2) and Fujifilm X-Trans (6×6) CFA mosaics** — t
 Swift app's X-Trans support (pyramid base = mosaic width, the diamond-weight
 X-Trans warp, per-position black levels), which it offers for the Fast
 algorithm only, plus a frequency-domain extension the Swift app refuses (see
-"X-Trans support" below). The two RGB-output merges (super-res, LK-Reloaded)
-stay Bayer-only. Super-res merges the raw burst straight to a full RGB image —
+"X-Trans support" below), and LK-Reloaded generalized the same way (see
+below). Only the Wronski super-resolution merge stays Bayer-only. Super-res
+merges the raw burst straight to a full RGB image —
 no demosaic step — at 1×, 2× or 3× the input resolution, and downloads as a
 **linear DNG** (PhotometricInterpretation 34892, pre-demosaicked RGB raw,
 lossless-JPEG compressed raw data) instead of a Bayer DNG. The reference frame
@@ -66,12 +67,22 @@ the same (`frame.mosaic` from flashraw's sensor layout):
   denoising reads slightly softer than Bayer at the same noise-reduction
   setting. Merging identical frames stays exact and shifted frames still track
   (both verified on synthetic bursts).
+- **LK-Reloaded merge** — the Swift app has no such algorithm; this port
+  generalizes it: the solver's raw forward model U = D·B·W reads each mosaic
+  sample from the HR plane OF ITS OWN COLOR (a 36-entry repeat-cell table in
+  the kernel param block), the tile load normalizes with all 36 per-position
+  black levels, the noise fit runs on one repeat-cell site plane at stride 6
+  (same-color Laplacian, same estimators), the start image comes from a
+  normalized-convolution demosaic (MHC's directional stage assumes the Bayer
+  2×2), and the coarse-seed helpers place grid nodes on warp_xtrans's
+  normalized-span tile centers. Verified on synthetic X-Trans bursts (T18
+  below) and real Fuji RAFs.
 - **Output DNG** — written with `CFARepeatPatternDim [6,6]`, the 36-entry
   `CFAPattern` and 36 per-position black levels; decodes in flashraw and raw
   converters.
-- **Still Bayer-only** — the super-resolution and LK-Reloaded merges (their
-  forward models demosaic through the 2×2 quad structure; the UI greys these
-  options out on an X-Trans burst), the inspector's alignment-field
+- **Still Bayer-only** — the Wronski super-resolution merge (its guide and
+  robustness stages demosaic through the 2×2 quad structure; the UI greys the
+  option out on an X-Trans burst), the inspector's alignment-field
   visualization on X-Trans (it mirrors warp_bayer's bilinear grid interpolation,
   an approximation of the diamond-weight warp), and Burst Photo's X-Trans
   hot-pixel table (hot-pixel suppression is out of scope entirely).
@@ -107,18 +118,28 @@ that must end up aligned (measured by noise averaging and the solver's final
 motion field, not just output error, so a reference-only fallback cannot
 pass), plus solver-warped content thumbnails (the LKR Warped view) verified
 to land on the reference scene; `npm run test:lkr`
-runs the same LK-Reloaded GPU checks standalone). Both merge algorithms get a
+runs the same LK-Reloaded GPU checks standalone). Both grid-based merge
+algorithms get a
 full X-Trans GPU section (T17): identical frames reproduce the reference, a
 12-px-shifted comparison frame (integer at every pyramid depth — a whole
 couple of mosaic cells) is aligned far below the unaligned baseline, the
 inspection session reports the matching (2,2) level-0 shift on the mosaic-
 scaled grid, inspection-grid reuse stays bit-identical, and the frequency
 merge tracks the shift (its X-Trans packing caveat is verified, not assumed).
+LK-Reloaded gets its own X-Trans GPU section (T18): identical frames converge
+to the reference sample at every CFA site (exact without the prior — the
+forward model reads each mosaic sample from its own color's plane), a
+(12,12)-shifted frame is absorbed by the solver's Gauss-Newton (reported by
+the final motion field, not just output error), the prior, determinism, 2×
+zoom and prealigned-grid reuse all behave like Bayer.
 The LK-Reloaded CPU-side
 port (noise fit, MHC start image, affine fit, finishing) is checked headlessly
 in `test/lkr.mjs` (part of `npm test`), including the grid→affine/field seed
 helpers (RANSAC consensus, node pitch, seed sign, subject-differential
-seeding, clamping).
+seeding, clamping) with matching X-Trans cases: the noise fit on a 6×6 CFA,
+the normalized-convolution start demosaic, per-position black normalization,
+and the affine/field seeds on warp_xtrans's normalized-span node centers (a
+Bayer-pitch regression lands the fitted rotation far off −θ).
 `npm run e2e` additionally drives the real page (decode → inspector → frame
 selection → merge → preview) with a synthetic DNG burst, including re-merges
 through the UI with the frequency-domain, super-resolution and LK-Reloaded
@@ -635,8 +656,10 @@ desktop CLI's tiling) alternates, per HQS iteration on a DPIR-style noise
 schedule 10σ → 1σ:
 
 1. **Image steps (×3).** Residual against every frame through the RAW forward
-   model `U = D·B·W` (per-tile affine warp, s×s box integration, Bayer
-   sampling), exact adjoint back onto the HR grid via fixed-point **int32
+   model `U = D·B·W` (per-tile affine warp, s×s box integration, per-sample
+   CFA sampling — Bayer 2×2 or X-Trans 6×6: each mosaic sample reads the HR
+   plane of its own color, exactly the paper's model on any mosaic), exact
+   adjoint back onto the HR grid via fixed-point **int32
    atomicAdd** (order-independent → deterministic across GPUs), gradient step
    `z ← z − η[Uᵀ(Uz−y) + μ(z−x)]` with `η = 1.8/(L+μ)` and the Schur bound
    `L = max Uᵀ1`.
@@ -653,13 +676,39 @@ schedule 10σ → 1σ:
 
 Robustness follows the burst's own noise fit `σ² = a·y + b` (MAD Laplacian σ;
 binned Poisson-Gaussian NNLS fit — no per-camera calibration): Cauchy/steep
-IRLS weights on a 3×3 Bayer-quad neighbourhood with a 3-px min-filter spread,
+IRLS weights on a 3×3 neighbourhood with a 3-px min-filter spread,
 a 5×5 temporal test of every frame against the reference-only start image,
 and noise-equalization of the prior where frames were rejected. The start
-image is the repo's coherent MHC demosaic. Finishing is the repo's
+image is the repo's coherent MHC demosaic (Bayer; X-Trans starts from a
+radius-2 normalized-convolution demosaic — MHC's directional stage assumes
+the 2×2). Finishing is the repo's
 "DSLR look": Bayer-period notch (zipper/maze removal, chroma always + luma
 where frames were rejected), luminance-only grain re-injection, shadow chroma
 cleanup, and clipped-highlight neutralization.
+
+**X-Trans**: the forward model, tile load, noise fit, exposure-gain estimate
+and output DNG all generalize to the 6×6 repeat cell (36-entry CFA table in
+the kernel param block — packed tightly, Chrome's WGSL gives uniform arrays a
+4-byte stride; per-position black levels — normalized against the PER-CHANNEL
+black pedestal, the convention the linear-RGB output inverts; noise fit on
+one repeat-cell site plane at stride 6 — same-color Laplacian, same
+estimators; the start demosaic runs on the tile crop with the tile's
+ABSOLUTE mosaic phase). Three Bayer-specific behaviors remain as documented
+deviations: the weight_e edge-tolerance term samples its ±2 gradient/range
+window on the LR grid, which for Bayer is same-color by construction but
+mixes colors on X-Trans (a slightly more permissive robustness there); MHC
+stays Bayer (X-Trans starts from a green-based normalized-convolution
+demosaic — exact at every CFA site on static scenes); and FinishLook's notch
+section (Bayer-period chroma notch, noise-gated luma notch, start-image
+site-chroma clean) is skipped — it treats carrier-frequency energy in each
+chroma plane as CFA artifact, which on X-Trans is real signal (each color's
+solved plane legitimately carries structure at its own irregular sites) and
+the notch measurably damaged the merge. The optional sliding-DCT prior runs
+but its strength is not yet tuned for X-Trans (it over-smooths noisy X-Trans
+bursts relative to Bayer at the same noise-reduction setting — use prior=off
+there for now; this is the one known quality gap). Verified by the T18 GPU
+section (including a per-channel-offset scene that pins the CFA table) and
+the real-RAF benchmark below.
 
 Deviations from the Vulkan original (all scoped in `src/merge_lkreloaded.js`
 and `src/kernels.js` headers): the coarse initialization reuses this repo's
@@ -715,6 +764,13 @@ merge. Tiles are solved with a one-tile-deep pipeline (tile N+1's host prep
 and tile N's finish overlap tile N's GPU drain), so the CPU phases are
 hidden whenever the GPU has backlog. Falls back to the host tile-load path
 when the K full frames don't fit the GPU-side budget (~1.5 GB).
+
+`node test/tools/lkr_raf_bench.mjs` runs the same merge end-to-end on a real
+Fujifilm X-Trans burst (RAFs from `~/Downloads/Fuji RAWs/`, decoded through
+the app's flashraw pool, cropped to a workable window): it writes the app's
+linear DNG plus a developed PNG preview and checks the output is finite with
+a near-static solver motion field — the manual end-to-end check behind the
+T18 synthetic guarantees.
 
 ## PoC simplifications (vs Burst Photo / the SR paper)
 

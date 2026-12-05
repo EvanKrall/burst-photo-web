@@ -11,16 +11,34 @@
 //
 // Everything here runs per solve tile (512 LR px) or once per merge on the
 // reference frame; arrays are planar f32 unless noted. Unlike the C++, the
-// CFA is carried explicitly (cfa = [c0,c1,c2,c3], 0=R 1=G 2=B, row-major).
+// CFA is carried explicitly (cfa = [c0,c1,c2,c3], 0=R 1=G 2=B, row-major) —
+// generalized to any repeat-cell width (2 Bayer / 6 X-Trans) via the color-
+// site lists below; `mosaic` defaults to 2 everywhere.
 
 // ----------------------------------------------------------- noise fit
 
+// Positions (row, col) within the mosaic cell of every site of one color
+// channel. `idx` picks a site (mod length) — Bayer's two green quads are the
+// classic case; X-Trans yields the 20 green / 8 red / 8 blue sites.
+function colorSites(cfa, mosaic, color) {
+  const m = mosaic ?? 2;
+  const sites = [];
+  for (let q = 0; q < m * m; q++) if ((cfa[q] | 0) === color) sites.push([(q / m) | 0, q % m]);
+  if (!sites.length) for (let q = 0; q < m * m; q++) sites.push([(q / m) | 0, q % m]);
+  return sites;
+}
+
 // Robust scalar noise sigma of one normalized raw frame (MAD of a 5-point
-// Laplacian on a green plane, /sqrt(20)). Port of NoiseSigma.
-export function noiseSigma(raw, h, w, cfa) {
-  const [gy, gx] = greenQuad(cfa, 0);
-  const gh = Math.floor((h - gy) / 2), gw = Math.floor((w - gx) / 2);
-  const g = (i, j) => raw[(2 * i + gy) * w + 2 * j + gx];
+// Laplacian on a green plane, /sqrt(20)). Port of NoiseSigma; for non-Bayer
+// mosaics the plane is one repeat-cell site of the dominant color, sampled at
+// stride mosaic — the Laplacian taps stay same-color (the /sqrt(20)
+// normalization depends only on the coefficient structure and per-sample
+// noise independence, not on the site distance).
+export function noiseSigma(raw, h, w, cfa, mosaic = 2) {
+  const m = mosaic ?? 2;
+  const [gy, gx] = colorSites(cfa, m, 1)[0];
+  const gh = Math.floor((h - gy) / m), gw = Math.floor((w - gx) / m);
+  const g = (i, j) => raw[(m * i + gy) * w + m * j + gx];
   const d = [];
   for (let i = 1; i < gh - 1; i++)
     for (let j = 1; j < gw - 1; j++)
@@ -33,15 +51,19 @@ export function noiseSigma(raw, h, w, cfa) {
 
 // Poisson-Gaussian fit var = a x + b from one normalized raw frame: block
 // Laplacian energy, binned by level, bias-corrected 5th percentile per bin,
-// weighted NNLS over the active sets {a,b}, {a}, {b}. Port of NoiseAB.
-// Returns { a, b }; falls back to a = 0, b = 1e-6 on degenerate input.
-export function noiseAB(raw, h, w, cfa) {
+// weighted NNLS over the active sets {a,b}, {a}, {b}. Port of NoiseAB; the
+// two sampled planes are the first two sites of the dominant color (the
+// Bayer green quads) at stride mosaic. Returns { a, b }; falls back to
+// a = 0, b = 1e-6 on degenerate input.
+export function noiseAB(raw, h, w, cfa, mosaic = 2) {
+  const mos = mosaic ?? 2;
+  const sites = colorSites(cfa, mos, 1);
   const B = 8;
   const ms = [], vs = [];
   for (let plane = 0; plane < 2; plane++) {
-    const [py, px] = greenQuad(cfa, plane);
-    const gh = Math.floor((h - py) / 2), gw = Math.floor((w - px) / 2);
-    const g = (i, j) => raw[(2 * i + py) * w + 2 * j + px];
+    const [py, px] = sites[plane % sites.length];
+    const gh = Math.floor((h - py) / mos), gw = Math.floor((w - px) / mos);
+    const g = (i, j) => raw[(mos * i + py) * w + mos * j + px];
     const dh = gh - 2, dw = gw - 2;
     const Hb = Math.floor(dh / B), Wb = Math.floor(dw / B);
     for (let bi = 0; bi < Hb; bi++)
@@ -138,6 +160,8 @@ export function noiseAB(raw, h, w, cfa) {
 }
 
 // First and second green quad (row, col) of a 2x2 CFA; RGGB -> (0,1), (1,0).
+// (Kept for compatibility with older callers/tests; the merge path uses
+// colorSites.)
 function greenQuad(cfa, idx) {
   const found = [];
   for (let q = 0; q < 4; q++) if (cfa[q] === 1) found.push([q >> 1, q & 1]);
@@ -236,25 +260,111 @@ export function mhcCoherent(raw, h, w, cfa) {
 
 // scipy-style bilinear demosaic of one normalized mosaic frame
 // (convolve(raw*mask, k, 'mirror') / convolve(mask, k)); returns 3 planes.
-export function demosaicBilinear(raw, h, w, cfa) {
+// (x0, y0) = the crop's position in the SENSOR grid: the CFA is indexed by
+// ABSOLUTE coordinates — a solve tile crop starts at arbitrary mosaic phase
+// (the last tile column starts at W − tileEdge, e.g. 128 for a 384-px frame,
+// ≡ 2 mod 6), and demosaicing it with tile-local coordinates scrambles the
+// pattern. Bayer is immune in practice (tile origins are always even), but
+// the phase is carried for both.
+//
+// Bayer: the original 3x3 normalized convolution, kept verbatim so the Bayer
+// path stays bit-identical.
+//
+// Larger mosaics (X-Trans 6x6): a GREEN-BASED construction — the solver's
+// HQS anchor pulls toward this start image with strength comparable to the
+// data term (mu = lambda at the end of the noise schedule), so the start
+// must carry real detail or the solve settles at (data + start)/2. Direct
+// per-color convolution smooths every channel; instead L = the green plane
+// (20 of 36 sites — dense) and each other channel interpolates its
+// difference-to-green (smooth even across edges), then x_c = L + interp(c−L).
+// Radius 2 covers every color's nearest same-color site (Chebyshev ≤ 2 on
+// real X-Trans patterns); den == 0 falls back to the center sample.
+export function demosaicBilinear(raw, h, w, cfa, mosaic = 2, x0 = 0, y0 = 0) {
+  const m = mosaic ?? 2;
+  if (m <= 2) {
+    const HW = h * w;
+    const rgb = new Float32Array(3 * HW);
+    const k = [[0.25, 0.5, 0.25], [0.5, 1.0, 0.5], [0.25, 0.5, 0.25]];
+    const mir = (i, n) => (i < 0 ? -i : (i >= n ? 2 * n - 2 - i : i));
+    const chanOf = (x, y) => cfa[((y + y0) % m) * m + ((x + x0) % m)];
+    for (let i = 0; i < h; i++)
+      for (let j = 0; j < w; j++) {
+        const num = [0, 0, 0], den = [0, 0, 0];
+        for (let di = -1; di <= 1; di++)
+          for (let dj = -1; dj <= 1; dj++) {
+            const ii = mir(i + di, h), jj = mir(j + dj, w);
+            const c = chanOf(jj, ii);   // (x = column, y = row)
+            const kv = k[di + 1][dj + 1];
+            num[c] += kv * raw[ii * w + jj];
+            den[c] += kv;
+          }
+        const here = chanOf(j, i);
+        for (let c = 0; c < 3; c++) {
+          rgb[(c * h + i) * w + j] = den[c] > 0 ? num[c] / den[c]
+            : (c === here ? raw[i * w + j] : 0);
+        }
+      }
+    return rgb;
+  }
+  // green-based start (mosaic > 2)
   const HW = h * w;
   const rgb = new Float32Array(3 * HW);
-  const k = [[0.25, 0.5, 0.25], [0.5, 1.0, 0.5], [0.25, 0.5, 0.25]];
+  const R = 2;
+  const w1 = [1, 4, 6, 4, 1];   // 1-D binomial; the 2-D kernel is its outer product
+  const k = [];
+  for (let di = 0; di < 5; di++) {
+    const row = [];
+    for (let dj = 0; dj < 5; dj++) row.push((w1[di] * w1[dj]) / 256);
+    k.push(row);
+  }
   const mir = (i, n) => (i < 0 ? -i : (i >= n ? 2 * n - 2 - i : i));
-  const chanOf = (x, y) => cfa[((y & 1) << 1) | (x & 1)];
+  const chanOf = (x, y) => cfa[((y + y0) % m) * m + ((x + x0) % m)];
+  // pass 1: the green plane — exact at green sites, normalized convolution of
+  // the green mask only at the other sites (X-Trans has green neighbors within
+  // ±2, so a plain normalized convolution would blur the sites too)
+  const green = new Float32Array(HW);
   for (let i = 0; i < h; i++)
     for (let j = 0; j < w; j++) {
-      const num = [0, 0, 0], den = [0, 0, 0];
-      for (let di = -1; di <= 1; di++)
-        for (let dj = -1; dj <= 1; dj++) {
+      if (chanOf(j, i) === 1) { green[i * w + j] = raw[i * w + j]; continue; }
+      let num = 0, den = 0;
+      for (let di = -R; di <= R; di++)
+        for (let dj = -R; dj <= R; dj++) {
           const ii = mir(i + di, h), jj = mir(j + dj, w);
-          const c = chanOf(ii, jj);
-          const kv = k[di + 1][dj + 1];
-          num[c] += kv * raw[ii * w + jj];
-          den[c] += kv;
+          if (chanOf(jj, ii) === 1) {
+            const kv = k[di + R][dj + R];
+            num += kv * raw[ii * w + jj];
+            den += kv;
+          }
         }
-      for (let c = 0; c < 3; c++) rgb[(c * h + i) * w + j] = num[c] / den[c];
+      green[i * w + j] = den > 0 ? num / den : raw[i * w + j];
     }
+  // pass 2: per non-green channel c: interpolate (c − green) over c-sites,
+  // add green; the green plane is already the sharp estimate
+  const diff = new Float32Array(HW);
+  for (let c = 0; c < 3; c++) {
+    if (c === 1) {
+      rgb.set(green, HW);
+      continue;
+    }
+    for (let i = 0; i < h; i++)
+      for (let j = 0; j < w; j++) {
+        if (chanOf(j, i) === c) { diff[i * w + j] = raw[i * w + j] - green[i * w + j]; continue; }
+        let num = 0, den = 0;
+        for (let di = -R; di <= R; di++)
+          for (let dj = -R; dj <= R; dj++) {
+            const ii = mir(i + di, h), jj = mir(j + dj, w);
+            if (chanOf(jj, ii) === c) {
+              const kv = k[di + R][dj + R];
+              num += kv * (raw[ii * w + jj] - green[ii * w + jj]);
+              den += kv;
+            }
+          }
+        diff[i * w + j] = den > 0 ? num / den : 0;
+      }
+    for (let i = 0; i < HW; i++) {
+      rgb[c * HW + i] = Math.min(4, Math.max(0, green[i] + diff[i]));
+    }
+  }
   return rgb;
 }
 
@@ -579,9 +689,10 @@ export function finishLookRest(z, x, H, W, p, noiseScale = null, shadow = null) 
 // ------------------------------------------------- coarse alignment aid
 
 // Grey image at 1/bin of the sensor grid: mean of all bin x bin raw samples
-// (per-cell black subtracted, white-normalized). Port of BinnedGrey, reading
-// directly from a u16 Bayer frame.
-export function binnedGrey(data, W, x0, y0, gw, gh, bin, black, white) {
+// (per-position black subtracted, white-normalized). Port of BinnedGrey,
+// reading directly from a u16 mosaic frame (Bayer 2x2 or X-Trans 6x6).
+export function binnedGrey(data, W, x0, y0, gw, gh, bin, black, white, mosaic = 2) {
+  const m = mosaic ?? 2;
   const out = new Float32Array(gw * gh);
   const inv = 1.0 / (bin * bin);
   for (let bi = 0; bi < gh; bi++)
@@ -589,9 +700,10 @@ export function binnedGrey(data, W, x0, y0, gw, gh, bin, black, white) {
       let s = 0;
       for (let i = 0; i < bin; i++) {
         const y = y0 + bi * bin + i;
+        const ry = (y % m) * m;
         for (let j = 0; j < bin; j++) {
           const x = x0 + bj * bin + j;
-          const cell = ((y & 1) << 1) | (x & 1);
+          const cell = ry + (x % m);
           s += (data[y * W + x] - black[cell]) / (white - black[cell]);
         }
       }

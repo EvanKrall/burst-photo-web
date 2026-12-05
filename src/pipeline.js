@@ -425,6 +425,8 @@ export function alignmentGridGeometry(paddedW, paddedH, downscaleFactorArray, ti
     nTilesY: Math.floor(paddedH / (tileSizeArray[0] / 2)) - 1,
     halfTile: (downscale === 2 ? 1 : downscale) * tileSizeArray[0],
     downscale,
+    paddedW,   // whatever the caller passed — the LKR seed helpers require the
+    paddedH,   // PADDED SENSOR dims (the warp's node centers live in sensor px)
   };
 }
 

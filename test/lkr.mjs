@@ -364,5 +364,160 @@ function gauss(rnd) {   // Box-Muller
   check('localFieldSeed: clamps to ±localSeedMax', xmax <= 12 && xmax > 0, `max=${xmax}`);
 }
 
+// ---- X-Trans (6x6 CFA) generalization --------------------------------------
+// The canonical Fuji pattern (row-major, 0=R 1=G 2=B) — 20 green / 8 red /
+// 8 blue sites; every color's nearest same-color site is within Chebyshev 2.
+const XT_CFA = [1,1,2,1,1,0, 2,0,1,0,2,1, 1,1,2,1,1,0, 1,1,0,1,1,2, 0,2,1,2,0,1, 1,1,0,1,1,2];
+{
+  const M = 6, W = 600, H = 480, sigma = 0.02;
+  const rnd = rng(99);
+  const raw = new Float32Array(W * H);
+  for (let i = 0; i < raw.length; i++) raw[i] = 0.25 + gauss(rnd) * sigma;
+  const est = noiseSigma(raw, H, W, XT_CFA, M);
+  check('noiseSigma xtrans: recovers σ on a 6x6 CFA within 15%',
+    Math.abs(est - sigma) / sigma < 0.15, `σ=${sigma}, est=${est.toFixed(5)}`);
+}
+{
+  const M = 6, W = 720, H = 720;
+  const aTrue = 0.02, bTrue = 2e-6;
+  const rnd = rng(17);
+  const raw = new Float32Array(W * H);
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const level = 0.05 + 0.8 * (x / W);
+      raw[y * W + x] = level + gauss(rnd) * Math.sqrt(Math.max(aTrue * level + bTrue, 1e-12));
+    }
+  const { a, b } = noiseAB(raw, H, W, XT_CFA, M);
+  const relA = Math.abs(a - aTrue) / aTrue;
+  check('noiseAB xtrans: recovers shot-noise slope a within 40%',
+    relA < 0.40 && a >= 0, `a=${a.toExponential(2)} vs ${aTrue.toExponential(2)}`);
+  check('noiseAB xtrans: read-noise intercept b small and non-negative',
+    b >= 0 && b < 1e-4, `b=${b.toExponential(2)}`);
+}
+{
+  // start-image demosaic on X-Trans: constant invariance, and with every
+  // same-color sample painted at one level, each output plane must return
+  // that level (normalized convolution of equal samples is the sample)
+  const W = 48, H = 48;
+  const raw = new Float32Array(W * H).fill(0.3);
+  const rgb = demosaicBilinear(raw, H, W, XT_CFA, 6);
+  let ok = true;
+  for (let i = 0; i < W * H * 3; i++) if (Math.abs(rgb[i] - 0.3) > 1e-6) ok = false;
+  check('demosaicBilinear xtrans: constant invariance', ok);
+  const values = [0.75, 0.5, 0.25];   // R, G, B
+  const paint = new Float32Array(W * H);
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) paint[y * W + x] = values[XT_CFA[(y % 6) * 6 + (x % 6)]];
+  const rgb2 = demosaicBilinear(paint, H, W, XT_CFA, 6);
+  let maxErr = 0;
+  for (let c = 0; c < 3; c++)
+    for (let i = 0; i < W * H; i++)
+      maxErr = Math.max(maxErr, Math.abs(rgb2[c * W * H + i] - values[c]));
+  check('demosaicBilinear xtrans: each plane returns its own color everywhere', maxErr < 1e-5,
+    `max err=${maxErr.toExponential(2)}`);
+}
+{
+  // binnedGrey: mosaic-6 cell indexing matches a direct computation
+  const M = 6, W = 120, H = 96, bin = 2;
+  const black = Array.from({ length: 36 }, (_, i) => 180 + 3 * i);
+  const white = 4095;
+  const data = new Uint16Array(W * H);
+  const rnd = rng(31);
+  for (let i = 0; i < data.length; i++) data[i] = black[i % 36] + Math.floor(rnd() * 800);
+  const gw = Math.floor(W / bin), gh = Math.floor(H / bin);
+  const g = binnedGrey(data, W, 0, 0, gw, gh, bin, black, white, M);
+  let maxErr = 0;
+  for (let bi = 0; bi < gh; bi++)
+    for (let bj = 0; bj < gw; bj++) {
+      let s = 0;
+      for (let i = 0; i < bin; i++)
+        for (let j = 0; j < bin; j++) {
+          const y = bi * bin + i, x = bj * bin + j;
+          const cell = (y % 6) * 6 + (x % 6);
+          s += (data[y * W + x] - black[cell]) / (white - black[cell]);
+        }
+      maxErr = Math.max(maxErr, Math.abs(g[bi * gw + bj] - s / (bin * bin)));
+    }
+  check('binnedGrey xtrans: per-position black normalization exact', maxErr < 1e-7,
+    `max err=${maxErr.toExponential(2)} (f32 store rounding only)`);
+}
+{
+  // gridAffineSeed / localFieldSeed on the X-TRANS node layout: the warp
+  // places tile g's center at floor(ths + g/(n−1)·(W − tw − 1)) on a
+  // normalized span — a ~halfTile/2 pitch, not warp_bayer's halfTile. A seed
+  // pinned at the Bayer pitch attributes flows to ~2× positions and moves the
+  // fitted rotation far off (the pitch-doubling regime the Bayer test guards).
+  const { gridAffineSeed, localFieldSeed } = await import('../src/merge_lkreloaded.js');
+  const geom = { nTilesX: 15, nTilesY: 15, halfTile: 192, downscale: 6,
+                 paddedW: 1536, paddedH: 1536 };
+  const TILE = { gx: 384, gy: 384, tileEdge: 512, block: 16, nblocks: 32 };
+  const padX = 96, padY = 96;
+  // independent node centers (the warp_xtrans formula)
+  const ths = geom.halfTile / 2;
+  const centers = (n, padded) => {
+    const span = padded - geom.halfTile - 1;
+    return Array.from({ length: n }, (_, g) => Math.floor(ths + (g * span) / (n - 1)));
+  };
+  const cxn = centers(geom.nTilesX, geom.paddedW), cyn = centers(geom.nTilesY, geom.paddedH);
+  // pure translation: grid flow d = (18, −6) sensor px (content at ref position
+  // x appears at x + d in the comp frame) ⇒ comp→ref affine q = u − d:
+  // I − d = [1,0,−18; 0,1,+6]
+  const texT = new Int32Array(geom.nTilesX * geom.nTilesY * 2);
+  for (let i = 0; i < geom.nTilesX * geom.nTilesY; i++) {
+    texT[i * 2] = 18 / geom.downscale; texT[i * 2 + 1] = -6 / geom.downscale;
+  }
+  const AT = gridAffineSeed(texT, geom, padX, padY);
+  check('gridAffineSeed xtrans: translation → I − d (±1e-6)',
+    Math.abs(AT[0] - 1) < 1e-6 && Math.abs(AT[1]) < 1e-6 && Math.abs(AT[2] + 18) < 1e-6
+    && Math.abs(AT[3]) < 1e-6 && Math.abs(AT[4] - 1) < 1e-6 && Math.abs(AT[5] - 6) < 1e-6,
+    `A=[${AT.map((v) => v.toFixed(4)).join(', ')}]`);
+  const dlocT = localFieldSeed(texT, AT, geom, { ...TILE, padX, padY, localSeedMax: 32 });
+  let tmax = 0;
+  for (let i = 0; i < dlocT.length; i++) tmax = Math.max(tmax, Math.abs(dlocT[i]));
+  check('localFieldSeed xtrans: uniform motion seeds a ZERO field', tmax < 1e-9,
+    `max=${tmax.toExponential(2)}`);
+  // rotation: flow field of a rigid −θ comp→ref map about the frame center,
+  // d = (I − R⁻¹)·u (warp convention), generated at the TRUE node centers and
+  // quantized to whole texels like the pyramid's
+  const theta = 2 * Math.PI / 180;
+  const c = Math.cos(theta), sn = Math.sin(theta);
+  const ccx = (geom.paddedW - 2 * padX) / 2, ccy = (geom.paddedH - 2 * padY) / 2;
+  const texR = new Int32Array(geom.nTilesX * geom.nTilesY * 2);
+  for (let ty = 0; ty < geom.nTilesY; ty++)
+    for (let tx = 0; tx < geom.nTilesX; tx++) {
+      const ux = cxn[tx] - padX, uy = cyn[ty] - padY;
+      const dx0 = ux - ccx, dy0 = uy - ccy;
+      // q = R⁻¹ u ⇒ d = (I − R⁻¹)u; R⁻¹ = [c, s; −s, c]
+      const dx = (1 - c) * dx0 - sn * dy0;
+      const dy = sn * dx0 + (1 - c) * dy0;
+      const o = (ty * geom.nTilesX + tx) * 2;
+      texR[o] = Math.round(dx / geom.downscale);
+      texR[o + 1] = Math.round(dy / geom.downscale);
+    }
+  const AR = gridAffineSeed(texR, geom, padX, padY);
+  const rotDeg = Math.atan2(AR[3], AR[0]) * 180 / Math.PI;   // comp→ref map: −θ
+  check('gridAffineSeed xtrans: rotation seed recovers −θ (±0.15°, no pitch doubling)',
+    Math.abs(rotDeg + 2) < 0.15, `rot=${rotDeg.toFixed(3)}° (want −2°; Bayer-pitch regime lands far off)`);
+  const dlocR = localFieldSeed(texR, AR, geom, { ...TILE, padX, padY, localSeedMax: 32 });
+  // the affine absorbs the rigid rotation: the seeded TOTAL motion (affine
+  // prediction + field, at each block center, ABSOLUTE sensor coords) must
+  // reproduce −d(u) = (R⁻¹ − I)(u − c) up to node/texel quantization
+  let rotTotal = 0;
+  for (let by = 0; by < TILE.nblocks; by += 4)
+    for (let bx = 0; bx < TILE.nblocks; bx += 4) {
+      const uax = TILE.gx + (bx + 0.5) * TILE.block, uay = TILE.gy + (by + 0.5) * TILE.block;
+      const wx = (c - 1) * (uax - ccx) + sn * (uay - ccy);   // (R⁻¹ − I)u .x
+      const wy = -sn * (uax - ccx) + (c - 1) * (uay - ccy);
+      const px = (AR[0] - 1) * (uax - TILE.gx) + AR[1] * (uay - TILE.gy)
+        + (AR[0] * TILE.gx + AR[1] * TILE.gy + AR[2] - TILE.gx);
+      const py = AR[3] * (uax - TILE.gx) + (AR[4] - 1) * (uay - TILE.gy)
+        + (AR[3] * TILE.gx + AR[4] * TILE.gy + AR[5] - TILE.gy);
+      const o = (by * TILE.nblocks + bx) * 2;
+      rotTotal = Math.max(rotTotal, Math.hypot(px + dlocR[o] - wx, py + dlocR[o + 1] - wy));
+    }
+  check('localFieldSeed xtrans: affine + field covers the grid motion (≤1 texel residue)',
+    rotTotal <= 6, `max err=${rotTotal.toFixed(3)} px (texel = 6 px)`);
+}
+
 console.log(failures === 0 ? '\nAll LK-Reloaded CPU checks passed.' : `\n${failures} check(s) FAILED.`);
 process.exit(failures === 0 ? 0 : 1);

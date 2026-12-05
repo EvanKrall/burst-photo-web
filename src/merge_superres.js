@@ -15,6 +15,16 @@
 // WGSL block in src/kernels.js for the point-by-point deviations (the paper's
 // λ1/λ2 claim, per-frame vs reference-only tensors, etc.).
 //
+// CFA: works on any mosaic repeat cell — Bayer 2×2 and Fujifilm X-Trans 6×6.
+// The guide is one texel per CFA cell (per-color means of the cell's samples),
+// the merge gather looks each site's color up in the mosaic² CFA table, and the
+// alignment pyramid base is the frame divided by the mosaic width (the same
+// convention as the spatial/frequency pipelines). The kernel law, gather radius
+// and σ floor are the Bayer-tuned values unchanged: every 3×3 window of the
+// X-Trans table still contains all three colors (worst 1R/5G/1B) and the
+// nearest same-color site of any point is still within √2 px — retune via
+// kernelScale/noiseReduction per mosaic if a different burst profile asks for it.
+//
 // The noise model (α, β) used by the robustness stage is fitted from the
 // burst's reference frame itself (σ² = α·μ + β over white-normalized luma,
 // least squares on per-pixel moments of the high-frequency residual), so no
@@ -27,9 +37,10 @@
 // kernel law's noise parameter D into the anisotropic detail regime in
 // pure-noise areas (topo-map contours); see sr_guide_gat in kernels.js.
 //
-// frames: [{ width, height, data: Uint16Array (Bayer mosaic), blackLevel:
-//            number[4], whiteLevel, cfa }] — reference frame first, all frames
-//          must share dimensions and even width/height.
+// frames: [{ width, height, data: Uint16Array (CFA mosaic), mosaic: 2|6,
+//            blackLevel: number[mosaic²], whiteLevel, cfa: number[mosaic²] }] —
+//          reference frame first, all frames must share dimensions and even
+//          width/height.
 // options: { tileSize: 8|16|32|64, searchDistance: 32|64|128, noiseReduction:
 //            0..23 (scales all merge-kernel widths by 2^((NR−13)/10); 13 = the
 //            paper's tuned values, 23 ≈ heavy denoise; 0 ≈ 0.41× widths, clamped
@@ -58,7 +69,10 @@ const GATHER_RADIUS = 1;   // paper: 3×3 Bayer samples (2 → 5×5, as in the C
 // EVERY CFA color lies within √2 px of any scene point, so σ ≥ 0.25 keeps
 // exp(−d²/2σ²) ≥ 1.3e-7 at d = √2 (f32-safe; below ~0.1 px the weight of the
 // nearest other-color sample underflows to 0) and guarantees every frame feeds
-// every channel. Without it, a 1×1 kernel (or the 0.05 px that NR 0 would
+// every channel. (Verified for the X-Trans 6×6 table as well: the nearest
+// same-color site of ANY point is within √2 px there too — max 1.58 px for
+// R/B — so the same floor holds; no mosaic-dependent scaling needed.)
+// Without it, a 1×1 kernel (or the 0.05 px that NR 0 would
 // otherwise produce on coherent edges) leaves a channel with zero support
 // wherever the frames' nearest sites happen to share a color — den = 0, that
 // channel renders 0 and the pixel shows its complement in a per-tile lattice.
@@ -157,10 +171,11 @@ function mergeDispatch(gpu, plane, grid, omega, rob, num, den, p, strip) {
     [{ buffer: plane.buf }, { buffer: grid.buf }, { buffer: omega.buf }, { buffer: rob.buf },
      { buffer: num.buf }, { buffer: den.buf },
      { buffer: packUniforms(
-       ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+       [...Array(16).fill('i32'), ...Array(36).fill('i32'), 'i32'],
        [p.W, p.H, p.padX, p.padY, p.outW, strip.y0, strip.y1, p.zoom,
         p.nTilesX, p.nTilesY, p.tileSensor, p.downscale, p.guideW, p.guideH, p.isRef,
-        p.cfa[0], p.cfa[1], p.cfa[2], p.cfa[3], p.radius]) }],
+        p.mosaic, ...Array.from({ length: 36 }, (_, i) => p.cfa[i % p.cfa.length] | 0),
+        p.radius]) }],
     groups(p.outW, strip.y1 - strip.y0));
 }
 
@@ -180,17 +195,31 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const zoom = Math.max(1, Math.min(3, Math.round(options.zoom ?? 1)));
   const { tileSize, searchDistance } = options;
 
-  const alignment = deriveAlignmentSetup(W, H, tileSize, searchDistance);
+  // CFA repeat-cell width: 2 (Bayer) or 6 (X-Trans) — scales the pyramid base,
+  // the guide cell and the merge gather's color lookup (same convention as the
+  // spatial pipeline / LK-Reloaded).
+  const mosaic = frames[0].mosaic ?? 2;
+  const cfa = Array.isArray(frames[0].cfa) && frames[0].cfa.length === mosaic * mosaic
+    ? frames[0].cfa
+    : (mosaic === 2 ? [0, 1, 1, 2] : null);
+  if (!cfa) {
+    throw new Error(`super-resolution: frame 0 has mosaic width ${mosaic} but no matching mosaic² CFA table — the merge needs the per-site color pattern`);
+  }
+
+  const alignment = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
   const { padX, padY } = alignment;
   const gridGeometry = alignmentGridGeometry(
-    Math.floor((W + 2 * padX) / 2), Math.floor((H + 2 * padY) / 2),
+    Math.floor((W + 2 * padX) / mosaic), Math.floor((H + 2 * padY) / mosaic),
     alignment.downscaleFactorArray, alignment.tileSizeArray);
   const { nTilesX, nTilesY, downscale } = gridGeometry;
-  const tileSensor = alignment.tileSizeArray[0]; // tile size in sensor px (downscale == 2)
+  // Tile pitch in sensor px — what the grid lookups interpolate over: Bayer
+  // tile size (warp_bayer's half_tile), X-Trans mosaic·tileSize/2 (warp_xtrans
+  // node spacing on its normalized span; sub-pixel vs the exact node centers,
+  // irrelevant against integer level-0 texels + LK refinement).
+  const tileSensor = (alignment.tileSizeArray[0] * mosaic) / 2;
 
   const blackMean = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
   const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
-  const cfa = Array.isArray(frames[0].cfa) && frames[0].cfa.length === 4 ? frames[0].cfa : [0, 1, 1, 2];
 
   let debugOmega = null; // options.debug: Ω readback for diagnostics
   let debugGat = null;   // options.debug: GAT calibration (gains + pre-cal σ per bin)
@@ -200,11 +229,12 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
   const refL0 = avgPool(gpu, refPadded, downscale, blackMean(frames[0]));
 
-  // guide image + local stats of the reference
-  const gw = Math.floor(W / 2), gh = Math.floor(H / 2);
+  // guide image + local stats of the reference — one texel per CFA cell
+  const gw = Math.floor(W / mosaic), gh = Math.floor(H / mosaic);
   const refGuide = new Plane(gpu.zeros('sr-guide-ref', gw * gh * 16), gw, gh);
-  const guideUniforms = () => packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-    [W, H, padX, padY, cfa[0], cfa[1], cfa[2], cfa[3]]);
+  const guideUniforms = () => packUniforms(
+    ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
+    [W, H, padX, padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
   gpu.dispatch('sr_guide',
     [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms() }],
     groups(gw, gh));
@@ -257,10 +287,12 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const gatGuide = new Plane(gpu.zeros('sr-guide-gat', gw * gh * 16), gw, gh);
   const LUT_BINS = 128;
   const lutA = gpu.storageFromData('sr-gat-lut-a', new Float32Array(LUT_BINS).fill(1));
+  // per-sample noise model = block²× the guide fit (the guide luma averages
+  // mosaic² independent samples — 4 for a Bayer quad, 36 for an X-Trans cell)
   const gatUniforms = (lut) => packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'i32'],
-    [W, H, padX, padY, cfa[0], cfa[1], cfa[2], cfa[3],
-     4 * Math.max(alpha, 1e-6), 4 * Math.max(beta, 1e-6), white, lut]);
+    ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
+    [W, H, padX, padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
+     mosaic * mosaic * Math.max(alpha, 1e-6), mosaic * mosaic * Math.max(beta, 1e-6), white, lut]);
   gpu.dispatch('sr_guide_gat',
     [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(LUT_BINS) }, { buffer: lutA }],
     groups(gw, gh));
@@ -299,9 +331,10 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   gpu.dispatch('sr_tensor',
     [{ buffer: gatGuide.buf }, { buffer: omega.buf },
      { buffer: packUniforms(
-       ['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+       ['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
        [gw, gh, kParams.k_detail, kParams.k_denoise, kParams.d_th,
-        kParams.d_tr, kParams.k_stretch, kParams.k_shrink, KERNEL_SIGMA_MIN]) }],
+        kParams.d_tr, kParams.k_stretch, kParams.k_shrink, KERNEL_SIGMA_MIN,
+        2 / mosaic]) }],   // gradient units: guide px → Bayer per-2-sensor-px
     groups(gw, gh));
   gatGuide.buf.destroy();
   lutB.destroy();
@@ -339,7 +372,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const zeroGrid = new Plane(gpu.zeros('sr-zero-grid', nTilesX * nTilesY * 8), nTilesX, nTilesY);
   const mergeCommon = {
     W, H, padX, padY, outW, zoom, nTilesX, nTilesY, tileSensor, downscale,
-    guideW: gw, guideH: gh, cfa,
+    guideW: gw, guideH: gh, mosaic, cfa,
     radius: options.gatherRadius ?? GATHER_RADIUS,
   };
 
@@ -381,11 +414,11 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
         [Math.ceil(nTilesX * nTilesY / 64), 1, 1]);
       inBuf.destroy();
     } else {
-      const { warped, alignment: grid32 } = alignTextureEx(gpu, refPyramid, compPadded, {
+      const { alignment: grid32 } = alignTextureEx(gpu, refPyramid, compPadded, {
         nLevels: alignment.nLevels, downscaleFactorArray: alignment.downscaleFactorArray,
         tileSizeArray: alignment.tileSizeArray, compBlackMean: blackMean(comp),
+        skipWarp: true, // only the alignment grid feeds the SR pipeline (LK refines it)
       });
-      warped.buf.destroy(); // only the alignment grid feeds the SR pipeline
       grid = new Plane(gpu.zeros(`sr-grid-${f}`, gridBytes), nTilesX, nTilesY);
       gpu.dispatch('sr_grid_i32_to_f32', [{ buffer: grid32.buf }, { buffer: grid.buf },
         { buffer: packUniforms(['u32'], [nTilesX * nTilesY]) }],
@@ -439,8 +472,8 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     gpu.dispatch('sr_robust',
       [{ buffer: refMeans.buf }, { buffer: refVars.buf }, { buffer: compMeans.buf },
        { buffer: flow.buf }, { buffer: sMap.buf }, { buffer: rob.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
-         [gw, gh, nTilesX, nTilesY, tileSensor, downscale, alpha, beta, white, ROBUSTNESS.t]) }],
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
+         [gw, gh, nTilesX, nTilesY, tileSensor, downscale, mosaic, alpha, beta, white, ROBUSTNESS.t]) }],
       groups(gw, gh));
     compMeans.buf.destroy();
     sMap.buf.destroy();

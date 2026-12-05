@@ -27,8 +27,8 @@ algorithms handle **Bayer (2×2) and Fujifilm X-Trans (6×6) CFA mosaics** — t
 Swift app's X-Trans support (pyramid base = mosaic width, the diamond-weight
 X-Trans warp, per-position black levels), which it offers for the Fast
 algorithm only, plus a frequency-domain extension the Swift app refuses (see
-"X-Trans support" below), and LK-Reloaded generalized the same way (see
-below). Only the Wronski super-resolution merge stays Bayer-only. Super-res
+"X-Trans support" below), and both Wronski super-resolution and LK-Reloaded
+generalized the same way (see below). Super-res
 merges the raw burst straight to a full RGB image —
 no demosaic step — at 1×, 2× or 3× the input resolution, and downloads as a
 **linear DNG** (PhotometricInterpretation 34892, pre-demosaicked RGB raw,
@@ -77,12 +77,34 @@ the same (`frame.mosaic` from flashraw's sensor layout):
   2×2), and the coarse-seed helpers place grid nodes on warp_xtrans's
   normalized-span tile centers. Verified on synthetic X-Trans bursts (T18
   below) and real Fuji RAFs.
+- **Wronski super-resolution merge** — the guide is one texel per CFA cell
+  (per-color means of the 6×6 block's samples instead of the Bayer 2×2 quad
+  average), the merge gather looks each site's color up in the 36-entry CFA
+  table, and the alignment pyramid/LK/grid lookups run on the mosaic-scaled
+  base (tile pitch = mosaic·tile/2, warp_xtrans geometry). The kernel law,
+  3×3 gather radius and σ floor are the Bayer-tuned values unchanged —
+  verified properties that carry over: every 3×3 window of the X-Trans table
+  still contains all three colors (worst 1R/5G/1B) and the nearest same-color
+  site of any point is still within √2 px (max 1.58 px for R/B). The GAT's
+  per-sample noise model scales with the cell size (36× the guide fit instead
+  of 4×), the structure-tensor gradients are rescaled into Bayer-equivalent
+  units (`grad_scale = 2/mosaic`, a no-op for Bayer), and the empirical
+  gain-LUT calibration re-levels the stabilized guide per burst regardless.
+  Verified on synthetic X-Trans bursts (T19 below) and real Fuji RAFs via
+  `test/tools/sr_raf_bench.mjs`. Known gaps (deliberate follow-up work, not
+  correctness issues): (1) the kernel law keeps its Bayer-tuned widths, which
+  read slightly SOFT on X-Trans at default settings (the CFA averages
+  same-color neighbour pairs by construction — a 3×3 window holds up to 5
+  greens) — retune via the `kernelScale`/`noiseReduction` knobs (and a
+  mosaic-aware σ floor / gather radius) per burst profile; (2) per-position
+  black pedestals are averaged as-is across CFA cells and the output DNG
+  declares the per-channel mean pedestal — the same convention as the Bayer
+  path, exact for real Fuji per-position blacks (a few levels), lossy only
+  for synthetic bursts with a large spread.
 - **Output DNG** — written with `CFARepeatPatternDim [6,6]`, the 36-entry
   `CFAPattern` and 36 per-position black levels; decodes in flashraw and raw
   converters.
-- **Still Bayer-only** — the Wronski super-resolution merge (its guide and
-  robustness stages demosaic through the 2×2 quad structure; the UI greys the
-  option out on an X-Trans burst), the inspector's alignment-field
+- **Still Bayer-only** — the inspector's alignment-field
   visualization on X-Trans (it mirrors warp_bayer's bilinear grid interpolation,
   an approximation of the diamond-weight warp), and Burst Photo's X-Trans
   hot-pixel table (hot-pixel suppression is out of scope entirely).
@@ -126,6 +148,11 @@ couple of mosaic cells) is aligned far below the unaligned baseline, the
 inspection session reports the matching (2,2) level-0 shift on the mosaic-
 scaled grid, inspection-grid reuse stays bit-identical, and the frequency
 merge tracks the shift (its X-Trans packing caveat is verified, not assumed).
+The Wronski super-resolution merge gets its own X-Trans GPU section (T19):
+identical frames reproduce the reference sample at every CFA site, a
+per-channel-offset scene pins the 36-entry CFA table, a (12,12)-shifted frame
+reports the matching (±2,±2) level-0 flow and merges far below the unaligned
+baseline, inspection-grid reuse is bit-identical, and 2× zoom stays finite.
 LK-Reloaded gets its own X-Trans GPU section (T18): identical frames converge
 to the reference sample at every CFA site (exact without the prior — the
 forward model reads each mosaic sample from its own color's plane), a
@@ -270,7 +297,7 @@ MEF, X3F, ARI (no Adobe DNG Converter needed; one uniform format per burst).
 flashraw normalizes metadata (per-camera black levels — including ones measured
 from masked areas — white level, CFA, color matrices) into the same shape the
 pipeline consumes, so the GPU stage is format-agnostic. X-Trans (Fujifilm
-RAF/DNG) is supported by both merge algorithms (see "X-Trans support" above);
+RAF/DNG) is supported by every merge algorithm (see "X-Trans support" above);
 monochrome sensors are still out of PoC scope. Some formats (Nikon sNEF,
 Sony lossless YCbCr) have white balance already applied by the camera; that
 flag is honored end-to-end so WB is never applied twice.
@@ -774,6 +801,13 @@ measured inter-frame shifts — the test burst is handheld (~120 px between
 frames), so a static-camera assumption would be vacuous; only a solver that
 actually recovers the measured motion passes. This is the real-data end-to-end
 check behind the T18 synthetic guarantees.
+
+`node test/tools/sr_raf_bench.mjs` is the Wronski super-resolution counterpart
+on the same real Fuji bursts: decode → crop → `alignMergeSuperres` → linear
+DNG + developed PNG preview, checking finite output and that the LK-refined
+per-tile flows (in level-0 px) track the same independently measured
+inter-frame shifts (× the mosaic width) — the real-data end-to-end check
+behind the T19 synthetic guarantees.
 
 ## PoC simplifications (vs Burst Photo / the SR paper)
 

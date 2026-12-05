@@ -252,28 +252,9 @@ async function loadFiles(fileList) {
         : `${Math.min(...bl)}–${Math.max(...bl)} (${bl.length} values)`;
       log(`${f.name}: ${frame.width}x${frame.height}, black=${blackSummary}, white=${frame.whiteLevel} (${ms} ms)`);
     }
-    // The Wronski super-resolution merge demosaics through the Bayer 2x2 quad
-    // structure — it stays Bayer-only. LK-Reloaded generalizes (its forward
-    // model reads each mosaic sample from its own color's HR plane). On an
-    // X-Trans burst, fall back to the Fast algorithm if a Bayer-only option is
-    // selected and grey just the super-res options out for this session.
-    const xtrans = (loadedFrames[0].mosaic ?? 2) === 6;
-    for (const value of ['sr1', 'sr2', 'sr3']) {
-      const opt = document.getElementById('mergeAlgorithm').querySelector(`option[value="${value}"]`);
-      if (opt) opt.disabled = xtrans;
-    }
-    if (xtrans) {
-      const sel = document.getElementById('mergeAlgorithm');
-      if (sel.value.startsWith('sr')) {
-        sel.value = 'fast';
-        saveSettings();
-      }
-      log('Fujifilm X-Trans (6x6 CFA) burst detected — merging with the Fast (spatial), Higher quality (frequency) and LK-Reloaded algorithms. The Wronski super-resolution stays Bayer-only.');
-    } else {
-      // re-enable the RGB-output options a previous X-Trans burst in this session may
-      // have disabled
-      for (const opt of document.getElementById('mergeAlgorithm').options) opt.disabled = false;
-    }
+    // Every merge algorithm accepts Bayer and X-Trans bursts: the Wronski
+    // super-resolution generalizes through the mosaic² CFA table (guide cell,
+    // merge gather and grid lookups are all driven by frames[0].mosaic/cfa).
     const wallMs = Math.max(1, performance.now() - decodeT0);
     const parallelism = (decodeMsTotal / wallMs).toFixed(1);
     log(`Loaded ${loadedFrames.length} frames in ${(wallMs / 1000).toFixed(2)} s (${(decodeMsTotal / files.length).toFixed(0)} ms/frame average, ${parallelism}× parallel). Default reference frame: ${loadedFrames[Math.floor(loadedFrames.length / 2)].name} (burst center — pick another with "Make reference" in the inspector)`);
@@ -617,12 +598,6 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   const refMeta = frames[0];
   const n = frames.length;
   const isLinear = algorithm === 'sr' || algorithm === 'lkr';   // full RGB (linear DNG) — black level per channel
-  // The Wronski super-resolution merge demosaics through the Bayer 2x2 quad
-  // structure: a non-Bayer mosaic cannot feed it (the UI greys it out on
-  // X-Trans; this is the defensive backstop). LK-Reloaded handles any mosaic.
-  if (algorithm === 'sr' && (refMeta.mosaic ?? 2) !== 2) {
-    throw new Error('The Wronski super-resolution merge needs Bayer (2x2 CFA) frames — X-Trans bursts merge with Fast, Higher quality or LK-Reloaded.');
-  }
   const srBlack3 = isLinear
     ? (() => {
         const sum = [0, 0, 0], cnt = [0, 0, 0];

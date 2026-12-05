@@ -900,18 +900,25 @@ export class InspectionSession {
     const a = this.alignmentSetup;
     const ref = this.framesIn[this.refIdx];
     const W = this.width, H = this.height;
-    const downscale = a.downscaleFactorArray[0]; // 2 for Bayer — the level-0 base
+    const downscale = a.downscaleFactorArray[0]; // mosaic width — the level-0 base
     const blackMean = Math.max(0, ref.blackLevel.reduce((x, y) => x + y, 0) / ref.blackLevel.length);
     const white = ref.whiteLevel > 0 ? ref.whiteLevel : 65535;
-    const cfa = Array.isArray(ref.cfa) && ref.cfa.length === 4 ? ref.cfa : [0, 1, 1, 2];
-    const gw = Math.floor(W / 2), gh = Math.floor(H / 2);
+    const mosaic = ref.mosaic ?? 2;
+    const cfa = Array.isArray(ref.cfa) && ref.cfa.length === mosaic * mosaic ? ref.cfa : null;
+    if (!cfa && mosaic === 2) cfa = [0, 1, 1, 2]; // Bayer default (merge_superres parity)
+    if (!cfa) throw new Error('inspection: super-res mask needs the mosaic² CFA pattern');
+    const gw = Math.floor(W / mosaic), gh = Math.floor(H / mosaic);
     const nTilesX = this.tileInfo.w, nTilesY = this.tileInfo.h;
     const tile = this.tileInfo.tileSize; // level-0 px, same value the merge passes
+    // tile pitch in sensor px for the grid lookups — merge_superres parity
+    // (Bayer: tile size; X-Trans: mosaic·tile/2 = warp_xtrans node spacing)
+    const tileSensor = (tile * mosaic) / 2;
 
     const refPadded = await prepareFrame(this.gpu, ref, this.padX, this.padY);
     const refL0 = avgPool(this.gpu, refPadded, downscale, blackMean);
-    const guideUniforms = packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-      [W, H, this.padX, this.padY, cfa[0], cfa[1], cfa[2], cfa[3]]);
+    const guideUniforms = packUniforms(
+      ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
+      [W, H, this.padX, this.padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
     const refGuide = new Plane(this.gpu.zeros('sr-guide-ref', gw * gh * 16), gw, gh);
     this.gpu.dispatch('sr_guide',
       [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms }], groups(gw, gh));
@@ -958,7 +965,7 @@ export class InspectionSession {
          [refL0.w, refL0.h, nTilesX, nTilesY, tile]) }], groups(nTilesX, nTilesY));
     refPadded.buf.destroy();
 
-    this._srRef = { refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh, nTilesX, nTilesY, tile, downscale, cfa };
+    this._srRef = { refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh, nTilesX, nTilesY, tile, tileSensor, downscale, mosaic, cfa };
     return this._srRef;
   }
 
@@ -999,8 +1006,10 @@ export class InspectionSession {
       groups(st.nTilesX, st.nTilesY));
 
     // comparison guide → local means → monochrome robustness (eq. 5-9) → 5×5 erosion (eq. 9)
-    const guideUniforms = packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-      [this.width, this.height, this.padX, this.padY, st.cfa[0], st.cfa[1], st.cfa[2], st.cfa[3]]);
+    const guideUniforms = packUniforms(
+      ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
+      [this.width, this.height, this.padX, this.padY, st.mosaic,
+       ...Array.from({ length: 36 }, (_, i) => st.cfa[i % st.cfa.length] | 0)]);
     const compGuide = new Plane(this.gpu.zeros('sr-guide', st.gw * st.gh * 16), st.gw, st.gh);
     this.gpu.dispatch('sr_guide',
       [{ buffer: compPadded.buf }, { buffer: compGuide.buf }, { buffer: guideUniforms }], groups(st.gw, st.gh));
@@ -1015,8 +1024,9 @@ export class InspectionSession {
     this.gpu.dispatch('sr_robust',
       [{ buffer: st.refMeans.buf }, { buffer: st.refVars.buf }, { buffer: compMeans.buf },
        { buffer: flow.buf }, { buffer: sMap.buf }, { buffer: rob.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
-         [st.gw, st.gh, st.nTilesX, st.nTilesY, st.tile, st.downscale, st.alpha, st.beta, st.white, SR_ROBUSTNESS.t]) }],
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
+         [st.gw, st.gh, st.nTilesX, st.nTilesY, st.tileSensor, st.downscale, st.mosaic,
+          st.alpha, st.beta, st.white, SR_ROBUSTNESS.t]) }],
       groups(st.gw, st.gh));
     compMeans.buf.destroy();
     sMap.buf.destroy();

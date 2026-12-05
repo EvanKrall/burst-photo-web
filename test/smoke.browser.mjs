@@ -608,8 +608,8 @@ try {
         const run = (guide) => {
           gpu.dispatch('sr_tensor',
             [{ buffer: guide }, { buffer: out },
-             { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
-               [n, n, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0, 0.0]) }],   // w_min = 0: the raw law
+             { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+               [n, n, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0, 0.0, 1.0]) }],   // w_min = 0: the raw law; grad_scale 1 (Bayer)
             [Math.ceil(n / 8), Math.ceil(n / 8), 1]);
         };
         // edge pixels: those with a dominant tensor eigenvalue well above the flat floor
@@ -677,12 +677,13 @@ try {
         const gw2 = Wg / 2, gh2 = Hg / 2;
         const gg = gpu.zeros('sr-gg-out', gw2 * gh2 * 16);
         const om = gpu.zeros('sr-gg-omega', gw2 * gh2 * 16);
+        const rggb = [0, 1, 1, 2];
         const guideUni = (a, b) => packUniforms(
-          ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'i32'],
-          [Wg, Hg, 0, 0, 0, 1, 1, 2, a, b, WHITEg, 0]);   // lut_bins=0 → unit gains
+          ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
+          [Wg, Hg, 0, 0, 2, ...Array.from({ length: 36 }, (_, i) => rggb[i % 4]), a, b, WHITEg, 0]);   // lut_bins=0 → unit gains
         const dummyLut = gpu.storageFromData('sr-gg-lut', new Float32Array(4).fill(1));
-        const tensorUni = packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
-          [gw2, gh2, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0, 0.0]);   // w_min = 0: the raw law
+        const tensorUni = packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+          [gw2, gh2, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0, 0.0, 1.0]);   // w_min = 0: the raw law; grad_scale 1 (Bayer)
         const runScale = async (alphaS, betaS) => {
           gpu.dispatch('sr_guide_gat', [{ buffer: pbuf }, { buffer: gg }, { buffer: guideUni(alphaS, betaS) }, { buffer: dummyLut }], [gw2 / 8, gh2 / 8, 1]);
           gpu.dispatch('sr_tensor', [{ buffer: gg }, { buffer: om }, { buffer: tensorUni }], [gw2 / 8, gh2 / 8, 1]);
@@ -1140,6 +1141,125 @@ try {
       sessionXL.destroy();
     }
 
+    // ---- T19: Wronski super-resolution on X-Trans (6x6 CFA) ----
+    // Same synthetic Fuji-style burst as T17/T18. The SR merge is driven by the
+    // mosaic² CFA table end to end (guide cell means, gather color lookup, grid
+    // lookups on the mosaic-scaled pyramid), so the checks pin: per-site channel
+    // reproduction, the CFA-table orientation (per-channel-offset scene), flow
+    // magnitude + merge quality on a shifted frame, determinism, inspection-grid
+    // reuse and 2× zoom.
+    const t19 = {};
+    {
+      const { alignMergeSuperres } = await import('/src/merge_superres.js');
+      const WXT = 384, HXT = 256, WHITE_XT = 4095;
+      // UNIFORM black levels here (unlike T17/T18's 180+3i spread): the merge
+      // averages raw samples across CFA cells, so a per-position black spread
+      // leaks straight into single-sample comparison (the output declares the
+      // per-channel mean pedestal — the same convention as the Bayer path, and
+      // real Fuji per-position blacks vary by only a few levels). Uniform
+      // blacks isolate what T19 measures: the CFA mapping and the geometry.
+      const XT_BLACK = new Array(36).fill(200);
+      const XT_CFA = [1,1,2,1,1,0, 2,0,1,0,2,1, 1,1,2,1,1,0, 1,1,0,1,1,2, 0,2,1,2,0,1, 1,1,0,1,1,2];
+      const sceneXT = (x, y) => 600 + 900 * x / WXT + 400 * y / HXT
+        + 150 * Math.sin(x * 0.35) * Math.cos(y * 0.3)
+        + 60 * Math.sin(x * 0.11 + y * 0.07)
+        + 25 * (((Math.sin(x * 12.9898 + y * 78.233) * 43758.5453) % 1));
+      const colorShift = [300, 150, 0];   // per-channel offsets: a grey scene cannot catch a scrambled CFA table
+      // 'smooth' mode: a gentle linear ramp + per-color offsets — the strict
+      // channel pin. A linear ramp is all but invariant under the same-color
+      // neighbour averaging the X-Trans merge performs (unlike the textured
+      // scene's per-site hash noise), while a scrambled CFA table still swaps
+      // colors → error = the 150–300-level offset differences.
+      const mkFrameXTS = (dx = 0, dy = 0, colored = false, mode = 'textured') => {
+        const data = new Uint16Array(WXT * HXT);
+        for (let y = 0; y < HXT; y++)
+          for (let x = 0; x < WXT; x++) {
+            const cell = (y % 6) * 6 + (x % 6);
+            const off = colored ? colorShift[XT_CFA[cell]] : 0;
+            const base = mode === 'smooth'
+              ? 400 + 0.8 * Math.min(Math.max(x - dx, 0), WXT - 1) + 0.5 * Math.min(Math.max(y - dy, 0), HXT - 1)
+              : sceneXT(Math.min(Math.max(x - dx, 0), WXT - 1), Math.min(Math.max(y - dy, 0), HXT - 1));
+            data[y * WXT + x] = Math.max(0, Math.min(WHITE_XT - 1, Math.round(XT_BLACK[cell] + base + off)));
+          }
+        return { width: WXT, height: HXT, mosaic: 6, data, blackLevel: XT_BLACK, whiteLevel: WHITE_XT,
+                 cfa: XT_CFA, colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622],
+                 whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'Fujifilm', model: 'X-T PoC',
+                 name: `xt-sr(${dx},${dy})` };
+      };
+      // interior window: the block matcher's border tiles legitimately degenerate
+      // on this synthetic ramp (same caveat as T17) — assert on the interior
+      const interiorXTS = { x0: 64, x1: WXT - 96, y0: 96, y1: HXT - 96 };
+      // per-channel error vs the reference SAMPLE at each pixel's CFA site
+      const errVsSiteXTS = (result, refFrame) => {
+        let sum = 0, max = 0, n = 0, nonFinite = 0;
+        for (let y = interiorXTS.y0; y < interiorXTS.y1; y++)
+          for (let x = interiorXTS.x0; x < interiorXTS.x1; x++) {
+            const v = result.pixels[(y * WXT + x) * 3 + refFrame.cfa[(y % 6) * 6 + (x % 6)]];
+            if (!Number.isFinite(v)) { nonFinite++; continue; }
+            const d = Math.abs(v - refFrame.data[y * WXT + x]);
+            sum += d; max = Math.max(max, d); n++;
+          }
+        return { mean: sum / n, max, nonFinite };
+      };
+      const srOptsXT = { tileSize: 16, searchDistance: 32, zoom: 1 };
+      const xtRefS = mkFrameXTS();
+
+      // identical frames reproduce the reference samples at every site
+      const rsXT1 = await alignMergeSuperres(gpu, [xtRefS, mkFrameXTS()], srOptsXT, null);
+      t19.identical = errVsSiteXTS(rsXT1, xtRefS);
+      t19.dims1 = { w: rsXT1.width, h: rsXT1.height };
+
+      // deterministic across runs
+      const rsXT1b = await alignMergeSuperres(gpu, [xtRefS, mkFrameXTS()], srOptsXT, null);
+      let drift = 0;
+      for (let i = 0; i < rsXT1.pixels.length; i++) drift = Math.max(drift, Math.abs(rsXT1.pixels[i] - rsXT1b.pixels[i]));
+      t19.deterministic = drift === 0;
+
+      // smooth per-color scene: each output channel must carry its OWN CFA-table
+      // offset and reproduce the ramp (the strict cfa36 pin — a transposed /
+      // wrong-phase table swaps R/B and explodes by the offset differences)
+      const rsXC = await alignMergeSuperres(gpu, [mkFrameXTS(0, 0, true, 'smooth'), mkFrameXTS(0, 0, true, 'smooth')], srOptsXT, null);
+      t19.colored = errVsSiteXTS(rsXC, mkFrameXTS(0, 0, true, 'smooth'));
+
+      // (12,12) shift = (2,2) level-0 px: the LK-refined flow must report that
+      // magnitude and the merge must land far below the unaligned baseline —
+      // this is the canary for the mosaic-scaled grid pitch (tileSensor)
+      const xtShiftS = mkFrameXTS(12, 12);
+      const rsXT2 = await alignMergeSuperres(gpu, [xtRefS, xtShiftS], srOptsXT, null);
+      t19.shifted = errVsSiteXTS(rsXT2, xtRefS);
+      {
+        const tx = [], ty = [];
+        const tex = rsXT2.flows[0].texels;
+        for (let k = 0; k < tex.length; k += 2) { tx.push(tex[k]); ty.push(tex[k + 1]); }
+        const med = (a) => { const s = a.slice().sort((p, q) => p - q); return s[s.length >> 1]; };
+        t19.flow = { medDx: med(tx), medDy: med(ty) };
+      }
+      let un = 0, unN = 0;
+      for (let y = interiorXTS.y0; y < interiorXTS.y1; y++)
+        for (let x = interiorXTS.x0; x < interiorXTS.x1; x++) {
+          un += Math.abs(xtShiftS.data[y * WXT + x] - xtRefS.data[y * WXT + x]); unN++;
+        }
+      t19.unalignedMean = un / unN;
+
+      // inspection-grid reuse must be bit-identical to the fresh alignment
+      const sessionXS = await performInspection(gpu, [xtRefS, xtShiftS],
+        { tileSize: srOptsXT.tileSize, searchDistance: srOptsXT.searchDistance, refIdx: 0 }, null);
+      const gridsXS = [null, (() => {
+        const f = sessionXS.frameList.find((g) => !g.isRef);
+        return { texels: f.texels, w: sessionXS.tileInfo.w, h: sessionXS.tileInfo.h };
+      })()];
+      const rsXReuse = await alignMergeSuperres(gpu, [xtRefS, xtShiftS], { ...srOptsXT, prealigned: gridsXS }, null);
+      let reuseDelta = 0;
+      for (let i = 0; i < rsXT2.pixels.length; i++) reuseDelta = Math.max(reuseDelta, Math.abs(rsXT2.pixels[i] - rsXReuse.pixels[i]));
+      t19.reuseIdentical = reuseDelta === 0;
+      sessionXS.destroy();
+
+      // 2× zoom
+      const rsXT3 = await alignMergeSuperres(gpu, [xtRefS, mkFrameXTS()], { ...srOptsXT, zoom: 2 }, null);
+      t19.zoom2 = { w: rsXT3.width, h: rsXT3.height,
+                    bad: [...rsXT3.pixels].filter((v) => !Number.isFinite(v)).length };
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -1161,6 +1281,7 @@ try {
       t16,
       t17,
       t18,
+      t19,
     };
   });
 
@@ -1367,6 +1488,33 @@ try {
     check('T18 prealigned-grid reuse ≈ fresh alignment (max delta < 4)',
       out.t18.reuseMaxDelta < 4, `maxDelta=${out.t18.reuseMaxDelta}`);
     console.log('T18 details:', JSON.stringify(out.t18, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
+
+    // ---- Wronski super-resolution on X-Trans (T19) ----
+    // NOTE on the textured-scene threshold: unlike Bayer (where the 3×3
+    // gather's same-color sites all sit ≥ 2.5 px² from the scene point, so the
+    // center sample dominates and the output reproduces single samples), the
+    // X-Trans table has SAME-COLOR horizontal/vertical neighbours at the
+    // center's own distance (√0.5 px) — the merge legitimately averages those
+    // pairs, so single-sample comparison floors around ~9 mean / ~58 max on
+    // this high-frequency scene even for an ideal kernel. The strict channel
+    // pin therefore runs on a smooth per-color scene (below); a scrambled CFA
+    // table fails EITHER check by an order of magnitude.
+    check('T19 smooth per-color scene: each channel reproduces its ramp + own CFA-table offset (mean < 3 — the cfa36 pin)',
+      out.t19.colored.nonFinite === 0 && out.t19.colored.mean < 3,
+      `mean=${out.t19.colored.mean?.toFixed(2)} max=${out.t19.colored.max?.toFixed(1)}`);
+    check('T19 1× identical textured X-Trans frames track the reference (interior, mean < 16 — the pair-averaging floor is ~9; unaligned is 98)',
+      out.t19.identical.nonFinite === 0 && out.t19.identical.mean < 16,
+      `mean=${out.t19.identical.mean?.toFixed(2)} max=${out.t19.identical.max?.toFixed(1)} dims=${out.t19.dims1.w}×${out.t19.dims1.h}`);
+    check('T19 (12,12)-shifted frame: LK flow reports (±2,±2) level-0 px and the merge beats the unaligned baseline',
+      Math.abs(Math.abs(out.t19.flow.medDx) - 2) <= 0.5 && Math.abs(Math.abs(out.t19.flow.medDy) - 2) <= 0.5
+      && out.t19.shifted.nonFinite === 0 && out.t19.shifted.mean < out.t19.unalignedMean * 0.5,
+      `flow=(${out.t19.flow.medDx},${out.t19.flow.medDy}) l0-px, merged mean=${out.t19.shifted.mean?.toFixed(2)} vs unaligned ${out.t19.unalignedMean?.toFixed(1)}`);
+    check('T19 merge is deterministic across runs', out.t19.deterministic);
+    check('T19 inspection-grid reuse is bit-identical to fresh alignment', out.t19.reuseIdentical);
+    check('T19 2× zoom output is 768×512 RGB, finite',
+      out.t19.zoom2.w === 768 && out.t19.zoom2.h === 512 && out.t19.zoom2.bad === 0,
+      JSON.stringify(out.t19.zoom2));
+    console.log('T19 details:', JSON.stringify(out.t19, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
   }
 } catch (err) {
   console.log('FAIL  smoke test crashed —', String(err?.stack || err).slice(0, 1200));

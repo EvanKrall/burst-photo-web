@@ -1838,8 +1838,20 @@ fn deconvolute_frequency_domain(@builtin(global_invocation_id) gid3: vec3<u32>) 
 // ===========================================================================
 // Port of the merge half of the SIGGRAPH 2019 paper (Sections 5.1 + 5.2): the
 // alignment half reuses this repo's pyramid block matcher, refined to subpixel
-// accuracy per tile by Lucas-Kanade iterations on the level-0 (half-res)
-// planes, exactly as the paper describes (3 iterations of LK image warping).
+// accuracy per tile by Lucas-Kanade iterations on the level-0 planes (the
+// pyramid base — half-res for Bayer, mosaic-res for X-Trans), exactly as the
+// paper describes (3 iterations of LK image warping).
+//
+// CFA generalization: every stage that touches individual mosaic samples
+// (the guide's channel means, the merge gather's color lookup) is driven by
+// the mosaic repeat width + the mosaic² CFA table, so Bayer 2×2 and Fujifilm
+// X-Trans 6×6 bursts share one code path. The guide is one texel per CFA
+// cell (2×2 Bayer quad / 6×6 X-Trans block) instead of the paper's fixed
+// half-res quad average; the gather window (3×3 by default) is the smallest
+// window that still contains every color for BOTH mosaics (verified for the
+// X-Trans table: worst 3×3 window 1R/5G/1B), and the nearest same-color site
+// of any point is within √2 px for both — the kernel σ floor's guarantee
+// carries over unchanged.
 //
 // Deviations / clarifications (following the two public reference
 // implementations — kunzmi/ImageStackAlignator and the numba/cuda re-
@@ -1854,28 +1866,32 @@ fn deconvolute_frequency_domain(@builtin(global_invocation_id) gid3: vec3<u32>) 
 //    it ≥ 1); we use the standard coherence measure A = 1 + sqrt((λ1-λ2)/(λ1+λ2))
 //    and the linear selection law for k1/k2 (supplemental-material values,
 //    verified by both reference implementations).
-//  - Gradient structure tensor operates on a variance-stabilized (GAT) half-
-//    res luma of the reference, so the D_tr detail threshold is meaningful.
+//  - Gradient structure tensor operates on a variance-stabilized (GAT) CFA-
+//    cell luma of the reference, so the D_tr detail threshold is meaningful.
 //  - Robustness: MONOCHROME R = s·exp(-d²/σ²) - t — one weight per pixel,
 //    broadcast to all three merge channels, with d² the channel-summed
-//    squared color distance on the half-res RGB guide (paper eq. 5 + fig.
+//    squared color distance on the CFA-cell RGB guide (paper eq. 5 + fig.
 //    11's single mask, matching both reference implementations). An earlier
 //    per-channel variant let channels disagree in poorly aligned areas and
 //    produced color fringing. σ clamped from below by the noise model
 //    (fitted from the burst's reference frame, see merge_superres.js), d
 //    Wiener-shrunk; s from the tile-flow motion prior (eq. 7-8); 5×5 min
 //    erosion (eq. 9); nearest-neighbour upsample to the merge grid.
-//  - Merging (eq. 1-2): for every output pixel, the 9 nearest Bayer samples
-//    of the aligned frame are gathered, weighted by exp(-½dᵀΩ⁻¹d)·R̂ per
-//    channel and accumulated; the reference frame joins with flow 0, R̂ = 1.
+//  - Merging (eq. 1-2): for every output pixel, the nearest samples of the
+//    aligned frame in a (2·radius+1)² gather window (9 for Bayer) are
+//    gathered, weighted by exp(-½dᵀΩ⁻¹d)·R̂ per channel and accumulated; the
+//    reference frame joins with flow 0, R̂ = 1.
 
 // ---------------------------------------------------------------- sr_guide
-// Half-resolution RGB guide image (+ luma in .w) from the padded Bayer plane:
-// R and B samples directly, the two greens averaged, luma = quad mean.
-// Channel roles come from the CFA uniforms (0=R, 1=G, 2=B per cell) so non-RGGB
-// patterns (GRBG, GBRG, BGGR) get correctly labelled masks.
-// Params: frame_w, frame_h, pad_x, pad_y, c0, c1, c2, c3
-struct SgParams { frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, c0: i32, c1: i32, c2: i32, c3: i32, };
+// RGB guide image (+ luma in .w) from the padded CFA plane: one guide pixel
+// per block×block CFA cell (block = the mosaic repeat width — 2 for Bayer,
+// 6 for X-Trans), each channel the MEAN of that color's samples in the block
+// (Bayer quad: 1R/2G/1B; X-Trans cell: 8R/20G/8B), luma = block mean.
+// Channel roles come from the cfa table (0=R, 1=G, 2=B, indexed by the
+// block-local cell) so any mosaic pattern — Bayer rotations or the X-Trans
+// 6×6 — gets correctly labelled channels.
+// Params: frame_w, frame_h, pad_x, pad_y, block, cfa[36]
+struct SgParams { frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, block: i32, cfa: array<i32, 36>, };
 @group(0) @binding(0) var<storage, read>       sg_plane: array<f32>;
 @group(0) @binding(1) var<storage, read_write> sg_out:   array<vec4<f32>>;
 @group(0) @binding(2) var<uniform>             sg_p:     SgParams;
@@ -1884,43 +1900,48 @@ struct SgParams { frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, c0: i32, c
 fn sr_guide(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let gx = i32(gid3.x);
     let gy = i32(gid3.y);
-    if (gx >= sg_p.frame_w / 2 || gy >= sg_p.frame_h / 2) { return; }
+    let gw = sg_p.frame_w / sg_p.block;
+    let gh = sg_p.frame_h / sg_p.block;
+    if (gx >= gw || gy >= gh) { return; }
     let wp = sg_p.frame_w + 2 * sg_p.pad_x;
-    let x0 = 2 * gx + sg_p.pad_x;
-    let y0 = 2 * gy + sg_p.pad_y;
-    let vals = array<f32, 4>(
-        sg_plane[y0 * wp + x0], sg_plane[y0 * wp + x0 + 1],
-        sg_plane[(y0 + 1) * wp + x0], sg_plane[(y0 + 1) * wp + x0 + 1]);
-    let chans = array<i32, 4>(sg_p.c0, sg_p.c1, sg_p.c2, sg_p.c3);
-    var r = 0.0; var g = 0.0; var b = 0.0; var ng = 0.0;
-    for (var i = 0; i < 4; i++) {
-        if (chans[i] == 0) { r += vals[i]; }
-        else if (chans[i] == 1) { g += vals[i]; ng += 1.0; }
-        else { b += vals[i]; }
+    let x0 = sg_p.block * gx + sg_p.pad_x;
+    let y0 = sg_p.block * gy + sg_p.pad_y;
+    var r = 0.0; var g = 0.0; var b = 0.0;
+    var nr = 0.0; var ng = 0.0; var nb = 0.0;
+    for (var ly = 0; ly < sg_p.block; ly++) {
+        for (var lx = 0; lx < sg_p.block; lx++) {
+            let v = sg_plane[(y0 + ly) * wp + (x0 + lx)];
+            let ch = sg_p.cfa[ly * sg_p.block + lx];
+            if (ch == 0) { r += v; nr += 1.0; }
+            else if (ch == 1) { g += v; ng += 1.0; }
+            else { b += v; nb += 1.0; }
+        }
     }
-    g = g / max(ng, 1.0);
-    sg_out[gy * (sg_p.frame_w / 2) + gx] = vec4<f32>(r, g, b, 0.25 * (vals[0] + vals[1] + vals[2] + vals[3]));
+    let n = nr + ng + nb;
+    sg_out[gy * gw + gx] = vec4<f32>(r / max(nr, 1.0), g / max(ng, 1.0), b / max(nb, 1.0),
+                                     (r + g + b) / max(n, 1.0));
 }
 
 // ---------------------------------------------------------------- sr_guide_gat
 // Variance-stabilized guide for the merge-kernel covariance: each raw CFA
-// sample is transformed by the generalized Anscombe transform BEFORE the 2×2
-// quad average (the reference applies gat() to the raw mosaic and then
-// average_bayer_quads()). The order matters: GAT-ing the quad average with the
+// sample is transformed by the generalized Anscombe transform BEFORE the CFA
+// cell average (the reference applies gat() to the raw mosaic and then
+// average_bayer_quads()). The order matters: GAT-ing the cell average with the
 // average's own noise fit leaves guide noise at σ = 1 in stabilized units, so
 // noise-driven gradients get λ1 ≈ 4 and the kernel law's noise parameter D
 // (whose transition band sits at λ1 ∈ [~0.1, ~3]) stays in the anisotropic
 // detail regime exactly where there is only noise — producing random-orientation
-// kernels that smear noise into topo-map contours. GAT-first gives the quad
-// average σ = 1/2, λ1(noise) ≈ 1, and D lands in the wide isotropic denoise
-// regime. α/β are the fitted guide-noise model (σ² = α·μ + β on quad-average
-// values); the per-sample model is 4× that (independent samples average down
-// by 4), scaled on the JS side. Deviation: the reference uses calibrated
-// per-channel DNG NoiseProfile values — we scale our single global fit.
-// Params: frame_w, frame_h, pad_x, pad_y, c0..c3, alpha_s, beta_s, white,
-//         lut_bins — size of the gain LUT (sgg_lut); 0 disables it
+// kernels that smear noise into topo-map contours. GAT-first gives the cell
+// luma σ = 1/block (block² unit-variance samples averaged), λ1(noise) ≈ 1
+// and D lands in the wide isotropic denoise regime. α/β are the fitted
+// guide-noise model (σ² = α·μ + β on cell-average values); the per-sample
+// model is block²× that (independent samples average down by the cell size),
+// scaled on the JS side. Deviation: the reference uses calibrated per-channel
+// DNG NoiseProfile values — we scale our single global fit.
+// Params: frame_w, frame_h, pad_x, pad_y, block, cfa[36], alpha_s, beta_s,
+//         white, lut_bins — size of the gain LUT (sgg_lut); 0 disables it
 struct SgGParams {
-    frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, c0: i32, c1: i32, c2: i32, c3: i32,
+    frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, block: i32, cfa: array<i32, 36>,
     alpha_s: f32, beta_s: f32, white: f32, lut_bins: i32,
 };
 @group(0) @binding(0) var<storage, read>       sgg_plane: array<f32>;
@@ -1951,26 +1972,30 @@ fn sgg_gain(v: f32) -> f32 {
 fn sr_guide_gat(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let gx = i32(gid3.x);
     let gy = i32(gid3.y);
-    if (gx >= sgg_p.frame_w / 2 || gy >= sgg_p.frame_h / 2) { return; }
+    let gw = sgg_p.frame_w / sgg_p.block;
+    let gh = sgg_p.frame_h / sgg_p.block;
+    if (gx >= gw || gy >= gh) { return; }
     let wp = sgg_p.frame_w + 2 * sgg_p.pad_x;
-    let x0 = 2 * gx + sgg_p.pad_x;
-    let y0 = 2 * gy + sgg_p.pad_y;
-    let vals = array<f32, 4>(
-        sgg_plane[y0 * wp + x0], sgg_plane[y0 * wp + x0 + 1],
-        sgg_plane[(y0 + 1) * wp + x0], sgg_plane[(y0 + 1) * wp + x0 + 1]);
+    let x0 = sgg_p.block * gx + sgg_p.pad_x;
+    let y0 = sgg_p.block * gy + sgg_p.pad_y;
     let a = max(sgg_p.alpha_s, 4e-6);
     let b = max(sgg_p.beta_s, 4e-6);
-    let chans = array<i32, 4>(sgg_p.c0, sgg_p.c1, sgg_p.c2, sgg_p.c3);
     var r = 0.0; var g = 0.0; var bsum = 0.0; var luma = 0.0;
-    for (var i = 0; i < 4; i++) {
-        let v = vals[i] / sgg_p.white;
-        let vi = sgg_gat(v, a, b) * sgg_gain(v);
-        luma += 0.25 * vi;
-        if (chans[i] == 0) { r += vi; }
-        else if (chans[i] == 1) { g += vi; }
-        else { bsum += vi; }
+    var nr = 0.0; var ng = 0.0; var nb = 0.0;
+    for (var ly = 0; ly < sgg_p.block; ly++) {
+        for (var lx = 0; lx < sgg_p.block; lx++) {
+            let v = sgg_plane[(y0 + ly) * wp + (x0 + lx)] / sgg_p.white;
+            let vi = sgg_gat(v, a, b) * sgg_gain(v);
+            luma += vi;
+            let ch = sgg_p.cfa[ly * sgg_p.block + lx];
+            if (ch == 0) { r += vi; nr += 1.0; }
+            else if (ch == 1) { g += vi; ng += 1.0; }
+            else { bsum += vi; nb += 1.0; }
+        }
     }
-    sgg_out[gy * (sgg_p.frame_w / 2) + gx] = vec4<f32>(r, g, bsum, luma);
+    let n = nr + ng + nb;
+    sgg_out[gy * gw + gx] = vec4<f32>(r / max(nr, 1.0), g / max(ng, 1.0), bsum / max(nb, 1.0),
+                                      luma / max(n, 1.0));
 }
 
 // -------------------------------------------------------------- sr_gat_check
@@ -2094,10 +2119,18 @@ fn sr_stats(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // the supplemental-material kernel law. Output vec4 = (Ωxx, Ωyy, Ωxy, 0) in
 // guide-px² units (pixel sigmas squared).
 // Params: w, h (guide dims),
-//         k_detail, k_denoise, d_th, d_tr, k_stretch, k_shrink, w_min
+//         k_detail, k_denoise, d_th, d_tr, k_stretch, k_shrink, w_min,
+//         grad_scale — 2/mosaic: guide-texel gradients are scene gradients per
+//         (mosaic sensor px); scaling by 2/mosaic puts them in the Bayer
+//         per-2-sensor-px units the kernel law's D thresholds are tuned for,
+//         so the same scene structure yields the same λ1 → same D → same Ω on
+//         any mosaic (1.0 for Bayer — a no-op). Without it, X-Trans gradients
+//         are 3× smaller (6-px texels), λ1 lands 9× low and the detail/denoise
+//         law widens every kernel ~3× relative to the CFA geometry.
 struct TxParams {
     w: i32, h: i32,
     k_detail: f32, k_denoise: f32, d_th: f32, d_tr: f32, k_stretch: f32, k_shrink: f32, w_min: f32,
+    grad_scale: f32,
 };
 @group(0) @binding(0) var<storage, read>       tx_guide: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> tx_out:   array<vec4<f32>>;
@@ -2114,15 +2147,17 @@ fn sr_tensor(@builtin(global_invocation_id) gid3: vec3<u32>) {
     if (x >= tx_p.w || y >= tx_p.h) { return; }
 
     // corner gradients of the 2×2 window around (x, y): forward x-difference
-    // averaged over two rows, forward y-difference averaged over two columns
-    let gxm = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y - 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y - 1))
-             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y));
-    let gxp = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x + 1, y - 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y - 1))
-             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x + 1, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y));
-    let gym = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y - 1))
-             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y - 1));
-    let gyp = 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y + 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y))
-             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y + 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y));
+    // averaged over two rows, forward y-difference averaged over two columns,
+    // scaled into Bayer-equivalent units (grad_scale = 2/mosaic; 1.0 for Bayer)
+    let gs = tx_p.grad_scale;
+    let gxm = gs * (0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y - 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y - 1))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y)));
+    let gxp = gs * (0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x + 1, y - 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y - 1))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x + 1, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y)));
+    let gym = gs * (0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y - 1))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y - 1)));
+    let gyp = gs * (0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y + 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x - 1, y))
+             + 0.5 * (tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y + 1) - tx_gat(&tx_guide, tx_p.w, tx_p.h, x, y)));
 
     // structure tensor over the four corner gradients (paper's "3×3 color
     // window → four different horizontal and vertical gradient values")
@@ -2420,10 +2455,11 @@ fn sr_sample_v4(img: ptr<storage, array<vec4<f32>>, read>, w: i32, h: i32, u: f3
 // poorly-aligned areas where uniformity matters (channel disagreement there
 // = color fringing).
 // Params: guide_w, guide_h, n_tiles_x, n_tiles_y, tile_s (sensor px),
-//         downscale (level-0 → sensor), alpha, beta (normalized fit), white, t
+//         downscale (level-0 → sensor), block (guide cell = mosaic width),
+//         alpha, beta (normalized fit), white, t
 struct RbParams {
     guide_w: i32, guide_h: i32, n_tiles_x: i32, n_tiles_y: i32,
-    tile_s: i32, downscale: i32, alpha: f32, beta: f32, white: f32, t: f32,
+    tile_s: i32, downscale: i32, block: i32, alpha: f32, beta: f32, white: f32, t: f32,
 };
 @group(0) @binding(0) var<storage, read>       rb_ref_means: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read>       rb_ref_vars:  array<vec4<f32>>;
@@ -2440,15 +2476,15 @@ fn sr_robust(@builtin(global_invocation_id) gid3: vec3<u32>) {
     if (gx >= rb_p.guide_w || gy >= rb_p.guide_h) { return; }  // exact-dispatch guard
     let gi = gy * rb_p.guide_w + gx;
 
-    // scene point (quad center) in sensor coordinates
-    let sx = f32(2 * gx + 1);
-    let sy = f32(2 * gy + 1);
+    // scene point (guide-cell center) in sensor coordinates
+    let sx = f32(rb_p.block * gx) + f32(rb_p.block) * 0.5;
+    let sy = f32(rb_p.block * gy) + f32(rb_p.block) * 0.5;
     let flow = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, f32(rb_p.tile_s), sx, sy) * f32(rb_p.downscale);
     let mx = sx + flow.x;
     let my = sy + flow.y;
 
     // comp local means at the aligned position; ref local stats at the scene point
-    let mov = sr_sample_v4(&rb_mov_means, rb_p.guide_w, rb_p.guide_h, mx / 2.0, my / 2.0);
+    let mov = sr_sample_v4(&rb_mov_means, rb_p.guide_w, rb_p.guide_h, mx / f32(rb_p.block), my / f32(rb_p.block));
     let refm = rb_ref_means[gi];
     let refv = rb_ref_vars[gi];
 
@@ -2510,13 +2546,14 @@ fn sr_erode(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // Params: w, h (UNPADDED frame dims — the plane stride is w + 2·pad_x),
 //         pad_x, pad_y, out_w, strip_y0, strip_y1, zoom,
 //         n_tiles_x, n_tiles_y, tile_s, downscale, guide_w, guide_h, is_ref,
-//         CFA c0..c3 (0=R, 1=G, 2=B), radius (gather window half-size)
+//         mosaic (CFA repeat width), CFA cfa[36] (0=R, 1=G, 2=B, indexed
+//         (y % mosaic)*mosaic + x % mosaic), radius (gather window half-size)
 struct MgParams {
     w: i32, h: i32, pad_x: i32, pad_y: i32,
     out_w: i32, strip_y0: i32, strip_y1: i32, zoom: i32,
     n_tiles_x: i32, n_tiles_y: i32, tile_s: i32, downscale: i32,
     guide_w: i32, guide_h: i32, is_ref: i32,
-    c0: i32, c1: i32, c2: i32, c3: i32,
+    mosaic: i32, cfa: array<i32, 36>,
     radius: i32,
 };
 @group(0) @binding(0) var<storage, read>       mg_plane: array<f32>;
@@ -2550,8 +2587,9 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let my = sy + fy;
 
     // kernel covariance at the scene point (bilinear upsample through the
-    // guide grid), then inverted: dᵀΩ⁻¹d for the Gaussian RBF weight (eq. 2)
-    let o = sr_sample_v4(&mg_omega, mg_p.guide_w, mg_p.guide_h, sx / 2.0, sy / 2.0);
+    // guide grid — one guide texel per mosaic×mosaic cell), then inverted:
+    // dᵀΩ⁻¹d for the Gaussian RBF weight (eq. 2)
+    let o = sr_sample_v4(&mg_omega, mg_p.guide_w, mg_p.guide_h, sx / f32(mg_p.mosaic), sy / f32(mg_p.mosaic));
     let det = max(o.x * o.y - o.z * o.z, 1e-9);
     let ixx = o.y / det;
     let iyy = o.x / det;
@@ -2562,8 +2600,8 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
     // every channel (sr_robust broadcasts it into .xyz)
     var r = array<f32, 3>(1.0, 1.0, 1.0);
     if (mg_p.is_ref == 0) {
-        let ri = clampu(i32(floor(sy / 2.0)), u32(mg_p.guide_h)) * u32(mg_p.guide_w)
-               + clampu(i32(floor(sx / 2.0)), u32(mg_p.guide_w));
+        let ri = clampu(i32(floor(sy / f32(mg_p.mosaic))), u32(mg_p.guide_h)) * u32(mg_p.guide_w)
+               + clampu(i32(floor(sx / f32(mg_p.mosaic))), u32(mg_p.guide_w));
         let rob = mg_rob[ri].x;
         r[0] = rob;
         r[1] = rob;
@@ -2583,10 +2621,11 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
             let iy = ci + di;
             let ix = cj + dj;
             if (iy < 0 || iy >= mg_p.h || ix < 0 || ix >= mg_p.w) { continue; }
-            // CFA color of this sensor site → accumulation channel (0=R, 1=G, 2=B)
-            let cell = (iy & 1) * 2 + (ix & 1);
-            var ch = mg_p.c0;
-            if (cell == 1) { ch = mg_p.c1; } else if (cell == 2) { ch = mg_p.c2; } else if (cell == 3) { ch = mg_p.c3; }
+            // CFA color of this sensor site → accumulation channel (0=R, 1=G, 2=B).
+            // mosaic=2 reproduces the Bayer quad expression (iy & 1)*2 + (ix & 1)
+            // exactly (iy, ix ≥ 0 here); mosaic=6 walks the X-Trans 6×6 table.
+            let cell = (iy % mg_p.mosaic) * mg_p.mosaic + (ix % mg_p.mosaic);
+            let ch = mg_p.cfa[cell];
 
             let v = mg_plane[(iy + mg_p.pad_y) * wp + (ix + mg_p.pad_x)];
             let dx = f32(ix) + 0.5 - mx;

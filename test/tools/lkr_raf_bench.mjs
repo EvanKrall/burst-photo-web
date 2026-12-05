@@ -93,7 +93,7 @@ try {
     const { initGPU, GPUContext } = await import('/src/gpu.js');
     const { WGSL } = await import('/src/kernels.js');
     const { alignMergeLkr } = await import('/src/merge_lkreloaded.js');
-    const { decodeRaw, cropBayerFrame, developBayer } = await import('/src/raw.js');
+    const { decodeRaw, cropBayerFrame, developPreview } = await import('/src/raw.js');
     const { writeDNG } = await import('/src/dng_writer.js');
 
     const { adapter, device } = await initGPU();
@@ -145,6 +145,73 @@ try {
     }
     const motionSummary = res.motions.map((m) => `(${m.tx.toFixed(2)},${m.ty.toFixed(2)})`).join(' ');
 
+    // Independently measure each frame's content shift vs the reference (green-plane
+    // SAD: coarse 48-px-texel search over ±384 sensor px, then 6-px-texel refinement).
+    // Handheld bursts have REAL inter-frame motion — the solver's per-frame affine
+    // translation is only sane if it TRACKS that measured shift; a wrong seed/unit
+    // scale (the bugs this canary exists for) diverges from it by orders of magnitude.
+    // Shift sign convention: measured (dx,dy) = content offset of frame k vs ref;
+    // the solver's comp→ref affine translation ≈ (−dx, −dy).
+    const gf = (f, pool) => {
+      const gw = Math.floor(f.width / (M * pool)), gh = Math.floor(f.height / (M * pool));
+      const acc = new Float64Array(gw * gh), n = new Float64Array(gw * gh);
+      const fx = f.x0 ?? 0, fy = f.y0 ?? 0;
+      for (let y = 0; y < f.height; y++) {
+        const cy = ((y + fy) % M) * M;
+        for (let x = 0; x < f.width; x++) {
+          if (f.cfa[cy + ((x + fx) % M)] !== 1) continue;   // green sites only
+          const gi = Math.floor(y / (M * pool)) * gw + Math.floor(x / (M * pool));
+          acc[gi] += f.data[y * f.width + x]; n[gi]++;
+        }
+      }
+      const g = new Float32Array(gw * gh);
+      for (let i = 0; i < g.length; i++) g[i] = acc[i] / (n[i] || 1);
+      return { g, gw, gh };
+    };
+    const meanSub = (p) => { let mu = 0; for (const v of p) mu += v; mu /= p.length; return p.map((v) => v - mu); };
+    const sadAt = (A, aw, ah, B, bw, bh, dx, dy) => {
+      const x0 = Math.max(0, -dx), x1 = Math.min(bw, aw - dx);
+      const y0 = Math.max(0, -dy), y1 = Math.min(bh, ah - dy);
+      if (x1 - x0 < bw * 0.5 || y1 - y0 < bh * 0.5) return Infinity;
+      let s = 0;
+      for (let y = y0; y < y1; y++) {
+        const ao = y * aw + x0, bo = (y + dy) * bw + x0 + dx;
+        for (let x = x0; x < x1; x++) s += Math.abs(A[ao + x] - B[bo + x]);
+      }
+      return s / ((x1 - x0) * (y1 - y0));
+    };
+    const measureShift = (frame) => {
+      const r8 = gf(frames[0], 8), t8 = gf(frame, 8);
+      const A8 = meanSub(r8.g), B8 = meanSub(t8.g);
+      let coarse = [Infinity, 0, 0];
+      for (let dy = -8; dy <= 8; dy++) for (let dx = -8; dx <= 8; dx++) {
+        const s = sadAt(A8, r8.gw, r8.gh, B8, t8.gw, t8.gh, dx, dy);
+        if (s < coarse[0]) coarse = [s, dx, dy];
+      }
+      const r1 = gf(frames[0], 1), t1 = gf(frame, 1);
+      const A1 = meanSub(r1.g), B1 = meanSub(t1.g);
+      let fine = [Infinity, 0, 0];
+      for (let dy = coarse[2] * 8 - 10; dy <= coarse[2] * 8 + 10; dy++)
+        for (let dx = coarse[1] * 8 - 10; dx <= coarse[1] * 8 + 10; dx++) {
+          const s = sadAt(A1, r1.gw, r1.gh, B1, t1.gw, t1.gh, dx, dy);
+          if (s < fine[0]) fine = [s, dx, dy];
+        }
+      return { x: fine[1] * M, y: fine[2] * M, coarse: coarse.slice(1) };   // texel = M sensor px
+    };
+    const truths = [];
+    for (let k = 1; k < frames.length; k++) truths.push(measureShift(frames[k]));
+
+    // chunked base64 (String.fromCharCode(...big) blows the call stack) — must
+    // live INSIDE the evaluate callback: it runs in the page, not this module
+    const u8ToB64 = (u8) => {
+      let s = '';
+      const CH = 0x8000;
+      for (let i = 0; i < u8.length; i += CH) {
+        s += String.fromCharCode.apply(null, u8.subarray(i, i + CH));
+      }
+      return btoa(s);
+    };
+
     // linear DNG exactly like the app's payload path
     const dng = await writeDNG(res.pixels, {
       width: res.width, height: res.height,
@@ -155,8 +222,10 @@ try {
       exif: {},
     });
 
-    // developed preview through the app's flashraw chain (linear → no demosaic needed)
-    const prev = await developBayer(dng, { demosaic: 'auto' });
+    // developed preview through the app's flashraw chain (linear → no demosaic needed;
+    // developPreview for DNG BYTES — developBayer would re-encode the bytes as if
+    // they were a frame record and build a garbage/0-length temp DNG)
+    const prev = await developPreview(dng, { demosaic: 'auto' });
     const cnv = document.createElement('canvas');
     cnv.width = prev.width; cnv.height = prev.height;
     const ctx = cnv.getContext('2d');
@@ -172,7 +241,7 @@ try {
       outDims: `${res.width}x${res.height}`, zoom: res.zoom,
       noise: res.noise, wallMs: Math.round(wallMs),
       nonFinite, minV: +minV.toFixed(1), maxV: +maxV.toFixed(1),
-      motionSummary, black3,
+      motionSummary, motions: res.motions, truths, black3,
       dngMB: +(dng.length / 1e6).toFixed(1),
       dngB64: u8ToB64(new Uint8Array(dng)),
       png,
@@ -187,9 +256,11 @@ try {
     check(`decoded ${names.length} X-Trans frames (mosaic ${out.mosaic})`, out.mosaic === 6);
     check('merge produced finite output', out.nonFinite === 0,
       `range ${out.minV}..${out.maxV}, dims ${out.outDims} (zoom ${out.zoom}), wall ${(out.wallMs / 1000).toFixed(1)}s`);
-    check('solver motion field is small and consistent (static-camera burst, |t| < 2 px)',
-      out.motionSummary && [...out.motionSummary.matchAll(/\((-?\d+\.\d+),(-?\d+\.\d+)\)/g)].every((m) => Math.hypot(+m[1], +m[2]) < 2),
-      out.motionSummary?.slice(0, 120));
+    const motionOK = out.motionSummary && out.truths?.length === out.motions?.length &&
+      out.truths.every((t, i) => Math.abs(out.motions[i].tx + t.x) < 10 && Math.abs(out.motions[i].ty + t.y) < 10);
+    check('solver affine translations track the independently measured inter-frame shifts (±10 sensor px — handheld burst)',
+      motionOK,
+      out.motions?.map((mo, i) => `solver (${mo.tx.toFixed(1)},${mo.ty.toFixed(1)}) vs measured (${out.truths[i]?.x},${out.truths[i]?.y})`).join(' '));
     check('linear DNG written', out.dngMB > 0, `${out.dngMB} MB`);
     await mkdir(outDir, { recursive: true });
     const bytes = Buffer.from(out.dngB64, 'base64');
@@ -203,6 +274,8 @@ try {
     }
     console.log('noise:', JSON.stringify(out.noise));
     console.log('black3:', JSON.stringify(out.black3));
+    console.log('motions:', out.motionSummary);
+    console.log('measured shifts (sensor px):', out.truths.map((t) => `(${t.x},${t.y})`).join(' '));
   }
 } finally {
   await browser.close();
@@ -210,13 +283,3 @@ try {
 }
 console.log(failures === 0 ? '\nRAF BENCH PASSED' : `\n${failures} CHECK(S) FAILED`);
 process.exit(failures === 0 ? 0 : 1);
-
-// chunked base64 (String.fromCharCode(...big) blows the call stack)
-function u8ToB64(u8) {
-  let s = '';
-  const CH = 0x8000;
-  for (let i = 0; i < u8.length; i += CH) {
-    s += String.fromCharCode.apply(null, u8.subarray(i, i + CH));
-  }
-  return btoa(s);
-}

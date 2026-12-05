@@ -243,6 +243,12 @@ function finalizeFrame(frame, meta, name) {
  * to be developed, and writeDNG's own thumbnail path develops through this module.
  */
 export async function developBayer(frame, { demosaic = 'bilinear' } = {}) {
+  // DNG BYTES are not a frame record — the misuse builds a temp DNG from
+  // undefined dims (NaN length) and crashes with an opaque RangeError. The
+  // bytes entry point is developPreview below.
+  if (frame instanceof Uint8Array || frame instanceof ArrayBuffer) {
+    throw new TypeError('developBayer expects a decodeRaw-style frame record — for DNG bytes use developPreview');
+  }
   const dng = await writeDNG(frame.data, frame, { thumbnail: null });
   // linear DNGs (pre-demosaicked super-resolution output) need no demosaic —
   // flashraw decodes the 3-channel raw directly; ppg/rcd demosaic are Bayer-only,

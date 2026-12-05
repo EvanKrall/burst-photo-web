@@ -33,11 +33,11 @@
 // compressed bytes unchanged. Bayer DNGs stay uncompressed (phone-DNG style);
 // pass compression: 'ljpeg' | 'none' to override.
 //
-// @param {Uint16Array} pixels Bayer mosaic, width*height
+// @param {Uint16Array} pixels CFA mosaic (Bayer 2x2 / X-Trans 6x6), width*height
 // @param {object} meta {
 //   width, height,
-//   blackLevel: number|number[], whiteLevel,
-//   cfa: number[4] (0=R,1=G,2=B row-major),
+//   blackLevel: number|number[] (mosaic² per-position values, or a scalar), whiteLevel,
+//   cfa: number[mosaic²] (0=R,1=G,2=B row-major),
 //   colorMatrix: number[9]|null, whiteBalance: [r,g,b,g2]|null,
 //   orientation: 1..8, make, model,
 //   exif: { exposureTime (s, TOTAL), iso (effective), fNumber, focalLength, captureTime }
@@ -127,20 +127,21 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
   return buildDng(pixels, meta, thumb, { compression: rawCompression, predictor, restartRows });
 }
 
-// Pool the Bayer mosaic down by an EVEN factor f: output site (x, y) averages
-// the input sites of the SAME color class inside its f×f block. f even is what
-// preserves parity — input site (x·f + a, y·f + b) has (a % 2, b % 2) parity,
-// so starting each scan at a = x % 2, b = y % 2 lands on matching CFA sites.
-function poolBayer(pixels, W, H, outW, outH, f) {
+// Pool the CFA mosaic down by a factor f that is a MULTIPLE of the mosaic cell width
+// m (2 Bayer / 6 X-Trans): output site (x, y) averages the input sites of the SAME CFA
+// position inside its f×f block. f ≡ 0 (mod m) is what preserves the phase — input site
+// (x·f + a, y·f + b) has CFA position (a % m, b % m), so scanning each axis from
+// x % m / y % m in steps of m lands on matching CFA sites.
+function poolBayer(pixels, W, H, outW, outH, f, m = 2) {
   const out = new Uint16Array(outW * outH);
   for (let y = 0; y < outH; y++) {
-    const offY = y % 2;
+    const offY = y % m;
     for (let x = 0; x < outW; x++) {
       let sum = 0, n = 0;
-      for (let b = offY; b < f; b += 2) {
+      for (let b = offY; b < f; b += m) {
         const sy = y * f + b;
         if (sy >= H) break;
-        for (let a = x % 2; a < f; a += 2) {
+        for (let a = x % m; a < f; a += m) {
           const sx = x * f + a;
           if (sx >= W) break;
           sum += pixels[sy * W + sx];
@@ -187,15 +188,29 @@ function poolRgb(pixels, W, H, outW, outH, f) {
 // writeDNG — to avoid infinite recursion. Linear RGB input is pooled with a
 // plain box average and marked linear so the temp DNG decodes the same way.
 async function developThumbnail(pixels, meta) {
-  const f = Math.max(2, Math.ceil(meta.width / (2 * THUMB_MAX_PX)));
-  const factor = f + (f % 2); // round up to even
+  const mosaic = Array.isArray(meta.cfa) && Number.isInteger(Math.sqrt(meta.cfa.length))
+    ? Math.sqrt(meta.cfa.length) : 2;
+  // Pool target: the Bayer raw path develops with 'half-size' (dims halve), so pool
+  // toward 2·THUMB_MAX_PX; every full-size develop (X-Trans 'auto', linear 'bilinear')
+  // pools directly to THUMB_MAX_PX — otherwise the embedded thumbnail would exceed the
+  // DNG spec's 256-px IFD0 limit. Round UP to a multiple of the mosaic cell —
+  // f + (f % mosaic) happens to work for Bayer (m=2 is always even after this) but is
+  // wrong for m=6: 25 → 26, and a 26-px pool block shifts the CFA phase every block,
+  // scrambling the pooled mosaic's colors.
+  const target = meta.linear || mosaic !== 2 ? THUMB_MAX_PX : 2 * THUMB_MAX_PX;
+  const f = Math.max(mosaic, Math.ceil(meta.width / target));
+  const factor = f + ((mosaic - (f % mosaic)) % mosaic);
   const sw = Math.max(2, Math.floor(meta.width / factor));
   const sh = Math.max(2, Math.floor(meta.height / factor));
   const small = meta.linear
     ? poolRgb(pixels, meta.width, meta.height, sw, sh, factor)
-    : poolBayer(pixels, meta.width, meta.height, sw, sh, factor);
+    : poolBayer(pixels, meta.width, meta.height, sw, sh, factor, mosaic);
   const temp = buildDng(small, { ...meta, width: sw, height: sh }, ONE_PIXEL_THUMB, { compression: 'none' });
-  const dev = await developPreview(temp, { demosaic: meta.linear ? 'bilinear' : 'half-size' });
+  // Bayer keeps 'half-size' (cheap, exact 2x2 subsample). flashraw's half-size is
+  // Bayer-specific — on X-Trans it samples a fixed subset of the 6-periodic CFA
+  // (residual dot lattice, G−R swings >100 levels across (x%3,y%3) phases), so the
+  // thumbnail develops with 'auto' instead; at ≤256 px the cost is negligible.
+  const dev = await developPreview(temp, { demosaic: meta.linear ? 'bilinear' : mosaic === 2 ? 'half-size' : 'auto' });
   const bytes = new Uint8Array(dev.width * dev.height * 3);
   for (let i = 0, j = 0; i < dev.rgba.length; i += 4) {
     bytes[j++] = dev.rgba[i];
@@ -238,9 +253,17 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
   const rawByteCount = ljpeg ? jpegBytes.length : width * height * bytesPerPixel;
 
   const blackLevels = Array.isArray(meta.blackLevel) ? meta.blackLevel : [meta.blackLevel];
-  const perCell = !linear && blackLevels.length === 4 && blackLevels.every((b) => Number.isFinite(b));
+  // CFA repeat-cell width: 4 entries → 2x2 Bayer, 36 → 6x6 X-Trans (generic m×m).
+  const mosaic = Array.isArray(meta.cfa) && Number.isInteger(Math.sqrt(meta.cfa.length))
+    ? Math.sqrt(meta.cfa.length) : 2;
+  const perCell = !linear && blackLevels.length === mosaic * mosaic && blackLevels.every((b) => Number.isFinite(b));
   const white = Number.isFinite(meta.whiteLevel) && meta.whiteLevel > 0 ? meta.whiteLevel : 65535;
-  const cfa = meta.cfa && meta.cfa.length === 4 ? meta.cfa : [0, 1, 1, 2]; // RGGB fallback
+  const cfa = Array.isArray(meta.cfa) && meta.cfa.length === mosaic * mosaic
+    ? meta.cfa
+    : mosaic === 6
+      // canonical Fuji X-Trans 6x6 (R=0 G=1 B=2), used only when the CFA metadata is missing
+      ? [1,1,2,1,1,0, 2,0,1,0,2,1, 1,1,2,1,1,0, 1,1,0,1,1,2, 0,2,1,2,0,1, 1,1,0,1,1,2]
+      : [0, 1, 1, 2]; // RGGB fallback
   const cameraName = meta.model ? `${meta.make || ''} ${meta.model}`.trim() : 'burst-photo-web';
   const dt = tiffDateTime(meta.exif?.captureTime);
 
@@ -291,10 +314,10 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
     rawEntries.push(new IFDEntry(50714, RATIONAL, bl3.map((b) => rational(b)))); // BlackLevel
     rawEntries.push(new IFDEntry(50713, SHORT, [1, 1]));    // BlackLevelRepeatDim
   } else {
-    rawEntries.push(new IFDEntry(33421, SHORT, [2, 2]));    // CFARepeatPatternDim
-    rawEntries.push(new IFDEntry(33422, BYTE, cfa));        // CFAPattern
+    rawEntries.push(new IFDEntry(33421, SHORT, [mosaic, mosaic])); // CFARepeatPatternDim
+    rawEntries.push(new IFDEntry(33422, BYTE, cfa));               // CFAPattern (4 Bayer / 36 X-Trans)
     rawEntries.push(blackTag(perCell, blackLevels));
-    rawEntries.push(new IFDEntry(50713, SHORT, perCell ? [2, 2] : [1, 1]));  // BlackLevelRepeatDim (0xC619)
+    rawEntries.push(new IFDEntry(50713, SHORT, perCell ? [mosaic, mosaic] : [1, 1]));  // BlackLevelRepeatDim (0xC619)
   }
   rawEntries.push(new IFDEntry(50717, LONG, [white]));    // WhiteLevel
   // (A crop of a larger frame is written as a standalone image of its own size;

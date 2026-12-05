@@ -4,7 +4,7 @@
 
 import { FlashRaw } from 'flashraw';
 import { writeDNG } from '../src/dng_writer.js';
-import { extractBlack4, cfaToNumbers, pickColorMatrix } from '../src/raw.js';
+import { extractBlack4, extractBlackLevels, cfaToNumbers, pickColorMatrix } from '../src/raw.js';
 
 const W = 64;
 const H = 48;
@@ -165,6 +165,183 @@ const cm = pickColorMatrix(frame.colorMatrices, 'test');
 check('colorMatrix extracted (9 values)', Array.isArray(cm) && cm.length === 9, cm ? `illuminant-based, [${cm.slice(0, 3).map((v) => v.toFixed(2))}…]` : 'null');
 
 raw.close();
+
+// ============================================================ X-Trans DNG
+// The Fuji 6x6 CFA path: mosaic-pattern DNG (CFARepeatPatternDim [6,6], 36-entry
+// CFAPattern, 36 per-position black levels) — same round-trip as the Bayer case.
+
+// canonical X-Trans pattern (R=0 G=1 B=2), matching Burst Photo's prepare_texture_xtrans
+const XT = [1,1,2,1,1,0, 2,0,1,0,2,1, 1,1,2,1,1,0, 1,1,0,1,1,2, 0,2,1,2,0,1, 1,1,0,1,1,2];
+const XT_W = 96, XT_H = 72; // multiples of 12 (CFA cell + even pyramid level)
+const XT_BLACK = new Array(36).fill(0).map((_, i) => 180 + 3 * i); // distinct per position
+const XT_WHITE = 4000;
+
+const xtPixels = new Uint16Array(XT_W * XT_H);
+for (let y = 0; y < XT_H; y++) {
+  for (let x = 0; x < XT_W; x++) {
+    const cell = (y % 6) * 6 + (x % 6);
+    const black = XT_BLACK[cell];
+    const signal = Math.min(XT_WHITE - 1 - black, Math.round((x / XT_W) * 1300 + (y / XT_H) * 700));
+    xtPixels[y * XT_W + x] = black + signal;
+  }
+}
+
+const xtDng = await writeDNG(xtPixels, {
+  width: XT_W,
+  height: XT_H,
+  blackLevel: XT_BLACK,
+  whiteLevel: XT_WHITE,
+  cfa: XT,
+  colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622],
+  orientation: 1,
+  make: 'Fujifilm',
+  model: 'X-T Probe',
+  whiteBalance: [2.1, 1, 1.9, 1],
+  exif: { exposureTime: 0.032, iso: 25, fNumber: 4, focalLength: 50, captureTime: '2024-06-01T12:00:00Z' },
+});
+
+const xdv = new DataView(xtDng.buffer, xtDng.byteOffset, xtDng.byteLength);
+const xtIfdOff = xdv.getUint32(4, true);
+const xtTags = parseIfd(xdv, xtIfdOff);
+const xtRawTags = parseIfd(xdv, xtTags.get(330).value);
+const readShorts = (view, tags, tag) => {
+  const t = tags.get(tag);
+  // SHORT values ≤ 2 entries live inline in the value field (little-endian u32/u16)
+  if (t.count * 2 <= 4) {
+    const v = t.count * 2 === 4 ? t.value : (t.value & 0xffff);
+    return Array.from({ length: t.count }, (_, i) => (v >>> (i * 16)) & 0xffff);
+  }
+  return Array.from({ length: t.count }, (_, i) => view.getUint16(t.value + i * 2, true));
+};
+const readBytes = (view, tags, tag) => {
+  const t = tags.get(tag);
+  if (t.count <= 4) {
+    return Array.from({ length: t.count }, (_, i) => (t.value >>> (i * 8)) & 0xff);
+  }
+  return Array.from({ length: t.count }, (_, i) => view.getUint8(t.value + i));
+};
+const readRationals = (view, tags, tag) => {
+  const t = tags.get(tag);
+  return Array.from({ length: t.count }, (_, i) =>
+    view.getUint32(t.value + i * 8, true) / view.getUint32(t.value + i * 8 + 4, true));
+};
+check('X-Trans DNG: CFA photometric (262=32803)', xtRawTags.get(262)?.value === 32803);
+check('X-Trans DNG: CFARepeatPatternDim [6,6]',
+  JSON.stringify(readShorts(xdv, xtRawTags, 33421)) === JSON.stringify([6, 6]),
+  JSON.stringify(readShorts(xdv, xtRawTags, 33421)));
+check('X-Trans DNG: CFAPattern = the 36 canonical entries',
+  JSON.stringify(readBytes(xdv, xtRawTags, 33422)) === JSON.stringify(XT));
+check('X-Trans DNG: BlackLevelRepeatDim [6,6]',
+  JSON.stringify(readShorts(xdv, xtRawTags, 50713)) === JSON.stringify([6, 6]));
+const xtBl = readRationals(xdv, xtRawTags, 50714);
+check('X-Trans DNG: 36 per-position black levels',
+  xtBl.length === 36 && xtBl.every((v, i) => Math.abs(v - XT_BLACK[i]) < 1e-9),
+  `${xtBl.length} entries`);
+check('X-Trans DNG: WhiteLevel', xtRawTags.get(50717)?.value === XT_WHITE);
+check('X-Trans DNG: thumbnail present', xtTags.get(262)?.value === 2);
+
+const xtRaw = await FlashRaw.open(xtDng);
+const xtMeta = xtRaw.metadata;
+check('X-Trans DNG: flashraw sees layout x-trans', xtMeta.layout === 'x-trans', xtMeta.layout);
+check('X-Trans DNG: 36-letter CFA pattern',
+  xtMeta.cfa?.width === 6 && xtMeta.cfa?.height === 6 && xtMeta.cfa?.pattern?.length === 36,
+  xtMeta.cfa?.pattern);
+const xtFrame = await xtRaw.decode({ backend: 'cpu', output: 'raw-u16', crop: 'active' });
+check('X-Trans DNG: frame dimensions', xtFrame.width === XT_W && xtFrame.height === XT_H,
+  `${xtFrame.width}x${xtFrame.height}`);
+check('X-Trans DNG: 6x6 black level values',
+  JSON.stringify(xtFrame.blackLevel?.values) === JSON.stringify(XT_BLACK),
+  JSON.stringify(xtFrame.blackLevel?.values).slice(0, 60) + '…');
+const xtData = xtFrame.zeroCopy ? xtFrame.detach() : xtFrame.data;
+let xtMaxDiff = 0, xtDiffs = 0;
+for (let i = 0; i < XT_W * XT_H; i++) {
+  const d = Math.abs(xtData[i] - xtPixels[i]);
+  if (d > xtMaxDiff) xtMaxDiff = d;
+  if (d !== 0) xtDiffs++;
+}
+check('X-Trans DNG: pixels round-trip exactly', xtDiffs === 0, `maxDiff=${xtMaxDiff}, diffs=${xtDiffs}/${XT_W * XT_H}`);
+
+// raw.js helpers on the decoded X-Trans frame: cfaToNumbers + black-level extraction
+const xtCfa = cfaToNumbers(xtMeta.cfa ?? xtFrame.cfa, 'test', 6);
+check('X-Trans cfaToNumbers (mosaic 6)', JSON.stringify(xtCfa) === JSON.stringify(XT),
+  JSON.stringify(xtCfa));
+const xtBlack = extractBlackLevels(xtFrame.blackLevel, xtFrame.origin, 'test', 6);
+check('X-Trans extractBlackLevels (origin 0,0)', JSON.stringify(xtBlack) === JSON.stringify(XT_BLACK));
+const xtBlackRot = extractBlackLevels(xtFrame.blackLevel, { x: 2, y: 4 }, 'test', 6);
+check('X-Trans extractBlackLevels rotation (origin 2,4)',
+  xtBlackRot.every((v, i) => v === XT_BLACK[((4 + Math.floor(i / 6)) % 6) * 6 + ((2 + (i % 6)) % 6)]),
+  JSON.stringify(xtBlackRot.slice(0, 8)));
+
+// the in-app views develop the merged X-Trans DNG through flashraw — check the demosaic
+// modes the app uses are accepted for X-Trans ('auto' thumbnails / 'bilinear' views)
+for (const demosaic of ['half-size', 'bilinear', 'auto']) {
+  const dev = await xtRaw.decode({ backend: 'cpu', output: 'rgba8', demosaic, whiteBalance: 'as-shot' });
+  let lit = 0;
+  for (let i = 0; i < dev.data.length; i += 4) if (dev.data[i] + dev.data[i + 1] + dev.data[i + 2] > 12) lit++;
+  check(`X-Trans DNG: develops with demosaic ${demosaic}`, dev.width > 0 && lit > (dev.width * dev.height) / 2,
+    `${dev.width}x${dev.height}, ${lit}/${dev.width * dev.height} lit`);
+}
+xtRaw.close();
+
+// ============================================================ X-Trans thumbnail
+// Regression for the embedded-thumbnail develop (writeDNG thumbnail:'auto'): it pools
+// the mosaic down, writes a temp DNG and develops it. Two real-file bugs surfaced on
+// Fuji RAFs (6246x4170):
+//  1. the pool factor must round UP to a multiple of the mosaic cell — a non-multiple
+//     (25 → 26) shifts the CFA phase every block and scrambles the pooled colors
+//     (green crushed to ~13/255, purple mush);
+//  2. flashraw's 'half-size' demosaic is Bayer-specific — on X-Trans it leaves the
+//     CFA visible as a period-3 dot lattice (G−R swings >100 levels across (x%3,y%3)
+//     phases) even though the channel MEANS look sane, so X-Trans develops with 'auto'.
+// The frame below is wide enough that the raw pool factor f = ceil(W/256) = 7 is NOT a
+// multiple of 6 — exactly the input that broke.
+const XT2_W = 1548, XT2_H = 1032; // multiples of 12, W/256 ≈ 6.05
+const xt2Pixels = new Uint16Array(XT2_W * XT2_H);
+for (let y = 0; y < XT2_H; y++) {
+  for (let x = 0; x < XT2_W; x++) {
+    const cell = (y % 6) * 6 + (x % 6);
+    const signal = Math.min(XT_WHITE - 1 - XT_BLACK[cell], Math.round((x / XT2_W) * 1300 + (y / XT2_H) * 700));
+    xt2Pixels[y * XT2_W + x] = XT_BLACK[cell] + signal;
+  }
+}
+const xt2Dng = await writeDNG(xt2Pixels, {
+  width: XT2_W, height: XT2_H, blackLevel: XT_BLACK, whiteLevel: XT_WHITE, cfa: XT,
+  colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622],
+  // no whiteBalance here: an invented WB + an invented camera matrix trips a flashraw
+  // bug in its generic (unknown-camera) develop path (green channel clamps to 0) that
+  // real files — real matrix, real make/model — don't hit, and channel balance is what
+  // this section asserts
+  orientation: 1, make: 'Fujifilm', model: 'X-T Probe',
+  exif: { exposureTime: 0.032, iso: 25, captureTime: '2024-06-01T12:00:00Z' },
+});
+{
+  const dv2 = new DataView(xt2Dng.buffer, xt2Dng.byteOffset, xt2Dng.byteLength);
+  const ifd0 = parseIfd(dv2, dv2.getUint32(4, true));
+  const tw = ifd0.get(256).value, th = ifd0.get(257).value;
+  const strip = ifd0.get(273).value, len = ifd0.get(279).value;
+  const rgb = xt2Dng.subarray(strip, strip + len);
+  check('X-Trans thumbnail: dims within the DNG-spec 256-px IFD0 limit',
+    tw <= 256 && th <= 256, `${tw}x${th}`);
+  const means = [0, 0, 0];
+  for (let i = 0; i < rgb.length; i += 3) { means[0] += rgb[i]; means[1] += rgb[i + 1]; means[2] += rgb[i + 2]; }
+  const nPx = tw * th;
+  for (let c = 0; c < 3; c++) means[c] /= nPx;
+  const mn = Math.min(...means), mx = Math.max(...means);
+  // the scene is a colorless diagonal ramp: a correct develop gives near-equal channels
+  // (the broken pool factor produced G≈13 vs B≈163 — ratio ~12)
+  check('X-Trans thumbnail: channel means balanced, none crushed',
+    mn > 15 && mx / mn < 2.5, `R=${means[0].toFixed(1)} G=${means[1].toFixed(1)} B=${means[2].toFixed(1)}`);
+  // the half-size lattice has sane MEANS but wrong per-phase colors — needs a spatial check
+  const gr = Array.from({ length: 9 }, () => 0), gb = Array.from({ length: 9 }, () => 0), nPh = Array.from({ length: 9 }, () => 0);
+  for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) {
+    const i = (y * tw + x) * 3, ph = (y % 3) * 3 + (x % 3);
+    gr[ph] += rgb[i + 1] - rgb[i]; gb[ph] += rgb[i + 1] - rgb[i + 2]; nPh[ph]++;
+  }
+  const spread = (a) => Math.max(...a.map((v, i) => v / nPh[i])) - Math.min(...a.map((v, i) => v / nPh[i]));
+  check('X-Trans thumbnail: no residual CFA dot lattice',
+    spread(gr) < 25 && spread(gb) < 25,
+    `G-R phase spread ${spread(gr).toFixed(1)}, G-B ${spread(gb).toFixed(1)} (broken half-size: >100)`);
+}
 
 // ============================================================ linear DNG
 // The super-resolution merge outputs full RGB — written as a linear DNG

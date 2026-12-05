@@ -55,7 +55,8 @@ export async function performInspection(gpu, frames, options, onProgress) {
   const { width: W, height: H } = frames[0];
   const { tileSize, searchDistance } = options;
   const refIdx = Number.isInteger(options.refIdx) ? options.refIdx : Math.floor(frames.length / 2);
-  const { downscaleFactorArray, tileSizeArray, padX, padY } = deriveAlignmentSetup(W, H, tileSize, searchDistance);
+  const mosaic = frames[0].mosaic ?? 2; // 2 Bayer / 6 X-Trans — the pyramid base
+  const { downscaleFactorArray, tileSizeArray, padX, padY } = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
   const nLevels = downscaleFactorArray.length;
 
   const blackMean = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
@@ -546,13 +547,15 @@ export class InspectionSession {
     const f = this.frame(idx);
     if (f.isRef) return this.refCropped;
     const compPadded = await prepareFrame(this.gpu, this.framesIn[idx], this.padX, this.padY);
-    const out = new Plane(this.gpu.zeros(`warped-${idx}`, compPadded.size), compPadded.w, compPadded.h);
-    const halfTile = this.tileInfo.downscale === 2 ? this.tileInfo.tileSize : this.tileInfo.downscale * this.tileInfo.tileSize;
-    this.gpu.dispatch('warp_bayer',
-      [{ buffer: compPadded.buf }, { buffer: out.buf }, { buffer: this.gridBufferFor(idx) },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-         [compPadded.w, compPadded.h, halfTile, this.tileInfo.w, this.tileInfo.h, this.tileInfo.downscale]) }],
-      groups(compPadded.w, compPadded.h));
+    // the shared warpPlane picks warp_bayer (Bayer bilinear) or warp_xtrans (X-Trans
+    // diamond-weight tile warp) exactly like the merge pipelines do
+    const geometry = alignmentGridGeometry(
+      Math.floor((this.width + 2 * this.padX) / (this.tileInfo.downscale ?? 2)),
+      Math.floor((this.height + 2 * this.padY) / (this.tileInfo.downscale ?? 2)),
+      this.alignmentSetup?.downscaleFactorArray ?? [this.tileInfo.downscale ?? 2, 2],
+      [this.tileInfo.tileSize, this.tileInfo.tileSize]);
+    const out = warpPlane(this.gpu, compPadded,
+      new Plane(this.gridBufferFor(idx), this.tileInfo.w, this.tileInfo.h), geometry);
     const aligned = crop(this.gpu, out, this.padX, this.padY);
     compPadded.buf.destroy();
     out.buf.destroy();
@@ -785,12 +788,13 @@ export class InspectionSession {
 
   async _spatialRefState() {
     if (this._spatialRef) return this._spatialRef;
+    const mosaic = this.tileInfo.downscale ?? 2; // = the alignment pyramid base
     // identical to alignMergeSpatial: ref vs ref-blurred color difference = the noise σ
-    const refBlurred = blurPlane(this.gpu, this.refCropped, 16, 2);
-    const diff = colorDifference(this.gpu, this.refCropped, refBlurred, 2);
+    const refBlurred = blurPlane(this.gpu, this.refCropped, 16, mosaic);
+    const diff = colorDifference(this.gpu, this.refCropped, refBlurred, mosaic);
     const noiseSd = await sumToScalar(this.gpu, diff) / (diff.w * diff.h);
     diff.buf.destroy();
-    this._spatialRef = { refBlurred, noiseSd };
+    this._spatialRef = { refBlurred, noiseSd, mosaic };
     return this._spatialRef;
   }
 
@@ -800,9 +804,9 @@ export class InspectionSession {
     const robustnessRev = 0.5 * (36 - Math.round(noiseReduction));
     const robustness = 0.12 * Math.pow(1.3, robustnessRev) - 0.4529822;
     const aligned = await this.alignedPlane(idx);
-    const compBlurred = blurPlane(this.gpu, aligned, 16, 2);
+    const compBlurred = blurPlane(this.gpu, aligned, 16, st.mosaic);
     if (!this.frame(idx).isRef) aligned.buf.destroy();
-    const diff = colorDifference(this.gpu, st.refBlurred, compBlurred, 2);
+    const diff = colorDifference(this.gpu, st.refBlurred, compBlurred, st.mosaic);
     compBlurred.buf.destroy();
     const weight = new Plane(this.gpu.zeros('mask-weight', diff.size), diff.w, diff.h);
     this.gpu.dispatch('compute_merge_weight',
@@ -825,8 +829,9 @@ export class InspectionSession {
     // iteration's canvas placement (interior-mean crop: full tile width, top tile row
     // cropped — the same normalization the merge's iteration 0 uses)
     const shift = ITERATION_SHIFTS[0];
+    const mosaic = this.alignmentSetup.downscaleFactorArray[0];
     const geometry = alignmentGridGeometry(
-      Math.floor((this.width + 2 * this.padX) / 2), Math.floor((this.height + 2 * this.padY) / 2),
+      Math.floor((this.width + 2 * this.padX) / mosaic), Math.floor((this.height + 2 * this.padY) / mosaic),
       a.downscaleFactorArray, a.tileSizeArray);
     const refPadded = await prepareFrame(this.gpu, this.framesIn[this.refIdx], this.padX, this.padY);
     const placeOx = freq.padMergeX + shift.left - this.padX;

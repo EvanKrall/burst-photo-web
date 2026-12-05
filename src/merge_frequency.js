@@ -2,6 +2,24 @@
 // (burstphoto/merge/frequency.swift + burstphoto/merge/frequency.metal) — the app's
 // "Higher quality" merging algorithm.
 //
+// CFA support: Bayer (2x2) AND Fujifilm X-Trans (6x6). The Swift original rejects
+// non-Bayer mosaics here (denoise.swift: "Currently only supports Bayer raw files");
+// this port generalizes the mosaic→RGBA packing instead, which the pipeline tolerates
+// because every geometry stage is translation-only: the alignment warp shifts samples
+// by multiples of the mosaic width (which is even, so x%2 — the 2×2 packing phase — is
+// preserved), and convert_to_rgba / convert_to_bayer just group
+// and ungroup canvas 2x2 neighborhoods without looking at colors. The X-Trans channels
+// therefore carry a FIXED mix of colors each (1/9 R+B positions per 2x2 cell on a
+// period-3 lattice) instead of one color per channel. Consequences, measured on
+// synthetic bursts (see test/smoke.browser.mjs):
+//  - identical-frame merges stay exact and shifted frames still track (the CFA
+//    structure is part of the signal in both ref and comp, so Wiener shrinkage treats
+//    it as signal);
+//  - the per-tile RMS sees the inter-color variance of the mixed channels, so noise
+//    estimates are higher than on Bayer and flat-area denoising is correspondingly
+//    weaker — the noiseReduction slider reads slightly "softer" on X-Trans.
+// (Swift's frequency path would refuse these files outright.)
+//
 // Deviations from the Swift original (documented where they occur):
 //  - Uniform-exposure bursts only: exposure_corr1/corr2 are 1, the highlights-norm
 //    kernel is dropped (it writes 1.0 for uniform exposure), and the mismatch
@@ -19,8 +37,9 @@
 // Buffer layout convention: f32 planes use Plane.size for their byte length; vec4
 // planes are allocated with explicit w*h*16 byte counts (Plane.size is f32-only).
 //
-// frames: [{ width, height, data: Uint16Array (Bayer mosaic), blackLevel: number[4],
-//            whiteLevel: number }] — all frames must share dimensions, reference first.
+// frames: [{ width, height, mosaic, data: Uint16Array (CFA mosaic),
+//            blackLevel: number[mosaic²], whiteLevel: number }] — all frames must share
+//          dimensions, reference first.
 // options: { tileSize: 8|16|32|64, searchDistance: 32|64|128, noiseReduction: 0..23,
 //            prealigned?: [{texels, w, h}|null] } — prealigned grids from an inspection
 //            session (entry 0 = the reference = null), as in alignMergeSpatial.
@@ -51,7 +70,7 @@ export const ITERATION_SHIFTS = [
  * Merge-stage geometry, port of the padding math in align_merge_frequency_domain. The
  * alignment pyramid uses deriveAlignmentSetup (shared with the spatial pipeline); the
  * merge canvas fits image + tile_size_merge plus enough margin that
- * (W + 8 + 2·pad_merge) is a multiple of the 16-px merge-tile period. Bayer-pixel dims.
+ * (W + 8 + 2·pad_merge) is a multiple of the 16-px merge-tile period. Sensor-pixel dims.
  */
 export function deriveFrequencySetup(width, height, alignment) {
   const tileFactor = alignment.tileSizeArray[alignment.nLevels - 1]
@@ -189,12 +208,30 @@ function deconvolute(gpu, finalFT, totalMismatch, nTiles) {
     groups(nTiles.x, nTiles.y));
 }
 
-function reduceArtifactsTileBorder(gpu, outRGBA, refRGBA, blackLevel, nTiles) {
+function reduceArtifactsTileBorder(gpu, outRGBA, refRGBA, blackLevel, nTiles, channelBlacks = null) {
+  // channelBlacks: per-packed-channel black levels for non-Bayer mosaics (see below);
+  // Bayer keeps the plane-anchored image-origin levels, exactly as before.
+  const bl = channelBlacks ?? blackLevel;
   gpu.dispatch('reduce_artifacts_tile_border',
     [{ buffer: outRGBA.buf }, { buffer: refRGBA.buf },
      { buffer: packUniforms(['i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
-       [outRGBA.w, nTiles.x, nTiles.y, blackLevel[0], blackLevel[1], blackLevel[2], blackLevel[3]]) }],
+       [outRGBA.w, nTiles.x, nTiles.y, bl[0], bl[1], bl[2], bl[3]]) }],
     groups(nTiles.x, nTiles.y));
+}
+
+// Per-packed-channel black levels for a non-Bayer mosaic: the merge canvas is the image
+// translated by (2·padX − ox′, 2·padY − oy′) (ox′ = padMerge + iteration shift), so
+// packed channel c (= canvas (2i + c%2, 2j + ⌊c/2⌋)) lands on CFA position
+// ((2·padX − ox′ + c%2) mod mosaic, (2·padY − oy′ + ⌊c/2⌋) mod mosaic) of the image —
+// look the per-position black levels up there. (`ox`, `oy` are the canvas placement
+// offsets the merge passes: padMerge + iteration shift.)
+function canvasChannelBlackLevels(blackLevel, mosaic, ox, oy, padX, padY) {
+  const imgOx = 2 * padX - ox, imgOy = 2 * padY - oy;
+  return [0, 1, 2, 3].map((c) => {
+    const x = ((imgOx + (c % 2)) % mosaic + mosaic) % mosaic;
+    const y = ((imgOy + Math.floor(c / 2)) % mosaic + mosaic) % mosaic;
+    return blackLevel[y * mosaic + x];
+  });
 }
 
 function accumulate(gpu, outPlane, plane, n) {
@@ -215,18 +252,19 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
   const nImages = frames.length;
   const { width: W, height: H } = frames[0];
   const { tileSize, searchDistance, noiseReduction } = options;
+  const mosaic = frames[0].mosaic ?? 2; // 2 Bayer / 6 X-Trans
 
-  const alignment = deriveAlignmentSetup(W, H, tileSize, searchDistance);
+  const alignment = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
   const freq = deriveFrequencySetup(W, H, alignment);
   const params = frequencyMergeParams(noiseReduction);
   const nTiles = { x: freq.nTilesX, y: freq.nTilesY };
   const blackMean = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
 
   // Warp geometry of the level-0 alignment grid — computed on the pyramid base, which
-  // for Bayer is the padded frame downscaled by the mosaic width (2): identical numbers
-  // to the spatial pipeline / inspection session.
+  // is the padded frame downscaled by the mosaic width (2 Bayer / 6 X-Trans): identical
+  // numbers to the spatial pipeline / inspection session.
   const gridGeometry = alignmentGridGeometry(
-    Math.floor((W + 2 * alignment.padX) / 2), Math.floor((H + 2 * alignment.padY) / 2),
+    Math.floor((W + 2 * alignment.padX) / mosaic), Math.floor((H + 2 * alignment.padY) / mosaic),
     alignment.downscaleFactorArray, alignment.tileSizeArray);
 
   // ---- reference pyramid for the fresh-alignment path (identical setup to the spatial
@@ -327,7 +365,8 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
     refFT.buf.destroy();
     const outRGBA = backwardFft(gpu, finalFT, freq.rgbaW, nTiles, nImages);
     finalFT.buf.destroy();
-    reduceArtifactsTileBorder(gpu, outRGBA, refRGBA, frames[0].blackLevel, nTiles);
+    reduceArtifactsTileBorder(gpu, outRGBA, refRGBA, frames[0].blackLevel, nTiles,
+      mosaic === 2 ? null : canvasChannelBlackLevels(frames[0].blackLevel, mosaic, ox, oy, alignment.padX, alignment.padY));
     refRGBA.buf.destroy();
     const outBayer = convertToBayer(gpu, outRGBA);
     outRGBA.buf.destroy();
@@ -349,7 +388,7 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
   const u16Plane = new Plane(gpu.zeros('freq-u16', W * H * 4), W, H);
   gpu.dispatch('convert_to_u16',
     [{ buffer: finalPlane.buf }, { buffer: refBlack4 }, { buffer: u16Plane.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [W, H, whiteLevel, 1, 2]) }], groups(W, H));
+     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [W, H, whiteLevel, 1, mosaic]) }], groups(W, H));
   refBlack4.destroy();
   finalPlane.buf.destroy();
 

@@ -631,6 +631,100 @@ fn warp_bayer(@builtin(global_invocation_id) gid3: vec3<u32>) {
     warp_out[y * warp_p.in_w + x] = pixel_value / total_weight;
 }
 
+// ============================================================ warp_xtrans
+// Port of align.metal:warp_texture_xtrans — the warp for non-Bayer mosaic widths
+// (X-Trans 6×6; the Swift dispatcher picks it whenever downscale != 2). Everything
+// works in PADDED SENSOR pixels; the Swift caller passes half_tile_size =
+// downscale·tile_size (the tile WIDTH in sensor px — tile_size level-0 px, 50% overlap
+// between neighbouring tiles) as the kernel's "tile_size", and this port keeps that
+// geometry. Differences to warp_bayer:
+//  - tile centers sit on a normalized span: x0 = floor(ths + g/(n−1)·(W − tw − 1)),
+//    where ths = tw/2 and tw = the tile width in sensor px (Bayer: an exact pitch of
+//    tw sensor px starting at ths).
+//  - a tile contributes only where the output pixel lies INSIDE it (|x−x0| ≤ ths,
+//    |y−y0| ≤ ths) with the diamond weight (tw − |dx| − |dy|)² (Bayer: bilinear over
+//    the 4 surrounding grid nodes).
+//  - the Metal original probes the candidates {⌊g⌋,⌊g⌋,⌈g⌉,⌈g⌉} × {⌊g⌋,⌈g⌉,⌊g⌋,⌈g⌉}
+//    (diagonals count TWICE) — replicated verbatim, in the same order, so sums and
+//    ties match.
+//  - Metal texture reads past the bounds return zero: grid texels outside the grid
+//    contribute alignment (0,0), and samples outside the frame contribute 0 while
+//    their weight still counts (unlike warp_bayer, which clamps and renormalizes).
+// Params: in_w, in_h (padded sensor dims), tile_width (downscale·tile_size sensor px),
+//         n_tiles_x, n_tiles_y, downscale
+struct WarpXParams {
+    in_w: i32, in_h: i32, tile_width: i32,
+    n_tiles_x: i32, n_tiles_y: i32, downscale: i32,
+};
+@group(0) @binding(0) var<storage, read>       xw_in:   array<f32>;
+@group(0) @binding(1) var<storage, read_write> xw_out:  array<f32>;
+@group(0) @binding(2) var<storage, read>       xw_align: array<vec2<i32>>;
+@group(0) @binding(3) var<uniform>             xw_p:    WarpXParams;
+
+// Grid lookup in tile units. Metal: a texture read at an out-of-range coordinate
+// returns zero — i.e. alignment (0,0). (Downscale multiplication distributes as in
+// warp_bayer: the grid stores level-0-pixel shifts.)
+fn xw_grid_shift(xg: i32, yg: i32) -> vec2<i32> {
+    if (xg < 0 || yg < 0 || xg >= xw_p.n_tiles_x || yg >= xw_p.n_tiles_y) {
+        return vec2<i32>(0, 0);
+    }
+    return xw_align[yg * xw_p.n_tiles_x + xg] * vec2<i32>(xw_p.downscale, xw_p.downscale);
+}
+
+@compute @workgroup_size(8, 8)
+fn warp_xtrans(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= xw_p.in_w || y >= xw_p.in_h) { return; }  // exact-dispatch guard
+    let ths = xw_p.tile_width / 2;                     // tile half width, sensor px
+    let span_x = f32(xw_p.in_w - xw_p.tile_width - 1);
+    let span_y = f32(xw_p.in_h - xw_p.tile_width - 1);
+
+    // coordinates of the output pixel in tile-grid units
+    let x1_grid = f32(x - ths) / span_x * f32(xw_p.n_tiles_x - 1);
+    let y1_grid = f32(y - ths) / span_y * f32(xw_p.n_tiles_y - 1);
+    let x_floor = i32(floor(x1_grid));
+    let y_floor = i32(floor(y1_grid));
+    let x_ceil  = i32(ceil(x1_grid));
+    let y_ceil  = i32(ceil(y1_grid));
+
+    // the two possible grid indices per axis — the Metal original's candidate lists
+    // {⌊⌋,⌊⌋,⌈⌉,⌈⌉} × {⌊⌋,⌈⌉,⌊⌋,⌈⌉}, iterated in the same order
+    var xs = array<i32, 4>(x_floor, x_floor, x_ceil,  x_ceil);
+    var ys = array<i32, 4>(y_floor, y_ceil,  y_floor, y_ceil);
+
+    var total_intensity = 0.0;
+    var total_weight = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let x_grid = xs[i];
+        let y_grid = ys[i];
+
+        // pixel coordinates of the reference tile's center
+        let x0 = i32(floor(f32(ths) + f32(x_grid) / f32(xw_p.n_tiles_x - 1) * span_x));
+        let y0 = i32(floor(f32(ths) + f32(y_grid) / f32(xw_p.n_tiles_y - 1) * span_y));
+
+        // only tiles that contain the output pixel contribute
+        let dx = abs(x - x0);
+        let dy = abs(y - y0);
+        if (dx <= ths && dy <= ths) {
+            let shift = xw_grid_shift(x_grid, y_grid);
+            let x2 = x + shift.x;
+            let y2 = y + shift.y;
+            let w = f32(xw_p.tile_width - dx - dy);
+            let curr_weight = w * w;
+            total_weight += curr_weight;
+            if (x2 >= 0 && y2 >= 0 && x2 < xw_p.in_w && y2 < xw_p.in_h) {
+                total_intensity += curr_weight * xw_in[y2 * xw_p.in_w + x2];
+            }
+            // else: Metal's out-of-range read contributes 0 (weight already counted)
+        }
+    }
+
+    // Swift writes total_intensity/total_weight verbatim — a pixel covered by no tile
+    // (only possible for degenerate geometries) would be NaN there too
+    xw_out[y * xw_p.in_w + x] = total_intensity / total_weight;
+}
+
 // ======================================================== align_field_rgba8
 // Visualization counterpart of warp_bayer: render the alignment grid the way the warp
 // actually applies it. Each sampled sensor pixel's shift is bilinearly interpolated from

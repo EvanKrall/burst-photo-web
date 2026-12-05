@@ -1,6 +1,6 @@
 import { writeDNG } from './dng_writer.js';
 
-// flashraw wrapper: DNG file → raw Bayer frame + interpretation metadata.
+// flashraw wrapper: RAW/DNG file → raw CFA frame (Bayer / X-Trans mosaic) + interpretation metadata.
 //
 // decodeRaw decodes in a pool of workers (flashraw/worker: module Web Workers in the
 // browser, worker_threads in Node) so burst frames decode in parallel while the main
@@ -174,12 +174,15 @@ export async function decodeRaw(input, name = 'frame') {
 // RawMetadata into the app's frame record. `frame` is a DecodedFrame (main thread,
 // may zeroCopy-view WASM memory) or the pool's plain FrameFields object.
 function finalizeFrame(frame, meta, name) {
-  if (meta.layout !== 'bayer' && meta.layout !== 'quad-bayer') {
+  if (meta.layout !== 'bayer' && meta.layout !== 'quad-bayer' && meta.layout !== 'x-trans') {
     throw new Error(
-      `${name}: sensor layout "${meta.layout}" is out of scope for this PoC (bayer only)` +
-      (meta.layout === 'x-trans' ? ' — X-Trans is not ported yet.' : '')
-    );
+      `${name}: sensor layout "${meta.layout}" is out of scope for this PoC (bayer / X-Trans only)`);
   }
+  // Mosaic repeat-cell width: 2 for Bayer (and quad-Bayer, which is CFA-wise 2x2 too),
+  // 6 for Fujifilm X-Trans — the "mosaic_pattern_width" of the Swift original. It scales
+  // the alignment pyramid base, the same-color blur stride, the robustness-cell size and
+  // the per-position black-level count (4 / 36).
+  const mosaic = meta.layout === 'x-trans' ? 6 : 2;
 
   const width = frame.width;
   const height = frame.height;
@@ -196,21 +199,22 @@ function finalizeFrame(frame, meta, name) {
     console.warn(`[raw.js] ${name}: incomplete decode:`, frame.warnings?.map((w) => w.message).join('; '));
   }
 
-  const blackLevel = extractBlack4(frame.blackLevel, frame.origin, name);
+  const blackLevel = extractBlackLevels(frame.blackLevel, frame.origin, name, mosaic);
   const whiteLevel = Math.max(...(frame.whiteLevel?.length ? frame.whiteLevel : [65535]));
   const whiteBalance = frame.whiteBalance ?? meta.whiteBalance ?? null;
   const whiteBalanceApplied = Boolean(frame.whiteBalanceApplied ?? meta.whiteBalanceApplied ?? false);
-  const cfa = cfaToNumbers(frame.cfa, name);
+  const cfa = cfaToNumbers(frame.cfa, name, mosaic);
   const colorMatrix = pickColorMatrix(frame.colorMatrices ?? meta.colorMatrices, name);
 
   return {
     name,
     width,
     height,
-    data,                 // Uint16Array, W*H Bayer mosaic (active area, raw black-offset values)
-    blackLevel,           // number[4], plane-anchored (pre-rotated by frame.origin)
+    data,                 // Uint16Array, W*H CFA mosaic (active area, raw black-offset values)
+    mosaic,               // 2 (Bayer) | 6 (X-Trans) — repeat-cell width of the CFA
+    blackLevel,           // number[mosaic²], plane-anchored (pre-rotated by frame.origin)
     whiteLevel,
-    cfa,                  // [c0,c1,c2,c3] row-major, 0=R 1=G 2=B
+    cfa,                  // number[mosaic²] row-major, 0=R 1=G 2=B
     colorMatrix,          // number[9] | null  (XYZ→camera, illuminant D65 preferred)
     whiteBalance,         // [R, G, B, G2] as-shot multipliers normalized to G=1, or null
     whiteBalanceApplied,  // true when samples are ALREADY white-balanced (sNEF, Sony
@@ -241,8 +245,8 @@ function finalizeFrame(frame, meta, name) {
 export async function developBayer(frame, { demosaic = 'bilinear' } = {}) {
   const dng = await writeDNG(frame.data, frame, { thumbnail: null });
   // linear DNGs (pre-demosaicked super-resolution output) need no demosaic —
-  // flashraw decodes the 3-channel raw directly, and only 'edge-aware'/'bilinear'
-  // /'auto' are even accepted for non-Bayer sensors
+  // flashraw decodes the 3-channel raw directly; ppg/rcd demosaic are Bayer-only,
+  // everything else here also works on X-Trans mosaics
   return developPreview(dng, frame.linear ? { demosaic: 'auto' } : { demosaic });
 }
 
@@ -270,13 +274,13 @@ export async function developPreview(dngBytes, { demosaic = 'half-size' } = {}) 
 // ---- crop ----------------------------------------------------------------
 
 /**
- * Crop a decoded Bayer frame to a sensor-pixel rectangle, keeping the 2x2 CFA
- * phase intact: the origin is rounded DOWN to even and the size to a multiple
- * of 4 (even for the CFA, x2 so the half-res pyramid level stays even too), so
- * `cfa` and the plane-anchored `blackLevel` carry over unchanged and every
- * tile/level of the pipelines divides evenly. All interpretation metadata is
- * copied by reference; `cropOrigin` records where the crop sits in the parent
- * (sensor px) and `fullWidth/fullHeight` the parent's size.
+ * Crop a decoded CFA frame to a sensor-pixel rectangle, keeping the mosaic phase
+ * intact: the origin is rounded DOWN to a multiple of `mosaic` and the size to a
+ * multiple of `2·mosaic` (CFA phase + an even half-res pyramid level), so `cfa` and
+ * the plane-anchored `blackLevel` carry over unchanged and every tile/level of the
+ * pipelines divides evenly. All interpretation metadata is copied by reference;
+ * `cropOrigin` records where the crop sits in the parent (sensor px) and
+ * `fullWidth/fullHeight` the parent's size.
  *
  * `rect` is in sensor px of `frame`. `minSize` is the smallest accepted crop
  * edge (the alignment pyramid needs a couple of tiles of context); a rect
@@ -284,6 +288,7 @@ export async function developPreview(dngBytes, { demosaic = 'half-size' } = {}) 
  * null for a rect that covers the whole frame.
  */
 export function cropBayerFrame(frame, rect, { minSize = 96 } = {}) {
+  const m = frame.mosaic ?? 2;
   const W = frame.width, H = frame.height;
   const minW = Math.min(minSize, W), minH = Math.min(minSize, H);
   let x0 = Math.max(0, Math.min(W, Math.round(rect.x0)));
@@ -293,13 +298,15 @@ export function cropBayerFrame(frame, rect, { minSize = 96 } = {}) {
   // too small: grow around the centre
   if (x1 - x0 < minW) { const c = (x0 + x1) / 2; x0 = c - minW / 2; x1 = c + minW / 2; }
   if (y1 - y0 < minH) { const c = (y0 + y1) / 2; y0 = c - minH / 2; y1 = c + minH / 2; }
-  // even origin (CFA phase), size a multiple of 4 (CFA + half-res pyramid level)
-  x0 = Math.floor(Math.max(0, x0) / 2) * 2;
-  y0 = Math.floor(Math.max(0, y0) / 2) * 2;
-  x1 = x0 + Math.min(W - x0, Math.ceil((x1 - x0) / 4) * 4);
-  y1 = y0 + Math.min(H - y0, Math.ceil((y1 - y0) / 4) * 4);
-  x1 -= (x1 - x0) % 4;
-  y1 -= (y1 - y0) % 4;
+  // origin a multiple of mosaic (CFA phase), size a multiple of 2·mosaic (CFA + even
+  // pyramid level — for Bayer: even origin, multiple-of-4 size, as before)
+  x0 = Math.floor(Math.max(0, x0) / m) * m;
+  y0 = Math.floor(Math.max(0, y0) / m) * m;
+  const step = 2 * m;
+  x1 = x0 + Math.min(W - x0, Math.ceil((x1 - x0) / step) * step);
+  y1 = y0 + Math.min(H - y0, Math.ceil((y1 - y0) / step) * step);
+  x1 -= (x1 - x0) % step;
+  y1 -= (y1 - y0) % step;
   const w = x1 - x0, h = y1 - y0;
   if (w === W && h === H) return null;
   const src = frame.data;
@@ -322,31 +329,45 @@ export function cropBayerFrame(frame, rect, { minSize = 96 } = {}) {
 // ---- extraction helpers (also used by test/roundtrip.mjs) ------------------
 
 // BlackLevel { rows, cols, samples, values[], mean } is anchored at sensor-buffer (0,0);
-// our GPU kernels expect a plane-anchored 2×2 array indexed [(y%2)*2 + (x%2)]. Rotate the
-// pattern by the frame origin so both agree.
-export function extractBlack4(blackLevel, origin, name) {
+// the GPU kernels expect a plane-anchored mosaic² array indexed
+// [(y % mosaic) * mosaic + (x % mosaic)]. Rotate the pattern by the frame origin so both
+// agree. `mosaic` is 2 for Bayer, 6 for X-Trans.
+export function extractBlackLevels(blackLevel, origin, name, mosaic = 2) {
   const oy = origin?.y ?? 0;
   const ox = origin?.x ?? 0;
-  const { rows = 2, cols = 2, samples = 1, values = [], mean } = blackLevel ?? {};
-  if (rows === 2 && cols === 2 && samples === 1 && values.length === 4) {
-    const at = (y, x) => values[((y % rows) * cols) + (x % cols)];
-    return [at(oy, ox), at(oy, ox + 1), at(oy + 1, ox), at(oy + 1, ox + 1)];
+  const { rows = mosaic, cols = mosaic, samples = 1, values = [], mean } = blackLevel ?? {};
+  if (rows === mosaic && cols === mosaic && samples === 1 && values.length === mosaic * mosaic) {
+    const out = new Array(mosaic * mosaic);
+    for (let y = 0; y < mosaic; y++) {
+      for (let x = 0; x < mosaic; x++) {
+        out[y * mosaic + x] = values[((oy + y) % rows) * cols + ((ox + x) % cols)];
+      }
+    }
+    return out;
   }
   console.warn(`[raw.js] ${name}: black level pattern ${rows}x${cols}x${samples} not supported, using mean (${mean})`);
   const m = Number.isFinite(mean) ? mean : 0;
-  return [m, m, m, m];
+  return new Array(mosaic * mosaic).fill(m);
 }
 
-// CfaInfo { pattern: "RGGB", width, height, colors } anchored at the frame origin.
-export function cfaToNumbers(cfa, name) {
+// Bayer-era alias (2×2, still used by test/roundtrip.mjs).
+export const extractBlack4 = (bl, origin, name) => extractBlackLevels(bl, origin, name, 2);
+
+// CfaInfo { pattern: "RGGB" | 36-letter X-Trans string, width, height, colors } anchored
+// at the frame origin. Returns numbers (0=R 1=G 2=B) of length mosaic².
+export function cfaToNumbers(cfa, name, mosaic = 2) {
   const map = { R: 0, G: 1, B: 2 };
   if (!cfa || typeof cfa.pattern !== 'string') {
-    console.warn(`[raw.js] ${name}: no CFA info; assuming RGGB`);
-    return [0, 1, 1, 2];
+    if (mosaic === 2) {
+      console.warn(`[raw.js] ${name}: no CFA info; assuming RGGB`);
+      return [0, 1, 1, 2];
+    }
+    throw new Error(`${name}: no CFA info for a ${mosaic}x${mosaic} sensor`);
   }
-  const letters = cfa.pattern.toUpperCase().slice(0, cfa.width * cfa.height || 4);
-  if (cfa.width !== 2 || cfa.height !== 2) {
-    throw new Error(`${name}: CFA pattern is ${cfa.width}x${cfa.height} ("${cfa.pattern}") — PoC supports 2x2 Bayer only`);
+  const n = (cfa.width || mosaic) * (cfa.height || mosaic);
+  const letters = cfa.pattern.toUpperCase().slice(0, n);
+  if (cfa.width !== mosaic || cfa.height !== mosaic || letters.length !== mosaic * mosaic) {
+    throw new Error(`${name}: CFA pattern is ${cfa.width}x${cfa.height} ("${cfa.pattern.slice(0, 12)}…") — expected ${mosaic}x${mosaic}`);
   }
   return [...letters].map((ch) => map[ch] ?? 1);
 }

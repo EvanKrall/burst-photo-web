@@ -894,6 +894,131 @@ try {
       sessionL.destroy();
     }
 
+    // ---- T17: X-Trans (6x6 CFA) — spatial + frequency merges, inspection reuse ----
+    // Synthetic Fuji-style burst: canonical 36-position CFA, 36 per-position black
+    // levels, frames shifted in whole mosaic cells (the X-Trans warp shifts samples by
+    // multiples of 6 — a 6x6 sensor-px shift maps to a clean (1,1) level-0 shift).
+    const t17 = {};
+    {
+      const WXT = 384, HXT = 256, WHITE_XT = 4095;
+      const XT_BLACK = new Array(36).fill(0).map((_, i) => 180 + 3 * i);
+      const XT_CFA = [1,1,2,1,1,0, 2,0,1,0,2,1, 1,1,2,1,1,0, 1,1,0,1,1,2, 0,2,1,2,0,1, 1,1,0,1,1,2];
+      const sceneXT = (x, y) => 600 + 900 * x / WXT + 400 * y / HXT
+        + 150 * Math.sin(x * 0.35) * Math.cos(y * 0.3)
+        + 60 * Math.sin(x * 0.11 + y * 0.07)
+        + 25 * (((Math.sin(x * 12.9898 + y * 78.233) * 43758.5453) % 1));
+      const mkFrameXT = (dx = 0, dy = 0, value = null) => {
+        const data = new Uint16Array(WXT * HXT);
+        for (let y = 0; y < HXT; y++) {
+          for (let x = 0; x < WXT; x++) {
+            data[y * WXT + x] = value ?? Math.max(0, Math.min(WHITE_XT - 1,
+              Math.round(XT_BLACK[(y % 6) * 6 + (x % 6)] + sceneXT(Math.min(Math.max(x - dx, 0), WXT - 1), Math.min(Math.max(y - dy, 0), HXT - 1)))));
+          }
+        }
+        return { width: WXT, height: HXT, mosaic: 6, data, blackLevel: XT_BLACK, whiteLevel: WHITE_XT,
+                 cfa: XT_CFA, colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622],
+                 whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'Fujifilm', model: 'X-T PoC',
+                 name: `xt(${dx},${dy})` };
+      };
+      // interior window for the diff stats: the block matcher's border tiles
+      // legitimately degenerate on this synthetic ramp (their ±2 re-search can't recover
+      // from a bad coarse seed — correct_upsampling_error's toward-center neighbor
+      // clamps to the tile itself at the frame edge, Swift-verbatim), leaving error
+      // bands within ~2 tiles of every frame edge; the interior aligns exactly. Assert
+      // on the measured-exact interior (2-tile inset all around).
+      const interiorXT = { x0: 64, x1: WXT - 96, y0: 96, y1: HXT - 96 };
+      const diffStats = (result, refFrame) => {
+        let sum = 0, max = 0, n = 0, nonFinite = 0;
+        for (let y = interiorXT.y0; y < interiorXT.y1; y++) {
+          for (let x = interiorXT.x0; x < interiorXT.x1; x++) {
+            const v = result.pixels[y * WXT + x];
+            if (!Number.isFinite(v)) { nonFinite++; continue; }
+            const d = Math.abs(v - refFrame.data[y * WXT + x]);
+            sum += d; max = Math.max(max, d); n++;
+          }
+        }
+        return { mean: sum / n, max, nonFinite };
+      };
+      const xtOpts = { tileSize: 16, searchDistance: 32, noiseReduction: 13 };
+
+      // XT-spatial: identical frames reproduce the reference (weights saturate)
+      const xtRef = mkFrameXT();
+      const rxt1 = await alignMergeSpatial(gpu, [xtRef, mkFrameXT()], xtOpts, null);
+      t17.spatialIdentical = diffStats(rxt1, xtRef);
+
+      // XT-spatial: a (12,12)-shifted comparison is aligned back. (12,12) = (2,2) at
+      // level 0 and (1,1) at the coarse level — integer at every pyramid depth, like the
+      // Bayer tests' (4,2). A (6,6) shift is a HALF-pixel shift at the coarse level and
+      // legitimately strands some border tiles there (the ±2 re-search can't reach the
+      // truth from a wrong coarse seed) — inherent to the block matcher, not the port;
+      // the interior still aligns (verified in the diagnostics).
+      const xtShift = mkFrameXT(12, 12);
+      const rxt2 = await alignMergeSpatial(gpu, [xtRef, xtShift], xtOpts, null);
+      t17.spatialShifted = diffStats(rxt2, xtRef);
+      let un = 0, unN = 0;
+      for (let y = interiorXT.y0; y < interiorXT.y1; y++) for (let x = interiorXT.x0; x < interiorXT.x1; x++) {
+        un += Math.abs(xtShift.data[y * WXT + x] - xtRef.data[y * WXT + x]); unN++;
+      }
+      t17.spatialUnalignedMean = un / unN;
+
+      // XT-inspection: the session sees a (1,1) level-0 shift on the shifted frame,
+      // and its retained grids make the merge bit-identical to a fresh align+merge
+      const sessionXT = await performInspection(gpu, [xtRef, xtShift, mkFrameXT()],
+        { tileSize: xtOpts.tileSize, searchDistance: xtOpts.searchDistance, refIdx: 0 }, null);
+      {
+        const texels = sessionXT.frame(1).texels;
+        const gw2 = sessionXT.tileInfo.w, gh2 = sessionXT.tileInfo.h;
+        const dxs = [], dys = [];
+        for (let ty = 1; ty < gh2 - 1; ty++) for (let tx = 1; tx < gw2 - 1; tx++) {
+          dxs.push(texels[(ty * gw2 + tx) * 2]); dys.push(texels[(ty * gw2 + tx) * 2 + 1]);
+        }
+        const med = (a) => { const s = a.slice().sort((p, q) => p - q); return a.length % 2 ? s[s.length >> 1] : 0.5 * (s[(s.length >> 1) - 1] + s[s.length >> 1]); };
+        t17.grid = { w: gw2, h: gh2, downscale: sessionXT.tileInfo.downscale, medDx: med(dxs), medDy: med(dys) };
+      }
+      const gridsXT = [xtRef, xtShift, mkFrameXT()].map((f, i) => {
+        const fr = sessionXT.frameList.find((g) => g.idx === i);
+        return fr && !fr.isRef ? { texels: fr.texels, w: sessionXT.tileInfo.w, h: sessionXT.tileInfo.h } : null;
+      });
+      const rxtFresh = await alignMergeSpatial(gpu, [xtRef, xtShift, mkFrameXT()], xtOpts, null);
+      const rxtReuse = await alignMergeSpatial(gpu, [xtRef, xtShift, mkFrameXT()], { ...xtOpts, prealigned: gridsXT }, null);
+      let xtReuseDelta = 0;
+      for (let i = 0; i < rxtFresh.pixels.length; i++) xtReuseDelta = Math.max(xtReuseDelta, Math.abs(rxtFresh.pixels[i] - rxtReuse.pixels[i]));
+      t17.reuseIdentical = xtReuseDelta === 0;
+      t17.reuseMaxDelta = xtReuseDelta;
+      sessionXT.destroy();
+
+      // XT-frequency: identical frames reproduce the reference; a (6,6)-shifted frame
+      // tracks; inspection-grid reuse stays bit-identical
+      const { alignMergeFrequencyDomain } = await import('/src/merge_frequency.js');
+      const flatXT = (v) => {
+        const f = mkFrameXT();
+        f.data.fill(v);
+        f.name = `xtflat${v}`;
+        return f;
+      };
+      const rxf1 = await alignMergeFrequencyDomain(gpu, [flatXT(800), flatXT(800)], xtOpts, null);
+      t17.freqFlat = diffStats(rxf1, flatXT(800));
+      const rxf2 = await alignMergeFrequencyDomain(gpu, [xtRef, xtShift], xtOpts, null);
+      t17.freqShifted = diffStats(rxf2, xtRef);
+      let unF = 0, unFN = 0;
+      for (let y = interiorXT.y0; y < interiorXT.y1; y++) for (let x = interiorXT.x0; x < interiorXT.x1; x++) {
+        unF += Math.abs(xtShift.data[y * WXT + x] - xtRef.data[y * WXT + x]); unFN++;
+      }
+      t17.freqUnalignedMean = unF / unFN;
+      const sessionXF = await performInspection(gpu, [xtRef, xtShift, mkFrameXT()],
+        { tileSize: xtOpts.tileSize, searchDistance: xtOpts.searchDistance, refIdx: 0 }, null);
+      const gridsXF = [xtRef, xtShift, mkFrameXT()].map((f, i) => {
+        const fr = sessionXF.frameList.find((g) => g.idx === i);
+        return fr && !fr.isRef ? { texels: fr.texels, w: sessionXF.tileInfo.w, h: sessionXF.tileInfo.h } : null;
+      });
+      const rxfFresh = await alignMergeFrequencyDomain(gpu, [xtRef, xtShift, mkFrameXT()], xtOpts, null);
+      const rxfReuse = await alignMergeFrequencyDomain(gpu, [xtRef, xtShift, mkFrameXT()], { ...xtOpts, prealigned: gridsXF }, null);
+      let xfReuseDelta = 0;
+      for (let i = 0; i < rxfFresh.pixels.length; i++) xfReuseDelta = Math.max(xfReuseDelta, Math.abs(rxfFresh.pixels[i] - rxfReuse.pixels[i]));
+      t17.freqReuseIdentical = xfReuseDelta === 0;
+      sessionXF.destroy();
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -913,6 +1038,7 @@ try {
       t10,
       t15,
       t16,
+      t17,
     };
   });
 
@@ -1069,6 +1195,31 @@ try {
     check('T16 prealigned-grid reuse ≈ fresh alignment (max delta < 4)',
       out.t16.reuseMaxDelta < 4, `maxDelta=${out.t16.reuseMaxDelta}`);
     console.log('T16 details:', JSON.stringify(out.t16, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
+
+    // ---- X-Trans (6x6 CFA) merges (T17) ----
+    check('T17 spatial: identical X-Trans frames reproduce the reference (finite, max < 6)',
+      out.t17.spatialIdentical.nonFinite === 0 && out.t17.spatialIdentical.max < 6,
+      `mean=${out.t17.spatialIdentical.mean?.toFixed(2)} max=${out.t17.spatialIdentical.max} nonFinite=${out.t17.spatialIdentical.nonFinite}`);
+    check('T17 spatial: (12,12)-shifted frame aligned far below the unaligned baseline',
+      out.t17.spatialShifted.nonFinite === 0
+      && out.t17.spatialShifted.mean < 2 && out.t17.spatialShifted.max < 8,
+      `mean=${out.t17.spatialShifted.mean?.toFixed(2)} max=${out.t17.spatialShifted.max} vs unaligned mean ${out.t17.spatialUnalignedMean?.toFixed(1)}`);
+    check('T17 inspection: (12,12)-shifted frame reports a (2,2) level-0 shift on a mosaic-scaled grid',
+      out.t17.grid.w >= 4 && out.t17.grid.h >= 4 && out.t17.grid.downscale === 6
+      && Math.abs(out.t17.grid.medDx - 2) <= 0.6 && Math.abs(out.t17.grid.medDy - 2) <= 0.6,
+      `grid ${out.t17.grid.w}x${out.t17.grid.h} downscale=${out.t17.grid.downscale}, median shift (${out.t17.grid.medDx}, ${out.t17.grid.medDy}) l0-px`);
+    check('T17 spatial: fresh alignment == inspection-grid reuse (bit-identical)', out.t17.reuseIdentical,
+      `maxDelta=${out.t17.reuseMaxDelta}`);
+    check('T17 frequency: identical X-Trans frames reproduce the reference (finite, max < 3)',
+      out.t17.freqFlat.nonFinite === 0 && out.t17.freqFlat.max < 3,
+      `mean=${out.t17.freqFlat.mean?.toFixed(2)} max=${out.t17.freqFlat.max} nonFinite=${out.t17.freqFlat.nonFinite}`);
+    check('T17 frequency: (12,12)-shifted frame tracks much better than no alignment',
+      out.t17.freqShifted.nonFinite === 0
+      && out.t17.freqShifted.mean < out.t17.freqUnalignedMean * 0.5
+      && out.t17.freqShifted.mean < 14,
+      `mean=${out.t17.freqShifted.mean?.toFixed(2)} vs unaligned ${out.t17.freqUnalignedMean?.toFixed(1)} (max ${out.t17.freqShifted.max})`);
+    check('T17 frequency: fresh alignment == inspection-grid reuse (bit-identical)', out.t17.freqReuseIdentical);
+    console.log('T17 details:', JSON.stringify(out.t17, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
   }
 } catch (err) {
   console.log('FAIL  smoke test crashed —', String(err?.stack || err).slice(0, 1200));

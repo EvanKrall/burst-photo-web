@@ -14,28 +14,75 @@ A browser-based proof-of-concept port of [Burst Photo](https://github.com/martin
 
 **Warning: 🫟 AI slop ahead 🫟**
 
-This is a **proof of concept**: Bayer sensors, uniform-exposure bursts, no
-hot-pixel suppression, no exposure bracketing. Both of Burst Photo's merging
-algorithms are ported: **Fast** (spatial domain) and **Higher quality**
-(frequency domain — 8×8-merge-tile FFTs with Wiener shrinkage, sub-pixel
-alignment via the Fourier shift theorem, and four displaced tile grids whose
-raised-cosine windows sum to exactly 1) — plus two further families Burst
-Photo doesn't have: **Handheld Multi-Frame Super-Resolution** (Wronski et al.
-2019, the algorithm behind Google's Super-Res Zoom / Night Sight merge) and
-**LK-Reloaded** (Lecouat, Ponce & Mairal, ICCV 2021 — see below). Super-res
-merges the raw burst straight to a full RGB image — no demosaic step — at 1×,
-2× or 3× the input resolution, and downloads as a **linear DNG**
-(PhotometricInterpretation 34892, pre-demosaicked RGB raw, lossless-JPEG
-compressed raw data) instead of a Bayer DNG. The reference frame can be designated freely from the alignment inspector
-(its integer alignment grids seed the super-res pipeline's Lucas-Kanade
-subpixel refinement). See "PoC scope" below.
+This is a **proof of concept**: uniform-exposure bursts, no hot-pixel
+suppression, no exposure bracketing. Both of Burst Photo's merging algorithms
+are ported: **Fast** (spatial domain) and **Higher quality** (frequency domain
+— 8×8-merge-tile FFTs with Wiener shrinkage, sub-pixel alignment via the
+Fourier shift theorem, and four displaced tile grids whose raised-cosine
+windows sum to exactly 1) — plus two further families Burst Photo doesn't
+have: **Handheld Multi-Frame Super-Resolution** (Wronski et al. 2019, the
+algorithm behind Google's Super-Res Zoom / Night Sight merge) and
+**LK-Reloaded** (Lecouat, Ponce & Mairal, ICCV 2021 — see below). Both merge
+algorithms handle **Bayer (2×2) and Fujifilm X-Trans (6×6) CFA mosaics** — the
+Swift app's X-Trans support (pyramid base = mosaic width, the diamond-weight
+X-Trans warp, per-position black levels), which it offers for the Fast
+algorithm only, plus a frequency-domain extension the Swift app refuses (see
+"X-Trans support" below). The two RGB-output merges (super-res, LK-Reloaded)
+stay Bayer-only. Super-res merges the raw burst straight to a full RGB image —
+no demosaic step — at 1×, 2× or 3× the input resolution, and downloads as a
+**linear DNG** (PhotometricInterpretation 34892, pre-demosaicked RGB raw,
+lossless-JPEG compressed raw data) instead of a Bayer DNG. The reference frame
+can be designated freely from the alignment inspector (its integer alignment
+grids seed the super-res pipeline's Lucas-Kanade subpixel refinement). See
+"PoC scope" below.
+
+### X-Trans support
+
+The Swift original detects the CFA repeat-cell width (`mosaic_pattern_width`,
+2 Bayer / 6 X-Trans) from the DNG and scales everything by it; this port does
+the same (`frame.mosaic` from flashraw's sensor layout):
+
+- **Decode** — flashraw reports `layout: 'x-trans'`, the 36-letter CFA pattern
+  and 6×6 per-position black levels (verified: synthetic X-Trans DNG → exact
+  pixel round-trip; `auto`/`bilinear`/`edge-aware`/`ahd`/`half-size` demosaic
+  all develop it; only `ppg`/`rcd` demand Bayer).
+- **Alignment** — the pyramid base is the frame downscaled by the mosaic width
+  (Swift's `downscale_factor_array[0]`), so tiles/search distances are defined
+  on 6×-pooled planes; the warp is `warp_texture_xtrans`'s kernel (tiles on a
+  normalized span, diamond weights `(tile_width − |dx| − |dy|)²`, the Metal
+  original's duplicated floor/ceil candidates and out-of-bounds-reads-return-
+  zero behavior replicated verbatim).
+- **Spatial merge** — the same-color blur runs at stride 6, robustness cells
+  are 6×6 sums, and the output converts back to u16 with all 36 per-position
+  black levels. This is Burst Photo's actual X-Trans behavior.
+- **Frequency merge** — the Swift app refuses non-Bayer mosaics here
+  ("Currently only supports Bayer raw files"). This port generalizes the
+  mosaic→RGBA packing instead: the pipeline survives it because every geometry
+  stage is translation-only — warp shifts are multiples of 6 (so the 2×2
+  packing phase is stable under the warp) and the packing/unpacking just groups
+  and ungroups canvas neighborhoods without looking at colors. Each packed
+  channel then carries a fixed mix of colors instead of one color, which
+  inflates the per-tile noise estimate (inter-color variance counts in): X-Trans
+  denoising reads slightly softer than Bayer at the same noise-reduction
+  setting. Merging identical frames stays exact and shifted frames still track
+  (both verified on synthetic bursts).
+- **Output DNG** — written with `CFARepeatPatternDim [6,6]`, the 36-entry
+  `CFAPattern` and 36 per-position black levels; decodes in flashraw and raw
+  converters.
+- **Still Bayer-only** — the super-resolution and LK-Reloaded merges (their
+  forward models demosaic through the 2×2 quad structure; the UI greys these
+  options out on an X-Trans burst), the inspector's alignment-field
+  visualization on X-Trans (it mirrors warp_bayer's bilinear grid interpolation,
+  an approximation of the diamond-weight warp), and Burst Photo's X-Trans
+  hot-pixel table (hot-pixel suppression is out of scope entirely).
 
 The flashraw integration and the DNG writer are verified headlessly
 (`npm test`: synthetic Bayer frame → DNG → flashraw decode → exact pixel +
 metadata round-trip, plus the same for a linear RGB DNG — including its
 lossless-JPEG raw compression, verified against flashraw's independent decoder
 across restart-interval boundaries, full-range samples and flashraw's
-parallel-decode paths — 270+ checks). The
+parallel-decode paths — and a synthetic 6×6-CFA X-Trans DNG round-trip with
+36 per-position black levels and the app's demosaic modes — 300+ checks). The
 WGSL kernels are verified on a real GPU
 (`npm run smoke`: opens a Chrome window, compiles the shader module, then runs
 the full pipeline plus the alignment inspection on synthetic bursts on your
@@ -60,7 +107,14 @@ that must end up aligned (measured by noise averaging and the solver's final
 motion field, not just output error, so a reference-only fallback cannot
 pass), plus solver-warped content thumbnails (the LKR Warped view) verified
 to land on the reference scene; `npm run test:lkr`
-runs the same LK-Reloaded GPU checks standalone). The LK-Reloaded CPU-side
+runs the same LK-Reloaded GPU checks standalone). Both merge algorithms get a
+full X-Trans GPU section (T17): identical frames reproduce the reference, a
+12-px-shifted comparison frame (integer at every pyramid depth — a whole
+couple of mosaic cells) is aligned far below the unaligned baseline, the
+inspection session reports the matching (2,2) level-0 shift on the mosaic-
+scaled grid, inspection-grid reuse stays bit-identical, and the frequency
+merge tracks the shift (its X-Trans packing caveat is verified, not assumed).
+The LK-Reloaded CPU-side
 port (noise fit, MHC start image, affine fit, finishing) is checked headlessly
 in `test/lkr.mjs` (part of `npm test`), including the grid→affine/field seed
 helpers (RANSAC consensus, node pitch, seed sign, subject-differential
@@ -194,8 +248,9 @@ CR2/CR3/CRW, RAF, RW2/RWL, ORF, PEF, SRW, MRW, IIQ, 3FR/FFF, KDC/DCR/DCS, ERF,
 MEF, X3F, ARI (no Adobe DNG Converter needed; one uniform format per burst).
 flashraw normalizes metadata (per-camera black levels — including ones measured
 from masked areas — white level, CFA, color matrices) into the same shape the
-pipeline consumes, so the GPU stage is format-agnostic. X-Trans (Fujifilm RAF)
-and monochrome sensors are still out of PoC scope. Some formats (Nikon sNEF,
+pipeline consumes, so the GPU stage is format-agnostic. X-Trans (Fujifilm
+RAF/DNG) is supported by both merge algorithms (see "X-Trans support" above);
+monochrome sensors are still out of PoC scope. Some formats (Nikon sNEF,
 Sony lossless YCbCr) have white balance already applied by the camera; that
 flag is honored end-to-end so WB is never applied twice.
 
@@ -236,7 +291,8 @@ node test/roundtrip.mjs
 ```
 index.html            UI: drop zone, settings, progress, inspector, download
 src/main.js           orchestration: load → decode → inspection → pipeline → DNG output
-src/raw.js            flashraw wrapper: DNG → {Bayer u16, black/white level, CFA, color matrix};
+src/raw.js            flashraw wrapper: DNG → {CFA u16 (Bayer/X-Trans), mosaic width,
+                      black/white levels, CFA, color matrix};
                       decodes burst frames in a flashraw/worker pool (parallel), main-thread fallback
 src/pipeline.js       port of merge/spatial.swift + align/align.swift orchestration
 src/merge_frequency.js port of merge/frequency.swift ("Higher quality" algorithm):
@@ -279,10 +335,10 @@ src/inspector.js      inspection UI (port of inspect/AlignmentInspectorView.swif
                       frame list with scores/checkboxes, zoomable image with anchor
                       point + subject-area selection, render queue, merge bar
 src/gpu.js            WebGPU helpers (buffers, dispatch, readback, uniform packing)
-src/dng_writer.js     minimal 16-bit DNG writer — uncompressed Bayer
-                      (phone-DNG style) and linear RGB (PhotometricInterpretation
-                      34892) variants; linear raw is lossless-JPEG compressed
-                      (ISO/IEC 14495-1, src/ljpeg.js)
+src/dng_writer.js     minimal 16-bit DNG writer — uncompressed CFA
+                      (Bayer 2×2 / X-Trans 6×6, phone-DNG style) and linear RGB
+                      (PhotometricInterpretation 34892) variants; linear raw is
+                      lossless-JPEG compressed (ISO/IEC 14495-1, src/ljpeg.js)
 server.mjs            zero-dependency static server
 ```
 
@@ -413,7 +469,7 @@ Full Metal kernel census of Burst Photo (52 kernels) and their PoC status:
 | `correct_upsampling_error` | re-tests 3 candidate alignments per tile to fix upsampled borders | ✅ ported |
 | `find_best_tile_alignment` | argmin over candidate costs → alignment vector | ✅ ported |
 | `warp_texture_bayer` | warp comparison frame by alignment grid (bilinear blend) | ✅ ported |
-| `warp_texture_xtrans` | same for Fujifilm X-Trans 6×6 sensors | ❌ Bayer only |
+| `warp_texture_xtrans` | same for Fujifilm X-Trans 6×6 sensors (diamond weights, duplicated floor/ceil candidates, normalized-span tile centers) | ✅ ported (`warp_xtrans` — chosen whenever the pyramid base downscale ≠ 2) |
 
 ### merge/spatial.metal (2)
 
@@ -454,8 +510,8 @@ symmetric.
 | `add_texture` | accumulator: `out += in / n_frames` | ✅ ported (`accumulate`) |
 | `add_texture_weighted` | per-pixel weighted average of ref/aligned frame | ✅ ported |
 | `blur_mosaic_texture` | separable binomial filter (pyramid + robustness blur) | ✅ ported (`blur`) |
-| `prepare_texture_bayer` | raw u16 → f32 plane: hot pixels, black level, exposure diff, zero-pad | ✅ ported (no hot pixels / exposure diff) |
-| `prepare_texture_xtrans` | same for X-Trans | ❌ |
+| `prepare_texture_bayer` | raw u16 → f32 plane: hot pixels, black level, exposure diff, zero-pad | ✅ ported (no hot pixels / exposure diff; the uniform-exposure form is CFA-agnostic, so it covers X-Trans too) |
+| `prepare_texture_xtrans` | same for X-Trans (6×6 black levels, X-Trans hot-pixel offsets) | ✅ covered (the hot-pixel offset table is the only X-Trans-specific part; hot pixels are out of scope) |
 | `crop_texture` | remove alignment padding | ✅ ported (`crop`) |
 | `fill_with_zeros` | clear plane | ✅ via `writeBuffer(0)` |
 | `copy_texture` | plane copy | ✅ via `copyBufferToBuffer` |
@@ -482,11 +538,13 @@ symmetric.
 | `correct_exposure` / `correct_exposure_linear` | shadow lift, linear/curve tone control | ❌ |
 | `max_x` / `max_y` | 1D argmax helpers (curve construction) | ❌ |
 
-**PoC uses 24 of 52 kernels** (20 ported verbatim-ish + copy/fill via buffer ops
-+ reduction re-implemented). The excluded kernels belong to: X-Trans sensors,
-exposure bracketing, highlights normalization (uniform-exposure no-op), the
-generic DFT fallback, hot-pixel suppression, exposure correction, and
-performance-optimized variants of ported kernels.
+**PoC uses 26 of 52 kernels** (22 ported verbatim-ish + copy/fill via buffer ops
++ reduction re-implemented). The excluded kernels belong to: exposure
+bracketing, highlights normalization (uniform-exposure no-op), the generic DFT
+fallback, hot-pixel suppression, exposure correction, and performance-optimized
+variants of ported kernels. (X-Trans-specific code is no longer excluded: the
+warp is ported, the prepare/hot-pixel halves are covered by the CFA-agnostic
+uniform-exposure path.)
 
 The alignment inspector adds 5 more kernels, ported or adapted from the Swift
 visualize branch (`viz/visualize.metal`): `diff_f32` (abs-difference plane for
@@ -671,7 +729,9 @@ when the K full frames don't fit the GPU-side budget (~1.5 GB).
    workgroups, so every kernel guards its invocations against the intended
    grid (without the guards, extra invocations corrupt neighboring rows' —
    discovered by the inspector's tile-cost readbacks).
-4. Output DNG is a minimal phone-style Bayer DNG (or, for super-resolution, a
+4. Output DNG is a minimal phone-style Bayer DNG (X-Trans mosaics get
+   `CFARepeatPatternDim [6,6]` with the 36-entry pattern and per-position
+   black levels; see "X-Trans support"), or, for super-resolution, a
    minimal linear DNG): IFD0 carries a ≤256 px
    uncompressed RGB thumbnail developed through the same flashraw chain as the
    in-app views (demosaic, as-shot WB, color matrix, sRGB — so the icon matches

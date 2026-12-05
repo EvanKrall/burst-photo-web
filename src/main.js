@@ -239,9 +239,38 @@ async function loadFiles(fileList) {
         if (frame.width !== ref.width || frame.height !== ref.height) {
           throw new Error(`${f.name}: resolution ${frame.width}x${frame.height} differs from ${ref.width}x${ref.height}`);
         }
+        if ((frame.mosaic ?? 2) !== (ref.mosaic ?? 2)) {
+          throw new Error(`${f.name}: sensor layout (${frame.mosaic === 6 ? 'X-Trans' : 'Bayer'}) differs from ${ref.name} (${ref.mosaic === 6 ? 'X-Trans' : 'Bayer'}) — burst frames must share the same CFA`);
+        }
       }
       loadedFrames.push({ name: f.name, file: f, ...frame });
-      log(`${f.name}: ${frame.width}x${frame.height}, black=${JSON.stringify(frame.blackLevel)}, white=${frame.whiteLevel} (${ms} ms)`);
+      // summarize per-position black levels (X-Trans has 36 — don't dump them all on
+      // one log line; Bayer keeps its 4 values verbatim)
+      const bl = frame.blackLevel;
+      const blackSummary = bl.length <= 4
+        ? JSON.stringify(bl)
+        : `${Math.min(...bl)}–${Math.max(...bl)} (${bl.length} values)`;
+      log(`${f.name}: ${frame.width}x${frame.height}, black=${blackSummary}, white=${frame.whiteLevel} (${ms} ms)`);
+    }
+    // The super-resolution and LK-Reloaded merges demosaic through the Bayer 2x2 quad
+    // structure — they stay Bayer-only. On an X-Trans burst, fall back to the Fast
+    // algorithm and grey the RGB-output options out for this session.
+    const xtrans = (loadedFrames[0].mosaic ?? 2) === 6;
+    for (const value of ['sr1', 'sr2', 'sr3', 'lk1', 'lk2']) {
+      const opt = document.getElementById('mergeAlgorithm').querySelector(`option[value="${value}"]`);
+      if (opt) opt.disabled = xtrans;
+    }
+    if (xtrans) {
+      const sel = document.getElementById('mergeAlgorithm');
+      if (sel.value.startsWith('sr') || sel.value.startsWith('lk')) {
+        sel.value = 'fast';
+        saveSettings();
+      }
+      log('Fujifilm X-Trans (6x6 CFA) burst detected — merging with the Fast (spatial) and Higher quality (frequency) algorithms. Super-resolution and LK-Reloaded stay Bayer-only.');
+    } else {
+      // re-enable the RGB-output options a previous X-Trans burst in this session may
+      // have disabled
+      for (const opt of document.getElementById('mergeAlgorithm').options) opt.disabled = false;
     }
     const wallMs = Math.max(1, performance.now() - decodeT0);
     const parallelism = (decodeMsTotal / wallMs).toFixed(1);
@@ -586,6 +615,11 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   const refMeta = frames[0];
   const n = frames.length;
   const isLinear = algorithm === 'sr' || algorithm === 'lkr';   // full RGB (linear DNG) — black level per channel
+  // The RGB-output merges demosaic through the Bayer 2x2 quad structure: a non-Bayer
+  // mosaic cannot feed them (the UI greys them out; this is the defensive backstop).
+  if (isLinear && (refMeta.mosaic ?? 2) !== 2) {
+    throw new Error('Super-resolution and LK-Reloaded merges need Bayer (2x2 CFA) frames — X-Trans bursts merge with Fast or Higher quality.');
+  }
   const srBlack3 = isLinear
     ? (() => {
         const sum = [0, 0, 0], cnt = [0, 0, 0];

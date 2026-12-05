@@ -1,16 +1,21 @@
 // WebGPU port of Burst Photo's spatial-domain align+merge pipeline
 // (burstphoto/merge/spatial.swift + burstphoto/align/align.swift).
 //
-// Scope (proof of concept, Bayer sensors, uniform-exposure bursts):
+// Scope (proof of concept, uniform-exposure bursts):
+//  - Bayer (2x2) and Fujifilm X-Trans (6x6) CFA mosaics — the CFA repeat-cell width
+//    (frames[0].mosaic, Swift's mosaic_pattern_width) scales the pyramid base, the
+//    same-color blur stride, the robustness cells and the per-position black levels;
+//    X-Trans warps go through warp_texture_xtrans's kernel (warp_xtrans)
 //  - pyramid tile alignment (generic tile-difference kernel, no N=25 fast path,
 //    includes the correct_upsampling_error boundary fix)
 //  - no hot-pixel suppression
 //  - robust merge in the spatial domain (color_difference + compute_merge_weight)
-//  - no bracketed-exposure handling, no frequency-domain merge
+//  - no bracketed-exposure handling, no frequency-domain merge (see merge_frequency.js)
 //
-// frames: [{ width, height, data: Uint16Array (Bayer mosaic), blackLevel: number[4],
-//            whiteLevel: number }]  — all frames must share dimensions.
-// options: { tileSize: 8|16|32|64, searchDistance: 32|64|128, noiseReduction: 0..23 }
+// frames: [{ width, height, mosaic, data: Uint16Array (CFA mosaic),
+//            blackLevel: number[mosaic²], whiteLevel: number }] — all frames must share
+//          dimensions. options: { tileSize: 8|16|32|64, searchDistance: 32|64|128,
+//          noiseReduction: 0..23 }
 //
 // returns { width, height, pixels: Uint16Array, timings: {...} }
 
@@ -37,8 +42,12 @@ export class Plane {
 export { groups, WORKGROUP };
 
 // Derivation of the pyramid/padding parameters shared verbatim by the merge pipeline
-// (alignMergeSpatial) and the alignment inspector (src/inspect.js) — both must use exactly
-// the same alignment setup so the visualization shows what the merge would use.
+// (alignMergeSpatial), the frequency-domain merge and the alignment inspector
+// (src/inspect.js) — all must use exactly the same alignment setup so the visualization
+// shows what the merge would use. `mosaic` is the CFA repeat-cell width (2 Bayer,
+// 6 X-Trans): the pyramid BASE is the frame downscaled by it (Swift's
+// downscale_factor_array[0] = mosaic_pattern_width), so tile grids and warps are
+// defined on that base.
 // Returns { downscaleFactorArray, searchDistArray, tileSizeArray, nLevels, padX, padY }.
 export function deriveAlignmentSetup(width, height, tileSize, searchDistance, mosaic = 2) {
   const minImageDim = Math.min(width, height);
@@ -67,7 +76,11 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   const t0 = performance.now();
   const { device } = gpu;
   const nImages = frames.length;
-  const mosaic = 2; // Bayer
+  // CFA repeat-cell width: 2 (Bayer) or 6 (X-Trans). It is the pyramid base downscale
+  // (Swift's mosaic_pattern_width), the same-color blur stride and the robustness-cell
+  // size. Frames are accepted from decodeRaw (which sets `mosaic`) or synthesized by
+  // tests (default 2).
+  const mosaic = frames[0].mosaic ?? 2;
 
   const { width: W, height: H } = frames[0];
   const { tileSize, searchDistance, noiseReduction } = options;
@@ -79,7 +92,7 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   const blurKernelSize = 16; // binomial filter kernel for the merge stage
 
   const { downscaleFactorArray, searchDistArray, tileSizeArray, nLevels, padX, padY } =
-    deriveAlignmentSetup(W, H, tileSize, searchDistance);
+    deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
 
   // ---- output accumulator ---------------------------------------------------
   const outPlane = new Plane(gpu.zeros('out-accumulator', W * H * 4), W, H);
@@ -87,7 +100,7 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   // ---- reference frame ------------------------------------------------------
   onProgress?.({ stage: 'prepare', frame: 0, total: nImages });
   const ref = frames[0]; // caller passes frames already ordered with ref first
-  const refBlack4 = gpu.storageFromData('ref-black4', new Float32Array(ref.blackLevel));
+  const refBlack4 = gpu.storageFromData('ref-black4', new Float32Array(ref.blackLevel)); // mosaic² per-position levels
   const refBlackMean = Math.max(0, ref.blackLevel.reduce((a, b) => a + b, 0) / ref.blackLevel.length);
   const refPadded = await prepareFrame(gpu, ref, padX, padY);
   const refCropped = crop(gpu, refPadded, padX, padY);
@@ -162,7 +175,7 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
     const timings = {
       frame: f,
       reused: !!pre,
-      prepareMs: tPrepared - tf0,       // upload + Bayer→linear kernels, incl. GPU drain
+      prepareMs: tPrepared - tf0,       // upload + raw→linear-plane kernels, incl. GPU drain
       alignMs: tAligned - tPrepared,    // pyramid search (or grid warp on reuse) + crop
       mergeMs: performance.now() - tAligned, // blur, robust weights, accumulate
       totalMs: performance.now() - tf0,
@@ -207,6 +220,9 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
 // stage helpers (also used by the alignment inspector — see src/inspect.js)
 
 export async function prepareFrame(gpu, frame, padX, padY) {
+  // prepare_bayer is a plain black-level-neutral copy + zero-pad — identical to Swift's
+  // prepare_texture_bayer/_xtrans for uniform exposure without hot-pixel suppression,
+  // so it is CFA-agnostic (the kernel name is historical)
   const { width: W, height: H } = frame;
   // pack two 16-bit samples per u32 (zero-copy view over the Uint16Array)
   const packed = new Uint32Array(frame.data.buffer, frame.data.byteOffset, Math.floor((W * H) / 2));
@@ -223,8 +239,9 @@ export async function prepareFrame(gpu, frame, padX, padY) {
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
 // level i is avg_pool(blur(level i-1, kernel 2, mosaic 1), scale = downscale_list[i]).
-// Note the pyramid BASE is therefore HALF the padded resolution for Bayer (downscale_list[0]
-// = mosaic_pattern_width = 2) — tile grids and the warp are defined on that half-res base.
+// downscale_list[0] is the mosaic pattern width (2 Bayer / 6 X-Trans), so the pyramid
+// BASE is the padded resolution divided by it — tile grids and the warp are defined on
+// that base.
 export function buildPyramid(gpu, basePadded, downscaleFactorArray, blackMean) {
   const pyramid = [avgPool(gpu, basePadded, downscaleFactorArray[0], blackMean)];
   let cur = pyramid[0];
@@ -396,8 +413,10 @@ export function warpWithGrid(gpu, refPyramid, compPadded, align, { downscaleFact
 /**
  * Tile geometry of the level-0 alignment grid for a padded frame: tiles of `tileSize`
  * level-0 px with 50% overlap (grid pitch = tileSize/2), tile (ix, iy) centered at
- * level-0 (ix+1, iy+1)*tileSize/2. `halfTile` is what the warp kernel receives
- * (Metal passes (downscale==2 ? 1 : downscale) * tile_size, i.e. tile_size for Bayer).
+ * level-0 (ix+1, iy+1)*tileSize/2 (Bayer). `halfTile` is what the warp kernel receives —
+ * Metal passes (downscale==2 ? 1 : downscale) * tile_size: for Bayer the grid PITCH in
+ * sensor px (tile_size), for X-Trans the tile WIDTH in sensor px (downscale*tile_size,
+ * named tile_width by the warp_xtrans kernel).
  */
 export function alignmentGridGeometry(paddedW, paddedH, downscaleFactorArray, tileSizeArray) {
   const downscale = downscaleFactorArray[0];
@@ -411,13 +430,15 @@ export function alignmentGridGeometry(paddedW, paddedH, downscaleFactorArray, ti
 
 /** Warp with an explicit geometry (see alignmentGridGeometry) — used by the spatial
  *  pipeline and the frequency-domain merge (which warps on the alignment padding, then
- *  re-places the result into the per-iteration merge canvases). */
+ *  re-places the result into the per-iteration merge canvases). Bayer (downscale 2)
+ *  uses the bilinear warp_bayer kernel; any other mosaic width (X-Trans 6) uses
+ *  warp_xtrans — the same choice warp_texture() makes in Swift. */
 export function warpPlane(gpu, compPadded, align, { halfTile, nTilesX, nTilesY, downscale }) {
   if (align.w !== nTilesX || align.h !== nTilesY) {
     throw new Error(`alignment grid ${align.w}×${align.h} does not match the derived tile grid ${nTilesX}×${nTilesY}`);
   }
   const out = new Plane(gpu.zeros('warped', compPadded.size), compPadded.w, compPadded.h);
-  gpu.dispatch('warp_bayer',
+  gpu.dispatch(downscale === 2 ? 'warp_bayer' : 'warp_xtrans',
     [{ buffer: compPadded.buf }, { buffer: out.buf }, { buffer: align.buf },
      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
        [compPadded.w, compPadded.h, halfTile, nTilesX, nTilesY, downscale]) }], groups(compPadded.w, compPadded.h));

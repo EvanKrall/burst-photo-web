@@ -1337,7 +1337,7 @@ export class InspectionSession {
    * need only one band. Tone-mapped with the SAME shared whites as the overview
    * planes, so both views agree. Returns null → caller falls back to the overview.
    */
-  async srDiagHiRes(idx, mode, crop, outW, outH) {
+  async srDiagHiRes(idx, mode, crop, outW, outH, linear = true) {
     const m = this.mergedResult;
     const diag = m?.srDiagnostics;
     if (!diag?.flows || !diag.white) { this._srDiagNote = 'merge has no retained per-frame state'; return null; }
@@ -1375,7 +1375,7 @@ export class InspectionSession {
     const plane = mode === 'contribution' ? num : den;   // weights + Σ weights both read den
     const white = mode === 'contribution' ? diag.white.contribution
       : mode === 'weights' ? diag.white.weights : diag.white.sumWeights;
-    const base = srDiagRGBBitmap(plane, bandW, bandH, white);
+    const base = srDiagRGBBitmap(plane, bandW, bandH, white, { linear });
     return downsampleRGBAWindow(base.rgba, base.width, base.height, 0, 0, base.width, base.height, outW, outH);
   }
 
@@ -1387,8 +1387,10 @@ export class InspectionSession {
    * (Jacobian) factor included, exactly what eq. 1 sums across frames
    * sums across frames — plus the output's total denominator Σ_frames w (frame-
    * independent, like the Merged/Reference views). Rendered per channel with a
-   * shared white point (frames brightness-comparable) and γ 1/2.2; R/G/B imbalance
-   * in the weight views IS the per-channel-weight signal behind RGB stripes/dots.
+   * shared white point, linear by default (γ 1/2.2 optional — see the γ toggle;
+   * gamma lifts near-zero weights so holes stay visible but flattens magnitudes);
+   * R/G/B imbalance in the weight views IS the per-channel-weight signal behind
+   * RGB stripes/dots.
    * Fit zoom renders the merge's ÷D overview planes; zoomed views recompute the
    * visible region at OUTPUT resolution from the retained merge state (exact
    * accumulators — see srDiagHiRes), falling back to the overview planes when the
@@ -1398,6 +1400,7 @@ export class InspectionSession {
     const m = this.mergedResult;
     const diag = m?.srDiagnostics;
     const outW = params.outWidth, outH = params.outHeight;
+    const linear = params.linear ?? true;
     const blank = () => ({ bitmap: { rgba: new Uint8ClampedArray(outW * outH * 4), width: outW, height: outH } });
     if (!diag) {
       return { ...blank(), info: 'no super-resolution merge result yet — these views show the per-frame merge accumulators (merge with the Super-res algorithm first)' };
@@ -1430,16 +1433,16 @@ export class InspectionSession {
       // weight structure — the ÷D overview planes average it away); falls back to
       // the overview plane when the window is too large or the merge's state is
       // not reproducible from the session (crop merges)
-      bitmap = await this.srDiagHiRes(idx, params.mode, params.crop, outW, outH);
+      bitmap = await this.srDiagHiRes(idx, params.mode, params.crop, outW, outH, linear);
       if (bitmap) { crop = params.crop; hiRes = true; }
     }
     if (!bitmap && !params.crop) {
-      const base = srDiagRGBBitmap(plane, diag.w, diag.h, white);
+      const base = srDiagRGBBitmap(plane, diag.w, diag.h, white, { linear });
       bitmap = downsampleRGBA(base.rgba, base.width, base.height, outW, outH);
     }
     if (!bitmap) {
       // zoomed but past the recompute cap: window the overview plane
-      const base = srDiagRGBBitmap(plane, diag.w, diag.h, white);
+      const base = srDiagRGBBitmap(plane, diag.w, diag.h, white, { linear });
       const wx0 = Math.round(params.crop.x * diag.w), wy0 = Math.round(params.crop.y * diag.h);
       const wx1 = Math.max(wx0 + 1, Math.round((params.crop.x + params.crop.w) * diag.w));
       const wy1 = Math.max(wy0 + 1, Math.round((params.crop.y + params.crop.h) * diag.h));
@@ -1452,7 +1455,7 @@ export class InspectionSession {
         ? `overview plane at ÷${diag.D}${this._srDiagNote ? ` — recompute unavailable (${this._srDiagNote})` : ' — zoom in further for per-pixel detail'}`
         : `overview plane ÷${diag.D} of the ${diag.outW}×${diag.outH} merge output`;
     const info = `${title} · shared white = ${white.toPrecision(4)} raw (99.5th pct)`
-      + ` · γ 1/2.2 · ${scaleNote}`;
+      + ` · ${linear ? 'linear' : 'γ 1/2.2'} · ${scaleNote}`;
     return { bitmap, info, crop };
   }
 

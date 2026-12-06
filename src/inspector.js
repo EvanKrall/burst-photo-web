@@ -102,6 +102,8 @@ export class InspectorUI {
       diffShared: $('inspDiffShared'),
       diffGainLabel: $('inspDiffGainLabel'),
       diffGain: $('inspDiffGain'),
+      srControls: $('inspSrControls'),
+      srGamma: $('inspSrGamma'),
       clearAnchor: $('inspClearAnchor'),
       setAfRoi: $('inspSetAfRoi'),
       clearRoi: $('inspClearRoi'),
@@ -145,6 +147,7 @@ export class InspectorUI {
       alignManualScale: 32,
       diffShared: true,
       diffGain: 4.0,
+      srDiagGamma: false, // SR diagnostic planes render linear by default; γ lifts holes but flattens magnitudes
       matchExposure: true,
       anchor: null, // {u, v, tileX, tileY} | null
       anchorManual: false,
@@ -398,6 +401,10 @@ export class InspectorUI {
       this.state.diffGain = Number(el.diffGain.value);
       el.diffGainLabel.textContent = `gain ${this.state.diffGain.toFixed(1)}`;
       this.scheduleRender();
+    }, { signal });
+    el.srGamma.addEventListener('change', () => {
+      this.state.srDiagGamma = el.srGamma.checked;
+      this.scheduleRender(); // main view + thumbnails both re-render via the param/key change
     }, { signal });
     // subject box color: the select is the source of truth; restore the persisted choice
     try {
@@ -991,6 +998,7 @@ export class InspectorUI {
     for (const b of el.modes.querySelectorAll('button')) b.classList.toggle('active', b.dataset.mode === mode);
     el.alignControls.hidden = !MODE_IS_ALIGNMENT(mode);
     el.diffControls.hidden = mode !== 'difference';
+    el.srControls.hidden = !(SR_MODES.includes(mode) && mode !== 'srflow');
     el.clearAnchor.hidden = !this.state.anchor;
     el.refine.hidden = this.state.algorithm === 'lkr';   // no block grids to refine
     el.alignScaleLabel.hidden = this.state.alignShared;
@@ -1251,6 +1259,8 @@ export class InspectorUI {
         ? s.diffGain * this.session.medianDiffMean : null,
       diffGain: s.diffGain,
       matchExposure: s.matchExposure,
+      // SR diagnostic planes: linear by default, γ 1/2.2 when the toolbar toggle is on
+      linear: !s.srDiagGamma,
       outWidth,
       outHeight,
       crop,
@@ -1393,6 +1403,7 @@ export class InspectorUI {
       (this.session.calibrationProgress / 10) | 0,
       LKR_MODES.includes(s.mode) ? this.mergedResult?.count ?? 0 : 0,
       SR_MODES.includes(s.mode) ? (this.mergedResult?.srDiagnostics ? this.mergedResult.count : 0) : 0,
+      SR_MODES.includes(s.mode) && s.srDiagGamma ? 'g' : 'l',
     ].join('|');
     if (key === this.lastThumbKey) return;
     this.lastThumbKey = key;
@@ -1500,7 +1511,7 @@ export class InspectorUI {
             const plane = s.mode === 'contribution' ? diag.frames[slot]?.num : diag.frames[slot]?.den;
             if (plane) {
               const white = s.mode === 'contribution' ? diag.white.contribution : diag.white.weights;
-              const bmp = srDiagRGBBitmap(plane, diag.w, diag.h, white);
+              const bmp = srDiagRGBBitmap(plane, diag.w, diag.h, white, { linear: !s.srDiagGamma });
               const long = Math.max(diag.w, diag.h);
               bitmap = downsampleRGBA(bmp.rgba, bmp.width, bmp.height,
                 Math.max(1, Math.round(diag.w * 44 / long)), Math.max(1, Math.round(diag.h * 44 / long)));

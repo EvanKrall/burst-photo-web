@@ -336,6 +336,8 @@
             <span id="inspDiffGainLabel">gain 4.0</span>
             <input type="range" id="inspDiffGain" min="0.5" max="20" step="0.5" value="4">
           </span>
+          <label class="insp-ctl" id="inspSrControls" hidden title="Super-res diagnostic planes (Contribution / Weights / Σ Weights): linear brightness renders the weight magnitudes honestly (default). Gamma 1/2.2 lifts near-zero weights so keep/discard holes stay visible, but it flattens the Jacobian dimming you're trying to read.">
+            <input type="checkbox" id="inspSrGamma"> γ 1/2.2</label>
           <button id="inspRefine" title="Manual refinement mode: click the image in ANY view to re-align the area around the clicked tile. The clicked tile searches near its current alignment for a better match, then the fix spreads outward over neighboring tiles (each searching close to its neighbor's new alignment). The fill stops at tiles whose existing alignment is already better — typically just one moved object gets fixed.">Refine alignment</button>
           <label class="insp-ctl" id="inspRefineAllWrap" hidden title="Refine every comparison frame from the clicked tile — each frame's fill runs independently and only keeps tiles that genuinely improve">
             <input type="checkbox" id="inspRefineAll">all frames</label>

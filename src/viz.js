@@ -451,7 +451,9 @@ export function rgbaFromPackedU32(arrayBuffer) {
 // diagnostic resolution (payload.srDiagnostics) so the inspector can show which frame
 // contributed what where — the signal behind RGB-stripe/dot merge artifacts. Rendered
 // here (CPU, DOM-free like the rest of this module): per-channel linear scale by a
-// shared white point, then γ 1/2.2 so near-zero weight holes stay visible.
+// shared white point, then — unless `linear` is set — γ 1/2.2 so near-zero weight
+// holes stay visible (default is linear: the planes' brightness is meaningful
+// magnitudes, and the gamma flattened exactly the dimming one wants to read).
 
 const SR_DIAG_GAMMA_LUT = (() => {
   const lut = new Uint8ClampedArray(256);
@@ -463,9 +465,11 @@ const SR_DIAG_GAMMA_LUT = (() => {
  * Tone-map a super-res diagnostic plane (vec4-interleaved f32: xyz = per-channel sums
  * in raw units, w unused) to an RGBA bitmap at the plane's own resolution. `white` is
  * the shared scale in raw units (→ 1.0); planes rendered with the same white are
- * brightness-comparable between frames.
+ * brightness-comparable between frames. `opts.linear` (default true) skips the γ 1/2.2
+ * LUT — gamma lifts near-zero weights so holes stay visible, but distorts magnitude.
  */
-export function srDiagRGBBitmap(plane, width, height, white) {
+export function srDiagRGBBitmap(plane, width, height, white, opts = {}) {
+  const linear = opts.linear ?? true;
   const rgba = new Uint8ClampedArray(width * height * 4);
   const w = Math.max(white, 1e-9);
   for (let i = 0; i < width * height; i++) {
@@ -473,7 +477,8 @@ export function srDiagRGBBitmap(plane, width, height, white) {
     const o = i * 4;
     for (let c = 0; c < 3; c++) {
       const v = plane[s + c] / w;
-      rgba[o + c] = SR_DIAG_GAMMA_LUT[v <= 0 ? 0 : v >= 1 ? 255 : (v * 255) | 0];
+      if (linear) rgba[o + c] = v <= 0 ? 0 : v >= 1 ? 255 : (v * 255) | 0;
+      else rgba[o + c] = SR_DIAG_GAMMA_LUT[v <= 0 ? 0 : v >= 1 ? 255 : (v * 255) | 0];
     }
     rgba[o + 3] = 255;
   }

@@ -386,7 +386,10 @@ src/gpu.js            WebGPU helpers (buffers, dispatch, readback, uniform packi
 src/dng_writer.js     minimal 16-bit DNG writer — uncompressed CFA
                       (Bayer 2×2 / X-Trans 6×6, phone-DNG style) and linear RGB
                       (PhotometricInterpretation 34892) variants; linear raw is
-                      lossless-JPEG compressed (ISO/IEC 14495-1, src/ljpeg.js)
+                      lossless-JPEG compressed (ISO/IEC 14495-1, src/ljpeg.js,
+                      one worker per restart-interval band)
+src/ljpeg_worker.js   entropy-encodes one band for the parallel DNG encoder
+                      (browser module worker or Node worker_threads)
 server.mjs            zero-dependency static server
 ```
 

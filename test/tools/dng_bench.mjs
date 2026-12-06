@@ -1,18 +1,22 @@
 // Phase-level benchmark of the linear-DNG write path (src/dng_writer.js →
 // src/ljpeg.js) on a full-size super-resolution merge output.
 //
-// Run: node test/tools/dng_bench.mjs [width] [height] [noise]
+// Run: node test/tools/dng_bench.mjs [width] [height] [noise] [workers]
 // Defaults match the reported desktop case (~104 Mpx → 625 MB raw → ~229 MB DNG).
+// workers=0 (default) lets the encoder pick hardwareConcurrency - 1 (max 8).
 //
 // The synthetic frame is a smooth per-channel gradient plus texture and noise,
 // the shape of a super-resolution merge output; entropy-coding cost depends on
 // the residual distribution, so a pure gradient would be unrealistically cheap.
+// On the worker-parallel path the thumbnail phases overlap ljpeg, so the phase
+// percentages can sum past 100%.
 
 import { writeDNG } from '../../src/dng_writer.js';
 
 const W = Number(process.argv[2]) || 12288;
 const H = Number(process.argv[3]) || 8480;
 const NOISE = Number(process.argv[4]) || 8;
+const WORKERS = Number(process.argv[5]) || 0; // 0 = auto
 
 function rng(seed) {
   let a = seed >>> 0;
@@ -52,7 +56,7 @@ const meta = {
 
 const profile = {};
 const t0 = performance.now();
-const dng = await writeDNG(pixels, meta, { profile });
+const dng = await writeDNG(pixels, meta, { profile, workers: WORKERS });
 const total = performance.now() - t0;
 
 const ordered = Object.entries(profile).sort((a, b) => b[1] - a[1]);
@@ -64,4 +68,6 @@ for (const [name, ms] of ordered) {
   console.log(`${name.padEnd(26)} ${ms.toFixed(1).padStart(8)} ms  ${(100 * ms / total).toFixed(1).padStart(5)}%`);
 }
 console.log(`${'(outer total)'.padEnd(26)} ${total.toFixed(1).padStart(8)} ms  ${(100 * total / total).toFixed(1).padStart(5)}%`);
-console.log(`${'(unaccounted)'.padEnd(26)} ${(total - profile['ljpeg.total'] - profile['thumbnail.total']).toFixed(1).padStart(8)} ms`);
+const covered = (profile['ljpeg.total'] || 0) + (profile['thumbnail.total'] || 0);
+console.log(`${'(overlap/unaccounted)'.padEnd(26)} ${(total - covered).toFixed(1).padStart(8)} ms` +
+  (total - covered < 0 ? '  (negative = ljpeg and thumbnail phases overlap)' : ''));

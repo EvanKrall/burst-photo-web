@@ -116,7 +116,46 @@ function timed(profile, name, fn) {
   return r;
 }
 
-export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression = 'auto', predictor, restartRows, profile = null } = {}) {
+export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression = 'auto', predictor, restartRows, profile = null, workers = 0 } = {}) {
+  // 'auto': lossless JPEG for linear RGB output (the big pre-demosaicked
+  // downloads), uncompressed phone-DNG style Bayer otherwise.
+  const rawCompression = compression === 'auto'
+    ? (meta.linear === true ? 'ljpeg' : 'none')
+    : compression;
+  if (rawCompression !== 'ljpeg' && rawCompression !== 'none') {
+    throw new Error(`writeDNG: compression must be 'auto' | 'ljpeg' | 'none', got ${compression}`);
+  }
+  // Compress before layout: the stream length feeds the IFD/strip sizes, and
+  // the worker-parallel encoder is async. Start it before the thumbnail so the
+  // large frame's box-pooling (main thread) overlaps the workers' entropy
+  // coding. buildDng still handles the sync case (thumbnail temp DNGs).
+  let rawStreamResult = null;
+  let rawStream = null;
+  if (rawCompression === 'ljpeg') {
+    const t = profile ? performance.now() : 0;
+    const encode = encodeLosslessJPEGParallel(pixels, {
+      width: meta.width,
+      height: meta.height,
+      components: meta.linear === true ? 3 : 1,
+      predictor: predictor ?? 1,
+      restartRows,
+      profile,
+      workers,
+    });
+    // settle errors into a value so an early rejection is not reported as
+    // unhandled while the thumbnail below is being developed
+    rawStreamResult = encode.then(
+      (bytes) => {
+        if (profile) profile['ljpeg.total'] = (profile['ljpeg.total'] || 0) + (performance.now() - t);
+        return { bytes };
+      },
+      (error) => {
+        if (profile) profile['ljpeg.total'] = (profile['ljpeg.total'] || 0) + (performance.now() - t);
+        return { error };
+      },
+    );
+  }
+
   let thumb = ONE_PIXEL_THUMB;
   if (thumbnail === 'auto') {
     const t = profile ? performance.now() : 0;
@@ -129,29 +168,11 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
   } else if (thumbnail) {
     thumb = thumbnail;
   }
-  // 'auto': lossless JPEG for linear RGB output (the big pre-demosaicked
-  // downloads), uncompressed phone-DNG style Bayer otherwise.
-  const rawCompression = compression === 'auto'
-    ? (meta.linear === true ? 'ljpeg' : 'none')
-    : compression;
-  if (rawCompression !== 'ljpeg' && rawCompression !== 'none') {
-    throw new Error(`writeDNG: compression must be 'auto' | 'ljpeg' | 'none', got ${compression}`);
-  }
-  // Compress before layout: the stream length feeds the IFD/strip sizes, and
-  // the worker-parallel encoder is async. buildDng still handles the sync case
-  // (used by the thumbnail's temporary Bayer DNG).
-  let rawStream = null;
-  if (rawCompression === 'ljpeg') {
-    const t = profile ? performance.now() : 0;
-    rawStream = await encodeLosslessJPEGParallel(pixels, {
-      width: meta.width,
-      height: meta.height,
-      components: meta.linear === true ? 3 : 1,
-      predictor: predictor ?? 1,
-      restartRows,
-      profile,
-    });
-    if (profile) profile['ljpeg.total'] = (profile['ljpeg.total'] || 0) + (performance.now() - t);
+
+  if (rawStreamResult) {
+    const result = await rawStreamResult;
+    if (result.error) throw result.error;
+    rawStream = result.bytes;
   }
   return buildDng(pixels, meta, thumb, { compression: rawCompression, predictor, restartRows, profile, rawStream });
 }

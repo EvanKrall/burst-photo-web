@@ -93,7 +93,7 @@ try {
   page.on('pageerror', (e) => console.log('  [pageexception]', String(e).slice(0, 300)));
   await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
 
-  const out = await page.evaluate(async ({ names, zoom, nr, crop, cropOrigin, diag }) => {
+  const out = await page.evaluate(async ({ names, zoom, nr, crop, cropOrigin, diag, machine }) => {
     const { initGPU, GPUContext } = await import('/src/gpu.js');
     const { WGSL } = await import('/src/kernels.js');
     const { alignMergeSuperres } = await import('/src/merge_superres.js');
@@ -139,6 +139,7 @@ try {
     const t0 = performance.now();
     const res = await alignMergeSuperres(gpu, frames, {
       tileSize: 16, searchDistance: 32, zoom, noiseReduction: nr,
+      debug: machine,
     }, (p) => {
       if (p.timings) console.log(`    ${p.stage} ${p.frame}/${p.total} — ${p.timings.totalMs.toFixed(0)} ms`);
     });
@@ -266,6 +267,79 @@ try {
       diagPngs.images.push({ name: 'sumweights.png', b64: toPng(dg.totalDen, dg.white.sumWeights) });
     }
 
+    // --machine: dump the guide-grid machinery behind the weights — the retained
+    // per-frame flow grids (JSON + hue PNG at 8 canvas px per node) and the Ω
+    // kernel field (per guide texel: kernel σ₁/σ₂ in raw px + orientation). Small
+    // causes → large footprints live HERE, not in per-pixel stretching.
+    let machineDump = null;
+    if (machine) {
+      const bmpToPng = (bmp) => {
+        const c2 = document.createElement('canvas');
+        c2.width = bmp.width; c2.height = bmp.height;
+        c2.getContext('2d').putImageData(new ImageData(bmp.rgba, bmp.width, bmp.height), 0, 0);
+        return c2.toDataURL('image/png').split(',')[1];
+      };
+      const machineImages = [];
+      const flowJson = [];
+      const dg = res.srDiagnostics;
+      if (dg?.flows?.length) {
+        const { srFlowBitmap, srFlowWhite } = await import('/src/viz.js');
+        const white = srFlowWhite(dg.flows);
+        dg.flows.forEach((fl, k) => {
+          machineImages.push({
+            name: `slot${String(k + 1).padStart(2, '0')}_flow.png`,
+            b64: bmpToPng(srFlowBitmap(fl, {
+              frameW: frames[0].width, frameH: frames[0].height, zoom: res.zoom,
+              tileSensor: res.debug.tileSize, downscale: 1,
+              outFullW: res.width, outFullH: res.height,
+            }, fl.w * 12, fl.h * 12, { white })),
+          });
+          flowJson.push({ slot: k + 1, w: fl.w, h: fl.h, texels: Array.from(fl.texels) });
+        });
+      }
+      let omegaDump = null;
+      if (res.debug?.omega) {
+        const dbg = res.debug;
+        const om = dbg.omega;
+        const n = dbg.guideW * dbg.guideH;
+        const lam1 = new Float32Array(n), lam2 = new Float32Array(n), hue = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+          const xx = om[i * 4], yy = om[i * 4 + 1], xy = om[i * 4 + 2];
+          const tr = xx + yy, disc = Math.sqrt(Math.max(tr * tr / 4 - (xx * yy - xy * xy), 0));
+          lam1[i] = Math.sqrt(Math.max(tr / 2 + disc, 0));    // kernel σ along the major axis (raw px)
+          lam2[i] = Math.sqrt(Math.max(tr / 2 - disc, 0));
+          hue[i] = (Math.atan2(2 * xy, xx - yy) + Math.PI) / (2 * Math.PI);
+        }
+        const pct = (a, p) => { const s = a.slice().sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(s.length * p))] || 0; };
+        const w1 = Math.max(pct(lam1, 0.995), 1e-6), w2 = Math.max(pct(lam2, 0.995), 1e-6);
+        const gray = (lam, w) => {
+          const rgba = new Uint8ClampedArray(n * 4);
+          for (let i = 0; i < n; i++) { const g = 255 * Math.min(lam[i] / w, 1); rgba[i * 4] = g; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = g; rgba[i * 4 + 3] = 255; }
+          return { rgba, width: dbg.guideW, height: dbg.guideH };
+        };
+        const orient = () => {
+          const rgba = new Uint8ClampedArray(n * 4);
+          for (let i = 0; i < n; i++) {
+            const h = hue[i] * 6, k = Math.floor(h) % 6, f = h - Math.floor(h);
+            const seg = [[1, f, 0], [1 - f, 1, 0], [0, 1, f], [0, 1 - f, 1], [f, 0, 1], [1, 0, 1 - f]][k];
+            rgba[i * 4] = 255 * seg[0]; rgba[i * 4 + 1] = 255 * seg[1]; rgba[i * 4 + 2] = 255 * seg[2]; rgba[i * 4 + 3] = 255;
+          }
+          return { rgba, width: dbg.guideW, height: dbg.guideH };
+        };
+        machineImages.push(
+          { name: 'omega_sigma1.png', b64: bmpToPng(gray(lam1, w1)) },
+          { name: 'omega_sigma2.png', b64: bmpToPng(gray(lam2, w2)) },
+          { name: 'omega_orientation.png', b64: bmpToPng(orient()) },
+        );
+        omegaDump = {
+          guideW: dbg.guideW, guideH: dbg.guideH,
+          sigma1: { median: +pct(lam1, 0.5).toFixed(3), p995: +w1.toFixed(3), max: +pct(lam1, 1).toFixed(3) },
+          sigma2: { median: +pct(lam2, 0.5).toFixed(3), p995: +w2.toFixed(3), max: +pct(lam2, 1).toFixed(3) },
+        };
+      }
+      machineDump = { flows: flowJson, omega: omegaDump, images: machineImages };
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -278,8 +352,9 @@ try {
       dngB64: u8ToB64(new Uint8Array(dng)),
       png,
       diagPngs,
+      machineDump,
     };
-  }, { names, zoom, nr, crop, cropOrigin, diag: !!args.diag });
+  }, { names, zoom, nr, crop, cropOrigin, diag: !!args.diag, machine: !!args.machine });
 
   if (out.stage === 'wgsl-compile') {
     console.log('WGSL COMPILE ERRORS:');
@@ -323,6 +398,23 @@ try {
     console.log('black3:', JSON.stringify(out.black3));
     console.log('flows (level-0 px):', out.flowSummary.map((f) => `(${f.dx.toFixed(2)},${f.dy.toFixed(2)})`).join(' '));
     console.log('measured shifts (sensor px):', out.truths.map((t) => `(${t.x},${t.y})`).join(' '));
+    if (out.machineDump) {
+      for (const img of out.machineDump.images) {
+        await writeFile(join(outDir, img.name), Buffer.from(img.b64, 'base64'));
+      }
+      const { images, ...machineJson } = out.machineDump;
+      await writeFile(join(outDir, 'machine.json'), JSON.stringify(machineJson));
+      console.log(`machine dump: ${images.length} PNGs + machine.json → ${outDir}`);
+      if (machineJson.omega) {
+        console.log('Ω kernel σ (raw px):', JSON.stringify(machineJson.omega));
+      }
+      for (const fl of machineJson.flows ?? []) {
+        const dxs = [], dys = [];
+        for (let k = 0; k < fl.texels.length; k += 2) { dxs.push(fl.texels[k]); dys.push(fl.texels[k + 1]); }
+        const rng = (a) => `[${Math.min(...a).toFixed(2)} .. ${Math.max(...a).toFixed(2)}]`;
+        console.log(`  flow slot${String(fl.slot).padStart(2, '0')} (${fl.w}×${fl.h} nodes, l0-px): dx ${rng(dxs)} dy ${rng(dys)}`);
+      }
+    }
   }
 } finally {
   await browser.close();

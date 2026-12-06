@@ -2558,6 +2558,7 @@ struct MgParams {
     guide_w: i32, guide_h: i32, is_ref: i32,
     mosaic: i32, cfa: array<i32, 36>,
     radius: i32, x0: i32, x1: i32,
+    area_min: f32, area_max: f32,     // Jacobian (local input-area) clamp for the gather weights
 };
 @group(0) @binding(0) var<storage, read>       mg_plane: array<f32>;
 @group(0) @binding(1) var<storage, read>       mg_align: array<vec2<f32>>;
@@ -2578,13 +2579,41 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let sx = (f32(ox) + 0.5) / zf - 0.5;
     let sy = (f32(oy) + 0.5) / zf - 0.5;
 
-    // tile flow (level-0 px → sensor px); zero for the reference frame
+    // tile flow (level-0 px → sensor px); zero for the reference frame. Also the
+    // flow's LOCAL GRADIENT from the bilinear grid (exact derivative, per axis),
+    // which gives the Jacobian of the output→input map: J = det(I + ∇F). Where the
+    // map compresses (J < 1 — a stripe of output pixels gathers from near the same
+    // input site) the gathered weights shrink by J, so each input site's total
+    // output weight stays ~constant no matter how stretched it ends up; J ≤ 0
+    // (folds) clamps to area_min — the frame essentially abstains there. Uniform
+    // flow → J = 1 → weights unchanged (bit-identical to the uncorrected merge).
     var fx = 0.0;
     var fy = 0.0;
+    var area = 1.0;
     if (mg_p.is_ref == 0) {
-        let f = sr_grid_lookup(&mg_align, mg_p.n_tiles_x, mg_p.n_tiles_y, f32(mg_p.tile_s), sx, sy) * f32(mg_p.downscale);
-        fx = f.x;
-        fy = f.y;
+        // bilinear grid lookup with corners exposed (same index math as sr_grid_lookup)
+        let u = (sx + 0.5) / f32(mg_p.tile_s) - 1.0;
+        let v = (sy + 0.5) / f32(mg_p.tile_s) - 1.0;
+        let x0g = clampi(i32(floor(u)), 0, mg_p.n_tiles_x - 1);
+        let y0g = clampi(i32(floor(v)), 0, mg_p.n_tiles_y - 1);
+        let x1g = clampi(x0g + 1, 0, mg_p.n_tiles_x - 1);
+        let y1g = clampi(y0g + 1, 0, mg_p.n_tiles_y - 1);
+        let gu = clamp(u - f32(x0g), 0.0, 1.0);
+        let gv = clamp(v - f32(y0g), 0.0, 1.0);
+        let a = mg_align[y0g * mg_p.n_tiles_x + x0g];
+        let b = mg_align[y0g * mg_p.n_tiles_x + x1g];
+        let c = mg_align[y1g * mg_p.n_tiles_x + x0g];
+        let d = mg_align[y1g * mg_p.n_tiles_x + x1g];
+        let fl = mix(mix(a, b, gu), mix(c, d, gu), gv);
+        fx = fl.x * f32(mg_p.downscale);
+        fy = fl.y * f32(mg_p.downscale);
+        let ts = f32(mg_p.tile_s);
+        // ∇F in sensor-px-per-sensor-px: dFdu is level-0 px per node (node pitch = ts
+        // sensor px), and 1 l0 px = downscale sensor px — so the per-sensor gradient
+        // is downscale · dFdu / ts. J = det(I + ∇F) in those units.
+        let dFdu = mix(b - a, d - c, gv) * f32(mg_p.downscale) / ts;
+        let dFdv = mix(c - a, d - b, gu) * f32(mg_p.downscale) / ts;
+        area = clamp((1.0 + dFdu.x) * (1.0 + dFdv.y) - dFdu.y * dFdv.x, mg_p.area_min, mg_p.area_max);
     }
     let mx = sx + fx;
     let my = sy + fy;
@@ -2635,7 +2664,7 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
             let dy = f32(iy) + 0.5 - my;
             var z = ixx * dx * dx + 2.0 * ixy * dx * dy + iyy * dy * dy;
             z = max(z, 0.0);   // numerical guard: Ω⁻¹ is PSD but roundoff can dip below 0
-            let wgt = exp(-0.5 * z);
+            let wgt = exp(-0.5 * z) * area;
             val[ch] += wgt * r[ch] * v;
             wsum[ch] += wgt * r[ch];
         }

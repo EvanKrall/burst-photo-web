@@ -932,6 +932,76 @@ try {
         t15.hires.error = String(err && err.stack || err);
         for (const k of ['hires', 'hiresRef', 'hiresSumWeights']) if (!t15[k]) t15[k] = { error: t15.hires.error };
       }
+
+      // T15m: the gather's area (Jacobian) factor — sr_merge's den must equal an
+      // independent JS reimplementation of the weighted gather × det(I + ∇flow):
+      // uniform flow (area ≡ 1), a compression ramp (∂Fx/∂sx = −0.5 → area 0.5
+      // exactly), and a folded ramp (det < 0 → clamped to SR_AREA_MIN). Validates
+      // the gradient math, scales, uniform packing and the clamp end to end.
+      try {
+        const { srMergeDispatch, SR_AREA_MIN } = await import('/src/merge_superres.js');
+        const { Plane } = await import('/src/pipeline.js');
+        const W = 32, H = 32, OUT = 64, guideN = 16 * 16;
+        const cfa = [0, 1, 1, 2];
+        const plane = { buf: gpu.storageFromData('t15m-plane', new Float32Array(W * H).fill(500)) };
+        const mkFill = (x, y, z) => { const a = new Float32Array(guideN * 4); for (let i = 0; i < guideN; i++) { a[i * 4] = x; a[i * 4 + 1] = y; a[i * 4 + 2] = z; a[i * 4 + 3] = 0; } return a; };
+        const omega = { buf: gpu.storageFromData('t15m-omega', mkFill(0.0625, 0.0625, 0)) };
+        const rob = { buf: gpu.storageFromData('t15m-rob', mkFill(1, 1, 1)) };
+        const p = { W, H, padX: 0, padY: 0, outW: OUT, zoom: 2, nTilesX: 2, nTilesY: 2,
+          tileSensor: 16, downscale: 6, guideW: 16, guideH: 16, isRef: 0, mosaic: 2,
+          cfa, radius: 1, x0: 0, x1: OUT };
+        const runCase = async (corners) => {
+          const grid = { buf: gpu.storageFromData('t15m-grid', corners) };
+          const num = new Plane(gpu.zeros('t15m-num', OUT * OUT * 16), OUT, OUT);
+          const den = new Plane(gpu.zeros('t15m-den', OUT * OUT * 16), OUT, OUT);
+          srMergeDispatch(gpu, plane, grid, omega, rob, num, den, p, { y0: 0, y1: OUT });
+          const denF = new Float32Array(await gpu.readBack(den.buf, OUT * OUT * 16));
+          num.buf.destroy(); den.buf.destroy(); grid.buf.destroy();
+          return denF;
+        };
+        const mk = (ax, ay, bx, by, cx, cy, dx, dy) => new Float32Array([ax, ay, bx, by, cx, cy, dx, dy]);
+        // corner X values are in L0 px; the per-sensor gradient = coef·downscale/ts.
+        // −2 l0 → −0.75/sensor → area 0.25; −8 l0 → −3/sensor → det −2 → clamp.
+        const denA = await runCase(mk(0, 0, 0, 0, 0, 0, 0, 0));      // uniform flow → area ≡ 1
+        const denB = await runCase(mk(0, 0, -2, 0, 0, 0, -2, 0));    // sensor ∂Fx/∂sx = −0.75 → area 0.25
+        const denC = await runCase(mk(0, 0, -8, 0, 0, 0, -8, 0));    // det = −2 → clamped
+        // independent JS gather (R channel: cfa sites at (even,even); Ω = 0.0625·I → z = 8·d²)
+        const ref = (coef, area) => {
+          const out = new Float32Array(OUT * OUT);
+          for (let oy = 0; oy < OUT; oy++) {
+            const sy = (oy + 0.5) / 2 - 0.5;
+            for (let ox = 0; ox < OUT; ox++) {
+              const sx = (ox + 0.5) / 2 - 0.5;
+              const gu = Math.min(Math.max((sx + 0.5) / 16 - 1, 0), 1);
+              const mx = sx + coef * 6 * gu, my = sy;
+              let s = 0;
+              const ci = Math.floor(my), cj = Math.floor(mx);
+              for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) {
+                const iy = ci + di, ix = cj + dj;
+                if (iy < 0 || iy >= H || ix < 0 || ix >= W) continue;
+                if (((iy % 2) * 2 + (ix % 2)) !== 0) continue;
+                const dx = ix + 0.5 - mx, dy = iy + 0.5 - my;
+                s += Math.exp(-8 * (dx * dx + dy * dy));
+              }
+              out[oy * OUT + ox] = area * s;
+            }
+          }
+          return out;
+        };
+        const maxRel = (den, expected) => {
+          let m = 0;
+          for (let i = 0; i < OUT * OUT; i++) { const r = expected[i]; if (r > 1e-6) m = Math.max(m, Math.abs(den[i * 4] - r) / r); }
+          return m;
+        };
+        t15.area = {
+          uniform: +maxRel(denA, ref(0, 1)).toFixed(6),
+          compress: +maxRel(denB, ref(-2, 0.25)).toFixed(6),
+          folded: +maxRel(denC, ref(-8, SR_AREA_MIN)).toFixed(6),
+          areaMin: SR_AREA_MIN,
+        };
+      } catch (err) {
+        t15.area = { error: String(err && err.stack || err).slice(0, 300) };
+      }
       sessionS.destroy();
     }
 
@@ -1521,6 +1591,9 @@ try {
         r && !r.error && r.hiIsHiRes && r.fitIsOverview && r.hiNonBlack && r.maxDiff <= 1,
         JSON.stringify(r));
     }
+    check('T15m gather area (Jacobian) factor (downscale 6): den == independent JS gather × area (uniform / compress×0.25 / folded→clamp)',
+      out.t15.area && !out.t15.area.error && out.t15.area.uniform < 2e-3 && out.t15.area.compress < 2e-3 && out.t15.area.folded < 2e-3,
+      JSON.stringify(out.t15.area));
     console.log('T15 details:', JSON.stringify(out.t15, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
 
     // ---- LK-Reloaded merge (T16) ----

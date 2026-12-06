@@ -94,6 +94,15 @@ const GAT_LUT_BINS = 128;
 // width with options.diagWidth (tests use D = 1 exactness on small frames).
 const SR_DIAG_TARGET_W = 1024;
 export const ROBUSTNESS = { t: 0.12, s_static: 12, s_motion: 2, m_th: 0.8 }; // level-0 px units
+
+// Jacobian (local input-area) clamp for the sr_merge gather weights: each output
+// pixel's gathered weights are scaled by det(I + ∇flow) — the input-space area it
+// actually covers — so an input site's total output weight stays ~fixed no matter
+// how stretched the (possibly many-to-one) warp makes it. Compressed/one-to-many
+// regions lean proportionally more on the other frames; folds (det ≤ 0) clamp to
+// the floor and effectively abstain. Uniform flow → det = 1 → bit-identical output.
+export const SR_AREA_MIN = 0.05;
+export const SR_AREA_MAX = 2.0;
 // SNR-dependent kernel tuning (lerp over SNR ∈ [6, 30] dB — supplemental
 // material values as published by the numba reference implementation)
 const lerpSNR = (snr, lo, hi) => lo + (hi - lo) * Math.min(1, Math.max(0, (snr - 6) / 24));
@@ -208,11 +217,11 @@ export function srMergeDispatch(gpu, plane, grid, omega, rob, num, den, p, strip
     [{ buffer: plane.buf }, { buffer: grid.buf }, { buffer: omega.buf }, { buffer: rob.buf },
      { buffer: num.buf }, { buffer: den.buf },
      { buffer: packUniforms(
-       [...Array(16).fill('i32'), ...Array(36).fill('i32'), 'i32', 'i32', 'i32'],
+       [...Array(16).fill('i32'), ...Array(36).fill('i32'), 'i32', 'i32', 'i32', 'f32', 'f32'],
        [p.W, p.H, p.padX, p.padY, p.outW, strip.y0, strip.y1, p.zoom,
         p.nTilesX, p.nTilesY, p.tileSensor, p.downscale, p.guideW, p.guideH, p.isRef,
         p.mosaic, ...Array.from({ length: 36 }, (_, i) => p.cfa[i % p.cfa.length] | 0),
-        p.radius, p.x0, p.x1]) }],
+        p.radius, p.x0, p.x1, p.areaMin ?? SR_AREA_MIN, p.areaMax ?? SR_AREA_MAX]) }],
     groups(p.x1 - p.x0, strip.y1 - strip.y0));
 }
 

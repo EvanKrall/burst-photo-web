@@ -1383,7 +1383,8 @@ export class InspectionSession {
    * Super-resolution merge diagnostics (Contribution / Weights / Σ Weights tabs).
    * The merge collected per-frame accumulators (payload.srDiagnostics): per frame
    * the numerator Σ w·v ("contribution") and denominator Σ w ("weights") over that
-   * frame's gathered same-color samples — robustness included, exactly what eq. 1
+   * frame's gathered same-color samples — robustness and the local input-area
+   * (Jacobian) factor included, exactly what eq. 1 sums across frames
    * sums across frames — plus the output's total denominator Σ_frames w (frame-
    * independent, like the Merged/Reference views). Rendered per channel with a
    * shared white point (frames brightness-comparable) and γ 1/2.2; R/G/B imbalance
@@ -1419,7 +1420,7 @@ export class InspectionSession {
       } else {
         plane = fr.den;
         white = diag.white.weights;
-        title = `frame ${String(idx).padStart(2, '0')} weights — denominator Σ weight over its gathered same-color samples (robustness included; its share of the output denominator)`;
+        title = `frame ${String(idx).padStart(2, '0')} weights — denominator Σ weight over its gathered same-color samples (robustness × local input-area factor; its share of the output denominator)`;
       }
     }
     let bitmap, crop = null, hiRes = false;

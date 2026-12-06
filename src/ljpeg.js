@@ -303,6 +303,16 @@ function u16be(head, v) {
   head.push((v >> 8) & 0xff, v & 0xff);
 }
 
+// Opt-in phase timing (same convention as src/dng_writer.js): guarded calls
+// keep the normal encode path free of timer overhead.
+function timed(profile, name, fn) {
+  if (!profile) return fn();
+  const t = performance.now();
+  const r = fn();
+  profile[name] = (profile[name] || 0) + (performance.now() - t);
+  return r;
+}
+
 function emitDht(head, table, id) {
   const segLen = 2 + 1 + 16 + table.symbols.length;
   head.push(0xff, 0xc4, (segLen >> 8) & 0xff, segLen & 0xff, id); // Tc = 0 (DC), Th = id
@@ -324,10 +334,12 @@ function emitDht(head, table, id) {
  *     intervals are always emitted — flashraw's restart-free parallel decoder
  *     stalls on large streams, and interval boundaries are what make its
  *     multi-threaded path and error recovery possible at all)
+ *   profile: optional object; filled with per-phase milliseconds (used by
+ *     test/tools/dng_bench.mjs). No effect when omitted.
  * }
  * @returns {Uint8Array} complete JPEG stream (SOI … EOI)
  */
-export function encodeLosslessJPEG(pixels, { width, height, components = 1, precision = 16, predictor = 'auto', restartRows: restartRowsOpt } = {}) {
+export function encodeLosslessJPEG(pixels, { width, height, components = 1, precision = 16, predictor = 'auto', restartRows: restartRowsOpt, profile = null } = {}) {
   if (!(Number.isInteger(width) && width >= 1) || !(Number.isInteger(height) && height >= 1)) {
     throw new Error(`ljpeg: bad dimensions ${width}×${height}`);
   }
@@ -344,7 +356,9 @@ export function encodeLosslessJPEG(pixels, { width, height, components = 1, prec
     throw new Error(`ljpeg: expected ${width * height * components} samples, got ${pixels.length}`);
   }
 
-  const pred = predictor === 'auto' ? pickPredictor(pixels, width, height, components, precision) : predictor;
+  const pred = predictor === 'auto'
+    ? timed(profile, 'ljpeg.pickPredictor', () => pickPredictor(pixels, width, height, components, precision))
+    : predictor;
 
   // Restart interval: rows per interval, small enough that rows × width (the
   // MCU count between RST markers) fits the DRI segment's 16-bit Ri field.
@@ -362,9 +376,11 @@ export function encodeLosslessJPEG(pixels, { width, height, components = 1, prec
   // the encoder would emit an undecodable stream (modifier bits without a
   // code). Also validates the sample range for the given precision.
   const hist = new HistSink(components);
-  for (let y = 0; y < height; y += restartRows) {
-    scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows), hist);
-  }
+  timed(profile, 'ljpeg.histogram', () => {
+    for (let y = 0; y < height; y += restartRows) {
+      scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows), hist);
+    }
+  });
   const maxVal = (1 << precision) - 1;
   if (precision < 16) {
     // with full-precision predictions the modulo residual can land in any
@@ -411,20 +427,26 @@ export function encodeLosslessJPEG(pixels, { width, height, components = 1, prec
   head.push(pred, 0, 0); // Ss = predictor, Se = 0, AhAl = 0
 
   // ---- entropy-coded data, one restart interval at a time ----
-  const bw = new BitWriter(Math.max(1 << 16, pixels.length + 4096));
-  for (let y = 0; y < height; y += restartRows) {
-    scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows),
-      new EncodeSink(tables, bw));
-    bw.flush();
-    if (y + restartRows < height) {
-      bw.marker(0xff, 0xd0 + ((y / restartRows) & 7)); // RSTn
+  const bw = timed(profile, 'ljpeg.bwAlloc', () =>
+    new BitWriter(Math.max(1 << 16, pixels.length + 4096)));
+  timed(profile, 'ljpeg.encode', () => {
+    for (let y = 0; y < height; y += restartRows) {
+      scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows),
+        new EncodeSink(tables, bw));
+      bw.flush();
+      if (y + restartRows < height) {
+        bw.marker(0xff, 0xd0 + ((y / restartRows) & 7)); // RSTn
+      }
     }
-  }
+  });
 
-  const out = new Uint8Array(head.length + bw.len + 2);
-  out.set(head, 0);
-  out.set(bw.buf.subarray(0, bw.len), head.length);
-  out[out.length - 2] = 0xff; // EOI
-  out[out.length - 1] = 0xd9;
+  const out = timed(profile, 'ljpeg.finalCopy', () => {
+    const o = new Uint8Array(head.length + bw.len + 2);
+    o.set(head, 0);
+    o.set(bw.buf.subarray(0, bw.len), head.length);
+    o[o.length - 2] = 0xff; // EOI
+    o[o.length - 1] = 0xd9;
+    return o;
+  });
   return out;
 }

@@ -105,14 +105,27 @@ function tiffDateTime(iso) {
   return /^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}$/.test(s) ? s : null;
 }
 
-export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression = 'auto', predictor, restartRows } = {}) {
+// Opt-in phase timing: pass a plain object as `profile` and writeDNG fills it
+// with cumulative milliseconds per phase (thumbnail.pool, ljpeg.histogram, …).
+// The calls are guarded so the normal path pays only a property check.
+function timed(profile, name, fn) {
+  if (!profile) return fn();
+  const t = performance.now();
+  const r = fn();
+  profile[name] = (profile[name] || 0) + (performance.now() - t);
+  return r;
+}
+
+export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression = 'auto', predictor, restartRows, profile = null } = {}) {
   let thumb = ONE_PIXEL_THUMB;
   if (thumbnail === 'auto') {
+    const t = profile ? performance.now() : 0;
     try {
-      thumb = await developThumbnail(pixels, meta);
+      thumb = await developThumbnail(pixels, meta, profile);
     } catch (err) {
       console.warn(`[dng_writer] thumbnail develop failed (${err.message}) — embedding a placeholder`);
     }
+    if (profile) profile['thumbnail.total'] = (profile['thumbnail.total'] || 0) + (performance.now() - t);
   } else if (thumbnail) {
     thumb = thumbnail;
   }
@@ -124,7 +137,7 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
   if (rawCompression !== 'ljpeg' && rawCompression !== 'none') {
     throw new Error(`writeDNG: compression must be 'auto' | 'ljpeg' | 'none', got ${compression}`);
   }
-  return buildDng(pixels, meta, thumb, { compression: rawCompression, predictor, restartRows });
+  return buildDng(pixels, meta, thumb, { compression: rawCompression, predictor, restartRows, profile });
 }
 
 // Pool the CFA mosaic down by a factor f that is a MULTIPLE of the mosaic cell width
@@ -187,7 +200,7 @@ function poolRgb(pixels, W, H, outW, outH, f) {
 // for the same 252×168 result). Uses buildDng on the small mosaic — NOT
 // writeDNG — to avoid infinite recursion. Linear RGB input is pooled with a
 // plain box average and marked linear so the temp DNG decodes the same way.
-async function developThumbnail(pixels, meta) {
+async function developThumbnail(pixels, meta, profile = null) {
   const mosaic = Array.isArray(meta.cfa) && Number.isInteger(Math.sqrt(meta.cfa.length))
     ? Math.sqrt(meta.cfa.length) : 2;
   // Pool target: the Bayer raw path develops with 'half-size' (dims halve), so pool
@@ -202,25 +215,30 @@ async function developThumbnail(pixels, meta) {
   const factor = f + ((mosaic - (f % mosaic)) % mosaic);
   const sw = Math.max(2, Math.floor(meta.width / factor));
   const sh = Math.max(2, Math.floor(meta.height / factor));
-  const small = meta.linear
+  const small = timed(profile, 'thumbnail.pool', () => meta.linear
     ? poolRgb(pixels, meta.width, meta.height, sw, sh, factor)
-    : poolBayer(pixels, meta.width, meta.height, sw, sh, factor, mosaic);
-  const temp = buildDng(small, { ...meta, width: sw, height: sh }, ONE_PIXEL_THUMB, { compression: 'none' });
+    : poolBayer(pixels, meta.width, meta.height, sw, sh, factor, mosaic));
+  const temp = timed(profile, 'thumbnail.tempDng', () =>
+    buildDng(small, { ...meta, width: sw, height: sh }, ONE_PIXEL_THUMB, { compression: 'none', profile }));
   // Bayer keeps 'half-size' (cheap, exact 2x2 subsample). flashraw's half-size is
   // Bayer-specific — on X-Trans it samples a fixed subset of the 6-periodic CFA
   // (residual dot lattice, G−R swings >100 levels across (x%3,y%3) phases), so the
   // thumbnail develops with 'auto' instead; at ≤256 px the cost is negligible.
-  const dev = await developPreview(temp, { demosaic: meta.linear ? 'bilinear' : mosaic === 2 ? 'half-size' : 'auto' });
-  const bytes = new Uint8Array(dev.width * dev.height * 3);
-  for (let i = 0, j = 0; i < dev.rgba.length; i += 4) {
-    bytes[j++] = dev.rgba[i];
-    bytes[j++] = dev.rgba[i + 1];
-    bytes[j++] = dev.rgba[i + 2];
-  }
+  const dev = await timed(profile, 'thumbnail.develop', () =>
+    developPreview(temp, { demosaic: meta.linear ? 'bilinear' : mosaic === 2 ? 'half-size' : 'auto' }));
+  const bytes = timed(profile, 'thumbnail.rgbCopy', () => {
+    const out = new Uint8Array(dev.width * dev.height * 3);
+    for (let i = 0, j = 0; i < dev.rgba.length; i += 4) {
+      out[j++] = dev.rgba[i];
+      out[j++] = dev.rgba[i + 1];
+      out[j++] = dev.rgba[i + 2];
+    }
+    return out;
+  });
   return { width: dev.width, height: dev.height, bytes };
 }
 
-function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restartRows } = {}) {
+function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restartRows, profile = null } = {}) {
   const thumbW = thumb.width;
   const thumbH = thumb.height;
   const thumbBytes = thumb.bytes;
@@ -235,7 +253,7 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
   // Compress up front: the JPEG stream length feeds the IFD layout (strip byte
   // count and file length) below. Single-component for Bayer, 3 for linear RGB.
   const jpegBytes = ljpeg
-    ? encodeLosslessJPEG(pixels, {
+    ? timed(profile, 'ljpeg.total', () => encodeLosslessJPEG(pixels, {
         width,
         height,
         components: linear ? 3 : 1,
@@ -248,7 +266,8 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
         // single-interval streams via the writeDNG `predictor` option.
         predictor: predictor ?? 1,
         restartRows,
-      })
+        profile,
+      }))
     : null;
   const rawByteCount = ljpeg ? jpegBytes.length : width * height * bytesPerPixel;
 
@@ -386,7 +405,7 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
   const pixelOffset = align2(thumbOffset + thumbBytes.length);
   const fileLength = pixelOffset + rawByteCount;
 
-  const buf = new ArrayBuffer(fileLength);
+  const buf = timed(profile, 'mux.alloc', () => new ArrayBuffer(fileLength));
   const dv = new DataView(buf);
   const u8 = new Uint8Array(buf);
 
@@ -440,13 +459,15 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
   //      otherwise little-endian 16-bit samples (Bayer, or interleaved RGB
   //      for linear DNG output) ----
   if (ljpeg) {
-    u8.set(jpegBytes, pixelOffset);
+    timed(profile, 'mux.copyRaw', () => u8.set(jpegBytes, pixelOffset));
   } else {
-    let p = pixelOffset;
-    for (let i = 0; i < pixels.length; i++) {
-      dv.setUint16(p, pixels[i], true);
-      p += 2;
-    }
+    timed(profile, 'mux.writeUncompressed', () => {
+      let p = pixelOffset;
+      for (let i = 0; i < pixels.length; i++) {
+        dv.setUint16(p, pixels[i], true);
+        p += 2;
+      }
+    });
   }
   return new Uint8Array(buf);
 }

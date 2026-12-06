@@ -2547,14 +2547,17 @@ fn sr_erode(@builtin(global_invocation_id) gid3: vec3<u32>) {
 //         pad_x, pad_y, out_w, strip_y0, strip_y1, zoom,
 //         n_tiles_x, n_tiles_y, tile_s, downscale, guide_w, guide_h, is_ref,
 //         mosaic (CFA repeat width), CFA cfa[36] (0=R, 1=G, 2=B, indexed
-//         (y % mosaic)*mosaic + x % mosaic), radius (gather window half-size)
+//         (y % mosaic)*mosaic + x % mosaic), radius (gather window half-size),
+//         x0, x1 (output-pixel WINDOW: this dispatch merges only ox ∈ [x0, x1)
+//         into a (y1−y0)×(x1−x0) buffer — the full merge passes 0/out_w; the
+//         diagnostics recompute (inspect.js) passes the visible band's range)
 struct MgParams {
     w: i32, h: i32, pad_x: i32, pad_y: i32,
     out_w: i32, strip_y0: i32, strip_y1: i32, zoom: i32,
     n_tiles_x: i32, n_tiles_y: i32, tile_s: i32, downscale: i32,
     guide_w: i32, guide_h: i32, is_ref: i32,
     mosaic: i32, cfa: array<i32, 36>,
-    radius: i32,
+    radius: i32, x0: i32, x1: i32,
 };
 @group(0) @binding(0) var<storage, read>       mg_plane: array<f32>;
 @group(0) @binding(1) var<storage, read>       mg_align: array<vec2<f32>>;
@@ -2566,9 +2569,9 @@ struct MgParams {
 
 @compute @workgroup_size(8, 8)
 fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let ox = i32(gid3.x);
+    let ox = i32(gid3.x) + mg_p.x0;
     let oy = i32(gid3.y) + mg_p.strip_y0;
-    if (ox >= mg_p.out_w || oy >= mg_p.strip_y1) { return; }  // exact-dispatch guard
+    if (ox >= mg_p.x1 || oy >= mg_p.strip_y1) { return; }  // exact-dispatch guard
 
     // output grid point → scene position in base-frame sensor coordinates
     let zf = f32(mg_p.zoom);
@@ -2637,9 +2640,51 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
             wsum[ch] += wgt * r[ch];
         }
     }
-    let oi = (oy - mg_p.strip_y0) * mg_p.out_w + ox;
+    let oi = (oy - mg_p.strip_y0) * (mg_p.x1 - mg_p.x0) + (ox - mg_p.x0);
     mg_num[oi] += vec4<f32>(val[0], val[1], val[2], 0.0);
     mg_den[oi] += vec4<f32>(wsum[0], wsum[1], wsum[2], 0.0);
+}
+
+// ---------------------------------------------------------------- sr_diag
+// Per-frame merge diagnostics (inspector "Contribution" / "Weights" / "Σ Weights"
+// tabs): box-average the D×D output-pixel block of BOTH strip accumulators into one
+// diagnostic texel, channels kept separate (per-channel weight sums are exactly the
+// color-cast/RGB-stripe signal). Runs once per merge frame after its sr_merge
+// dispatches; successive CPU readbacks of the running sums are differenced into
+// per-frame planes (merge_superres.js collects them into payload.srDiagnostics).
+// Strip heights are snapped to multiples of D at setup, so a strip never splits a
+// diagnostic row; only the right/bottom edges of the LAST strip/column average a
+// partial box (count-normalized).
+// Params: diag_w, D (output px per diagnostic texel), out_w, rows (source rows in
+//         this strip), row0_div (strip_y0 / D — this strip's first diagnostic row)
+struct DgParams { diag_w: i32, D: i32, out_w: i32, rows: i32, row0_div: i32, };
+@group(0) @binding(0) var<storage, read>       dg_num:     array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       dg_den:     array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dg_num_out: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> dg_den_out: array<vec4<f32>>;
+@group(0) @binding(4) var<uniform>             dg_p:       DgParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_diag(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let dx = i32(gid3.x);
+    let dy = i32(gid3.y);
+    if (dx >= dg_p.diag_w || dy * dg_p.D >= dg_p.rows) { return; }  // exact-dispatch guard
+    let cntx = min(dg_p.D, dg_p.out_w - dx * dg_p.D);
+    let cnty = min(dg_p.D, dg_p.rows - dy * dg_p.D);
+    var sn = vec4<f32>(0.0);
+    var sd = vec4<f32>(0.0);
+    for (var yy = 0; yy < cnty; yy++) {
+        let srcRow = (dy * dg_p.D + yy) * dg_p.out_w;
+        for (var xx = 0; xx < cntx; xx++) {
+            let si = srcRow + dx * dg_p.D + xx;
+            sn += dg_num[si];
+            sd += dg_den[si];
+        }
+    }
+    let inv = 1.0 / f32(cntx * cnty);
+    let oi = (dg_p.row0_div + dy) * dg_p.diag_w + dx;
+    dg_num_out[oi] = sn * inv;
+    dg_den_out[oi] = sd * inv;
 }
 
 // -------------------------------------------------------------- sr_finalize

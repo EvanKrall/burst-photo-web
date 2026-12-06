@@ -22,16 +22,25 @@ import {
   TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup,
   placeF32, convertToRGBA, calculateRms, calculateAbsDiff, calculateMismatch, normalizeMismatch,
 } from './merge_frequency.js';
-import { ROBUSTNESS as SR_ROBUSTNESS } from './merge_superres.js';
+import { ROBUSTNESS as SR_ROBUSTNESS, buildSrReferenceDiagnostics, srMergeDispatch } from './merge_superres.js';
 import {
   alignmentStats, alignmentVariationInRoi, normalizeRoi,
   brightnessMatchValues, robustBrightnessMatchValues, medianOfSorted,
   downsampleValues, grayBitmapFromValues, rgbaFromPackedU32, downsampleU16, downsampleRGBA, downsampleRGBAWindow,
   renderLkrMotionField, renderLkrWeights, lkrMotionAt as lkrMotionAtWrap,
+  srDiagRGBBitmap,
 } from './viz.js';
 import { developBayer } from './raw.js';
 
 const WORKGROUP = 8;
+
+// Cap on the visible-region window (in output px) the super-res diagnostics views
+// recompute at FULL resolution: the merge's per-frame gather is re-run for exactly
+// the visible band and read back at output resolution (num+den = 32 B per output
+// px per frame) — past this area the views fall back to the ÷D overview planes
+// collected by the merge (the user zooms in to inspect per-pixel weight structure,
+// which the overview planes average away).
+const SR_DIAG_HIRES_MAX_PX = 4_000_000;
 
 // Manual flood-fill alignment refinement (inspector "Refine alignment" mode): radii for
 // the seed tile's local search (around its current alignment) and for flood tiles
@@ -1186,6 +1195,263 @@ export class InspectionSession {
     return u16;
   }
 
+  /**
+   * Reference-side state for the full-resolution diagnostics recompute: the merge's
+   * own reference prelude (guide → noise-model fit → calibrated GAT → kernel
+   * covariance Ω) rebuilt from the merge's reference frame + the merge's retained
+   * kernelParams — same kernels, same inputs, same deterministic chain, so the Ω
+   * matches the merge's bit-exactly. The merge's reference is frameIndices[0] (merge
+   * order), which may differ from the inspection's reference (e.g. when the user
+   * excluded it from the merge) — anchoring there is exactly what the merge did.
+   * Cached per merged result. Null when the merge cannot be reproduced from session
+   * state (crop merges — their frames and alignment geometry differ).
+   */
+  async srDiagMergeState() {
+    const m = this.mergedResult;
+    const diag = m?.srDiagnostics;
+    if (!diag?.flows || m.crop) { this._srDiagNote = 'crop merges cannot be recomputed from the inspection frames'; return null; }
+    const fi = m.mergeContext?.frameIndices;
+    if (!fi || !fi.length) { this._srDiagNote = 'merge context is missing its frame list'; return null; }
+    if (this._srDiagState?.for === m) return this._srDiagState.st;
+    // (a region-updated result keeps its object identity but patched pixels only —
+    // its flows/accumulators are the original merge's, so a stale state stays exact
+    // for what the views describe)
+    const refFrame = this.framesIn[fi[0]];   // the merge's reference (merge order)
+    if (!refFrame) { this._srDiagNote = 'the merge\u2019s reference frame is not in the inspection'; return null; }
+    if (!Number.isFinite(m.kernelParams?.k_detail)) { this._srDiagNote = 'merge kernel params are missing (merge predates the diagnostics recompute)'; return null; }
+    const white = refFrame.whiteLevel > 0 ? refFrame.whiteLevel : 65535;
+    const mosaic = refFrame.mosaic ?? 2;
+    let st;
+    try {
+      st = await buildSrReferenceDiagnostics(this.gpu, refFrame, {
+        padX: this.padX, padY: this.padY, white, kernelParams: m.kernelParams,
+      });
+    } catch (err) {
+      this._srDiagNote = `reference state build failed: ${err.message}`;
+      return null;
+    }
+    st = {
+      ...st,
+      W: this.width, H: this.height, padX: this.padX, padY: this.padY,
+      outW: m.width, zoom: m.mergeContext.zoom ?? m.width / this.width,
+      nTilesX: this.tileInfo.w, nTilesY: this.tileInfo.h,
+      tileSensor: (this.alignmentSetup?.tileSizeArray?.[0] ?? this.tileInfo.tileSize) * mosaic / 2,
+      downscale: this.tileInfo.downscale,
+      radius: 1,   // the merge's GATHER_RADIUS default (the app never overrides it)
+      white,
+      frameIndices: fi,
+    };
+    this._srDiagState = { for: m, st };
+    return st;
+  }
+
+  /**
+   * One merge frame's contribution to a full-resolution diagnostics window: re-runs
+   * the merge's per-frame chain (motion prior → robustness → erosion → gather-merge)
+   * for exactly the visible output band [wx0,wx1)×[wy0,wy1), reading the accumulators
+   * back at output resolution. The refined flow grid is the one retained from the
+   * merge, so the weights match the merge's exactly. Returns {num, den, w, h}.
+   */
+  async srDiagMergeBand(idx, slot, st, wx0, wy0, wx1, wy1) {
+    const gpu = this.gpu;
+    const { mosaic, cfa, gw, gh } = st;
+    const isRef = slot === 0;
+    const compPadded = await prepareFrame(gpu, this.framesIn[idx], st.padX, st.padY);
+    let grid, rob;
+    try {
+      if (isRef) {
+        grid = gpu.zeros('sr-hr-grid', st.nTilesX * st.nTilesY * 8);   // zero grid → identity flow
+        rob = st.refMeans;                                             // never read (is_ref = 1)
+      } else {
+        const fl = this.mergedResult.srDiagnostics.flows[slot - 1];
+        if (!fl || fl.w !== st.nTilesX || fl.h !== st.nTilesY) {
+          throw new Error(`flow grid ${fl ? `${fl.w}×${fl.h}` : 'missing'} does not match the session tile grid ${st.nTilesX}×${st.nTilesY}`);
+        }
+        grid = { buf: gpu.storageFromData('sr-hr-grid', fl.texels) };
+        // motion prior (eq. 7-8) from the refined flow
+        const sMap = new Plane(gpu.zeros('sr-hr-s', st.nTilesX * st.nTilesY * 8), st.nTilesX, st.nTilesY);
+        gpu.dispatch('sr_motion_s',
+          [{ buffer: grid.buf }, { buffer: sMap.buf },
+           { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32'],
+             [st.nTilesX, st.nTilesY, SR_ROBUSTNESS.m_th, SR_ROBUSTNESS.s_static, SR_ROBUSTNESS.s_motion]) }],
+          groups(st.nTilesX, st.nTilesY));
+        // comp guide → local means → monochrome robustness (eq. 5-9) → 5×5 erosion
+        const guideUniforms = packUniforms(
+          ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
+          [st.W, st.H, st.padX, st.padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
+        const compGuide = new Plane(gpu.zeros('sr-hr-guide', gw * gh * 16), gw, gh);
+        gpu.dispatch('sr_guide',
+          [{ buffer: compPadded.buf }, { buffer: compGuide.buf }, { buffer: guideUniforms }], groups(gw, gh));
+        const compMeans = new Plane(gpu.zeros('sr-hr-means', gw * gh * 16), gw, gh);
+        const compVars = new Plane(gpu.zeros('sr-hr-vars', gw * gh * 16), gw, gh); // unused output
+        gpu.dispatch('sr_stats',
+          [{ buffer: compGuide.buf }, { buffer: compMeans.buf }, { buffer: compVars.buf },
+           { buffer: packUniforms(['i32', 'i32'], [gw, gh]) }], groups(gw, gh));
+        compGuide.buf.destroy();
+        compVars.buf.destroy();
+        const robP = new Plane(gpu.zeros('sr-hr-rob', gw * gh * 16), gw, gh);
+        gpu.dispatch('sr_robust',
+          [{ buffer: st.refMeans.buf }, { buffer: st.refVars.buf }, { buffer: compMeans.buf },
+           { buffer: grid.buf }, { buffer: sMap.buf }, { buffer: robP.buf },
+           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
+             [gw, gh, st.nTilesX, st.nTilesY, st.tileSensor, st.downscale, mosaic,
+              st.alpha, st.beta, st.white, SR_ROBUSTNESS.t]) }],
+          groups(gw, gh));
+        compMeans.buf.destroy();
+        sMap.buf.destroy();
+        rob = new Plane(gpu.zeros('sr-hr-robE', gw * gh * 16), gw, gh);
+        gpu.dispatch('sr_erode',
+          [{ buffer: robP.buf }, { buffer: rob.buf },
+           { buffer: packUniforms(['i32', 'i32'], [gw, gh]) }], groups(gw, gh));
+        robP.buf.destroy();
+      }
+      const bandW = wx1 - wx0, bandH = wy1 - wy0;
+      const num = new Plane(gpu.zeros('sr-hr-num', bandW * bandH * 16), bandW, bandH);
+      const den = new Plane(gpu.zeros('sr-hr-den', bandW * bandH * 16), bandW, bandH);
+      srMergeDispatch(gpu, compPadded, grid, st.omega, rob, num, den, {
+        W: st.W, H: st.H, padX: st.padX, padY: st.padY, outW: st.outW, zoom: st.zoom,
+        nTilesX: st.nTilesX, nTilesY: st.nTilesY, tileSensor: st.tileSensor, downscale: st.downscale,
+        guideW: gw, guideH: gh, isRef: isRef ? 1 : 0, mosaic, cfa, radius: st.radius,
+        x0: wx0, x1: wx1,
+      }, { y0: wy0, y1: wy1 });
+      const numF = new Float32Array(await gpu.readBack(num.buf, bandW * bandH * 16));
+      const denF = new Float32Array(await gpu.readBack(den.buf, bandW * bandH * 16));
+      num.buf.destroy();
+      den.buf.destroy();
+      return { num: numF, den: denF, w: bandW, h: bandH };
+    } finally {
+      compPadded.buf.destroy();
+      if (grid) { if (isRef) grid.destroy(); else grid.buf.destroy(); }
+      if (!isRef && rob) rob.buf.destroy();
+    }
+  }
+
+  /**
+   * Full-resolution diagnostics view of the visible region (zoomed views): the
+   * merge's per-frame accumulators recomputed at OUTPUT resolution for exactly the
+   * visible window — per-pixel weight structure, invisible in the ÷D overview
+   * planes. Σ Weights accumulates every participating frame; the per-frame views
+   * need only one band. Tone-mapped with the SAME shared whites as the overview
+   * planes, so both views agree. Returns null → caller falls back to the overview.
+   */
+  async srDiagHiRes(idx, mode, crop, outW, outH) {
+    const m = this.mergedResult;
+    const diag = m?.srDiagnostics;
+    if (!diag?.flows || !diag.white) { this._srDiagNote = 'merge has no retained per-frame state'; return null; }
+    const wx0 = Math.round(crop.x * diag.outW), wy0 = Math.round(crop.y * diag.outH);
+    const wx1 = Math.max(wx0 + 1, Math.round((crop.x + crop.w) * diag.outW));
+    const wy1 = Math.max(wy0 + 1, Math.round((crop.y + crop.h) * diag.outH));
+    if ((wx1 - wx0) * (wy1 - wy0) > SR_DIAG_HIRES_MAX_PX) { this._srDiagNote = `the visible window is larger than the ${SR_DIAG_HIRES_MAX_PX}-px recompute cap`; return null; }
+    const st = await this.srDiagMergeState();
+    if (!st) return null;   // note already set by srDiagMergeState
+    const fi = st.frameIndices;
+    const slots = mode === 'sumweights' ? fi.map((_, s) => s) : [fi.indexOf(idx)];
+    if (!slots.length || slots.some((s) => s < 0)) { this._srDiagNote = 'frame not part of the merge'; return null; }
+    let num = null, den = null, bandW = 0, bandH = 0;
+    for (const slot of slots) {
+      // single-entry band cache: flipping Contribution ↔ Weights at the same crop
+      // reuses the band (the two views tone-map the same accumulators differently)
+      const bandKey = `${slot}|${wx0},${wy0},${wx1},${wy1}`;
+      let band = this._srBandCache?.for === m && this._srBandCache.key === bandKey
+        ? this._srBandCache.band : null;
+      if (!band) {
+        try {
+          band = await this.srDiagMergeBand(fi[slot], slot, st, wx0, wy0, wx1, wy1);
+        } catch (err) {
+          this._srDiagNote = `band recompute failed: ${err.message}`;
+          return null;
+        }
+        this._srBandCache = { for: m, key: bandKey, band };
+      }
+      bandW = band.w; bandH = band.h;
+      if (!den) { num = band.num; den = band.den; }
+      else {
+        for (let i = 0; i < den.length; i++) { num[i] += band.num[i]; den[i] += band.den[i]; }
+      }
+    }
+    const plane = mode === 'contribution' ? num : den;   // weights + Σ weights both read den
+    const white = mode === 'contribution' ? diag.white.contribution
+      : mode === 'weights' ? diag.white.weights : diag.white.sumWeights;
+    const base = srDiagRGBBitmap(plane, bandW, bandH, white);
+    return downsampleRGBAWindow(base.rgba, base.width, base.height, 0, 0, base.width, base.height, outW, outH);
+  }
+
+  /**
+   * Super-resolution merge diagnostics (Contribution / Weights / Σ Weights tabs).
+   * The merge collected per-frame accumulators (payload.srDiagnostics): per frame
+   * the numerator Σ w·v ("contribution") and denominator Σ w ("weights") over that
+   * frame's gathered same-color samples — robustness included, exactly what eq. 1
+   * sums across frames — plus the output's total denominator Σ_frames w (frame-
+   * independent, like the Merged/Reference views). Rendered per channel with a
+   * shared white point (frames brightness-comparable) and γ 1/2.2; R/G/B imbalance
+   * in the weight views IS the per-channel-weight signal behind RGB stripes/dots.
+   * Fit zoom renders the merge's ÷D overview planes; zoomed views recompute the
+   * visible region at OUTPUT resolution from the retained merge state (exact
+   * accumulators — see srDiagHiRes), falling back to the overview planes when the
+   * window is too large to read back.
+   */
+  async renderSrDiagView(idx, params) {
+    const m = this.mergedResult;
+    const diag = m?.srDiagnostics;
+    const outW = params.outWidth, outH = params.outHeight;
+    const blank = () => ({ bitmap: { rgba: new Uint8ClampedArray(outW * outH * 4), width: outW, height: outH } });
+    if (!diag) {
+      return { ...blank(), info: 'no super-resolution merge result yet — these views show the per-frame merge accumulators (merge with the Super-res algorithm first)' };
+    }
+    const slot = m.mergeContext?.frameIndices?.indexOf(idx) ?? -1;
+    let plane, white, title;
+    if (params.mode === 'sumweights') {
+      plane = diag.totalDen;
+      white = diag.white.sumWeights;
+      title = 'total merge weights Σ_frames w — the output denominator; R/G/B imbalance here is per-channel weight error (the RGB-stripe/dot signal)';
+    } else {
+      if (slot < 0 || !diag.frames[slot]) {
+        return { ...blank(), info: 'this frame was excluded from the merge — no accumulators exist for it' };
+      }
+      const fr = diag.frames[slot];
+      if (params.mode === 'contribution') {
+        plane = fr.num;
+        white = diag.white.contribution;
+        title = `frame ${String(idx).padStart(2, '0')} contribution — numerator Σ weight × brightness over its gathered same-color samples (eq. 1, before the cross-frame sum)`;
+      } else {
+        plane = fr.den;
+        white = diag.white.weights;
+        title = `frame ${String(idx).padStart(2, '0')} weights — denominator Σ weight over its gathered same-color samples (robustness included; its share of the output denominator)`;
+      }
+    }
+    let bitmap, crop = null, hiRes = false;
+    this._srDiagNote = null;
+    if (params.crop) {
+      // zoomed view: recompute the visible region at OUTPUT resolution (per-pixel
+      // weight structure — the ÷D overview planes average it away); falls back to
+      // the overview plane when the window is too large or the merge's state is
+      // not reproducible from the session (crop merges)
+      bitmap = await this.srDiagHiRes(idx, params.mode, params.crop, outW, outH);
+      if (bitmap) { crop = params.crop; hiRes = true; }
+    }
+    if (!bitmap && !params.crop) {
+      const base = srDiagRGBBitmap(plane, diag.w, diag.h, white);
+      bitmap = downsampleRGBA(base.rgba, base.width, base.height, outW, outH);
+    }
+    if (!bitmap) {
+      // zoomed but past the recompute cap: window the overview plane
+      const base = srDiagRGBBitmap(plane, diag.w, diag.h, white);
+      const wx0 = Math.round(params.crop.x * diag.w), wy0 = Math.round(params.crop.y * diag.h);
+      const wx1 = Math.max(wx0 + 1, Math.round((params.crop.x + params.crop.w) * diag.w));
+      const wy1 = Math.max(wy0 + 1, Math.round((params.crop.y + params.crop.h) * diag.h));
+      bitmap = downsampleRGBAWindow(base.rgba, base.width, base.height, wx0, wy0, wx1, wy1, outW, outH);
+      crop = params.crop;
+    }
+    const scaleNote = hiRes
+      ? 'full-resolution recompute of the visible region (exact merge accumulators)'
+      : params.crop
+        ? `overview plane at ÷${diag.D}${this._srDiagNote ? ` — recompute unavailable (${this._srDiagNote})` : ' — zoom in further for per-pixel detail'}`
+        : `overview plane ÷${diag.D} of the ${diag.outW}×${diag.outH} merge output`;
+    const info = `${title} · shared white = ${white.toPrecision(4)} raw (99.5th pct)`
+      + ` · γ 1/2.2 · ${scaleNote}`;
+    return { bitmap, info, crop };
+  }
+
   async renderFrame(idx, params) {
     const f = this.frame(idx);
     switch (params.mode) {
@@ -1278,6 +1544,13 @@ export class InspectionSession {
             : `merged result of ${m.count} frames · gray tonemap (flashraw develop failed)${cropNote} · "Download DNG" below`,
         };
       }
+
+      case 'contribution':
+      case 'weights':
+      case 'sumweights':
+        // super-resolution merge diagnostics: the per-frame merge accumulators
+        // collected by merge_superres (payload.srDiagnostics) — see renderSrDiagView
+        return this.renderSrDiagView(idx, params);
 
       case 'lkr-alignment': {
         // LK-Reloaded's solver-refined motion (per-tile affine + local blocks),

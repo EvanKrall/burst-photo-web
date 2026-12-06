@@ -30,7 +30,7 @@
 // - Arrow keys scrub through frames IN LOCKSTEP with the preview: while a render is in flight,
 //   repeated steps coalesce into one pending move that is applied when the render finishes.
 
-import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, lkrMotionAt as lkrMotionAtWrap, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA } from './viz.js';
+import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, lkrMotionAt as lkrMotionAtWrap, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap } from './viz.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
 // View modes that visualize the block-matching alignment grids (the alignment
@@ -45,7 +45,13 @@ const MODE_IS_ALIGNMENT = (m) => m === 'alignment' || m === 'lkr-alignment';
 // solver computes its own alignment and weights during the reconstruction,
 // so its views exist only after a merge, from the result's diagnostics).
 const LKR_MODES = ['lkr-alignment', 'lkr-weights'];
-const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === 'merged'; // thumbnails keep previous mode
+// Super-resolution merge diagnostics: the per-frame numerator (Σ w·v) and
+// denominator (Σ w) planes the merge collected, plus the frame-independent
+// total denominator. They describe only the SR merge, so like the LKR views
+// they are hidden for every other algorithm (and read "no merge result yet"
+// until an SR merge exists).
+const SR_MODES = ['contribution', 'weights', 'sumweights'];
+const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === 'merged' || m === 'sumweights'; // thumbnails keep previous mode
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 
@@ -511,14 +517,19 @@ export class InspectorUI {
     el.imageWrap.addEventListener('wheel', (e) => {
       e.preventDefault();
       const factor = Math.exp(-e.deltaY * 0.0015);
-      this.setZoom(clamp(this.state.zoom * factor, 1, 16), e);
+      this.setZoom(clamp(this.state.zoom * factor, 1, 64), e);
     }, { passive: false, signal });
 
     // when zoomed, the canvas covers only the visible crop — pan must re-render around
     // the new area (cheap: pane-sized box-average of the cached full-res develop)
     el.imageWrap.addEventListener('scroll', () => {
+      this.positionOverlay();
+      this.drawOverlay();   // overlay geometry is viewport-local — redraw at the new offset
       if (this._renderedCrop) this.scheduleRender();
     }, { passive: true, signal });
+    // the overlay is page-fixed: keep it glued to the wrap when the page itself
+    // scrolls (wrap RESIZES re-render, which repositions through drawOverlay)
+    window.addEventListener('scroll', () => this.positionOverlay(), { passive: true, signal });
 
     // merge
     el.mergeBtn.addEventListener('click', () => {
@@ -614,7 +625,7 @@ export class InspectorUI {
       this.el.matchExposure.checked = s.matchExposure;
       this.el.diffShared.disabled = !s.matchExposure;
     }
-    if (carried.mode && (MODES.includes(carried.mode) || carried.mode === 'merged')) {
+    if (carried.mode && (MODES.includes(carried.mode) || SR_MODES.includes(carried.mode) || carried.mode === 'merged')) {
       const known = this.modesForAlgorithm();
       s.mode = known.includes(carried.mode) ? carried.mode : known[0];
     }
@@ -655,24 +666,28 @@ export class InspectorUI {
   }
 
   /** View modes currently offered: the merged result adds the last tab, and
-   *  LK-Reloaded algorithms drop the grid-dependent ones. */
+   *  LK-Reloaded drops the grid-dependent ones while Super-res adds its
+   *  per-frame accumulator views (hidden for every other algorithm). */
   modesForAlgorithm(algorithm = this.state.algorithm) {
-    const known = this.mergedResult ? [...MODES, ...LKR_MODES, 'merged'] : [...MODES, ...LKR_MODES];
+    const known = this.mergedResult ? [...MODES, ...LKR_MODES, ...SR_MODES, 'merged'] : [...MODES, ...LKR_MODES, ...SR_MODES];
     if (algorithm === 'lkr') {
       // the LK-Reloaded views take the Alignment/Robustness positions
       return ['lkr-alignment', 'lkr-weights',
-        ...known.filter((m) => !LKR_HIDDEN_MODES.includes(m) && !LKR_MODES.includes(m) && m !== 'merged'),
+        ...known.filter((m) => !LKR_HIDDEN_MODES.includes(m) && !LKR_MODES.includes(m) && !SR_MODES.includes(m) && m !== 'merged'),
         ...known.filter((m) => m === 'merged')];
     }
-    return known.filter((m) => !LKR_MODES.includes(m));
+    if (algorithm === 'sr') return known.filter((m) => !LKR_MODES.includes(m));
+    return known.filter((m) => !LKR_MODES.includes(m) && !SR_MODES.includes(m));
   }
 
-  /** Show/hide the grid-dependent tabs + manual refinement for the algorithm. */
+  /** Show/hide the algorithm-specific tabs + manual refinement for the algorithm. */
   applyAlgorithmModes() {
     const lkr = this.state.algorithm === 'lkr';
+    const sr = this.state.algorithm === 'sr';
     for (const b of this.el.modes.querySelectorAll('button')) {
       if (LKR_HIDDEN_MODES.includes(b.dataset.mode)) b.hidden = lkr;
       if (LKR_MODES.includes(b.dataset.mode)) b.hidden = !lkr;
+      if (SR_MODES.includes(b.dataset.mode)) b.hidden = !sr;
     }
     this.el.refine.hidden = lkr;   // manual refinement edits the block grids
     if (lkr) {
@@ -694,6 +709,10 @@ export class InspectorUI {
       }
     } else if (LKR_MODES.includes(this.state.mode)) {
       this.setMode('alignment');
+    }
+    // leaving the SR algorithm moves off its diagnostics views (like the LKR views above)
+    if (!sr && SR_MODES.includes(this.state.mode)) {
+      this.setMode(this.mergedResult ? 'merged' : 'alignment');
     }
   }
 
@@ -997,7 +1016,10 @@ export class InspectorUI {
 
   overlayPos(e) {
     const r = this.el.overlay.getBoundingClientRect();
-    return { x: e.clientX - r.left, y: e.clientY - r.top };
+    const wrap = this.el.imageWrap;
+    // the overlay is viewport-glued (positionOverlay) — return coordinates in the
+    // full-image-extent (content) space the pointer handlers and setZoom share
+    return { x: e.clientX - r.left + wrap.scrollLeft, y: e.clientY - r.top + wrap.scrollTop };
   }
 
   clampToRect(rect, x0, y0, x1, y1) {
@@ -1069,18 +1091,45 @@ export class InspectorUI {
       canvas.style.width = `${w}px`;
       canvas.style.height = `${h}px`;
     }
-    this.el.overlay.style.width = `${w}px`;
-    this.el.overlay.style.height = `${h}px`;
-    this.el.overlay.width = w;
-    this.el.overlay.height = h;
+    this.positionOverlay();
+  }
+
+  /** Keep the overlay canvas glued to the wrap's viewport: a viewport-sized backing
+   *  store (crisp strokes at device resolution) at a FIXED page position. Fixed —
+   *  not absolutely positioned at the scroll offset inside the holder — because an
+   *  in-holder overlay extends the holder's scrollable overflow by its own offset,
+   *  which keeps stale scroll offsets reachable after the content shrinks (and the
+   *  whole-image-extent backing this replaces blew past browser canvas limits at
+   *  high zoom). */
+  positionOverlay() {
+    const wrap = this.el.imageWrap;
+    const o = this.el.overlay;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, wrap.clientWidth), h = Math.max(1, wrap.clientHeight);
+    const r = wrap.getBoundingClientRect();
+    const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
+    if (o.width !== bw) o.width = bw;
+    if (o.height !== bh) o.height = bh;
+    o.style.position = 'fixed';
+    o.style.width = `${w}px`;
+    o.style.height = `${h}px`;
+    o.style.left = `${r.left}px`;
+    o.style.top = `${r.top}px`;
   }
 
   drawOverlay(liveRect = null) {
+    const wrap = this.el.imageWrap;
+    this.positionOverlay();
     const overlay = this.el.overlay;
     const ctx = overlay.getContext('2d');
-    ctx.clearRect(0, 0, overlay.width, overlay.height);
-    const rect = this.fittedRect();
-    if (!rect.w) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, overlay.width / dpr, overlay.height / dpr);
+    const full = this.fittedRect();
+    if (!full.w) return;
+    // the overlay is glued to the viewport (see positionOverlay), so the
+    // full-image-extent geometry shifts by the scroll offset
+    const rect = { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
 
     // committed subject area: box boundary only (color from the toolbar setting), no
     // darkened surround — the photo views must stay readable inside and outside the box
@@ -1270,7 +1319,13 @@ export class InspectorUI {
       ctx.putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
       // the alignment view now renders the warp's bilinear field at display resolution —
       // CSS smoothing is what matches it; only the mask view stays a blocky per-cell grid
-      this.el.holder.classList.toggle('pixelated', req.params.mode === 'mask');
+      // nearest-neighbor once bitmap pixels are magnified: crop-rendered views map the
+      // canvas 1:1 onto the screen already (their deep-zoom magnification is the
+      // sampler's nearest-neighbor degenerate case — downsampleRGBAWindow samples one
+      // source px per output px), while the full-frame field views CSS-scale the canvas
+      // and switch to image-rendering: pixelated past ~2 CSS px per bitmap pixel
+      this.el.holder.classList.toggle('pixelated',
+        req.params.mode === 'mask' || (!this._renderedCrop && this.displayScale() > 2));
       // baseScale belongs to the full-image bitmap, not the zoom level: recompute when
       // the FULL-render dims change (mode switches — alignment's tile-grid bitmap is tiny
       // compared to the photo views) or the pane box changed since the last fit. Crop
@@ -1337,6 +1392,7 @@ export class InspectorUI {
       this.session.calibrated,
       (this.session.calibrationProgress / 10) | 0,
       LKR_MODES.includes(s.mode) ? this.mergedResult?.count ?? 0 : 0,
+      SR_MODES.includes(s.mode) ? (this.mergedResult?.srDiagnostics ? this.mergedResult.count : 0) : 0,
     ].join('|');
     if (key === this.lastThumbKey) return;
     this.lastThumbKey = key;
@@ -1422,6 +1478,25 @@ export class InspectorUI {
             bitmap = f.isRef || slot < 1
               ? { rgba: new Uint8ClampedArray(44 * 30 * 4).fill(255), width: 44, height: 30 }
               : renderLkrWeights(diag, slot, 44, 30);
+          }
+        }
+      } else if (SR_MODES.includes(s.mode)) {
+        // super-res per-frame accumulators at diagnostic resolution (CPU tonemap,
+        // shared white across frames); frames excluded from the merge have no slot
+        // → black placeholder. (Σ Weights is frame-independent and in the
+        // MODE_KEEP_THUMBS set, so it never reaches this branch.)
+        const diag = this.mergedResult?.srDiagnostics;
+        if (diag) {
+          const slot = this.mergedResult.mergeContext?.frameIndices?.indexOf(f.idx) ?? -1;
+          const plane = s.mode === 'contribution' ? diag.frames[slot]?.num : diag.frames[slot]?.den;
+          if (plane) {
+            const white = s.mode === 'contribution' ? diag.white.contribution : diag.white.weights;
+            const bmp = srDiagRGBBitmap(plane, diag.w, diag.h, white);
+            const long = Math.max(diag.w, diag.h);
+            bitmap = downsampleRGBA(bmp.rgba, bmp.width, bmp.height,
+              Math.max(1, Math.round(diag.w * 44 / long)), Math.max(1, Math.round(diag.h * 44 / long)));
+          } else {
+            bitmap = { rgba: new Uint8ClampedArray(44 * 30 * 4), width: 44, height: 30 };
           }
         }
       }

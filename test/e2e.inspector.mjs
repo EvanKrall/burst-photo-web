@@ -850,6 +850,59 @@ try {
   check('super-res merged view renders developed linear RGB',
     srView.includes('linear RGB — no demosaic needed'), srView.slice(0, 110));
 
+  // the super-res merge's per-frame diagnostics: Contribution / Weights / Σ Weights
+  // (the tabs only exist while a super-res algorithm is selected)
+  const srTabsVisible = await page.evaluate(() =>
+    ['contribution', 'weights', 'sumweights'].every((m) => !document.querySelector(`#inspModes button[data-mode="${m}"]`).hidden));
+  check('super-res merge adds the Contribution / Weights / Σ Weights tabs', srTabsVisible);
+  // the per-frame views need a frame that participated in the merge (slot 0 = the
+  // reference renders its own accumulators too) — mirror the LKR view block below
+  await page.evaluate(() => {
+    const insp = window.__inspector;
+    const idxs = insp.mergedResult.mergeContext.frameIndices;
+    const target = insp.session.frameList.find((f) => idxs.includes(f.idx) && !f.isRef);
+    insp.state.selectedIdx = target.idx;
+    insp.state.selection = new Set([target.idx]);
+    insp.refreshIncluded();
+  });
+  for (const [mode, label] of [['contribution', 'per-frame numerator'], ['weights', 'per-frame denominator'], ['sumweights', 'total denominator']]) {
+    await page.click(`#inspModes button[data-mode="${mode}"]`);
+    await page.waitForFunction(() => !document.getElementById('inspSpinner').hidden === false
+      && document.getElementById('inspInfoLine').textContent.length > 40, { timeout: 30000 });
+    const view = await page.evaluate(async () => {
+      const session = window.__inspector.session;
+      const rendered = await session.renderFrame(window.__inspector.state.selectedIdx, {
+        mode: window.__inspector.state.mode, outWidth: 320, outHeight: 240,
+        alignmentScale: session.alignmentScale,
+      });
+      let nonBlack = 0;
+      for (let i = 0; i < rendered.bitmap.rgba.length; i += 4) {
+        if (rendered.bitmap.rgba[i] + rendered.bitmap.rgba[i + 1] + rendered.bitmap.rgba[i + 2] > 24) nonBlack++;
+      }
+      return { ratio: nonBlack / (rendered.bitmap.rgba.length / 4), info: rendered.info };
+    });
+    check(`super-res diagnostics view renders (${label})`, view.ratio > 0.01,
+      `${(view.ratio * 100).toFixed(0)}% non-black — ${view.info.slice(0, 90)}`);
+  }
+  // zoomed diagnostics views recompute the visible region at OUTPUT resolution from
+  // the retained merge state (the ÷D overview planes only cover the fit-zoom case)
+  const hiResView = await page.evaluate(async () => {
+    const session = window.__inspector.session;
+    const rendered = await session.renderFrame(window.__inspector.state.selectedIdx, {
+      mode: 'weights', outWidth: 320, outHeight: 240, alignmentScale: session.alignmentScale,
+      crop: { x: 0.3, y: 0.3, w: 0.03, h: 0.03 },
+    });
+    let nonBlack = 0;
+    for (let i = 0; i < rendered.bitmap.rgba.length; i += 4) {
+      if (rendered.bitmap.rgba[i] + rendered.bitmap.rgba[i + 1] + rendered.bitmap.rgba[i + 2] > 24) nonBlack++;
+    }
+    return { ratio: nonBlack / (rendered.bitmap.rgba.length / 4), info: rendered.info };
+  });
+  check('super-res diagnostics zoomed view recomputes at full resolution',
+    hiResView.ratio > 0.01 && hiResView.info.includes('full-resolution recompute'),
+    `${(hiResView.ratio * 100).toFixed(0)}% non-black — ${hiResView.info.slice(0, 100)}`);
+  await page.click('#inspModes button[data-mode="merged"]');
+
   // ---- re-merge with the LK-Reloaded algorithm (2×) through the UI ----
   // The approach computes its own affine alignment + robust weights inside the
   // solver, so the grid-dependent inspector views (Alignment, Robustness) are

@@ -22,7 +22,8 @@ import puppeteer from 'puppeteer-core';
 const args = {};
 for (let i = 2; i < process.argv.length; i++) {
   const m = process.argv[i].match(/^--([a-zA-Z]+)(?:=(.*))?$/);
-  if (m) args[m[1]] = m[2] ?? process.argv[++i] ?? true;
+  // a boolean flag is any token not followed by a non-flag value (e.g. --diag)
+  if (m) args[m[1]] = m[2] ?? (process.argv[i + 1] && !process.argv[i + 1].startsWith('--') ? process.argv[++i] : true);
 }
 const dir = (args.dir || '~/Downloads/Fuji RAWs/ISO500').replace(/^~/, homedir());
 const first = Number(args.first ?? 3940);
@@ -30,6 +31,9 @@ const count = Number(args.count ?? 4);
 const zoom = Number(args.zoom ?? 1);
 const nr = Number(args.nr ?? 13);
 const crop = args.crop ? args.crop.split('x').map(Number) : [1536, 1024];
+// optional crop ORIGIN (raw sensor px, default centers the crop) — e.g. the region
+// with the merge artifact being investigated; cropBayerFrame snaps to the CFA phase
+const cropOrigin = args.cropxy ? args.cropxy.split(',').map(Number) : null;
 const outDir = args.out || '/tmp/sr-xtrans';
 
 const names = Array.from({ length: count }, (_, i) => `DSCF${first + i}.RAF`);
@@ -89,7 +93,7 @@ try {
   page.on('pageerror', (e) => console.log('  [pageexception]', String(e).slice(0, 300)));
   await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
 
-  const out = await page.evaluate(async ({ names, zoom, nr, crop }) => {
+  const out = await page.evaluate(async ({ names, zoom, nr, crop, cropOrigin, diag }) => {
     const { initGPU, GPUContext } = await import('/src/gpu.js');
     const { WGSL } = await import('/src/kernels.js');
     const { alignMergeSuperres } = await import('/src/merge_superres.js');
@@ -120,8 +124,10 @@ try {
     if (crop) {
       const W = ref.width, H = ref.height;
       const cw = Math.min(crop[0], W), ch = Math.min(crop[1], H);
-      const rect = { x0: Math.round((W - cw) / 2), y0: Math.round((H - ch) / 2), x1: Math.round((W + cw) / 2), y1: Math.round((H + ch) / 2) };
-      for (let i = 0; i < frames.length; i++) frames[i] = cropBayerFrame(frames[i], rect, { minSize: 64 });
+      const rect = cropOrigin
+        ? { x0: cropOrigin[0], y0: cropOrigin[1], x1: cropOrigin[0] + cw, y1: cropOrigin[1] + ch }
+        : { x0: Math.round((W - cw) / 2), y0: Math.round((H - ch) / 2), x1: Math.round((W + cw) / 2), y1: Math.round((H + ch) / 2) };
+      for (let i = 0; i < frames.length; i++) frames[i] = cropBayerFrame(frames[i], rect, { minSize: 64 }) ?? frames[i];
       console.log(`    cropped to ${frames[0].width}x${frames[0].height} at (${rect.x0},${rect.y0})`);
     }
 
@@ -237,6 +243,29 @@ try {
     ctx.putImageData(imgData, 0, 0);
     const png = cnv.toDataURL('image/png').split(',')[1];
 
+    // per-frame merge diagnostics (payload.srDiagnostics — the inspector's
+    // Contribution / Weights / Σ Weights views) as PNGs for eyeballing: which frame
+    // contributed what where, and per-channel weight imbalance (the RGB-stripe/dot
+    // signal). Slots are merge order (slot 0 = reference).
+    let diagPngs = null;
+    if (res.srDiagnostics && diag) {
+      const { srDiagRGBBitmap } = await import('/src/viz.js');
+      const dg = res.srDiagnostics;
+      const toPng = (plane, white) => {
+        const bmp = srDiagRGBBitmap(plane, dg.w, dg.h, white);
+        const c2 = document.createElement('canvas');
+        c2.width = dg.w; c2.height = dg.h;
+        c2.getContext('2d').putImageData(new ImageData(bmp.rgba, dg.w, dg.h), 0, 0);
+        return c2.toDataURL('image/png').split(',')[1];
+      };
+      diagPngs = { w: dg.w, h: dg.h, D: dg.D, white: dg.white, images: [] };
+      dg.frames.forEach((fr, slot) => {
+        diagPngs.images.push({ name: `slot${String(slot).padStart(2, '0')}_contribution.png`, b64: toPng(fr.num, dg.white.contribution) });
+        diagPngs.images.push({ name: `slot${String(slot).padStart(2, '0')}_weights.png`, b64: toPng(fr.den, dg.white.weights) });
+      });
+      diagPngs.images.push({ name: 'sumweights.png', b64: toPng(dg.totalDen, dg.white.sumWeights) });
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -248,8 +277,9 @@ try {
       dngMB: +(dng.length / 1e6).toFixed(1),
       dngB64: u8ToB64(new Uint8Array(dng)),
       png,
+      diagPngs,
     };
-  }, { names, zoom, nr, crop });
+  }, { names, zoom, nr, crop, cropOrigin, diag: !!args.diag });
 
   if (out.stage === 'wgsl-compile') {
     console.log('WGSL COMPILE ERRORS:');
@@ -280,6 +310,13 @@ try {
       const pngPath = join(outDir, `sr_xtrans_${zoom}x_preview.png`);
       await writeFile(pngPath, Buffer.from(out.png, 'base64'));
       console.log(`preview → ${pngPath}`);
+    }
+    if (out.diagPngs) {
+      console.log(`diagnostics: ${out.diagPngs.w}×${out.diagPngs.h} planes (÷${out.diagPngs.D}), whites ${JSON.stringify(out.diagPngs.white)}`);
+      for (const img of out.diagPngs.images) {
+        await writeFile(join(outDir, img.name), Buffer.from(img.b64, 'base64'));
+      }
+      console.log(`${out.diagPngs.images.length} diagnostic PNGs → ${outDir}`);
     }
     console.log('noise:', JSON.stringify(out.noise));
     console.log('kernelParams:', JSON.stringify(out.kernelParams));

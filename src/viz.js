@@ -443,6 +443,43 @@ export function rgbaFromPackedU32(arrayBuffer) {
   return new Uint8ClampedArray(arrayBuffer);
 }
 
+// ---------------------------------------------- super-resolution merge diagnostics
+//
+// The Wronski merge (merge_superres.js) accumulates per output pixel and channel a
+// weighted sum of gathered sample values (numerator) and weights (denominator), for
+// every frame separately. The merge retains those accumulators box-downsampled to a
+// diagnostic resolution (payload.srDiagnostics) so the inspector can show which frame
+// contributed what where — the signal behind RGB-stripe/dot merge artifacts. Rendered
+// here (CPU, DOM-free like the rest of this module): per-channel linear scale by a
+// shared white point, then γ 1/2.2 so near-zero weight holes stay visible.
+
+const SR_DIAG_GAMMA_LUT = (() => {
+  const lut = new Uint8ClampedArray(256);
+  for (let i = 0; i < 256; i++) lut[i] = Math.round(255 * Math.pow(i / 255, 1 / 2.2));
+  return lut;
+})();
+
+/**
+ * Tone-map a super-res diagnostic plane (vec4-interleaved f32: xyz = per-channel sums
+ * in raw units, w unused) to an RGBA bitmap at the plane's own resolution. `white` is
+ * the shared scale in raw units (→ 1.0); planes rendered with the same white are
+ * brightness-comparable between frames.
+ */
+export function srDiagRGBBitmap(plane, width, height, white) {
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const w = Math.max(white, 1e-9);
+  for (let i = 0; i < width * height; i++) {
+    const s = i * 4;
+    const o = i * 4;
+    for (let c = 0; c < 3; c++) {
+      const v = plane[s + c] / w;
+      rgba[o + c] = SR_DIAG_GAMMA_LUT[v <= 0 ? 0 : v >= 1 ? 255 : (v * 255) | 0];
+    }
+    rgba[o + 3] = 255;
+  }
+  return { rgba, width, height };
+}
+
 function clamp01(v) {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }

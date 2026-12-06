@@ -846,6 +846,84 @@ try {
       for (let i = 0; i < rSrFresh.pixels.length; i++) srReuseDelta = Math.max(srReuseDelta, Math.abs(rSrFresh.pixels[i] - rSrReuse.pixels[i]));
       t15.reuseIdentical = srReuseDelta === 0;
       t15.snr = rs1.noise.snr;
+
+      // T15k: per-frame merge diagnostics (payload.srDiagnostics — the inspector's
+      // Contribution / Weights / Σ Weights views). The 64-px frames are narrower than
+      // the 1024 diagnostic-width target → D = 1, so the planes are exact readbacks
+      // of the merge accumulators: the per-frame planes must re-sum to the stored
+      // totals, and Σ num / Σ den must reproduce the merged output. The two frames
+      // of rs1 are IDENTICAL (zero flow, robustness 1 on both) → every frame must
+      // carry exactly half the total weight per channel.
+      const dg = rs1.srDiagnostics;
+      t15.diag = null;
+      if (dg) {
+        const nT = dg.w * dg.h;
+        const sumDen = new Float64Array(nT * 4);
+        const sumNum = new Float64Array(nT * 4);
+        let denMin = Infinity, nonFiniteDg = 0;
+        for (const fr of dg.frames) {
+          for (let i = 0; i < nT * 4; i++) {
+            sumDen[i] += fr.den[i]; sumNum[i] += fr.num[i];
+            if (!Number.isFinite(fr.num[i]) || !Number.isFinite(fr.den[i])) nonFiniteDg++;
+            if (fr.den[i] < denMin) denMin = fr.den[i];
+          }
+        }
+        let denResidual = 0, ratioErr = 0, ratioN = 0;
+        for (let i = 0; i < nT * 4; i++) denResidual = Math.max(denResidual, Math.abs(sumDen[i] - dg.totalDen[i]));
+        // Σnum/Σden vs the output: interior texels where all 3 channels have support
+        for (let y = 8; y < dg.h - 8; y++) {
+          for (let x = 8; x < dg.w - 8; x++) {
+            const t = (y * dg.w + x) * 4;
+            let ok = true;
+            for (let c = 0; c < 3; c++) if (dg.totalDen[t + c] < 1e-6) ok = false;
+            if (!ok) continue;
+            for (let c = 0; c < 3; c++) {
+              const v = sumNum[t + c] / dg.totalDen[t + c];
+              const p = rs1.pixels[(y * rs1.width + x) * 3 + c];
+              ratioErr = Math.max(ratioErr, Math.abs(v - p));
+              ratioN++;
+            }
+          }
+        }
+        const half = dg.frames[1];
+        let halfErr = 0;
+        for (let i = 0; i < nT * 3; i++) halfErr = Math.max(halfErr, Math.abs(half.den[i] * 2 - dg.totalDen[i]));
+        t15.diag = {
+          framesN: dg.frames.length, w: dg.w, h: dg.h, D: dg.D,
+          nonFiniteDg, denMin, denResidual, ratioErr, ratioN, halfErr,
+          whites: dg.white, totalGe0: denMin >= 0,
+        };
+      }
+
+      // T15l: the inspector's full-resolution recompute (zoomed diagnostics views)
+      // must reproduce the merge's own accumulators exactly — rebuilt Ω, retained
+      // refined flows, rebuilt robustness. At 64 px the overview planes are D = 1
+      // (already full resolution), so the fit (overview) and zoomed (recomputed)
+      // weights renders must agree to the byte.
+      try {
+        const framesL = [refS, mkFrame()];
+        const sessionL = await performInspection(gpu, framesL,
+          { tileSize: srOpts.tileSize, searchDistance: srOpts.searchDistance, refIdx: 0 }, null);
+        sessionL.mergedResult = {
+          width: rs1.width, height: rs1.height, crop: null,
+          kernelParams: rs1.kernelParams,
+          mergeContext: { frameIndices: framesL.map((_, i) => i), zoom: 1 },
+          srDiagnostics: rs1.srDiagnostics,
+        };
+        const fit = await sessionL.renderFrame(1, { mode: 'weights', outWidth: 64, outHeight: 64, alignmentScale: 4 });
+        const hi = await sessionL.renderFrame(1, { mode: 'weights', outWidth: 64, outHeight: 64, alignmentScale: 4, crop: { x: 0, y: 0, w: 1, h: 1 } });
+        let maxDiff = 0;
+        for (let i = 0; i < fit.bitmap.rgba.length; i++) maxDiff = Math.max(maxDiff, Math.abs(fit.bitmap.rgba[i] - hi.bitmap.rgba[i]));
+        t15.hires = {
+          maxDiff,
+          hiIsHiRes: hi.info.includes('full-resolution recompute'),
+          fitIsOverview: fit.info.includes('overview plane'),
+          hiNonBlack: [...hi.bitmap.rgba.filter((_, i) => i % 4 !== 3)].some((v) => v > 0),
+        };
+        sessionL.destroy();
+      } catch (err) {
+        t15.hires = { error: String(err && err.stack || err) };
+      }
       sessionS.destroy();
     }
 
@@ -1419,6 +1497,16 @@ try {
     check('T15 noisy comparison frame keeps the merge finite', out.t15.noisyFinite === 0,
       `nonFinite=${out.t15.noisyFinite}`);
     check('T15 super-res: fresh alignment == inspection-grid reuse (bit-identical)', out.t15.reuseIdentical);
+    check('T15k per-frame merge diagnostics: per-frame planes re-sum to the totals, Σnum/Σden reproduces the output, identical frames split weights 50/50',
+      out.t15.diag && out.t15.diag.framesN === 2 && out.t15.diag.w === out.t15.dims1.w && out.t15.diag.h === out.t15.dims1.h && out.t15.diag.D === 1
+        && out.t15.diag.nonFiniteDg === 0 && out.t15.diag.totalGe0
+        && out.t15.diag.denResidual < 0.5 && out.t15.diag.ratioErr <= 1.0 && out.t15.diag.ratioN > 0
+        && out.t15.diag.halfErr < 0.01,
+      JSON.stringify(out.t15.diag));
+    check('T15l full-res diagnostics recompute (zoomed view) == the merge accumulators (fit overview), rendered via the recompute path',
+      out.t15.hires && !out.t15.hires.error && out.t15.hires.hiIsHiRes && out.t15.hires.fitIsOverview
+        && out.t15.hires.hiNonBlack && out.t15.hires.maxDiff <= 1,
+      JSON.stringify(out.t15.hires));
     console.log('T15 details:', JSON.stringify(out.t15, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
 
     // ---- LK-Reloaded merge (T16) ----

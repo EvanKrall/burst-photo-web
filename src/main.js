@@ -644,12 +644,23 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // thumbnails for its Warped view
     lkrDiagnostics: result.lkrDiagnostics,
     lkrWarped: result.lkrWarped,
+    // Super-resolution merges: the per-frame merge accumulators (numerator Σ w·v /
+    // denominator Σ w per channel, at diagnostic resolution) + the total denominator
+    // + the refined LK grids, powering the inspector's Contribution / Weights /
+    // Sum Weights views (the kernelParams ride along for the zoomed views'
+    // full-resolution recompute of the merge's reference prelude)
+    srDiagnostics: result.srDiagnostics,
+    kernelParams: result.kernelParams,
     exif,
     // sensor-px rect of the frame this result covers (null = whole frame); the DNG
     // writer tags it as a DefaultCrop-origin image and the inspector labels it
     crop,
     // how this result was produced — the Merged-view region update reproduces it
-    mergeContext: { frameIndices: indices, algorithm, zoom, noiseReduction: options.noiseReduction, cropRoi: crop ? { ...cropRoi } : null },
+    // frameIndices is MERGE order — reference first, matching the frames the merge
+    // pipelines actually received (and the slot order of per-frame diagnostics like
+    // lkrDiagnostics/srDiagnostics). The inspector's slot mapping and the LKR/sr
+    // views translate capture idx → merge slot with indexOf on this list.
+    mergeContext: { frameIndices: ordered, algorithm, zoom, noiseReduction: options.noiseReduction, cropRoi: crop ? { ...cropRoi } : null },
   };
 }
 

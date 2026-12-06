@@ -54,8 +54,12 @@
 //
 // returns { width: W·zoom, height: H·zoom, pixels: Uint16Array (interleaved
 //          RGB), timings, zoom, noise: {alpha, beta, snr}, kernelParams,
-//          flows: [Float32Array per comparison frame] } — output is LINEAR
-//          RGB in raw units (black pedestal retained), NOT a Bayer mosaic.
+//          flows: [Float32Array per comparison frame], srDiagnostics } — output is
+//          LINEAR RGB in raw units (black pedestal retained), NOT a Bayer mosaic.
+//          srDiagnostics holds the per-frame merge accumulators (numerator Σ w·v /
+//          denominator Σ w per channel, box-downsampled to a diagnostic resolution)
+//          + the total denominator — the inspector's Contribution/Weights/Σ Weights
+//          views render these to diagnose per-frame weight/contribution anomalies.
 
 import { packUniforms } from './gpu.js';
 import {
@@ -81,6 +85,14 @@ const GATHER_RADIUS = 1;   // paper: 3×3 Bayer samples (2 → 5×5, as in the C
 // the far-side sample's blend rises from 1e-14 to 3e-4).
 const KERNEL_SIGMA_MIN = 0.25;
 const DIAG = false;        // true: also read back the pre-LK flow grids (flows[].initial)
+// Brightness bins of the GAT gain LUT (merge + inspector diagnostics recompute share it)
+const GAT_LUT_BINS = 128;
+// Per-frame merge diagnostics (inspector Contribution / Weights / Σ Weights tabs):
+// the strip accumulators are box-downsampled to ≈ this width and read back after
+// every frame's merge dispatches (13 frames × 2 planes at full 2× output resolution
+// would be several GB — at diagnostic resolution they are ~10 MB each). Override the
+// width with options.diagWidth (tests use D = 1 exactness on small frames).
+const SR_DIAG_TARGET_W = 1024;
 export const ROBUSTNESS = { t: 0.12, s_static: 12, s_motion: 2, m_th: 0.8 }; // level-0 px units
 // SNR-dependent kernel tuning (lerp over SNR ∈ [6, 30] dB — supplemental
 // material values as published by the numba reference implementation)
@@ -155,6 +167,27 @@ export function calibrateGatGains(chk, bins) {
   return { gains, preSigma, target: Math.sqrt(TARGET) };
 }
 
+/**
+ * Shared display scale for the diagnostic views: a high percentile of the pooled
+ * per-channel values (channel max per sampled texel) across ALL planes — one scale
+ * per view kind, so frames render brightness-comparable (like the inspector's
+ * shared difference scale). Subsamples to ≤ ~50k texels per plane for speed.
+ */
+function srDiagWhite(planes, p = 0.995) {
+  const samples = [];
+  const nTex = planes[0].length / 4;
+  const stride = Math.max(1, Math.floor(nTex / 50000));
+  for (const pl of planes) {
+    for (let i = 0; i < nTex; i += stride) {
+      const b = i * 4;
+      const v = Math.max(pl[b], pl[b + 1], pl[b + 2]);
+      if (Number.isFinite(v) && v > 0) samples.push(v);
+    }
+  }
+  samples.sort((a, b) => a - b);
+  return Math.max(1e-6, samples.length ? samples[Math.min(samples.length - 1, Math.floor(samples.length * p))] : 1);
+}
+
 // ---- thin GPU-stage wrappers ------------------------------------------------
 
 function blurRGBA(gpu, plane, direction) {
@@ -166,18 +199,121 @@ function blurRGBA(gpu, plane, direction) {
   return out;
 }
 
-function mergeDispatch(gpu, plane, grid, omega, rob, num, den, p, strip) {
+// The gather-merge dispatch (kernel sr_merge). `p.x0`/`p.x1` bound the output-pixel
+// window written into num/den (buffers of (strip.y1−strip.y0)×(p.x1−p.x0) texels):
+// the merge itself passes the full width, the inspector's per-pixel diagnostics
+// recompute passes the visible band. Exported for the diagnostics path in inspect.js.
+export function srMergeDispatch(gpu, plane, grid, omega, rob, num, den, p, strip) {
   gpu.dispatch('sr_merge',
     [{ buffer: plane.buf }, { buffer: grid.buf }, { buffer: omega.buf }, { buffer: rob.buf },
      { buffer: num.buf }, { buffer: den.buf },
      { buffer: packUniforms(
-       [...Array(16).fill('i32'), ...Array(36).fill('i32'), 'i32'],
+       [...Array(16).fill('i32'), ...Array(36).fill('i32'), 'i32', 'i32', 'i32'],
        [p.W, p.H, p.padX, p.padY, p.outW, strip.y0, strip.y1, p.zoom,
         p.nTilesX, p.nTilesY, p.tileSensor, p.downscale, p.guideW, p.guideH, p.isRef,
         p.mosaic, ...Array.from({ length: 36 }, (_, i) => p.cfa[i % p.cfa.length] | 0),
-        p.radius]) }],
-    groups(p.outW, strip.y1 - strip.y0));
+        p.radius, p.x0, p.x1]) }],
+    groups(p.x1 - p.x0, strip.y1 - strip.y0));
 }
+
+/**
+ * Rebuild the merge's reference-side state (inspector diagnostics recompute):
+ * the SAME deterministic chain as alignMergeSuperres's prelude — guide, noise-model
+ * fit, GAT ×2 with empirical gain calibration, kernel-covariance Ω — plus the
+ * robustness statistics. Consumes only the reference frame + retained merge params
+ * (kernelParams from the payload), so the rebuilt Ω matches the merge's bit-exactly.
+ * Destroys every intermediate; callers own the returned planes.
+ */
+export async function buildSrReferenceDiagnostics(gpu, refFrame, { padX, padY, white, kernelParams }) {
+  const W = refFrame.width, H = refFrame.height;
+  const mosaic = refFrame.mosaic ?? 2;
+  const cfa = Array.isArray(refFrame.cfa) && refFrame.cfa.length === mosaic * mosaic
+    ? refFrame.cfa
+    : (mosaic === 2 ? [0, 1, 1, 2] : null);
+  if (!cfa) throw new Error('buildSrReferenceDiagnostics: frame has no mosaic² CFA table');
+  const blackMean = Math.max(0, refFrame.blackLevel.reduce((a, b) => a + b, 0) / refFrame.blackLevel.length);
+
+  const refPadded = await prepareFrame(gpu, refFrame, padX, padY);
+  const gw = Math.floor(W / mosaic), gh = Math.floor(H / mosaic);
+  const guideUniforms = packUniforms(
+    ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
+    [W, H, padX, padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
+  const refGuide = new Plane(gpu.zeros('sr-dg-guide', gw * gh * 16), gw, gh);
+  gpu.dispatch('sr_guide', [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms }], groups(gw, gh));
+
+  // noise-model fit (α, β) over the guide's high-frequency residual
+  const guideBlurred = blurRGBA(gpu, refGuide, 0);
+  const blurred2 = blurRGBA(gpu, guideBlurred, 1);
+  guideBlurred.buf.destroy();
+  const m0 = new Plane(gpu.zeros('sr-dg-m0', gw * gh * 4), gw, gh);
+  const m1 = new Plane(gpu.zeros('sr-dg-m1', gw * gh * 4), gw, gh);
+  const m2 = new Plane(gpu.zeros('sr-dg-m2', gw * gh * 4), gw, gh);
+  const m3 = new Plane(gpu.zeros('sr-dg-m3', gw * gh * 4), gw, gh);
+  gpu.dispatch('sr_noise_moments',
+    [{ buffer: refGuide.buf }, { buffer: blurred2.buf }, { buffer: m0.buf }, { buffer: m1.buf },
+     { buffer: m2.buf }, { buffer: m3.buf },
+     { buffer: packUniforms(['i32', 'i32', 'f32'], [gw, gh, white]) }],
+    groups(gw, gh));
+  blurred2.buf.destroy();
+  const [s0, s1, s2, s3] = await Promise.all([sumToScalar(gpu, m0), sumToScalar(gpu, m1), sumToScalar(gpu, m2), sumToScalar(gpu, m3)]);
+  m0.buf.destroy(); m1.buf.destroy(); m2.buf.destroy(); m3.buf.destroy();
+  const n = gw * gh;
+  const cov = s2 / n - (s0 / n) * (s3 / n);
+  const varMu = Math.max(s1 / n - (s0 / n) * (s0 / n), 1e-12);
+  const alpha = Math.max(0, cov / varMu);
+  const beta = Math.max(1e-8, s3 / n - alpha * (s0 / n));
+
+  // robustness statistics of the reference guide
+  const refMeans = new Plane(gpu.zeros('sr-dg-means', gw * gh * 16), gw, gh);
+  const refVars = new Plane(gpu.zeros('sr-dg-vars', gw * gh * 16), gw, gh);
+  gpu.dispatch('sr_stats',
+    [{ buffer: refGuide.buf }, { buffer: refMeans.buf }, { buffer: refVars.buf },
+     { buffer: packUniforms(['i32', 'i32'], [gw, gh]) }],
+    groups(gw, gh));
+
+  // GAT pass 1 (unit gains) → residual check → empirical per-bin gain LUT → pass 2
+  const gatGuide = new Plane(gpu.zeros('sr-dg-gat', gw * gh * 16), gw, gh);
+  const gatUniforms = (lut) => packUniforms(
+    ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
+    [W, H, padX, padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
+     mosaic * mosaic * Math.max(alpha, 1e-6), mosaic * mosaic * Math.max(beta, 1e-6), white, lut]);
+  const lutA = gpu.storageFromData('sr-dg-lut-a', new Float32Array(GAT_LUT_BINS).fill(1));
+  gpu.dispatch('sr_guide_gat',
+    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(GAT_LUT_BINS) }, { buffer: lutA }],
+    groups(gw, gh));
+  const gatBlur = blurRGBA(gpu, gatGuide, 0);
+  const check = new Plane(gpu.zeros('sr-dg-check', gw * gh * 16), gw, gh);
+  gpu.dispatch('sr_gat_check',
+    [{ buffer: refGuide.buf }, { buffer: gatGuide.buf }, { buffer: gatBlur.buf }, { buffer: check.buf },
+     { buffer: packUniforms(['i32', 'i32', 'f32'], [gw, gh, white]) }],
+    groups(gw, gh));
+  gatBlur.buf.destroy();
+  const chk = new Float32Array(await gpu.readBack(check.buf, gw * gh * 16));
+  check.buf.destroy();
+  refGuide.buf.destroy();
+  const gains = calibrateGatGains(chk, GAT_LUT_BINS).gains;
+  lutA.destroy();
+  const lutB = gpu.storageFromData('sr-dg-lut-b', gains);
+  gpu.dispatch('sr_guide_gat',
+    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(GAT_LUT_BINS) }, { buffer: lutB }],
+    groups(gw, gh));
+  lutB.destroy();
+
+  // kernel covariance Ω from the stabilized guide's structure tensor
+  const omega = new Plane(gpu.zeros('sr-dg-omega', gw * gh * 16), gw, gh);
+  gpu.dispatch('sr_tensor',
+    [{ buffer: gatGuide.buf }, { buffer: omega.buf },
+     { buffer: packUniforms(
+       ['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+       [gw, gh, kernelParams.k_detail, kernelParams.k_denoise, kernelParams.d_th,
+        kernelParams.d_tr, kernelParams.k_stretch, kernelParams.k_shrink, KERNEL_SIGMA_MIN,
+        2 / mosaic]) }],
+    groups(gw, gh));
+  gatGuide.buf.destroy();
+  refPadded.buf.destroy();
+  return { omega, refMeans, refVars, gw, gh, mosaic, cfa, alpha, beta };
+}
+
 
 // ---------------------------------------------------------------------------
 
@@ -285,8 +421,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   // GAT pass 1 with unit gains — the calibration below measures the actual
   // stabilized noise level and turns it into a per-brightness-bin gain LUT
   const gatGuide = new Plane(gpu.zeros('sr-guide-gat', gw * gh * 16), gw, gh);
-  const LUT_BINS = 128;
-  const lutA = gpu.storageFromData('sr-gat-lut-a', new Float32Array(LUT_BINS).fill(1));
+  const lutA = gpu.storageFromData('sr-gat-lut-a', new Float32Array(GAT_LUT_BINS).fill(1));
   // per-sample noise model = block²× the guide fit (the guide luma averages
   // mosaic² independent samples — 4 for a Bayer quad, 36 for an X-Trans cell)
   const gatUniforms = (lut) => packUniforms(
@@ -294,7 +429,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     [W, H, padX, padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
      mosaic * mosaic * Math.max(alpha, 1e-6), mosaic * mosaic * Math.max(beta, 1e-6), white, lut]);
   gpu.dispatch('sr_guide_gat',
-    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(LUT_BINS) }, { buffer: lutA }],
+    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(GAT_LUT_BINS) }, { buffer: lutA }],
     groups(gw, gh));
 
   // Empirical VST calibration: the fitted σ² = α·μ + β cannot separate noise
@@ -318,13 +453,13 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const chk = new Float32Array(await gpu.readBack(check.buf, gw * gh * 16));
   check.buf.destroy();
   refGuide.buf.destroy();
-  const calib = calibrateGatGains(chk, LUT_BINS);
+  const calib = calibrateGatGains(chk, GAT_LUT_BINS);
   lutA.destroy();
   const lutB = gpu.storageFromData('sr-gat-lut-b', calib.gains);
 
   // GAT pass 2 with the calibrated gains, then the tensor
   gpu.dispatch('sr_guide_gat',
-    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(LUT_BINS) }, { buffer: lutB }],
+    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(GAT_LUT_BINS) }, { buffer: lutB }],
     groups(gw, gh));
   if (options.debug) debugGat = calib;
   const omega = new Plane(gpu.zeros('sr-omega', gw * gh * 16), gw, gh);
@@ -359,7 +494,46 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
 
   // ---- output accumulators, strip-tiled to bound memory ----------------------
   const outW = W * zoom, outH = H * zoom;
-  const stripH = Math.max(32, Math.floor(192e6 / (outW * 32)));
+  // ---- per-frame merge diagnostics (inspector Contribution / Weights / Σ Weights)
+  // After each frame's merge dispatches (including the reference), a sr_diag pass
+  // box-downsamples BOTH strip accumulators by D and reads them back; successive
+  // readbacks are differenced on the CPU into per-frame planes (the accumulators are
+  // running sums across frames). The final cumulative den readback is the merged
+  // output's total denominator (Σ_frames w). D caps the diagnostic plane width;
+  // strip heights snap to multiples of D so no strip ever splits a diagnostic row.
+  const diagD = Math.max(1, Math.ceil(outW / (options.diagWidth ?? SR_DIAG_TARGET_W)));
+  const diagW = Math.ceil(outW / diagD), diagH = Math.ceil(outH / diagD);
+  const diagFrames = [];   // slot order (reference first): {num, den} per-frame planes
+  let diagPrevNum = null, diagPrevDen = null; // previous cumulative readbacks
+  const collectSrDiag = async () => {
+    const numDiag = new Plane(gpu.zeros('sr-diag-num', diagW * diagH * 16), diagW, diagH);
+    const denDiag = new Plane(gpu.zeros('sr-diag-den', diagW * diagH * 16), diagW, diagH);
+    for (const strip of strips) {
+      gpu.dispatch('sr_diag',
+        [{ buffer: strip.num.buf }, { buffer: strip.den.buf }, { buffer: numDiag.buf }, { buffer: denDiag.buf },
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
+           [diagW, diagD, outW, strip.y1 - strip.y0, strip.y0 / diagD]) }],
+        [Math.ceil(diagW / 8), Math.ceil(Math.ceil((strip.y1 - strip.y0) / diagD) / 8), 1]);
+    }
+    const numRaw = new Float32Array(await gpu.readBack(numDiag.buf, diagW * diagH * 16));
+    const denRaw = new Float32Array(await gpu.readBack(denDiag.buf, diagW * diagH * 16));
+    numDiag.buf.destroy();
+    denDiag.buf.destroy();
+    // per-frame planes = this frame's cumulative sums − the previous readback's
+    // (the reference frame is the first readback: its planes ARE its contribution)
+    const num = diagPrevNum ? new Float32Array(numRaw.length) : numRaw;
+    const den = diagPrevDen ? new Float32Array(denRaw.length) : denRaw;
+    if (diagPrevNum) {
+      for (let i = 0; i < numRaw.length; i++) {
+        num[i] = numRaw[i] - diagPrevNum[i];
+        den[i] = denRaw[i] - diagPrevDen[i];
+      }
+    }
+    diagFrames.push({ num, den });
+    diagPrevNum = numRaw;
+    diagPrevDen = denRaw;
+  };
+  const stripH = Math.max(diagD, Math.floor(Math.max(32, Math.floor(192e6 / (outW * 32))) / diagD) * diagD);
   const strips = [];
   for (let y0 = 0; y0 < outH; y0 += stripH) {
     const y1 = Math.min(outH, y0 + stripH);
@@ -374,16 +548,18 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     W, H, padX, padY, outW, zoom, nTilesX, nTilesY, tileSensor, downscale,
     guideW: gw, guideH: gh, mosaic, cfa,
     radius: options.gatherRadius ?? GATHER_RADIUS,
+    x0: 0, x1: outW,
   };
 
   // reference frame joins with flow 0 and full confidence (paper: R̂ = 1)
   {
     const tFrame = performance.now();
     for (const strip of strips) {
-      mergeDispatch(gpu, refPadded, zeroGrid, omega, zeroGrid, strip.num, strip.den,
+      srMergeDispatch(gpu, refPadded, zeroGrid, omega, zeroGrid, strip.num, strip.den,
         { ...mergeCommon, isRef: 1 }, strip);
     }
     await device.queue.onSubmittedWorkDone();
+    await collectSrDiag();   // slot 0: the reference's own contribution/weights
     onProgress?.({ stage: 'merge-ref', frame: 1, total: nImages, timings: { prepareMs: 0, alignMs: 0, mergeMs: performance.now() - tFrame, totalMs: performance.now() - tFrame } });
   }
   refPadded.buf.destroy();
@@ -488,9 +664,11 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
 
     // gather-merge into the strip accumulators
     for (const strip of strips) {
-      mergeDispatch(gpu, compPadded, flow, omega, robEroded, strip.num, strip.den,
+      srMergeDispatch(gpu, compPadded, flow, omega, robEroded, strip.num, strip.den,
         { ...mergeCommon, isRef: 0 }, strip);
     }
+    // snapshot this frame's merge accumulators (before the next frame adds to them)
+    await collectSrDiag();
     // retain the final flow grid (small) for diagnostics/tests before freeing
     const texels = new Float32Array(await gpu.readBack(flow.buf, gridBytes));
     flows.push({ texels, w: nTilesX, h: nTilesY, initial: initialTexels });
@@ -537,6 +715,24 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   if (refPyramid) for (const p of refPyramid) p.buf.destroy();
 
   const tEnd = performance.now();
+  // shared display whites for the diagnostic views (one scale per view kind — frames
+  // must stay comparable); totalDen = the last cumulative den readback = Σ_frames w
+  const srDiagnostics = diagFrames.length
+    ? {
+        w: diagW, h: diagH, D: diagD, outW, outH, zoom,
+        frames: diagFrames,
+        totalDen: diagPrevDen,
+        white: {
+          contribution: srDiagWhite(diagFrames.map((f) => f.num)),
+          weights: srDiagWhite(diagFrames.map((f) => f.den)),
+          sumWeights: srDiagWhite([diagPrevDen]),
+        },
+        // the refined LK grids the merge consumed (per comparison frame, slot =
+        // frameIndex − 1) — the full-resolution diagnostics recompute reuses them so
+        // its accumulators match the merge's exactly
+        flows: flows.map(({ texels, w, h }) => ({ texels, w, h })),
+      }
+    : undefined;
   return {
     width: outW,
     height: outH,
@@ -553,6 +749,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     kernelParams: kParams,
     robustness: ROBUSTNESS,
     flows,
+    srDiagnostics,
     debug: options.debug ? { omega: debugOmega, gat: debugGat, guideW: gw, guideH: gh, padX, padY, tileSize: tileSensor, nTilesX, nTilesY } : undefined,
   };
 }

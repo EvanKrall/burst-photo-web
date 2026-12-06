@@ -213,7 +213,7 @@ dist/ contains exactly what a web server needs:
 ```
 dist/
 ├── index.html
-├── src/                    # the 8 JS modules, unchanged
+├── src/                    # the JS modules, unchanged
 └── vendor/flashraw/dist/   # flashraw JS glue + .wasm binaries
 ```
 

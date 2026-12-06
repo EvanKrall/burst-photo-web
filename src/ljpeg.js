@@ -69,13 +69,81 @@ function predict(predictor, hasLeft, hasUp, Ra, Rb, Rc, base) {
 // (each sample overwrites its slot), so it is exactly the previous row when
 // the next row starts. Residuals are reduced modulo 2^P into signed range
 // (§H.1.2.2 "modulo difference"), which keeps them in [−2^(P−1), 2^(P−1)−1].
-function scanPass(pixels, width, components, predictor, precision, y0, y1, sink) {
+// Reusable per-scan row history. It never needs clearing between restart
+// intervals or between passes: the first row of an interval only ever reads
+// `left` (written in the same row), and every later row reads slots that the
+// previous row has already overwritten. Sharing one instance across the
+// histogram and encode passes removes ~width×components×4 bytes of allocation
+// per restart interval (~250 MB of churn for a 104 Mpx linear DNG).
+function makeScanHistory(width, components) {
+  const up = [];
+  for (let c = 0; c < components; c++) up.push(new Int32Array(width));
+  return { up, left: new Int32Array(components) };
+}
+
+// Predictor 1 (Ra, i.e. left) fast path. This is the predictor DNG raw always
+// uses, so the generic 7-way predictor dispatch can be specialized: within a
+// restart interval every sample but the first column predicts from `left`,
+// and the first column predicts from `base` on the first row / `up[0]` after.
+function scanPass1(pixels, width, components, precision, y0, y1, sink, hist) {
+  const base = 1 << (precision - 1);
+  const mask = (1 << precision) - 1;
+  const up = hist.up;
+  const left = hist.left;
+  if (y0 >= y1) return;
+
+  // first row of the interval: no row above
+  let row = y0 * width * components;
+  for (let c = 0; c < components; c++) {
+    const s = pixels[row + c];
+    const md = (s - base) & mask;
+    sink.diff(c, md >= base ? md - mask - 1 : md);
+    left[c] = s;
+    up[c][0] = s;
+  }
+  for (let x = 1; x < width; x++) {
+    const px = row + x * components;
+    for (let c = 0; c < components; c++) {
+      const s = pixels[px + c];
+      const md = (s - left[c]) & mask;
+      sink.diff(c, md >= base ? md - mask - 1 : md);
+      left[c] = s;
+      up[c][x] = s;
+    }
+  }
+
+  for (let y = y0 + 1; y < y1; y++) {
+    row = y * width * components;
+    // first column predicts from the row above
+    for (let c = 0; c < components; c++) {
+      const s = pixels[row + c];
+      const u = up[c];
+      const md = (s - u[0]) & mask;
+      sink.diff(c, md >= base ? md - mask - 1 : md);
+      left[c] = s;
+      u[0] = s;
+    }
+    for (let x = 1; x < width; x++) {
+      const px = row + x * components;
+      for (let c = 0; c < components; c++) {
+        const s = pixels[px + c];
+        const md = (s - left[c]) & mask;
+        sink.diff(c, md >= base ? md - mask - 1 : md);
+        left[c] = s;
+        up[c][x] = s;
+      }
+    }
+  }
+}
+
+// Generic path for predictors 2..7.
+function scanPass(pixels, width, components, predictor, precision, y0, y1, sink, hist) {
+  if (predictor === 1) return scanPass1(pixels, width, components, precision, y0, y1, sink, hist);
   const base = 1 << (precision - 1);
   const mask = (1 << precision) - 1;
   const half = base;
-  const up = [];
-  for (let c = 0; c < components; c++) up.push(new Int32Array(width));
-  const left = new Int32Array(components);
+  const up = hist.up;
+  const left = hist.left;
   for (let y = y0; y < y1; y++) {
     const row = y * width * components;
     for (let x = 0; x < width; x++) {
@@ -113,24 +181,31 @@ class HistSink {
 // emits (~d) low sss bits, sss = bit length of |d|). Residuals arrive in
 // signed mod-2^P range, so the only sss == 16 case is d = −2^15, which every
 // 16-bit lossless decoder decodes from the symbol alone — no modifier bits.
+// Tables are flattened to per-component typed arrays (c*17 + sss) so the hot
+// path has no object/array-of-arrays indirection, and the symbol code and its
+// modifier bits go out in a single put2().
 class EncodeSink {
-  constructor(tables, bw) {
-    this.tables = tables;
+  constructor(codes, lengths, bw) {
+    this.codes = codes;
+    this.lengths = lengths;
     this.bw = bw;
   }
   diff(c, d) {
-    const { codes, lengths } = this.tables[c];
+    const base = c * 17;
+    const codes = this.codes;
+    const lengths = this.lengths;
     const bw = this.bw;
     if (d === 0) {
-      bw.put(codes[0], lengths[0]);
+      bw.put(codes[base], lengths[base]);
       return;
     }
     const a = d < 0 ? -d : d;
     const sss = 32 - Math.clz32(a);
-    bw.put(codes[sss], lengths[sss]);
     if (d > 0 || sss < 16) {
       const mask = (1 << sss) - 1;
-      bw.put(d > 0 ? (a & mask) : (~a & mask), sss);
+      bw.put2(codes[base + sss], lengths[base + sss], d > 0 ? (a & mask) : (~a & mask), sss);
+    } else {
+      bw.put(codes[base + sss], lengths[base + sss]);
     }
   }
 }
@@ -156,18 +231,36 @@ class BitWriter {
   put(code, nBits) {
     this.acc = ((this.acc << nBits) | code) >>> 0;
     this.n += nBits;
-    if (this.n >= 8) {
-      this._ensure(8);
-      const buf = this.buf;
-      let p = this.len;
-      while (this.n >= 8) {
-        this.n -= 8;
-        const b = (this.acc >>> this.n) & 0xff;
-        buf[p++] = b;
-        if (b === 0xff) buf[p++] = 0; // entropy-segment byte stuffing
-      }
-      this.len = p;
+    if (this.n >= 8) this._drain();
+  }
+  // Two consecutive code fragments (a Huffman symbol followed by its modifier
+  // bits) without an intermediate capacity check. Fragments are merged into a
+  // single accumulator update whenever the pending bits plus both fragments
+  // fit in 31 bits — always true here, since _drain leaves < 8 pending and
+  // Huffman + modifier lengths top out at 16 + 15. The general fallback keeps
+  // this correct for any caller.
+  put2(c1, n1, c2, n2) {
+    const total = n1 + n2;
+    if (this.n + total <= 31) {
+      this.acc = ((this.acc << total) | (c1 << n2) | c2) >>> 0;
+      this.n += total;
+      if (this.n >= 8) this._drain();
+    } else {
+      this.put(c1, n1);
+      this.put(c2, n2);
     }
+  }
+  _drain() {
+    this._ensure(8);
+    const buf = this.buf;
+    let p = this.len;
+    while (this.n >= 8) {
+      this.n -= 8;
+      const b = (this.acc >>> this.n) & 0xff;
+      buf[p++] = b;
+      if (b === 0xff) buf[p++] = 0; // entropy-segment byte stuffing
+    }
+    this.len = p;
   }
   flush() { // pad the final partial byte with 1-bits (T.81 B.1.1.5)
     if (this.n > 0) this.put((1 << (8 - this.n)) - 1, 8 - this.n);
@@ -283,9 +376,10 @@ function pickPredictor(pixels, width, height, components, precision) {
   const y0 = Math.max(1, Math.min(height - band, height >> 2));
   const y1 = Math.min(height, y0 + band);
   const costs = [];
+  const hist = makeScanHistory(width, components);
   for (let p = 1; p <= 7; p++) {
     const sink = new HistSink(components);
-    scanPass(pixels, width, components, p, precision, y0, y1, sink);
+    scanPass(pixels, width, components, p, precision, y0, y1, sink, hist);
     let cost = 0;
     for (let c = 0; c < components; c++) {
       const { lengths } = buildHuffmanTable(sink.freqs[c]);
@@ -376,9 +470,10 @@ export function encodeLosslessJPEG(pixels, { width, height, components = 1, prec
   // the encoder would emit an undecodable stream (modifier bits without a
   // code). Also validates the sample range for the given precision.
   const hist = new HistSink(components);
+  const scanHist = makeScanHistory(width, components);
   timed(profile, 'ljpeg.histogram', () => {
     for (let y = 0; y < height; y += restartRows) {
-      scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows), hist);
+      scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows), hist, scanHist);
     }
   });
   const maxVal = (1 << precision) - 1;
@@ -396,6 +491,13 @@ export function encodeLosslessJPEG(pixels, { width, height, components = 1, prec
   // per-component optimal Huffman tables
   const tables = [];
   for (let c = 0; c < components; c++) tables.push(buildHuffmanTable(hist.freqs[c]));
+  // flattened copies for the entropy pass (see EncodeSink)
+  const encCodes = new Uint16Array(components * 17);
+  const encLengths = new Uint8Array(components * 17);
+  for (let c = 0; c < components; c++) {
+    encCodes.set(tables[c].codes, c * 17);
+    encLengths.set(tables[c].lengths, c * 17);
+  }
 
   // ---- markers: SOI | SOF3 | DHT×Nf | SOS ----
   const head = [];
@@ -432,7 +534,7 @@ export function encodeLosslessJPEG(pixels, { width, height, components = 1, prec
   timed(profile, 'ljpeg.encode', () => {
     for (let y = 0; y < height; y += restartRows) {
       scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows),
-        new EncodeSink(tables, bw));
+        new EncodeSink(encCodes, encLengths, bw), scanHist);
       bw.flush();
       if (y + restartRows < height) {
         bw.marker(0xff, 0xd0 + ((y / restartRows) & 7)); // RSTn

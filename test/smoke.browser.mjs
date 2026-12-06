@@ -708,8 +708,10 @@ try {
       }
 
       // T15i: the Noise reduction select drives the SR kernel scale — NR 13 (the
-      // default) reproduces the paper's tuned widths; widths shrink/grow
-      // symmetrically around it (2^((NR−13)/10)) for BOTH branches of the law
+      // default) reproduces the paper's tuned widths; effective widths shrink/grow
+      // symmetrically around it (2^((NR−13)/10)) for BOTH branches of the law.
+      // k_detail carries the scale; k_denoise is a ratio under it, so the
+      // effective denoise width is their product.
       {
         const base = rs1.kernelParams;
         const lo = (await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, noiseReduction: 0 }, null)).kernelParams;
@@ -717,6 +719,8 @@ try {
         t15.nrScale = {
           base_kd: base.k_detail, lo_kd: lo.k_detail, hi_kd: hi.k_detail,
           base_kn: base.k_denoise, lo_kn: lo.k_denoise, hi_kn: hi.k_denoise,
+          base_dn: base.k_detail * base.k_denoise,
+          lo_dn: lo.k_detail * lo.k_denoise, hi_dn: hi.k_detail * hi.k_denoise,
         };
       }
 
@@ -1608,11 +1612,14 @@ try {
       JSON.stringify(out.t15.padded));
     check('T15i Noise reduction drives the SR kernel scale (2^((NR-13)/10))',
       (() => {
-        const { base_kd, lo_kd, hi_kd, base_kn, lo_kn, hi_kn } = out.t15.nrScale;
+        const { base_kd, lo_kd, hi_kd, base_kn, lo_kn, hi_kn, base_dn, lo_dn, hi_dn } = out.t15.nrScale;
         const rLo = 2 ** ((0 - 13) / 10), rHi = 2 ** ((23 - 13) / 10);
         const near = (a, b) => Math.abs(a - b) < 1e-3 * Math.max(1, b);
+        // k_detail carries the scale; k_denoise is a ratio (unchanged), and the
+        // effective denoise width k_detail·k_denoise scales linearly with it.
         return near(lo_kd, base_kd * rLo) && near(hi_kd, base_kd * rHi) &&
-               near(lo_kn, base_kn * rLo) && near(hi_kn, base_kn * rHi);
+               near(lo_kn, base_kn) && near(hi_kn, base_kn) &&
+               near(lo_dn, base_dn * rLo) && near(hi_dn, base_dn * rHi);
       })(),
       JSON.stringify(out.t15.nrScale, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
     check('T15j kernel σ floor: every Ω eigenvalue ≥ KERNEL_SIGMA_MIN² at NR 0',

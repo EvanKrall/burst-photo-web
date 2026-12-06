@@ -108,13 +108,15 @@ export const SR_AREA_MAX = 2.0;
 const lerpSNR = (snr, lo, hi) => lo + (hi - lo) * Math.min(1, Math.max(0, (snr - 6) / 24));
 
 // Kernel-law base widths for a given SNR estimate (§7.2 tuning, linear in
-// [6,30] dB), scaled by `kernelScale`. Both k_detail and k_denoise scale — the
-// noise-reduction control must shrink the wide denoise branch too, or lowering
-// NR would leave flat areas blurred while only edges sharpen.
+// [6,30] dB), scaled by `kernelScale`. Only k_detail scales: k_denoise is a
+// ratio folded under k_detail in both k1 and k2 — k_detail·((1−D)·f + D·k_denoise)
+// — so scaling it too would make the denoise branch scale quadratically. With
+// k_detail alone scaling, both the detail and denoise branches still scale
+// linearly with the noise-reduction control.
 function srKernelParams(snr, kernelScale = 1) {
   return {
     k_detail: kernelScale * lerpSNR(snr, 0.33, 0.25),
-    k_denoise: kernelScale * lerpSNR(snr, 5.0, 3.0),
+    k_denoise: lerpSNR(snr, 5.0, 3.0),
     d_th: lerpSNR(snr, 0.81, 0.71),
     d_tr: lerpSNR(snr, 1.24, 1.0),
     k_stretch: 4.0,

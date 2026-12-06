@@ -439,7 +439,127 @@ function emitDht(head, table, id) {
  * }
  * @returns {Uint8Array} complete JPEG stream (SOI … EOI)
  */
-export function encodeLosslessJPEG(pixels, { width, height, components = 1, precision = 16, predictor = 'auto', restartRows: restartRowsOpt, profile = null } = {}) {
+export function encodeLosslessJPEG(pixels, opts = {}) {
+  const { width, height, components = 1, precision = 16, predictor = 'auto', restartRows: restartRowsOpt, profile = null } = opts;
+  validateEncoding(pixels, width, height, components, precision, predictor);
+  const pred = resolvePredictor(pixels, width, height, components, precision, predictor, profile);
+  const restartRows = restartRowsFor(width, height, restartRowsOpt);
+  const totalIntervals = Math.ceil(height / restartRows);
+  checkPrecisionRange(pixels, precision);
+  const hist = measureHistogram(pixels, width, height, components, pred, precision, restartRows, profile);
+  const { tables, codes, lengths } = buildTables(hist, components);
+  const head = makeHeader(width, height, components, precision, pred, restartRows, tables);
+  const bw = encodeEntropyBand(pixels, {
+    width, components, precision, predictor: pred, restartRows,
+    startInterval: 0, endInterval: totalIntervals, totalIntervals,
+    codes, lengths, sizeHint: pixels.length + 4096, profile,
+  });
+  return timed(profile, 'ljpeg.finalCopy', () => {
+    const out = new Uint8Array(head.length + bw.len + 2);
+    out.set(head, 0);
+    out.set(bw.buf.subarray(0, bw.len), head.length);
+    out[out.length - 2] = 0xff; // EOI
+    out[out.length - 1] = 0xd9;
+    return out;
+  });
+}
+
+/**
+ * Worker-parallel variant of encodeLosslessJPEG. Restart intervals are
+ * independently decodable, so the entropy-coded data can be produced as one
+ * fragment per row band and concatenated between RST markers. Huffman tables
+ * come from the same sampled histogram as the sync path, so the stream is
+ * byte-identical to encodeLosslessJPEG. Falls back to the sync encoder for
+ * small images, a single available core, or if workers cannot start.
+ *
+ * opts.workers forces a worker count (tests use it to exercise the path on
+ * small images); otherwise it is hardwareConcurrency - 1, capped at 8.
+ *
+ * @returns {Promise<Uint8Array>} complete JPEG stream (SOI … EOI)
+ */
+export async function encodeLosslessJPEGParallel(pixels, opts = {}) {
+  const { width, height, components = 1, precision = 16, predictor = 'auto', restartRows: restartRowsOpt, profile = null, workers = 0 } = opts;
+  validateEncoding(pixels, width, height, components, precision, predictor);
+  const pred = resolvePredictor(pixels, width, height, components, precision, predictor, profile);
+  const restartRows = restartRowsFor(width, height, restartRowsOpt);
+  const totalIntervals = Math.ceil(height / restartRows);
+  const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+  const requested = workers > 0 ? workers : Math.min(8, Math.max(1, cores - 1));
+  const workerCount = Math.min(requested, totalIntervals);
+  const worthIt = workers > 0 || (pixels.length >= 8_000_000 && totalIntervals >= workerCount * 2);
+  if (workerCount < 2 || !worthIt) {
+    return encodeLosslessJPEG(pixels, { ...opts, predictor: pred });
+  }
+
+  checkPrecisionRange(pixels, precision);
+  const hist = measureHistogram(pixels, width, height, components, pred, precision, restartRows, profile);
+  const { tables, codes, lengths } = buildTables(hist, components);
+  const head = makeHeader(width, height, components, precision, pred, restartRows, tables);
+
+  const per = Math.ceil(totalIntervals / workerCount);
+  const bands = [];
+  for (let start = 0; start < totalIntervals; start += per) {
+    bands.push({ start, end: Math.min(totalIntervals, start + per) });
+  }
+
+  const spawn = async () => {
+    const url = new URL('./ljpeg_worker.js', import.meta.url);
+    if (typeof Worker !== 'undefined') return new Worker(url, { type: 'module' });
+    const { Worker: NodeWorker } = await import('node:worker_threads');
+    return new NodeWorker(url);
+  };
+
+  const live = [];
+  try {
+    for (const band of bands) live.push(await spawn());
+  } catch {
+    for (const w of live) w.terminate();
+    return encodeLosslessJPEG(pixels, { ...opts, predictor: pred });
+  }
+
+  const tCopy = profile ? performance.now() : 0;
+  const replies = bands.map((band, i) => {
+    const row0 = band.start * restartRows;
+    const row1 = Math.min(height, band.end * restartRows);
+    const bandPixels = pixels.slice(row0 * width * components, row1 * width * components);
+    const reply = workerReply(live[i]);
+    live[i].postMessage({
+      pixels: bandPixels, width, components, precision, predictor: pred, restartRows,
+      startInterval: band.start, endInterval: band.end, totalIntervals, codes, lengths,
+      // keep the workers' bit buffers small; the writer doubles if needed
+      sizeHint: Math.max(1 << 16, Math.ceil(bandPixels.length * 0.5) + 4096),
+    }, [bandPixels.buffer]);
+    return reply.then((msg) => {
+      live[i].terminate();
+      return msg.bytes;
+    });
+  });
+  if (profile) profile['ljpeg.bandCopy'] = (profile['ljpeg.bandCopy'] || 0) + (performance.now() - tCopy);
+
+  const tEncode = profile ? performance.now() : 0;
+  let parts;
+  try {
+    parts = await Promise.all(replies);
+  } catch {
+    for (const w of live) w.terminate();
+    return encodeLosslessJPEG(pixels, { ...opts, predictor: pred });
+  }
+  if (profile) profile['ljpeg.encode'] = (profile['ljpeg.encode'] || 0) + (performance.now() - tEncode);
+
+  return timed(profile, 'ljpeg.finalCopy', () => {
+    let entropyLen = 0;
+    for (const p of parts) entropyLen += p.length;
+    const out = new Uint8Array(head.length + entropyLen + 2);
+    out.set(head, 0);
+    let off = head.length;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    out[out.length - 2] = 0xff; // EOI
+    out[out.length - 1] = 0xd9;
+    return out;
+  });
+}
+
+function validateEncoding(pixels, width, height, components, precision, predictor) {
   if (!(Number.isInteger(width) && width >= 1) || !(Number.isInteger(height) && height >= 1)) {
     throw new Error(`ljpeg: bad dimensions ${width}×${height}`);
   }
@@ -455,33 +575,46 @@ export function encodeLosslessJPEG(pixels, { width, height, components = 1, prec
   if (pixels.length !== width * height * components) {
     throw new Error(`ljpeg: expected ${width * height * components} samples, got ${pixels.length}`);
   }
+}
 
-  const pred = predictor === 'auto'
+function resolvePredictor(pixels, width, height, components, precision, predictor, profile) {
+  return predictor === 'auto'
     ? timed(profile, 'ljpeg.pickPredictor', () => pickPredictor(pixels, width, height, components, precision))
     : predictor;
+}
 
-  // Restart interval: rows per interval, small enough that rows × width (the
-  // MCU count between RST markers) fits the DRI segment's 16-bit Ri field.
-  // Restart intervals are always emitted: flashraw's restart-free parallel
-  // decoder stalls on large streams, and both Adobe DNG Converter and Canon
-  // CR2 raw always use restart markers too.
-  const restartRows = restartRowsOpt > 0
+function restartRowsFor(width, height, restartRowsOpt) {
+  // small enough that rows × width (the MCU count between RST markers) fits
+  // the DRI segment's 16-bit Ri field
+  return restartRowsOpt > 0
     ? Math.min(restartRowsOpt, Math.max(1, Math.floor(65535 / width)))
     : Math.max(1, Math.min(8, Math.floor(65535 / width), height));
+}
 
-  // histogram pass — MUST apply the same restart-interval resets as the
-  // encode pass below: residuals that only occur at interval boundaries (the
-  // base-predicted first sample of each interval) would otherwise be missing
-  // from the histogram, their category would get no Huffman code at all, and
-  // the encoder would emit an undecodable stream (modifier bits without a
-  // code). Also validates the sample range for the given precision.
-  //
-  // The table only needs the residual *distribution*, not every residual, so
-  // large images measure a spread of whole restart intervals (each scanned with
-  // its normal reset, exactly like the real stream) instead of all of them.
-  // Every category is then forced into the table below, so a residual that the
-  // sample happened to miss still has a code — sampling can cost a few bits of
-  // optimality but never decodability.
+function checkPrecisionRange(pixels, precision) {
+  if (precision >= 16) return;
+  const maxVal = (1 << precision) - 1;
+  // with full-precision predictions the modulo residual can land in any
+  // category up to P regardless of the samples' range, so histogram categories
+  // alone cannot catch out-of-range samples — check directly
+  for (let i = 0; i < pixels.length; i++) {
+    if (pixels[i] > maxVal) {
+      throw new Error(`ljpeg: samples exceed the ${precision}-bit range (max ${maxVal})`);
+    }
+  }
+}
+
+// Fill a per-component residual histogram. MUST apply the same restart-interval
+// resets as the encode pass: residuals that only occur at interval boundaries
+// (the base-predicted first sample of each interval) would otherwise be missing,
+// their category would get no Huffman code, and the encoder would emit an
+// undecodable stream (modifier bits without a code).
+//
+// The table only needs the residual *distribution*, so large images measure a
+// spread of whole restart intervals instead of all of them. Every category is
+// then forced into the table, so a residual the sample missed still has a code:
+// sampling can cost a few bits of optimality but never decodability.
+function measureHistogram(pixels, width, height, components, pred, precision, restartRows, profile) {
   const hist = new HistSink(components);
   const scanHist = makeScanHistory(width, components);
   const intervalCount = Math.ceil(height / restartRows);
@@ -508,29 +641,23 @@ export function encodeLosslessJPEG(pixels, { width, height, components = 1, prec
       }
     }
   });
-  const maxVal = (1 << precision) - 1;
-  if (precision < 16) {
-    // with full-precision predictions the modulo residual can land in any
-    // category up to P regardless of the samples' range, so histogram
-    // categories alone cannot catch out-of-range samples — check directly
-    for (let i = 0; i < pixels.length; i++) {
-      if (pixels[i] > maxVal) {
-        throw new Error(`ljpeg: samples exceed the ${precision}-bit range (max ${maxVal})`);
-      }
-    }
-  }
+  return hist;
+}
 
-  // per-component optimal Huffman tables
+function buildTables(hist, components) {
   const tables = [];
   for (let c = 0; c < components; c++) tables.push(buildHuffmanTable(hist.freqs[c]));
   // flattened copies for the entropy pass (see EncodeSink)
-  const encCodes = new Uint16Array(components * 17);
-  const encLengths = new Uint8Array(components * 17);
+  const codes = new Uint16Array(components * 17);
+  const lengths = new Uint8Array(components * 17);
   for (let c = 0; c < components; c++) {
-    encCodes.set(tables[c].codes, c * 17);
-    encLengths.set(tables[c].lengths, c * 17);
+    codes.set(tables[c].codes, c * 17);
+    lengths.set(tables[c].lengths, c * 17);
   }
+  return { tables, codes, lengths };
+}
 
+function makeHeader(width, height, components, precision, pred, restartRows, tables) {
   // ---- markers: SOI | SOF3 | DHT×Nf | SOS ----
   const head = [];
   head.push(0xff, 0xd8); // SOI
@@ -542,7 +669,7 @@ export function encodeLosslessJPEG(pixels, { width, height, components = 1, prec
   head.push(components);
   for (let i = 0; i < components; i++) head.push(i + 1, 0x11, i); // C, H₁V₁ (no subsampling), Tq
   for (let i = 0; i < components; i++) emitDht(head, tables[i], i);
-  // DRI: restart every few MCU rows (see restartRows above). The interval (in
+  // DRI: restart every few MCU rows (see restartRowsFor). The interval (in
   // MCUs = pixels for a 1×1 interleaved stream) lets decoders — flashraw's
   // parallel lossless JPEG decoder in particular — split the image into
   // independently decodable row bands; without restart markers its band
@@ -559,28 +686,41 @@ export function encodeLosslessJPEG(pixels, { width, height, components = 1, prec
   head.push(components);
   for (let i = 0; i < components; i++) head.push(i + 1, i << 4); // Cs, Td = i, Ta = 0
   head.push(pred, 0, 0); // Ss = predictor, Se = 0, AhAl = 0
+  return head;
+}
 
-  // ---- entropy-coded data, one restart interval at a time ----
-  const bw = timed(profile, 'ljpeg.bwAlloc', () =>
-    new BitWriter(Math.max(1 << 16, pixels.length + 4096)));
+// Entropy-encode the restart intervals [startInterval, endInterval) of a pixel
+// buffer that starts at the band's first row. Emits an RST marker after every
+// interval except the image's final one, so bands concatenate directly. This is
+// the unit the workers run; the sync encoder calls it once for the whole image.
+export function encodeEntropyBand(pixels, {
+  width, components, precision, predictor, restartRows,
+  startInterval, endInterval, totalIntervals, codes, lengths, sizeHint, profile = null,
+}) {
+  const rows = Math.ceil(pixels.length / (width * components));
+  const bw = timed(profile, 'ljpeg.bwAlloc', () => new BitWriter(Math.max(1 << 16, sizeHint ?? pixels.length + 4096)));
+  const scanHist = makeScanHistory(width, components);
   timed(profile, 'ljpeg.encode', () => {
-    for (let y = 0; y < height; y += restartRows) {
-      scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows),
-        new EncodeSink(encCodes, encLengths, bw), scanHist);
+    for (let iv = startInterval; iv < endInterval; iv++) {
+      const y = (iv - startInterval) * restartRows;
+      const y1 = Math.min(rows, y + restartRows);
+      scanPass(pixels, width, components, predictor, precision, y, y1,
+        new EncodeSink(codes, lengths, bw), scanHist);
       bw.flush();
-      if (y + restartRows < height) {
-        bw.marker(0xff, 0xd0 + ((y / restartRows) & 7)); // RSTn
-      }
+      if (iv < totalIntervals - 1) bw.marker(0xff, 0xd0 + (iv & 7)); // RSTn
     }
   });
+  return bw;
+}
 
-  const out = timed(profile, 'ljpeg.finalCopy', () => {
-    const o = new Uint8Array(head.length + bw.len + 2);
-    o.set(head, 0);
-    o.set(bw.buf.subarray(0, bw.len), head.length);
-    o[o.length - 2] = 0xff; // EOI
-    o[o.length - 1] = 0xd9;
-    return o;
+function workerReply(worker) {
+  return new Promise((resolve, reject) => {
+    if (typeof worker.addEventListener === 'function') {
+      worker.addEventListener('message', (e) => resolve(e.data), { once: true });
+      worker.addEventListener('error', (e) => reject(e.error ?? new Error(e.message ?? 'ljpeg worker error')), { once: true });
+    } else {
+      worker.once('message', resolve);
+      worker.once('error', reject);
+    }
   });
-  return out;
 }

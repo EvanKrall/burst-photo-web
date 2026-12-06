@@ -15,7 +15,7 @@
 
 import { FlashRaw } from 'flashraw';
 import { writeDNG } from '../src/dng_writer.js';
-import { encodeLosslessJPEG } from '../src/ljpeg.js';
+import { encodeLosslessJPEG, encodeLosslessJPEGParallel } from '../src/ljpeg.js';
 
 let failures = 0;
 const check = (label, ok, detail = '') => {
@@ -383,6 +383,23 @@ await roundtrip('odd dimensions (29×17)', mkLinearRGB(29, 17), LIN_META(29, 17)
   let same = a.length === b.length;
   for (let i = 0; same && i < a.length; i++) same = a[i] === b[i];
   check('encoding is deterministic (same input → same bytes)', same);
+}
+
+// ---- worker-parallel encoding: one fragment per restart-interval band ----
+// The RST boundaries make bands independent, so the parallel stream must be
+// bit-for-bit identical to the sync one for every predictor (the workers only
+// change where the work runs, not the Huffman tables or residuals).
+{
+  const W = 320, H = 192;
+  const px = mkLinearRGB(W, H, { seed: 11 });
+  for (const predictor of [1, 2, 7]) {
+    const opts = { width: W, height: H, components: 3, predictor };
+    const sync = encodeLosslessJPEG(px, opts);
+    const par = await encodeLosslessJPEGParallel(px, { ...opts, workers: 3 });
+    let same = sync.length === par.length;
+    for (let i = 0; same && i < sync.length; i++) same = sync[i] === par[i];
+    check(`parallel encode (workers=3, predictor ${predictor}) is byte-identical`, same, `${sync.length} B`);
+  }
 }
 
 // ---- single-component Bayer raw can also be LJPEG-compressed ----

@@ -45,7 +45,7 @@
 // @returns {Promise<Uint8Array>} DNG file bytes
 
 import { developPreview } from './raw.js'; // lazy cycle: raw.js needs writeDNG for developBayer
-import { encodeLosslessJPEG } from './ljpeg.js';
+import { encodeLosslessJPEG, encodeLosslessJPEGParallel } from './ljpeg.js';
 
 // TIFF field types
 const BYTE = 1, ASCII = 2, SHORT = 3, LONG = 4, RATIONAL = 5, UNDEFINED = 7, SRATIONAL = 10;
@@ -137,7 +137,23 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
   if (rawCompression !== 'ljpeg' && rawCompression !== 'none') {
     throw new Error(`writeDNG: compression must be 'auto' | 'ljpeg' | 'none', got ${compression}`);
   }
-  return buildDng(pixels, meta, thumb, { compression: rawCompression, predictor, restartRows, profile });
+  // Compress before layout: the stream length feeds the IFD/strip sizes, and
+  // the worker-parallel encoder is async. buildDng still handles the sync case
+  // (used by the thumbnail's temporary Bayer DNG).
+  let rawStream = null;
+  if (rawCompression === 'ljpeg') {
+    const t = profile ? performance.now() : 0;
+    rawStream = await encodeLosslessJPEGParallel(pixels, {
+      width: meta.width,
+      height: meta.height,
+      components: meta.linear === true ? 3 : 1,
+      predictor: predictor ?? 1,
+      restartRows,
+      profile,
+    });
+    if (profile) profile['ljpeg.total'] = (profile['ljpeg.total'] || 0) + (performance.now() - t);
+  }
+  return buildDng(pixels, meta, thumb, { compression: rawCompression, predictor, restartRows, profile, rawStream });
 }
 
 // Pool the CFA mosaic down by a factor f that is a MULTIPLE of the mosaic cell width
@@ -148,16 +164,17 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
 function poolBayer(pixels, W, H, outW, outH, f, m = 2) {
   const out = new Uint16Array(outW * outH);
   for (let y = 0; y < outH; y++) {
+    const sy0 = y * f;
+    const rows = Math.min(f, H - sy0);
     const offY = y % m;
     for (let x = 0; x < outW; x++) {
+      const sx0 = x * f;
+      const cols = Math.min(f, W - sx0);
       let sum = 0, n = 0;
-      for (let b = offY; b < f; b += m) {
-        const sy = y * f + b;
-        if (sy >= H) break;
-        for (let a = x % m; a < f; a += m) {
-          const sx = x * f + a;
-          if (sx >= W) break;
-          sum += pixels[sy * W + sx];
+      for (let b = offY; b < rows; b += m) {
+        let i = (sy0 + b) * W + sx0;
+        for (let a = x % m; a < cols; a += m) {
+          sum += pixels[i + a];
           n++;
         }
       }
@@ -169,23 +186,24 @@ function poolBayer(pixels, W, H, outW, outH, f, m = 2) {
 
 // Box-average an interleaved RGB image down by an integer factor (linear DNG
 // thumbnails). Every channel is averaged over the same pixels, so no parity
-// bookkeeping is needed.
+// bookkeeping is needed. Bounds are resolved once per output pixel rather than
+// tested per sample — this runs over the whole 100+ Mpx frame.
 function poolRgb(pixels, W, H, outW, outH, f) {
   const out = new Uint16Array(outW * outH * 3);
   for (let y = 0; y < outH; y++) {
+    const sy0 = y * f;
+    const rows = Math.min(f, H - sy0);
     for (let x = 0; x < outW; x++) {
-      let r = 0, g = 0, b = 0, n = 0;
-      for (let dy = 0; dy < f; dy++) {
-        const sy = y * f + dy;
-        if (sy >= H) break;
-        for (let dx = 0; dx < f; dx++) {
-          const sx = x * f + dx;
-          if (sx >= W) break;
-          const i = (sy * W + sx) * 3;
+      const sx0 = x * f;
+      const cols = Math.min(f, W - sx0);
+      let r = 0, g = 0, b = 0;
+      for (let dy = 0; dy < rows; dy++) {
+        let i = ((sy0 + dy) * W + sx0) * 3;
+        for (let dx = 0; dx < cols; dx++, i += 3) {
           r += pixels[i]; g += pixels[i + 1]; b += pixels[i + 2];
-          n++;
         }
       }
+      const n = rows * cols;
       const o = (y * outW + x) * 3;
       out[o] = Math.round(r / n);
       out[o + 1] = Math.round(g / n);
@@ -238,7 +256,7 @@ async function developThumbnail(pixels, meta, profile = null) {
   return { width: dev.width, height: dev.height, bytes };
 }
 
-function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restartRows, profile = null } = {}) {
+function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restartRows, profile = null, rawStream = null } = {}) {
   const thumbW = thumb.width;
   const thumbH = thumb.height;
   const thumbBytes = thumb.bytes;
@@ -252,8 +270,10 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
   const ljpeg = compression === 'ljpeg';
   // Compress up front: the JPEG stream length feeds the IFD layout (strip byte
   // count and file length) below. Single-component for Bayer, 3 for linear RGB.
+  // writeDNG pre-encodes (possibly on workers) and passes rawStream; the temp
+  // thumbnail DNGs call buildDng directly and use the sync encoder here.
   const jpegBytes = ljpeg
-    ? timed(profile, 'ljpeg.total', () => encodeLosslessJPEG(pixels, {
+    ? (rawStream ?? timed(profile, 'ljpeg.total', () => encodeLosslessJPEG(pixels, {
         width,
         height,
         components: linear ? 3 : 1,
@@ -267,7 +287,7 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
         predictor: predictor ?? 1,
         restartRows,
         profile,
-      }))
+      })))
     : null;
   const rawByteCount = ljpeg ? jpegBytes.length : width * height * bytesPerPixel;
 

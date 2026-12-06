@@ -322,6 +322,7 @@
             <button data-mode="contribution" hidden title="Super-res merge: this frame's numerator Σ weight·brightness over its gathered same-color samples (exists after a Super-res merge)">Contribution</button>
             <button data-mode="weights" hidden title="Super-res merge: this frame's denominator Σ weight over its gathered same-color samples, robustness included (exists after a Super-res merge)">Weights</button>
             <button data-mode="sumweights" hidden title="Super-res merge: the output's total Σ weights across all frames — R/G/B imbalance here is the per-channel weight error behind RGB stripes/dots (same for every frame)">Σ Weights</button>
+            <button data-mode="srflow" hidden title="Super-res merge: this frame's refined LK flow — what the merge actually warps by; the Alignment tab shows the coarser pre-refinement match. Hue = direction, brightness = magnitude">Flow</button>
             <button id="inspMergedMode" data-mode="merged" hidden>Merged</button>
           </div>
           <span class="insp-ctl" id="inspAlignControls" hidden>

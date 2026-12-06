@@ -30,7 +30,7 @@
 // - Arrow keys scrub through frames IN LOCKSTEP with the preview: while a render is in flight,
 //   repeated steps coalesce into one pending move that is applied when the render finishes.
 
-import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, lkrMotionAt as lkrMotionAtWrap, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap } from './viz.js';
+import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, lkrMotionAt as lkrMotionAtWrap, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap } from './viz.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
 // View modes that visualize the block-matching alignment grids (the alignment
@@ -50,7 +50,7 @@ const LKR_MODES = ['lkr-alignment', 'lkr-weights'];
 // total denominator. They describe only the SR merge, so like the LKR views
 // they are hidden for every other algorithm (and read "no merge result yet"
 // until an SR merge exists).
-const SR_MODES = ['contribution', 'weights', 'sumweights'];
+const SR_MODES = ['contribution', 'weights', 'sumweights', 'srflow'];
 const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === 'merged' || m === 'sumweights'; // thumbnails keep previous mode
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
@@ -1481,23 +1481,32 @@ export class InspectorUI {
           }
         }
       } else if (SR_MODES.includes(s.mode)) {
-        // super-res per-frame accumulators at diagnostic resolution (CPU tonemap,
-        // shared white across frames); frames excluded from the merge have no slot
-        // → black placeholder. (Σ Weights is frame-independent and in the
+        // super-res per-frame views at thumbnail resolution (CPU-rendered, shared
+        // scale across frames); frames excluded from the merge have no slot →
+        // black placeholder. (Σ Weights is frame-independent and in the
         // MODE_KEEP_THUMBS set, so it never reaches this branch.)
         const diag = this.mergedResult?.srDiagnostics;
         if (diag) {
           const slot = this.mergedResult.mergeContext?.frameIndices?.indexOf(f.idx) ?? -1;
-          const plane = s.mode === 'contribution' ? diag.frames[slot]?.num : diag.frames[slot]?.den;
-          if (plane) {
-            const white = s.mode === 'contribution' ? diag.white.contribution : diag.white.weights;
-            const bmp = srDiagRGBBitmap(plane, diag.w, diag.h, white);
-            const long = Math.max(diag.w, diag.h);
-            bitmap = downsampleRGBA(bmp.rgba, bmp.width, bmp.height,
-              Math.max(1, Math.round(diag.w * 44 / long)), Math.max(1, Math.round(diag.h * 44 / long)));
+          if (s.mode === 'srflow') {
+            // refined LK flow: hue = direction, brightness = magnitude — a bad
+            // frame's wild flow glows here before its accumulators even look off
+            const fl = slot > 0 ? diag.flows?.[slot - 1] : null;
+            if (fl?.texels?.length && this.session) {
+              bitmap = srFlowBitmap(fl, this.session.srFlowGeo(diag), 44, 30,
+                { white: this.session.srFlowWhite(diag), arrows: false });
+            }
           } else {
-            bitmap = { rgba: new Uint8ClampedArray(44 * 30 * 4), width: 44, height: 30 };
+            const plane = s.mode === 'contribution' ? diag.frames[slot]?.num : diag.frames[slot]?.den;
+            if (plane) {
+              const white = s.mode === 'contribution' ? diag.white.contribution : diag.white.weights;
+              const bmp = srDiagRGBBitmap(plane, diag.w, diag.h, white);
+              const long = Math.max(diag.w, diag.h);
+              bitmap = downsampleRGBA(bmp.rgba, bmp.width, bmp.height,
+                Math.max(1, Math.round(diag.w * 44 / long)), Math.max(1, Math.round(diag.h * 44 / long)));
+            }
           }
+          if (!bitmap) bitmap = { rgba: new Uint8ClampedArray(44 * 30 * 4), width: 44, height: 30 };
         }
       }
       if (!bitmap) continue; // keep the previous mode's thumbnail until data exists

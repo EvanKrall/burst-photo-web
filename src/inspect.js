@@ -28,7 +28,7 @@ import {
   brightnessMatchValues, robustBrightnessMatchValues, medianOfSorted,
   downsampleValues, grayBitmapFromValues, rgbaFromPackedU32, downsampleU16, downsampleRGBA, downsampleRGBAWindow,
   renderLkrMotionField, renderLkrWeights, lkrMotionAt as lkrMotionAtWrap,
-  srDiagRGBBitmap,
+  srDiagRGBBitmap, srFlowBitmap, srFlowWhite,
 } from './viz.js';
 import { developBayer } from './raw.js';
 
@@ -1455,9 +1455,74 @@ export class InspectionSession {
     return { bitmap, info, crop };
   }
 
+  /**
+   * Super-resolution per-frame refined LK flow ("Flow" tab): the tile-resolution
+   * flow grid each comparison frame's sr_merge stage warps by (payload
+   * .srDiagnostics.flows, retained from the merge). This is what the merge
+   * actually uses — the Alignment tab renders the coarser pre-refinement match,
+   * which can look harmless while the refined flow scatters by whole texture
+   * periods on self-similar content (fur!) — the root of the rainbow-band
+   * weight patterns. CPU-rendered and crop-aware at native grid resolution:
+   * unlike the accumulator views, no recompute is ever needed (the grid IS the
+   * merge's data), so zooming works everywhere the merge itself does.
+   */
+  renderSrFlowView(idx, params) {
+    const m = this.mergedResult;
+    const diag = m?.srDiagnostics;
+    const outW = params.outWidth, outH = params.outHeight;
+    const blank = (info) => ({ bitmap: { rgba: new Uint8ClampedArray(outW * outH * 4), width: outW, height: outH }, info });
+    if (!diag?.flows?.length) {
+      return blank('no super-resolution merge result yet — the Flow view shows the refined LK flow each comparison frame is warped by (merge with the Super-res algorithm first)');
+    }
+    const slot = m.mergeContext?.frameIndices?.indexOf(idx) ?? -1;
+    if (slot <= 0) {
+      return blank(slot === 0
+        ? 'reference frame · never warped — every comparison frame\u2019s flow is measured against it'
+        : 'this frame was excluded from the merge — no flow exists for it');
+    }
+    const fl = diag.flows[slot - 1];
+    if (!fl?.texels?.length) return blank('no retained flow grid for this frame');
+    const geo = this.srFlowGeo(diag);
+    const white = this.srFlowWhite(diag);
+    const bmp = srFlowBitmap(fl, geo, outW, outH, { crop: params.crop ?? null, white });
+    // this frame's magnitudes (level-0 px → sensor px) for the info line
+    const mags = [];
+    for (let i = 0; i < fl.texels.length; i += 2) mags.push(Math.hypot(fl.texels[i], fl.texels[i + 1]));
+    mags.sort((a, b) => a - b);
+    const med = mags[Math.floor(mags.length / 2)], mx = mags[mags.length - 1];
+    const info = `frame ${String(idx).padStart(2, '0')} LK flow — the refined per-tile flow the merge warps this frame by (the Alignment tab shows the coarser pre-refinement match)`
+      + ` · median |flow| = ${med.toPrecision(3)} l0-px (${(med * geo.downscale).toFixed(1)} sensor px) · max = ${mx.toPrecision(3)} l0-px (${(mx * geo.downscale).toFixed(1)} sensor px)`
+      + ` · hue = direction, brightness = magnitude, saturation = ${white.toPrecision(3)} l0-px (99.5th pct, all frames)`
+      + (bmp.arrowsDrawn ? ' · white arrows = tile nodes' : ' · zoom in for tile arrows');
+    return { bitmap: { rgba: bmp.rgba, width: outW, height: outH }, info, crop: params.crop ?? null };
+  }
+
+  /** Sensor geometry for the SR flow views (view + thumbnails): the same tile
+   *  / zoom parameters the merge ran with (mirrors srDiagMergeState's st). */
+  srFlowGeo(diag) {
+    const mosaic = this.framesIn[0]?.mosaic ?? 2;
+    return {
+      frameW: this.width, frameH: this.height,
+      zoom: diag.zoom ?? this.mergedResult?.mergeContext?.zoom ?? (this.mergedResult ? this.mergedResult.width / this.width : 1),
+      tileSensor: (this.alignmentSetup?.tileSizeArray?.[0] ?? this.tileInfo.tileSize) * mosaic / 2,
+      downscale: this.tileInfo.downscale,
+      outFullW: diag.outW, outFullH: diag.outH,
+    };
+  }
+
+  /** Shared flow saturation scale (99.5th pct across all frames), cached per
+   *  merged result — one scale for the view and its thumbnails. */
+  srFlowWhite(diag) {
+    if (this._srFlowWhite?.for !== this.mergedResult) {
+      this._srFlowWhite = { for: this.mergedResult, white: srFlowWhite(diag.flows) };
+    }
+    return this._srFlowWhite.white;
+  }
+
   async renderFrame(idx, params) {
     const f = this.frame(idx);
     switch (params.mode) {
+
       case 'mask': {
         // the selected merge algorithm's keep/discard weights for this frame, computed
         // on demand from the session's alignment grids (see maskFor above)
@@ -1554,6 +1619,11 @@ export class InspectionSession {
         // super-resolution merge diagnostics: the per-frame merge accumulators
         // collected by merge_superres (payload.srDiagnostics) — see renderSrDiagView
         return this.renderSrDiagView(idx, params);
+
+      case 'srflow':
+        // super-resolution per-frame refined LK flow — what the merge actually
+        // warps by (the Alignment tab shows the coarser pre-refinement match)
+        return this.renderSrFlowView(idx, params);
 
       case 'lkr-alignment': {
         // LK-Reloaded's solver-refined motion (per-tile affine + local blocks),

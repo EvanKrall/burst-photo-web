@@ -853,8 +853,8 @@ try {
   // the super-res merge's per-frame diagnostics: Contribution / Weights / Σ Weights
   // (the tabs only exist while a super-res algorithm is selected)
   const srTabsVisible = await page.evaluate(() =>
-    ['contribution', 'weights', 'sumweights'].every((m) => !document.querySelector(`#inspModes button[data-mode="${m}"]`).hidden));
-  check('super-res merge adds the Contribution / Weights / Σ Weights tabs', srTabsVisible);
+    ['contribution', 'weights', 'sumweights', 'srflow'].every((m) => !document.querySelector(`#inspModes button[data-mode="${m}"]`).hidden));
+  check('super-res merge adds the Contribution / Weights / Σ Weights / Flow tabs', srTabsVisible);
   // the per-frame views need a frame that participated in the merge (slot 0 = the
   // reference renders its own accumulators too) — mirror the LKR view block below
   await page.evaluate(() => {
@@ -865,7 +865,7 @@ try {
     insp.state.selection = new Set([target.idx]);
     insp.refreshIncluded();
   });
-  for (const [mode, label] of [['contribution', 'per-frame numerator'], ['weights', 'per-frame denominator'], ['sumweights', 'total denominator']]) {
+  for (const [mode, label] of [['contribution', 'per-frame numerator'], ['weights', 'per-frame denominator'], ['sumweights', 'total denominator'], ['srflow', 'refined LK flow']]) {
     await page.click(`#inspModes button[data-mode="${mode}"]`);
     await page.waitForFunction(() => !document.getElementById('inspSpinner').hidden === false
       && document.getElementById('inspInfoLine').textContent.length > 40, { timeout: 30000 });
@@ -918,6 +918,44 @@ try {
       hiResView.ratio > 0.01 && hiResView.info.includes('full-resolution recompute'),
       `${(hiResView.ratio * 100).toFixed(0)}% non-black — ${hiResView.info.slice(0, 100)}`);
   }
+  // the Flow view: crop-aware at native grid resolution (no recompute), reference
+  // placeholder, and a unit check of the renderer against a known flow — the
+  // (8, 6) l0-px shifted test frame's flow must render as one constant hue, and
+  // tile arrows must appear once the node spacing is large enough on canvas
+  const flowChecks = await page.evaluate(async () => {
+    const session = window.__inspector.session;
+    const idxs = window.__inspector.mergedResult.mergeContext.frameIndices;
+    const compIdx = idxs.length > 1 ? idxs[1] : idxs[0];
+    const out = {};
+    // crop render positions itself and draws tile arrows (0.03·512 output px window
+    // on a 16-sensor-px node grid ⇒ spacing far above the 12-canvas-px floor)
+    const cropped = await session.renderFrame(compIdx, { mode: 'srflow', outWidth: 320, outHeight: 240,
+      alignmentScale: session.alignmentScale, crop: { x: 0.3, y: 0.3, w: 0.03, h: 0.03 } });
+    out.crop = { positioned: cropped.crop != null, info: cropped.info,
+      nonBlack: [...cropped.bitmap.rgba.filter((_, i) => i % 4 !== 3)].some((v) => v > 0) };
+    const ref = await session.renderFrame(idxs[0], { mode: 'srflow', outWidth: 64, outHeight: 64 });
+    out.reference = { neverWarped: ref.info.includes('never warped') };
+    // unit: a uniform (8, 6) l0-px grid must render one constant hue — atan2(6,8)
+    // sits in the k=3 sector (r = 0, g = 1, b = f), saturated against white = |flow|
+    const { srFlowBitmap } = await import('/src/viz.js');
+    const fl = { texels: new Float32Array(2 * 2 * 2 * 8), w: 2, h: 2 };
+    for (let i = 0; i < fl.texels.length; i += 2) { fl.texels[i] = 8; fl.texels[i + 1] = 6; }
+    const bmp = srFlowBitmap(fl, { frameW: 32, frameH: 32, zoom: 1, tileSensor: 16, downscale: 2, outFullW: 32, outFullH: 32 },
+      32, 32, { white: 10 });
+    const px = (x, y) => { const o = (y * 32 + x) * 4; return [bmp.rgba[o], bmp.rgba[o + 1], bmp.rgba[o + 2]]; };
+    out.unit = { arrowsDrawn: bmp.arrowsDrawn, c: px(8, 16), c2: px(24, 16) };
+    return out;
+  });
+  check('super-res Flow view renders the visible crop with tile arrows',
+    flowChecks.crop.positioned && flowChecks.crop.nonBlack && /arrows = tile nodes/.test(flowChecks.crop.info),
+    `positioned=${flowChecks.crop.positioned} non-black=${flowChecks.crop.nonBlack} — ${flowChecks.crop.info.slice(0, 90)}`);
+  check('super-res Flow view: the reference frame is never warped (placeholder)',
+    flowChecks.reference.neverWarped, JSON.stringify(flowChecks.reference));
+  check('super-res Flow view renders a known (8, 6) flow as one constant saturated hue + tile arrows',
+    flowChecks.unit.arrowsDrawn === 4
+    && flowChecks.unit.c[0] < 8 && flowChecks.unit.c[1] > 90 && flowChecks.unit.c[1] < 107 && flowChecks.unit.c[2] > 247
+    && JSON.stringify(flowChecks.unit.c) === JSON.stringify(flowChecks.unit.c2),
+    `arrows=${flowChecks.unit.arrowsDrawn} rgb=${JSON.stringify(flowChecks.unit.c)} @ (8,16), rgb=${JSON.stringify(flowChecks.unit.c2)} @ (24,16)`);
   await page.click('#inspModes button[data-mode="merged"]');
 
   // ---- re-merge with the LK-Reloaded algorithm (2×) through the UI ----

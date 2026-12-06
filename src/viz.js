@@ -483,3 +483,98 @@ export function srDiagRGBBitmap(plane, width, height, white) {
 function clamp01(v) {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
+
+// ------------------------------------------------------------------ sr flow view
+//
+// The SR merge retains, per comparison frame, the tile-resolution LK flow its
+// sr_merge stage warps by (payload.srDiagnostics.flows: { texels: f32 x,y pairs
+// in level-0 px, w, h }). The inspector's Alignment tab renders the coarser
+// block-matching grid BEFORE that refinement, which can look harmless while the
+// refined flow scatters by whole texture periods on self-similar content — the
+// signal behind the rainbow-band weight patterns. These renderers expose the
+// flow the merge actually used.
+
+/**
+ * Saturation scale for the SR flow views: the 99.5th percentile of |flow| over
+ * EVERY comparison frame's retained grid — one scale per merge, like the
+ * accumulators' shared whites, so frames are direction/magnitude comparable.
+ */
+export function srFlowWhite(flows) {
+  const mags = [];
+  for (const fl of flows) {
+    for (let i = 0; i < fl.texels.length; i += 2) mags.push(Math.hypot(fl.texels[i], fl.texels[i + 1]));
+  }
+  if (!mags.length) return 1;
+  mags.sort((a, b) => a - b);
+  return Math.max(mags[Math.min(mags.length - 1, Math.floor(mags.length * 0.995))], 1e-6);
+}
+
+// White tile-node arrow for srFlowBitmap (a zero flow draws a single dot).
+function srFlowArrow(rgba, W, H, x, y, dx, dy) {
+  const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy)));
+  for (let s = 0; s <= steps; s++) {
+    const px = Math.round(x + dx * s / steps), py = Math.round(y + dy * s / steps);
+    if (px < 0 || py < 0 || px >= W || py >= H) continue;
+    const o = (py * W + px) * 4;
+    rgba[o] = 255; rgba[o + 1] = 255; rgba[o + 2] = 255;
+  }
+}
+
+/**
+ * Render one frame's retained SR flow grid as an HSV field with the shared
+ * alignment wheel (hue = direction, brightness = magnitude / white), sampled
+ * EXACTLY like the merge's sr_grid_lookup (node u = (sx+0.5)/ts − 1, bilinear,
+ * clamped) over the merge's scene-point mapping (sensor sx = (ox+0.5)/zoom − 0.5)
+ * — so the field IS the flow sr_merge warps by, not a re-derivation. White arrows
+ * mark the tile nodes when they are ≥ 12 canvas px apart (zoomed views), their
+ * length saturating at half the node spacing (same scale as the color).
+ * geo: { frameW, frameH, zoom, tileSensor, downscale, outFullW, outFullH };
+ * crop: normalized window of the OUTPUT frame, or null for all of it.
+ */
+export function srFlowBitmap(fl, geo, outW, outH, { crop = null, white = 1, arrows = true } = {}) {
+  const rgba = new Uint8ClampedArray(outW * outH * 4);
+  const cw = crop ? crop.w : 1, ch = crop ? crop.h : 1;
+  const cx0 = crop ? crop.x : 0, cy0 = crop ? crop.y : 0;
+  const tex = fl.texels;
+  const f = [0, 0];
+  const sample = (sx, sy) => {
+    const u = (sx + 0.5) / geo.tileSensor - 1, v = (sy + 0.5) / geo.tileSensor - 1;
+    const x0 = Math.min(Math.max(Math.floor(u), 0), fl.w - 1);
+    const y0 = Math.min(Math.max(Math.floor(v), 0), fl.h - 1);
+    const x1 = Math.min(x0 + 1, fl.w - 1), y1 = Math.min(y0 + 1, fl.h - 1);
+    const fx = Math.min(Math.max(u - x0, 0), 1), fy = Math.min(Math.max(v - y0, 0), 1);
+    const i00 = (y0 * fl.w + x0) * 2, i01 = (y0 * fl.w + x1) * 2;
+    const i10 = (y1 * fl.w + x0) * 2, i11 = (y1 * fl.w + x1) * 2;
+    for (let k = 0; k < 2; k++) {
+      const top = tex[i00 + k] + (tex[i01 + k] - tex[i00 + k]) * fx;
+      const bot = tex[i10 + k] + (tex[i11 + k] - tex[i10 + k]) * fx;
+      f[k] = top + (bot - top) * fy;
+    }
+  };
+  for (let py = 0; py < outH; py++) {
+    const sy = ((cy0 + (py + 0.5) * ch / outH) * geo.outFullH + 0.5) / geo.zoom - 0.5;
+    for (let px = 0; px < outW; px++) {
+      const sx = ((cx0 + (px + 0.5) * cw / outW) * geo.outFullW + 0.5) / geo.zoom - 0.5;
+      sample(sx, sy);
+      flowColor(rgba, (py * outW + px) * 4, f[0], f[1], white);
+    }
+  }
+  let arrowsDrawn = 0;
+  const spacing = geo.tileSensor * geo.zoom * outW / (cw * geo.outFullW);   // canvas px per node gap
+  if (arrows && spacing >= 12) {
+    const len = 0.45 * spacing;
+    for (let j = 0; j < fl.h; j++) {
+      for (let i = 0; i < fl.w; i++) {
+        // node i's center sits at sensor ts·(i+1) − 0.5 (inverts the lookup's u)
+        const sx = geo.tileSensor * (i + 1) - 0.5, sy = geo.tileSensor * (j + 1) - 0.5;
+        const cxp = (((sx + 0.5) * geo.zoom - 0.5) / geo.outFullW - cx0) / cw * outW;
+        const cyp = (((sy + 0.5) * geo.zoom - 0.5) / geo.outFullH - cy0) / ch * outH;
+        if (cxp < -spacing || cyp < -spacing || cxp > outW + spacing || cyp > outH + spacing) continue;
+        const k = (j * fl.w + i) * 2;
+        srFlowArrow(rgba, outW, outH, cxp, cyp, tex[k] / white * len, tex[k + 1] / white * len);
+        arrowsDrawn++;
+      }
+    }
+  }
+  return { rgba, width: outW, height: outH, arrowsDrawn };
+}

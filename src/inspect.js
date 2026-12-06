@@ -1490,9 +1490,28 @@ export class InspectionSession {
     for (let i = 0; i < fl.texels.length; i += 2) mags.push(Math.hypot(fl.texels[i], fl.texels[i + 1]));
     mags.sort((a, b) => a - b);
     const med = mags[Math.floor(mags.length / 2)], mx = mags[mags.length - 1];
+    // largest flow step between adjacent grid nodes, vs the node pitch: the gather
+    // map compresses (a stripe of output pixels gathers from near the same input
+    // site — "stretched pixels") wherever the step/pitch ratio approaches −1, and
+    // FOLDS beyond it; a magnitude-only bound, but the failure mode is loud
+    let maxStep = 0;
+    for (let j = 0; j < fl.h; j++) {
+      for (let i = 0; i < fl.w; i++) {
+        const k = (j * fl.w + i) * 2;
+        if (i + 1 < fl.w) maxStep = Math.max(maxStep,
+          Math.hypot(fl.texels[k + 2] - fl.texels[k], fl.texels[k + 3] - fl.texels[k + 1]));
+        if (j + 1 < fl.h) maxStep = Math.max(maxStep,
+          Math.hypot(fl.texels[k + fl.w * 2] - fl.texels[k], fl.texels[k + fl.w * 2 + 1] - fl.texels[k + 1]));
+      }
+    }
+    const pitch = geo.tileSensor / geo.downscale;   // node spacing in level-0 px
+    const stretchNote = maxStep > pitch ? ' · node steps exceed the pitch — local folding (stretched-pixel regions)'
+      : maxStep > pitch / 3 ? ' · node steps exceed pitch/3 — ≥3× compression stripes'
+      : '';
     const info = `frame ${String(idx).padStart(2, '0')} LK flow — the refined per-tile flow the merge warps this frame by (the Alignment tab shows the coarser pre-refinement match)`
       + ` · median |flow| = ${med.toPrecision(3)} l0-px (${(med * geo.downscale).toFixed(1)} sensor px) · max = ${mx.toPrecision(3)} l0-px (${(mx * geo.downscale).toFixed(1)} sensor px)`
       + ` · hue = direction, brightness = magnitude, saturation = ${white.toPrecision(3)} l0-px (99.5th pct, all frames)`
+      + ` · max |node step| = ${maxStep.toPrecision(3)} l0-px (pitch ${pitch.toFixed(1)})${stretchNote}`
       + (bmp.arrowsDrawn ? ' · white arrows = tile nodes' : ' · zoom in for tile arrows');
     return { bitmap: { rgba: bmp.rgba, width: outW, height: outH }, info, crop: params.crop ?? null };
   }

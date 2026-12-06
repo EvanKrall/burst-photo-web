@@ -290,6 +290,7 @@ try {
             name: `slot${String(k + 1).padStart(2, '0')}_flow.png`,
             b64: bmpToPng(srFlowBitmap(fl, {
               frameW: frames[0].width, frameH: frames[0].height, zoom: res.zoom,
+              padX: res.debug.padX, padY: res.debug.padY,
               tileSensor: res.debug.tileSize, downscale: 1,
               outFullW: res.width, outFullH: res.height,
             }, fl.w * 12, fl.h * 12, { white })),

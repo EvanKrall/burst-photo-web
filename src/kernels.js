@@ -2408,8 +2408,9 @@ fn sr_motion_s(@builtin(global_invocation_id) gid3: vec3<u32>) {
     ms_out[ty * ms_p.n_tiles_x + tx] = vec2<f32>(s, m);
 }
 
-// Bilinear vec2 lookup of a per-tile grid at a sensor-space position (the same
-// interpolation warp_bayer uses: u = (x + 0.5)/tile − 1 over the tile grid).
+// Bilinear vec2 lookup of a per-tile grid at a PADDED sensor-space position
+// (the tile grid lives on the padded level-0 plane, matching warp_bayer's
+// u = (x + 0.5)/tile − 1 over the tile grid).
 fn sr_grid_lookup(grid: ptr<storage, array<vec2<f32>>, read>, ntx: i32, nty: i32, ts: f32, sx: f32, sy: f32) -> vec2<f32> {
     let u = (sx + 0.5) / ts - 1.0;
     let v = (sy + 0.5) / ts - 1.0;
@@ -2456,10 +2457,11 @@ fn sr_sample_v4(img: ptr<storage, array<vec4<f32>>, read>, w: i32, h: i32, u: f3
 // = color fringing).
 // Params: guide_w, guide_h, n_tiles_x, n_tiles_y, tile_s (sensor px),
 //         downscale (level-0 → sensor), block (guide cell = mosaic width),
-//         alpha, beta (normalized fit), white, t
+//         alpha, beta (normalized fit), white, t, pad_x, pad_y (alignment padding)
 struct RbParams {
     guide_w: i32, guide_h: i32, n_tiles_x: i32, n_tiles_y: i32,
     tile_s: i32, downscale: i32, block: i32, alpha: f32, beta: f32, white: f32, t: f32,
+    pad_x: i32, pad_y: i32,
 };
 @group(0) @binding(0) var<storage, read>       rb_ref_means: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read>       rb_ref_vars:  array<vec4<f32>>;
@@ -2476,10 +2478,14 @@ fn sr_robust(@builtin(global_invocation_id) gid3: vec3<u32>) {
     if (gx >= rb_p.guide_w || gy >= rb_p.guide_h) { return; }  // exact-dispatch guard
     let gi = gy * rb_p.guide_w + gx;
 
-    // scene point (guide-cell center) in sensor coordinates
+    // scene point (guide-cell center) in unpadded sensor coordinates, plus padded
+    // coordinates for the tile-grid lookups (flow and motion prior s live on the
+    // padded level-0 grid)
     let sx = f32(rb_p.block * gx) + f32(rb_p.block) * 0.5;
     let sy = f32(rb_p.block * gy) + f32(rb_p.block) * 0.5;
-    let flow = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, f32(rb_p.tile_s), sx, sy) * f32(rb_p.downscale);
+    let psx = sx + f32(rb_p.pad_x);
+    let psy = sy + f32(rb_p.pad_y);
+    let flow = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, f32(rb_p.tile_s), psx, psy) * f32(rb_p.downscale);
     let mx = sx + flow.x;
     let my = sy + flow.y;
 
@@ -2488,7 +2494,7 @@ fn sr_robust(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let refm = rb_ref_means[gi];
     let refv = rb_ref_vars[gi];
 
-    let s = sr_grid_lookup(&rb_s, rb_p.n_tiles_x, rb_p.n_tiles_y, f32(rb_p.tile_s), sx, sy).x;
+    let s = sr_grid_lookup(&rb_s, rb_p.n_tiles_x, rb_p.n_tiles_y, f32(rb_p.tile_s), psx, psy).x;
 
     // channel-summed squared color distance (the reference's compute_d_sigma:
     // d_sq = Σ_c (mean_ref − mean_comp)², one scalar per pixel)
@@ -2591,9 +2597,10 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
     var fy = 0.0;
     var area = 1.0;
     if (mg_p.is_ref == 0) {
-        // bilinear grid lookup with corners exposed (same index math as sr_grid_lookup)
-        let u = (sx + 0.5) / f32(mg_p.tile_s) - 1.0;
-        let v = (sy + 0.5) / f32(mg_p.tile_s) - 1.0;
+        // bilinear grid lookup with corners exposed (same index math as sr_grid_lookup;
+        // the tile grid lives in padded sensor coordinates)
+        let u = (sx + f32(mg_p.pad_x) + 0.5) / f32(mg_p.tile_s) - 1.0;
+        let v = (sy + f32(mg_p.pad_y) + 0.5) / f32(mg_p.tile_s) - 1.0;
         let x0g = clampi(i32(floor(u)), 0, mg_p.n_tiles_x - 1);
         let y0g = clampi(i32(floor(v)), 0, mg_p.n_tiles_y - 1);
         let x1g = clampi(x0g + 1, 0, mg_p.n_tiles_x - 1);

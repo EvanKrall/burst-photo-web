@@ -657,8 +657,8 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     gpu.dispatch('sr_robust',
       [{ buffer: refMeans.buf }, { buffer: refVars.buf }, { buffer: compMeans.buf },
        { buffer: flow.buf }, { buffer: sMap.buf }, { buffer: rob.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
-         [gw, gh, nTilesX, nTilesY, tileSensor, downscale, mosaic, alpha, beta, white, ROBUSTNESS.t]) }],
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32'],
+         [gw, gh, nTilesX, nTilesY, tileSensor, downscale, mosaic, alpha, beta, white, ROBUSTNESS.t, padX, padY]) }],
       groups(gw, gh));
     compMeans.buf.destroy();
     sMap.buf.destroy();

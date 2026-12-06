@@ -1033,9 +1033,9 @@ export class InspectionSession {
     this.gpu.dispatch('sr_robust',
       [{ buffer: st.refMeans.buf }, { buffer: st.refVars.buf }, { buffer: compMeans.buf },
        { buffer: flow.buf }, { buffer: sMap.buf }, { buffer: rob.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32'],
          [st.gw, st.gh, st.nTilesX, st.nTilesY, st.tileSensor, st.downscale, st.mosaic,
-          st.alpha, st.beta, st.white, SR_ROBUSTNESS.t]) }],
+          st.alpha, st.beta, st.white, SR_ROBUSTNESS.t, this.padX, this.padY]) }],
       groups(st.gw, st.gh));
     compMeans.buf.destroy();
     sMap.buf.destroy();
@@ -1296,9 +1296,9 @@ export class InspectionSession {
         gpu.dispatch('sr_robust',
           [{ buffer: st.refMeans.buf }, { buffer: st.refVars.buf }, { buffer: compMeans.buf },
            { buffer: grid.buf }, { buffer: sMap.buf }, { buffer: robP.buf },
-           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
+           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32'],
              [gw, gh, st.nTilesX, st.nTilesY, st.tileSensor, st.downscale, mosaic,
-              st.alpha, st.beta, st.white, SR_ROBUSTNESS.t]) }],
+              st.alpha, st.beta, st.white, SR_ROBUSTNESS.t, st.padX, st.padY]) }],
           groups(gw, gh));
         compMeans.buf.destroy();
         sMap.buf.destroy();
@@ -1526,6 +1526,7 @@ export class InspectionSession {
     const mosaic = this.framesIn[0]?.mosaic ?? 2;
     return {
       frameW: this.width, frameH: this.height,
+      padX: this.padX, padY: this.padY,
       zoom: diag.zoom ?? this.mergedResult?.mergeContext?.zoom ?? (this.mergedResult ? this.mergedResult.width / this.width : 1),
       tileSensor: (this.alignmentSetup?.tileSizeArray?.[0] ?? this.tileInfo.tileSize) * mosaic / 2,
       downscale: this.tileInfo.downscale,

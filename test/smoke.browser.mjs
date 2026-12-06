@@ -1002,6 +1002,79 @@ try {
       } catch (err) {
         t15.area = { error: String(err && err.stack || err).slice(0, 300) };
       }
+
+      // T15n: non-zero alignment padding (padX, padY) in sr_robust + sr_merge flow
+      // grid lookups — tile (1, 1) sits at padded sensor (2·tileSensor, 2·tileSensor)
+      // = unpadded (16, 16) when padX = padY = tileSensor = 16.
+      try {
+        const { srMergeDispatch } = await import('/src/merge_superres.js');
+        const { Plane } = await import('/src/pipeline.js');
+        const Wp = 32, Hp = 32, padX = 16, padY = 16, tileSensor = 16, downscale = 2;
+        const ntx = 3, nty = 3, block = 2, gw = Wp / block, gh = Hp / block;
+        const cfa = [0, 1, 1, 2];
+        // tiles with tx >= 1 && ty >= 1 have flow = (1, 0) l0-px (= +2 sensor px);
+        // border tiles (tx == 0 || ty == 0) have (0, 0).
+        const flowArr = new Float32Array(ntx * nty * 2);
+        for (let ty = 1; ty < nty; ty++) for (let tx = 1; tx < ntx; tx++) {
+          flowArr[(ty * ntx + tx) * 2] = 1.0;
+        }
+        const flowBuf = gpu.storageFromData('t15n-flow', flowArr);
+        const sArr = new Float32Array(ntx * nty * 2);
+        for (let i = 0; i < ntx * nty; i++) sArr[i * 2] = 1.0;
+        const sBuf = gpu.storageFromData('t15n-s', sArr);
+        // refMeans has a bright Gaussian bump at unpadded (16, 16) (guide (8, 8));
+        // compMeans has the matching bump at (18, 16) (guide (9, 8)) — only aligned
+        // when sr_robust adds padX/padY to look up tile (1, 1)'s (1, 0) l0-px shift.
+        const mkMeans = (cx) => {
+          const a = new Float32Array(gw * gh * 4);
+          for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+            const v = 500 + 2000 * Math.exp(-((x - cx) ** 2 + (y - 8) ** 2) / 2);
+            const i = (y * gw + x) * 4;
+            a[i] = v; a[i + 1] = v; a[i + 2] = v; a[i + 3] = v;
+          }
+          return a;
+        };
+        const refM = gpu.storageFromData('t15n-refm', mkMeans(8));
+        const refV = gpu.storageFromData('t15n-refv', new Float32Array(gw * gh * 4).fill(10));
+        const movM = gpu.storageFromData('t15n-movm', mkMeans(9));
+        const robOut = new Plane(gpu.zeros('t15n-rob', gw * gh * 16), gw, gh);
+        gpu.dispatch('sr_robust',
+          [{ buffer: refM }, { buffer: refV }, { buffer: movM }, { buffer: flowBuf }, { buffer: sBuf }, { buffer: robOut.buf },
+           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32'],
+             [gw, gh, ntx, nty, tileSensor, downscale, block, 1e-5, 1e-6, 4095, 0.12, padX, padY]) }],
+          [Math.ceil(gw / 8), Math.ceil(gh / 8), 1]);
+        const robF = new Float32Array(await gpu.readBack(robOut.buf, gw * gh * 16));
+        const robAtCenter = robF[(8 * gw + 8) * 4];
+
+        // sr_merge at zoom 1: padded plane with intensity = unpadded x + 100.
+        // At ox = 16, oy = 16 (sx = 16, sy = 16), tile (1, 1) shifts mx = 16 + 2 = 18.
+        const wp = Wp + 2 * padX, hp = Hp + 2 * padY;
+        const planeArr = new Float32Array(wp * hp);
+        for (let iy = 0; iy < Hp; iy++) for (let ix = 0; ix < Wp; ix++) {
+          planeArr[(iy + padY) * wp + (ix + padX)] = ix + 100;
+        }
+        const planeBuf = { buf: gpu.storageFromData('t15n-plane', planeArr) };
+        const omArr = new Float32Array(gw * gh * 4);
+        for (let i = 0; i < gw * gh; i++) { omArr[i * 4] = 0.0625; omArr[i * 4 + 1] = 0.0625; }
+        const omBuf = { buf: gpu.storageFromData('t15n-omega', omArr) };
+        const onesRob = { buf: gpu.storageFromData('t15n-ones', new Float32Array(gw * gh * 4).fill(1)) };
+        const num = new Plane(gpu.zeros('t15n-num', Wp * Hp * 16), Wp, Hp);
+        const den = new Plane(gpu.zeros('t15n-den', Wp * Hp * 16), Wp, Hp);
+        srMergeDispatch(gpu, planeBuf, { buf: flowBuf }, omBuf, onesRob, num, den, {
+          W: Wp, H: Hp, padX, padY, outW: Wp, zoom: 1, nTilesX: ntx, nTilesY: nty,
+          tileSensor, downscale, guideW: gw, guideH: gh, isRef: 0, mosaic: 2,
+          cfa, radius: 1, x0: 0, x1: Wp,
+        }, { y0: 0, y1: Hp });
+        const numF = new Float32Array(await gpu.readBack(num.buf, Wp * Hp * 16));
+        const denF = new Float32Array(await gpu.readBack(den.buf, Wp * Hp * 16));
+        const ci = (16 * Wp + 16) * 4;
+        // R channel at (16, 16) has unique site at ix = 18 (center 18.5), so num/den == 118.0
+        const mergedR = numF[ci] / denF[ci];
+        for (const b of [flowBuf, sBuf, refM, refV, movM, robOut.buf, planeBuf.buf, omBuf.buf, onesRob.buf, num.buf, den.buf]) b.destroy();
+        t15.padFlow = { robAtCenter: +robAtCenter.toFixed(4), mergedR: +mergedR.toFixed(4) };
+      } catch (err) {
+        t15.padFlow = { error: String(err && err.stack || err).slice(0, 300) };
+      }
       sessionS.destroy();
     }
 
@@ -1594,6 +1667,9 @@ try {
     check('T15m gather area (Jacobian) factor (downscale 6): den == independent JS gather × area (uniform / compress×0.25 / folded→clamp)',
       out.t15.area && !out.t15.area.error && out.t15.area.uniform < 2e-3 && out.t15.area.compress < 2e-3 && out.t15.area.folded < 2e-3,
       JSON.stringify(out.t15.area));
+    check('T15n padded flow-grid lookup (padX/padY = 16): sr_robust + sr_merge read tile (1,1) at unpadded center (16,16)',
+      out.t15.padFlow && !out.t15.padFlow.error && out.t15.padFlow.robAtCenter > 0.85 && Math.abs(out.t15.padFlow.mergedR - 118) < 0.05,
+      JSON.stringify(out.t15.padFlow));
     console.log('T15 details:', JSON.stringify(out.t15, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
 
     // ---- LK-Reloaded merge (T16) ----

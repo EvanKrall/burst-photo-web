@@ -528,22 +528,24 @@ function srFlowArrow(rgba, W, H, x, y, dx, dy) {
 /**
  * Render one frame's retained SR flow grid as an HSV field with the shared
  * alignment wheel (hue = direction, brightness = magnitude / white), sampled
- * EXACTLY like the merge's sr_grid_lookup (node u = (sx+0.5)/ts − 1, bilinear,
- * clamped) over the merge's scene-point mapping (sensor sx = (ox+0.5)/zoom − 0.5)
- * — so the field IS the flow sr_merge warps by, not a re-derivation. White arrows
- * mark the tile nodes when they are ≥ 12 canvas px apart (zoomed views), their
- * length saturating at half the node spacing (same scale as the color).
- * geo: { frameW, frameH, zoom, tileSensor, downscale, outFullW, outFullH };
+ * EXACTLY like the merge's sr_grid_lookup (node u = (sx+padX+0.5)/ts − 1,
+ * bilinear, clamped) over the merge's scene-point mapping (sensor sx =
+ * (ox+0.5)/zoom − 0.5) — so the field IS the flow sr_merge warps by, not a
+ * re-derivation. White arrows mark the tile nodes when they are ≥ 12 canvas px
+ * apart (zoomed views), their length saturating at half the node spacing (same
+ * scale as the color).
+ * geo: { frameW, frameH, padX?, padY?, zoom, tileSensor, downscale, outFullW, outFullH };
  * crop: normalized window of the OUTPUT frame, or null for all of it.
  */
 export function srFlowBitmap(fl, geo, outW, outH, { crop = null, white = 1, arrows = true } = {}) {
   const rgba = new Uint8ClampedArray(outW * outH * 4);
   const cw = crop ? crop.w : 1, ch = crop ? crop.h : 1;
   const cx0 = crop ? crop.x : 0, cy0 = crop ? crop.y : 0;
+  const padX = geo.padX ?? 0, padY = geo.padY ?? 0;
   const tex = fl.texels;
   const f = [0, 0];
   const sample = (sx, sy) => {
-    const u = (sx + 0.5) / geo.tileSensor - 1, v = (sy + 0.5) / geo.tileSensor - 1;
+    const u = (sx + padX + 0.5) / geo.tileSensor - 1, v = (sy + padY + 0.5) / geo.tileSensor - 1;
     const x0 = Math.min(Math.max(Math.floor(u), 0), fl.w - 1);
     const y0 = Math.min(Math.max(Math.floor(v), 0), fl.h - 1);
     const x1 = Math.min(x0 + 1, fl.w - 1), y1 = Math.min(y0 + 1, fl.h - 1);
@@ -570,8 +572,8 @@ export function srFlowBitmap(fl, geo, outW, outH, { crop = null, white = 1, arro
     const len = 0.45 * spacing;
     for (let j = 0; j < fl.h; j++) {
       for (let i = 0; i < fl.w; i++) {
-        // node i's center sits at sensor ts·(i+1) − 0.5 (inverts the lookup's u)
-        const sx = geo.tileSensor * (i + 1) - 0.5, sy = geo.tileSensor * (j + 1) - 0.5;
+        // node i's center sits at unpadded sensor ts·(i+1) − padX − 0.5 (inverts the lookup's u)
+        const sx = geo.tileSensor * (i + 1) - padX - 0.5, sy = geo.tileSensor * (j + 1) - padY - 0.5;
         const cxp = (((sx + 0.5) * geo.zoom - 0.5) / geo.outFullW - cx0) / cw * outW;
         const cyp = (((sy + 0.5) * geo.zoom - 0.5) / geo.outFullH - cy0) / ch * outH;
         if (cxp < -spacing || cyp < -spacing || cxp > outW + spacing || cyp > outH + spacing) continue;

@@ -397,6 +397,11 @@ function u16be(head, v) {
   head.push((v >> 8) & 0xff, v & 0xff);
 }
 
+// Target number of restart intervals sampled for the Huffman histograms. The
+// sample is stretched evenly over the image; small images (fewer intervals)
+// are measured in full, so tests/small DNGs keep exact tables.
+const HISTOGRAM_INTERVALS = 64;
+
 // Opt-in phase timing (same convention as src/dng_writer.js): guarded calls
 // keep the normal encode path free of timer overhead.
 function timed(profile, name, fn) {
@@ -469,11 +474,37 @@ export function encodeLosslessJPEG(pixels, { width, height, components = 1, prec
   // from the histogram, their category would get no Huffman code at all, and
   // the encoder would emit an undecodable stream (modifier bits without a
   // code). Also validates the sample range for the given precision.
+  //
+  // The table only needs the residual *distribution*, not every residual, so
+  // large images measure a spread of whole restart intervals (each scanned with
+  // its normal reset, exactly like the real stream) instead of all of them.
+  // Every category is then forced into the table below, so a residual that the
+  // sample happened to miss still has a code — sampling can cost a few bits of
+  // optimality but never decodability.
   const hist = new HistSink(components);
   const scanHist = makeScanHistory(width, components);
+  const intervalCount = Math.ceil(height / restartRows);
+  const intervalStride = Math.max(1, Math.floor(intervalCount / HISTOGRAM_INTERVALS));
   timed(profile, 'ljpeg.histogram', () => {
-    for (let y = 0; y < height; y += restartRows) {
-      scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows), hist, scanHist);
+    if (intervalStride > 1) {
+      const last = intervalCount - 1;
+      for (let iv = 0; iv < intervalCount; iv += intervalStride) {
+        const y = iv * restartRows;
+        scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows), hist, scanHist);
+      }
+      // include the final interval too, so the bottom edge is represented
+      if (last % intervalStride !== 0) {
+        const y = last * restartRows;
+        scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows), hist, scanHist);
+      }
+      for (let c = 0; c < components; c++) {
+        const freq = hist.freqs[c];
+        for (let s = 0; s <= 16; s++) if (freq[s] === 0) freq[s] = 1;
+      }
+    } else {
+      for (let y = 0; y < height; y += restartRows) {
+        scanPass(pixels, width, components, pred, precision, y, Math.min(height, y + restartRows), hist, scanHist);
+      }
     }
   });
   const maxVal = (1 << precision) - 1;

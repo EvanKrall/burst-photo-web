@@ -85,6 +85,9 @@ function makeScanHistory(width, components) {
 // uses, so the generic 7-way predictor dispatch can be specialized: within a
 // restart interval every sample but the first column predicts from `left`,
 // and the first column predicts from `base` on the first row / `up[0]` after.
+// Predictor 1 never reads the row above beyond the first column, so the
+// steady-state loop skips the per-sample `up[x]` stores entirely (the generic
+// path still fills the full history row it needs).
 function scanPass1(pixels, width, components, precision, y0, y1, sink, hist) {
   const base = 1 << (precision - 1);
   const mask = (1 << precision) - 1;
@@ -108,7 +111,6 @@ function scanPass1(pixels, width, components, precision, y0, y1, sink, hist) {
       const md = (s - left[c]) & mask;
       sink.diff(c, md >= base ? md - mask - 1 : md);
       left[c] = s;
-      up[c][x] = s;
     }
   }
 
@@ -130,7 +132,6 @@ function scanPass1(pixels, width, components, precision, y0, y1, sink, hist) {
         const md = (s - left[c]) & mask;
         sink.diff(c, md >= base ? md - mask - 1 : md);
         left[c] = s;
-        up[c][x] = s;
       }
     }
   }

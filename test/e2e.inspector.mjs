@@ -885,22 +885,39 @@ try {
       `${(view.ratio * 100).toFixed(0)}% non-black — ${view.info.slice(0, 90)}`);
   }
   // zoomed diagnostics views recompute the visible region at OUTPUT resolution from
-  // the retained merge state (the ÷D overview planes only cover the fit-zoom case)
-  const hiResView = await page.evaluate(async () => {
+  // the retained merge state (the ÷D overview planes only cover the fit-zoom case).
+  // Covers a comparison frame AND the reference (slot 0's zero-grid binding) AND
+  // Σ Weights (accumulates every frame): slot 0 once threw a createBindGroup error
+  // and fell back to the overview plane because only a comparison frame was tested.
+  const hiResCases = await page.evaluate(async () => {
     const session = window.__inspector.session;
-    const rendered = await session.renderFrame(window.__inspector.state.selectedIdx, {
-      mode: 'weights', outWidth: 320, outHeight: 240, alignmentScale: session.alignmentScale,
-      crop: { x: 0.3, y: 0.3, w: 0.03, h: 0.03 },
-    });
-    let nonBlack = 0;
-    for (let i = 0; i < rendered.bitmap.rgba.length; i += 4) {
-      if (rendered.bitmap.rgba[i] + rendered.bitmap.rgba[i + 1] + rendered.bitmap.rgba[i + 2] > 24) nonBlack++;
+    const idxs = window.__inspector.mergedResult.mergeContext.frameIndices;
+    const compIdx = idxs.length > 1 ? idxs[1] : idxs[0];
+    const cases = [
+      ['comparison weights', compIdx, 'weights'],
+      ['reference weights', idxs[0], 'weights'],
+      ['reference contribution', idxs[0], 'contribution'],
+      ['Σ weights', compIdx, 'sumweights'],
+    ];
+    const out = [];
+    for (const [label, idx, mode] of cases) {
+      const rendered = await session.renderFrame(idx, {
+        mode, outWidth: 320, outHeight: 240, alignmentScale: session.alignmentScale,
+        crop: { x: 0.3, y: 0.3, w: 0.03, h: 0.03 },
+      });
+      let nonBlack = 0;
+      for (let i = 0; i < rendered.bitmap.rgba.length; i += 4) {
+        if (rendered.bitmap.rgba[i] + rendered.bitmap.rgba[i + 1] + rendered.bitmap.rgba[i + 2] > 24) nonBlack++;
+      }
+      out.push({ label, ratio: nonBlack / (rendered.bitmap.rgba.length / 4), info: rendered.info });
     }
-    return { ratio: nonBlack / (rendered.bitmap.rgba.length / 4), info: rendered.info };
+    return out;
   });
-  check('super-res diagnostics zoomed view recomputes at full resolution',
-    hiResView.ratio > 0.01 && hiResView.info.includes('full-resolution recompute'),
-    `${(hiResView.ratio * 100).toFixed(0)}% non-black — ${hiResView.info.slice(0, 100)}`);
+  for (const hiResView of hiResCases) {
+    check(`super-res diagnostics zoomed view recomputes at full resolution (${hiResView.label})`,
+      hiResView.ratio > 0.01 && hiResView.info.includes('full-resolution recompute'),
+      `${(hiResView.ratio * 100).toFixed(0)}% non-black — ${hiResView.info.slice(0, 100)}`);
+  }
   await page.click('#inspModes button[data-mode="merged"]');
 
   // ---- re-merge with the LK-Reloaded algorithm (2×) through the UI ----

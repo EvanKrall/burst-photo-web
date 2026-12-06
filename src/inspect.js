@@ -1260,8 +1260,11 @@ export class InspectionSession {
     let grid, rob;
     try {
       if (isRef) {
-        grid = gpu.zeros('sr-hr-grid', st.nTilesX * st.nTilesY * 8);   // zero grid → identity flow
-        rob = st.refMeans;                                             // never read (is_ref = 1)
+        // zero grid → identity flow, wrapped for srMergeDispatch's `.buf` access
+        // (the main merge passes the same shape — a Plane around gpu.zeros); rob is
+        // never read (is_ref = 1) but must be a valid binding
+        grid = { buf: gpu.zeros('sr-hr-grid', st.nTilesX * st.nTilesY * 8) };
+        rob = st.refMeans;
       } else {
         const fl = this.mergedResult.srDiagnostics.flows[slot - 1];
         if (!fl || fl.w !== st.nTilesX || fl.h !== st.nTilesY) {
@@ -1321,7 +1324,7 @@ export class InspectionSession {
       return { num: numF, den: denF, w: bandW, h: bandH };
     } finally {
       compPadded.buf.destroy();
-      if (grid) { if (isRef) grid.destroy(); else grid.buf.destroy(); }
+      if (grid) grid.buf.destroy();
       if (!isRef && rob) rob.buf.destroy();
     }
   }

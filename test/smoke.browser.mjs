@@ -910,19 +910,27 @@ try {
           mergeContext: { frameIndices: framesL.map((_, i) => i), zoom: 1 },
           srDiagnostics: rs1.srDiagnostics,
         };
-        const fit = await sessionL.renderFrame(1, { mode: 'weights', outWidth: 64, outHeight: 64, alignmentScale: 4 });
-        const hi = await sessionL.renderFrame(1, { mode: 'weights', outWidth: 64, outHeight: 64, alignmentScale: 4, crop: { x: 0, y: 0, w: 1, h: 1 } });
+      const checkPair = async (key, idx, mode) => {
+        const fit = await sessionL.renderFrame(idx, { mode, outWidth: 64, outHeight: 64, alignmentScale: 4 });
+        const hi = await sessionL.renderFrame(idx, { mode, outWidth: 64, outHeight: 64, alignmentScale: 4, crop: { x: 0, y: 0, w: 1, h: 1 } });
         let maxDiff = 0;
         for (let i = 0; i < fit.bitmap.rgba.length; i++) maxDiff = Math.max(maxDiff, Math.abs(fit.bitmap.rgba[i] - hi.bitmap.rgba[i]));
-        t15.hires = {
+        t15[key] = {
           maxDiff,
           hiIsHiRes: hi.info.includes('full-resolution recompute'),
           fitIsOverview: fit.info.includes('overview plane'),
           hiNonBlack: [...hi.bitmap.rgba.filter((_, i) => i % 4 !== 3)].some((v) => v > 0),
         };
-        sessionL.destroy();
+      };
+      await checkPair('hires', 1, 'weights');            // comparison frame (the original T15l)
+      await checkPair('hiresRef', 0, 'weights');         // slot 0: zero-grid binding (createBindGroup bug)
+      await checkPair('hiresSumWeights', 1, 'sumweights'); // all-frame band accumulation
+      sessionL.destroy();
       } catch (err) {
-        t15.hires = { error: String(err && err.stack || err) };
+        // keep already-collected pair results; tag the failure on whichever key is missing
+        t15.hires = t15.hires || {};
+        t15.hires.error = String(err && err.stack || err);
+        for (const k of ['hires', 'hiresRef', 'hiresSumWeights']) if (!t15[k]) t15[k] = { error: t15.hires.error };
       }
       sessionS.destroy();
     }
@@ -1507,6 +1515,12 @@ try {
       out.t15.hires && !out.t15.hires.error && out.t15.hires.hiIsHiRes && out.t15.hires.fitIsOverview
         && out.t15.hires.hiNonBlack && out.t15.hires.maxDiff <= 1,
       JSON.stringify(out.t15.hires));
+    for (const key of ['hiresRef', 'hiresSumWeights']) {
+      const r = out.t15[key];
+      check(`T15l ${key === 'hiresRef' ? 'reference frame (slot 0)' : 'Σ Weights (all-frame band)'} recompute == the merge accumulators, rendered via the recompute path`,
+        r && !r.error && r.hiIsHiRes && r.fitIsOverview && r.hiNonBlack && r.maxDiff <= 1,
+        JSON.stringify(r));
+    }
     console.log('T15 details:', JSON.stringify(out.t15, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
 
     // ---- LK-Reloaded merge (T16) ----

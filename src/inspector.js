@@ -127,6 +127,7 @@ export class InspectorUI {
       imageWrap: $('inspImageWrap'),
       holder: $('inspCanvasHolder'),
       canvas: $('inspCanvas'),
+      previewCanvas: $('inspPreviewCanvas'),
       overlay: $('inspOverlay'),
       zoomBadge: $('inspZoomBadge'),
       spinner: $('inspSpinner'),
@@ -599,13 +600,28 @@ export class InspectorUI {
     // ctrl+wheel stream in onWheel.
     let gestureStartZoom = null;
     let gestureLatestScale = null;
+    let gestureToken = 0; // invalidates a pending preview swap when the gesture ends
+    let gesturePreviewReady = false;
     const inViewer = (e) => {
       const r = el.imageWrap.getBoundingClientRect();
       return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
     };
     const clearGesturePreview = () => {
+      gestureToken++;
+      gesturePreviewReady = false;
       el.holder.style.transform = '';
       el.overlay.style.transform = '';
+      el.previewCanvas.style.display = 'none';
+      el.canvas.style.visibility = '';
+    };
+    const applyGesturePreview = () => {
+      if (gestureStartZoom == null || gestureLatestScale == null) return;
+      const prospective = clamp(gestureStartZoom * gestureLatestScale, 1, 64);
+      const preview = `scale(${prospective / gestureStartZoom})`;
+      el.holder.style.transform = preview;
+      el.overlay.style.transform = preview;
+      el.zoomBadge.hidden = false;
+      el.zoomBadge.textContent = `×${prospective.toFixed(1)} (pinch)`;
     };
     const onGestureStart = (e) => {
       if (!inViewer(e)) return;
@@ -621,6 +637,34 @@ export class InspectorUI {
       const cy = vy + el.imageWrap.scrollTop - el.holder.offsetTop;
       el.holder.style.transformOrigin = `${cx}px ${cy}px`;
       el.overlay.style.transformOrigin = `${vx}px ${vy}px`;
+      // At cropped zoom the visible canvas covers only the crop window, so
+      // transform-scaling it reveals black holder area beyond the crop when
+      // zooming out. Swap in a full-frame bitmap for the preview in that case
+      // (the browser stretches it during the gesture; the committed zoom at
+      // gestureend re-renders the proper crop). Full-frame modes preview directly.
+      gesturePreviewReady = !this._renderedCrop;
+      if (this._renderedCrop) {
+        const token = ++gestureToken;
+        const params = this.currentRenderParams();
+        const target = this.renderTargetSize();
+        const full = this.fullCssSize();
+        this.session.renderFrame(this.state.selectedIdx,
+          { ...params, crop: null, outWidth: target.outWidth, outHeight: target.outHeight })
+          .then(({ bitmap }) => {
+            if (token !== gestureToken || !gestureActive) return;
+            const pc = el.previewCanvas;
+            pc.width = bitmap.width;
+            pc.height = bitmap.height;
+            pc.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+            pc.style.width = `${Math.round(full.w)}px`;
+            pc.style.height = `${Math.round(full.h)}px`;
+            pc.style.display = 'block';
+            el.canvas.style.visibility = 'hidden';
+            gesturePreviewReady = true;
+            applyGesturePreview();
+          })
+          .catch(() => { /* preview unavailable — the end-apply still lands */ });
+      }
     };
     const onGestureChange = (e) => {
       if (!inViewer(e) || gestureStartZoom == null) return;
@@ -628,12 +672,12 @@ export class InspectorUI {
       gestureActive = true;
       if (Number.isFinite(e.scale) && e.scale > 0) {
         gestureLatestScale = e.scale;
-        const prospective = clamp(gestureStartZoom * e.scale, 1, 64);
-        const preview = `scale(${prospective / gestureStartZoom})`;
-        el.holder.style.transform = preview;
-        el.overlay.style.transform = preview;
-        el.zoomBadge.hidden = false;
-        el.zoomBadge.textContent = `×${prospective.toFixed(1)} (pinch)`;
+        if (gesturePreviewReady) applyGesturePreview();
+        else {
+          const prospective = clamp(gestureStartZoom * e.scale, 1, 64);
+          el.zoomBadge.hidden = false;
+          el.zoomBadge.textContent = `×${prospective.toFixed(1)} (pinch)`;
+        }
       }
     };
     const onGestureEnd = (e) => {
@@ -744,6 +788,8 @@ export class InspectorUI {
     // clear any in-flight gesture preview (the DOM elements outlive this view)
     if (this.el.holder) this.el.holder.style.transform = '';
     if (this.el.overlay) this.el.overlay.style.transform = '';
+    if (this.el.previewCanvas) this.el.previewCanvas.style.display = 'none';
+    if (this.el.canvas) this.el.canvas.style.visibility = '';
     window.removeEventListener('keydown', this.keyHandler); // legacy no-op, kept for safety
     this.aborted = true;
   }

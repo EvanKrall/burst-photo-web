@@ -178,6 +178,9 @@
        scroller, so page scroll/overscroll moves it together with the image */
     #inspOverlay { cursor: crosshair; width: 0; height: 0; touch-action: none; }
     #inspCanvasHolder.pixelated #inspCanvas { image-rendering: pixelated; }
+    /* full-frame preview bitmap swapped in only during a gesture pinch at
+       cropped zoom (see inspector.js gesture handlers); hidden otherwise */
+    #inspPreviewCanvas { position: absolute; left: 0; top: 0; display: none; }
     #inspZoomBadge {
       position: absolute; right: 10px; bottom: 10px; font-size: 0.68rem; color: #fff;
       background: rgba(0, 0, 0, 0.55); border-radius: 4px; padding: 3px 6px; pointer-events: none;
@@ -392,6 +395,7 @@
           <div id="inspImageWrap">
             <div id="inspCanvasHolder">
               <canvas id="inspCanvas"></canvas>
+              <canvas id="inspPreviewCanvas"></canvas>
             </div>
             <div id="inspZoomBadge" hidden></div>
             <div id="inspSpinner" hidden>rendering…</div>

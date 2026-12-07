@@ -708,6 +708,49 @@ try {
     JSON.stringify(gestureZoom));
   check('touch pointer pinch zooms by finger-distance ratio',
     gestureZoom.touchPinchZoom === 2, JSON.stringify(gestureZoom));
+
+  // gesture preview at CROPPED zoom: the crop canvas alone would reveal black
+  // holder area when transform-scaled down, so a full-frame preview bitmap is
+  // swapped in for the gesture (and removed again at gestureend)
+  const cropPreview = await page.evaluate(async () => {
+    const insp = window.__inspector;
+    const ov = document.getElementById('inspOverlay');
+    const holder = document.getElementById('inspCanvasHolder');
+    const preview = document.getElementById('inspPreviewCanvas');
+    const r = ov.getBoundingClientRect();
+    const fire = (type, scale) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      if (scale !== undefined) ev.scale = scale;
+      Object.assign(ev, { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 });
+      ov.dispatchEvent(ev);
+    };
+    if (insp.state.mode !== 'original') insp.setMode('original');
+    insp.setZoom(4, { clientX: r.left + 100, clientY: r.top + 100 });
+    for (let i = 0; i < 40 && !insp._renderedCrop; i++) await new Promise((res) => setTimeout(res, 50));
+    const cropped = !!insp._renderedCrop;
+    fire('gesturestart', 1);
+    fire('gesturechange', 2);
+    for (let i = 0; i < 40 && preview.style.display !== 'block'; i++) await new Promise((res) => setTimeout(res, 50));
+    const swapped = {
+      display: preview.style.display, w: preview.width, h: preview.height,
+      transform: holder.style.transform,
+      canvasVisibility: document.getElementById('inspCanvas').style.visibility,
+    };
+    fire('gestureend');
+    const after = {
+      zoom: insp.state.zoom, display: preview.style.display,
+      transform: holder.style.transform,
+      canvasVisibility: document.getElementById('inspCanvas').style.visibility,
+    };
+    insp.setZoom(1);
+    return { cropped, swapped, after };
+  });
+  check('gesture at cropped zoom previews with full-frame bitmap (no black borders), clears at end',
+    cropPreview.cropped && cropPreview.swapped.display === 'block' && cropPreview.swapped.w > 0
+      && cropPreview.swapped.transform === 'scale(2)' && cropPreview.swapped.canvasVisibility === 'hidden'
+      && cropPreview.after.zoom === 8 && cropPreview.after.display === 'none'
+      && cropPreview.after.transform === '' && cropPreview.after.canvasVisibility === '',
+    JSON.stringify(cropPreview));
   await new Promise((r) => setTimeout(r, 300));
   await new Promise((r) => setTimeout(r, 300));
 

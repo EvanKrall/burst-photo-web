@@ -632,17 +632,28 @@ try {
     setEnabled(false);
     const plainDisabled = dispatchWheel({ deltaY: 240 });
     const pinchDisabled = dispatchWheel({ deltaY: -60, ctrlKey: true });
+    // zoomed in, plain wheel with the option off pans the image viewer itself
+    // (the overlay sibling means a native wheel would scroll the page instead)
+    const wrap = document.getElementById('inspImageWrap');
+    insp.setZoom(3);
+    const panBefore = { x: wrap.scrollLeft, y: wrap.scrollTop };
+    const panDisabled = dispatchWheel({ deltaX: 120, deltaY: 120 });
+    const panAfter = { x: wrap.scrollLeft, y: wrap.scrollTop };
     insp.setZoom(1);
     setEnabled(true);
     const pinchEnabled = dispatchWheel({ deltaY: -60, ctrlKey: true });
     insp.setZoom(1);
-    return { plainEnabled, plainDisabled, pinchDisabled, pinchEnabled };
+    return { plainEnabled, plainDisabled, pinchDisabled, pinchEnabled, panDisabled, panBefore, panAfter };
   });
   check('wheel option: plain wheel zooms only when enabled; ctrl-wheel (pinch) always zooms',
     wheelModes.plainEnabled.prevented && wheelModes.plainEnabled.zoom > 1
       && !wheelModes.plainDisabled.prevented && wheelModes.plainDisabled.zoom === 1
       && wheelModes.pinchDisabled.prevented && wheelModes.pinchDisabled.zoom > 1
       && wheelModes.pinchEnabled.prevented && wheelModes.pinchEnabled.zoom > 1,
+    JSON.stringify(wheelModes));
+  check('wheel option off: plain wheel pans the zoomed image viewer',
+    wheelModes.panDisabled.prevented && wheelModes.panDisabled.zoom === 3
+      && wheelModes.panAfter.y > wheelModes.panBefore.y && wheelModes.panAfter.x > wheelModes.panBefore.x,
     JSON.stringify(wheelModes));
   await new Promise((r) => setTimeout(r, 300));
 

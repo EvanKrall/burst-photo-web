@@ -545,12 +545,27 @@ export class InspectorUI {
         e.preventDefault();
         // pinch deltas are small and frequent; gentler gain than notch steps,
         // clamped per event so a coarse delta can't jump the zoom
-        const factor = clamp(Math.exp(-e.deltaY * 0.0025), 1 / 1.2, 1.2);
+        const factor = clamp(Math.exp(-e.deltaY * 0.005), 1 / 1.4, 1.4);
         this.setZoom(clamp(this.state.zoom * factor, 1, 64), e);
       } else if (this.state.scrollToZoom) {
         e.preventDefault();
         const factor = Math.exp(-e.deltaY * 0.0015);
         this.setZoom(clamp(this.state.zoom * factor, 1, 64), e);
+      } else {
+        // Scroll-to-scroll: pan the wrap ourselves. The overlay covers the wrap
+        // as a sibling outside the scroller, so a native wheel's nearest
+        // scrollable ancestor is the PAGE — the default would scroll the page,
+        // not the image. Apply the delta to the wrap (deltaMode-normalized);
+        // preventDefault only if the wrap actually moved — at its edge in that
+        // direction, or when the image fits, fall through to page scroll.
+        let dx = e.deltaX, dy = e.deltaY;
+        if (e.shiftKey && !dx) { dx = dy; dy = 0; }
+        if (e.deltaMode === 1) { dx *= 16; dy *= 16; } // lines → px
+        else if (e.deltaMode === 2) { dx *= el.imageWrap.clientWidth; dy *= el.imageWrap.clientHeight; } // pages
+        const beforeX = el.imageWrap.scrollLeft, beforeY = el.imageWrap.scrollTop;
+        el.imageWrap.scrollLeft += dx;
+        el.imageWrap.scrollTop += dy;
+        if (el.imageWrap.scrollLeft !== beforeX || el.imageWrap.scrollTop !== beforeY) e.preventDefault();
       }
     };
     el.imageWrap.addEventListener('wheel', onWheel, { passive: false, signal });

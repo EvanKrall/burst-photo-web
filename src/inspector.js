@@ -847,6 +847,14 @@ export class InspectorUI {
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
         this.moveMode(e.key === 'ArrowRight' ? 1 : -1);
+      } else if (/^[1-9]$/.test(e.key)) {
+        // number keys jump to the nth visible tab (1 = Alignment, 4 = Original, …)
+        const tabs = [...this.el.modes.querySelectorAll('button[data-mode]')].filter((b) => !b.hidden);
+        const btn = tabs[Number(e.key) - 1];
+        if (btn) {
+          e.preventDefault();
+          this.setMode(btn.dataset.mode);
+        }
       } else if (e.key === ' ') {
         e.preventDefault();
         this.toggleIncluded(this.state.selectedIdx);
@@ -988,10 +996,16 @@ export class InspectorUI {
     const known = this.mergedResult ? [...MODES, ...LKR_MODES, ...SR_MODES, 'merged'] : [...MODES, ...LKR_MODES, ...SR_MODES];
     let modes;
     if (algorithm === 'lkr') {
-      // the LK-Reloaded views take the Alignment/Robustness positions
-      modes = ['lkr-alignment', 'lkr-weights',
-        ...known.filter((m) => !LKR_HIDDEN_MODES.includes(m) && !LKR_MODES.includes(m) && !SR_MODES.includes(m) && m !== 'merged'),
-        ...known.filter((m) => m === 'merged')];
+      // the LK-Reloaded views take the Alignment/Robustness positions: keep
+      // the visible tab order (Alignment, Difference, Robustness, Original…)
+      // so ←/→ cycling agrees with the tab bar (and the number keys)
+      const rest = known.filter((m) => !LKR_HIDDEN_MODES.includes(m) && !LKR_MODES.includes(m) && !SR_MODES.includes(m) && m !== 'merged');
+      const diffIdx = rest.indexOf('difference');
+      modes = diffIdx >= 0
+        ? ['lkr-alignment', ...rest.slice(0, diffIdx + 1), 'lkr-weights', ...rest.slice(diffIdx + 1),
+           ...known.filter((m) => m === 'merged')]
+        : ['lkr-alignment', 'lkr-weights', ...rest,
+           ...known.filter((m) => m === 'merged')];
     } else if (algorithm === 'sr') {
       modes = known.filter((m) => !LKR_MODES.includes(m));
     } else {

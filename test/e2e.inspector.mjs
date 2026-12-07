@@ -403,6 +403,20 @@ try {
   }, { timeout: 120000 });
   check('r key designates the selected frame as the reference', true);
 
+  // number keys jump to the nth visible tab (1 = Alignment, 4 = Original)
+  await page.keyboard.press('4');
+  await new Promise((r) => setTimeout(r, 600));
+  const mode4 = await page.evaluate(() => document.querySelector('#inspModes button.active')?.dataset.mode);
+  await page.keyboard.press('1');
+  await new Promise((r) => setTimeout(r, 600));
+  const mode1 = await page.evaluate(() => document.querySelector('#inspModes button.active')?.dataset.mode);
+  await page.keyboard.press('9'); // beyond the visible tab count: no-op
+  await new Promise((r) => setTimeout(r, 300));
+  const mode9 = await page.evaluate(() => document.querySelector('#inspModes button.active')?.dataset.mode);
+  check('number keys jump to the nth tab (4=Original, 1=Alignment, 9=no-op)',
+    mode4 === 'original' && mode1 === 'alignment' && mode9 === 'alignment',
+    `4→${mode4} 1→${mode1} 9→${mode9}`);
+
   // mode switch to Difference and back renders without errors
   await page.click('#inspModes button[data-mode="difference"]');
   await new Promise((r) => setTimeout(r, 1500));
@@ -1478,6 +1492,19 @@ try {
     });
     check(`LK-Reloaded inspector view renders (${label})`, view.ratio > 0.01, `${(view.ratio * 100).toFixed(0)}% non-black — ${view.info.slice(0, 90)}`);
   }
+  // ←/→ cycling in LKR mode follows the visual tab order:
+  // Alignment (solver) -> Difference -> Robustness (solver)
+  await page.click('#inspModes button[data-mode="lkr-alignment"]');
+  await new Promise((r) => setTimeout(r, 400));
+  await page.keyboard.press('ArrowRight');
+  await new Promise((r) => setTimeout(r, 600));
+  const afterRight1 = await page.evaluate(() => document.querySelector('#inspModes button.active')?.dataset.mode);
+  await page.keyboard.press('ArrowRight');
+  await new Promise((r) => setTimeout(r, 600));
+  const afterRight2 = await page.evaluate(() => document.querySelector('#inspModes button.active')?.dataset.mode);
+  check('LKR arrow-key cycling follows visual tab order (Alignment -> Difference -> Robustness)',
+    afterRight1 === 'difference' && afterRight2 === 'lkr-weights',
+    `right1=${afterRight1} right2=${afterRight2}`);
   // switching back to the merged tab keeps everything consistent
   await page.click('#inspModes button[data-mode="merged"]');
   // switching back to a grid-based algorithm brings the removed tabs back

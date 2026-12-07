@@ -442,7 +442,10 @@ async function main() {
     fire('gesturestart', 1);
     fire('gesturechange', 2);
     for (let i = 0; i < 60 && preview.style.display !== 'block'; i++) await new Promise((res) => setTimeout(res, 100));
-    const swapped = { display: preview.style.display, w: preview.width, transform: holder.style.transform };
+    const swapped = {
+      display: preview.style.display, w: preview.width, transform: holder.style.transform,
+      centerAlpha: preview.width > 1 ? preview.getContext('2d').getImageData(preview.width >> 1, preview.height >> 1, 1, 1).data[3] : 0,
+    };
     fire('gestureend');
     const after = { zoom: insp.state.zoom, display: preview.style.display, transform: holder.style.transform };
     insp.setZoom(1);
@@ -450,7 +453,7 @@ async function main() {
   })()`);
   check('gesture at cropped zoom previews with full-frame bitmap, clears at end',
     cropPreview?.cropped && cropPreview.swapped?.display === 'block' && cropPreview.swapped?.w > 0
-      && cropPreview.swapped?.transform === 'scale(2)'
+      && cropPreview.swapped?.centerAlpha > 0 && cropPreview.swapped?.transform === 'scale(2)'
       && cropPreview.after?.zoom === 8 && cropPreview.after?.display === 'none' && cropPreview.after?.transform === '',
     JSON.stringify(cropPreview));
 

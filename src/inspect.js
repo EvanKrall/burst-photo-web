@@ -1115,22 +1115,43 @@ export class InspectionSession {
    * returns null when the develop fails so the caller can fall back to the gray view.
    * Returns { bitmap, dx, dy } (the anchor shift applied, for the info line).
    */
+  /**
+   * Full-resolution developed RGBA source for a photo mode (Original/Warped/
+   * Reference/Merged), via the shared develop cache — no display-size
+   * downsampling. Returns { dev: {rgba, width, height}, dx, dy } (the anchor
+   * shift applied for Original) or null for Merged with no result yet. Used by
+   * developedPhotoView and by the inspector's gesture-preview swap, which
+   * needs the full-frame image without a JS box-average pass over it.
+   */
+  async photoSource(mode, idx, anchor) {
+    if (mode === 'merged') {
+      const m = this.mergedResult;
+      if (!m) return null;
+      const dev = await this.developSourceCached('merged', () => ({ ...m, data: m.pixels }));
+      return { dev, dx: 0, dy: 0 };
+    }
+    let dx = 0, dy = 0;
+    const f = this.frame(idx);
+    if (mode === 'original' && anchor && !f.isRef) {
+      [dx, dy] = this.texelOffset(idx, anchor.tileX, anchor.tileY);
+    }
+    const key = (mode === 'warped' ? `w:${idx}` : `p:${idx}`) + (dx || dy ? `:${dx},${dy}` : '');
+    const dev = await this.developSourceCached(key, async () => {
+      if (mode === 'warped') return this.warpedBayerU16(idx);
+      if (dx || dy) return this.shiftedBayerU16(idx, dx, dy);
+      // Reference (and unshifted Original of the reference frame — same content)
+      return this.framesIn[mode === 'reference' ? this.refIdx : idx];
+    });
+    return { dev, dx, dy };
+  }
+
   async developedPhotoView(mode, idx, outW, outH, anchor, crop = null) {
     try {
-      let dx = 0, dy = 0;
-      const f = this.frame(idx);
-      if (mode === 'original' && anchor && !f.isRef) {
-        [dx, dy] = this.texelOffset(idx, anchor.tileX, anchor.tileY);
-      }
-      const key = (mode === 'warped' ? `w:${idx}` : `p:${idx}`) + (dx || dy ? `:${dx},${dy}` : '');
       // develop source (cached, full resolution); the expensive part stays identical for
       // full-frame and crop renders
-      const dev = await this.developSourceCached(key, async () => {
-        if (mode === 'warped') return this.warpedBayerU16(idx);
-        if (dx || dy) return this.shiftedBayerU16(idx, dx, dy);
-        // Reference (and unshifted Original of the reference frame — same content)
-        return this.framesIn[mode === 'reference' ? this.refIdx : idx];
-      });
+      const { dev, dx, dy } = await this.photoSource(mode, idx, anchor);
+      const f = this.frame(idx);
+      const key = (mode === 'warped' ? `w:${idx}` : `p:${idx}`) + (dx || dy ? `:${dx},${dy}` : '');
       if (crop) {
         // zoomed view: render only the visible region, at pane resolution — no per-size
         // caching (crop bitmaps are cheap to re-box-average from the cached source, and

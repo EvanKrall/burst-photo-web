@@ -648,27 +648,42 @@ export class InspectorUI {
       if (this._renderedCrop) {
         const token = ++gestureToken;
         const params = this.currentRenderParams();
-        const target = this.renderTargetSize();
         const full = this.fullCssSize();
-        // Preview resolution: as close to the full-res develop as caps allow.
-        // A fit-size bitmap upscaled 4× by the pinch gets very soft; the
-        // develop cache already holds the full-res image, so request up to
-        // ~20 MP / 8192px (Safari's texture cap — SR zoomed merges exceed it
-        // at full res) and never above the developed image's own size.
-        const devW = this.state.mode === 'merged' && this.mergedResult ? this.mergedResult.width : this.session.width;
-        const devH = this.state.mode === 'merged' && this.mergedResult ? this.mergedResult.height : this.session.height;
-        const fitLong = Math.max(target.outWidth, target.outHeight);
-        const fitPx = target.outWidth * target.outHeight;
-        const k = Math.max(1, Math.min(devW / target.outWidth, devH / target.outHeight,
-          8192 / fitLong, Math.sqrt(20_000_000 / fitPx), 4));
-        this.session.renderFrame(this.state.selectedIdx,
-          { ...params, crop: null, outWidth: Math.round(target.outWidth * k), outHeight: Math.round(target.outHeight * k) })
-          .then(({ bitmap }) => {
-            if (token !== gestureToken || !gestureActive) return;
+        // Preview source: the full-res develop already in the session cache
+        // (the app retains every frame's mosaic and up to three full-res
+        // develops anyway, so one transient copy is not a new memory class).
+        // Drawn here directly — putImageData memcpy at native size, or a
+        // GPU-accelerated drawImage downscale when caps require it — instead
+        // of renderFrame's JS box-average over the whole image, whose
+        // synchronous cost at large sizes would stall the gesture stream.
+        // Caps: 8192px long side (Safari texture limit; SR-zoomed developed
+        // images exceed it) and ~27 MP (one source frame's worth).
+        this.session.photoSource(this.state.mode, this.state.selectedIdx, params.anchor)
+          .then(async (res) => {
+            if (!res || token !== gestureToken || !gestureActive) return;
+            const dev = res.dev;
+            const scale = Math.min(1,
+              8192 / Math.max(dev.width, dev.height),
+              Math.sqrt(27_000_000 / (dev.width * dev.height)));
             const pc = el.previewCanvas;
-            pc.width = bitmap.width;
-            pc.height = bitmap.height;
-            pc.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+            pc.width = Math.max(1, Math.round(dev.width * scale));
+            pc.height = Math.max(1, Math.round(dev.height * scale));
+            const ctx = pc.getContext('2d');
+            if (scale >= 1) {
+              ctx.putImageData(new ImageData(dev.rgba, dev.width, dev.height), 0, 0);
+            } else {
+              ctx.imageSmoothingEnabled = true;
+              ctx.imageSmoothingQuality = 'high';
+              try {
+                ctx.drawImage(new ImageData(dev.rgba, dev.width, dev.height), 0, 0, pc.width, pc.height);
+              } catch {
+                const bmp = await createImageBitmap(new ImageData(dev.rgba, dev.width, dev.height));
+                if (token !== gestureToken || !gestureActive) { bmp.close?.(); return; }
+                ctx.drawImage(bmp, 0, 0, pc.width, pc.height);
+                bmp.close?.();
+              }
+              if (token !== gestureToken || !gestureActive) return;
+            }
             pc.style.width = `${Math.round(full.w)}px`;
             pc.style.height = `${Math.round(full.h)}px`;
             pc.style.display = 'block';

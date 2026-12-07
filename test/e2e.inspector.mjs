@@ -735,6 +735,7 @@ try {
       display: preview.style.display, w: preview.width, h: preview.height,
       transform: holder.style.transform,
       canvasVisibility: document.getElementById('inspCanvas').style.visibility,
+      centerAlpha: preview.getContext('2d').getImageData(preview.width >> 1, preview.height >> 1, 1, 1).data[3],
     };
     fire('gestureend');
     const after = {
@@ -747,6 +748,7 @@ try {
   });
   check('gesture at cropped zoom previews with full-frame bitmap (no black borders), clears at end',
     cropPreview.cropped && cropPreview.swapped.display === 'block' && cropPreview.swapped.w > 0
+      && cropPreview.swapped.centerAlpha > 0
       && cropPreview.swapped.transform === 'scale(2)' && cropPreview.swapped.canvasVisibility === 'hidden'
       && cropPreview.after.zoom === 8 && cropPreview.after.display === 'none'
       && cropPreview.after.transform === '' && cropPreview.after.canvasVisibility === '',

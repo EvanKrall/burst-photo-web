@@ -655,6 +655,42 @@ try {
     wheelModes.panDisabled.prevented && wheelModes.panDisabled.zoom === 3
       && wheelModes.panAfter.y > wheelModes.panBefore.y && wheelModes.panAfter.x > wheelModes.panBefore.x,
     JSON.stringify(wheelModes));
+
+  // Safari pinch drives zoom from its proprietary gesture events (cumulative
+  // scale): absolute from the gesture-start zoom, and concurrent ctrl+wheel
+  // events (which Safari also sends) must not fight/reset it. Chrome has no
+  // GestureEvent constructor, so dispatch plain events carrying scale/coords.
+  const gestureZoom = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const ov = document.getElementById('inspOverlay');
+    const r = ov.getBoundingClientRect();
+    const fire = (type, scale) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      if (scale !== undefined) ev.scale = scale;
+      Object.assign(ev, { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 });
+      ov.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    insp.setZoom(1);
+    const preventedStart = fire('gesturestart');
+    fire('gesturechange', 2);
+    const afterScale2 = insp.state.zoom;
+    ov.dispatchEvent(new WheelEvent('wheel', {
+      bubbles: true, cancelable: true, ctrlKey: true, deltaY: -40,
+      clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+    }));
+    const afterWheelDuringGesture = insp.state.zoom;
+    fire('gesturechange', 3);
+    const afterScale3 = insp.state.zoom;
+    fire('gestureend');
+    insp.setZoom(1);
+    return { preventedStart, afterScale2, afterWheelDuringGesture, afterScale3 };
+  });
+  check('Safari gesture pinch zooms absolutely (start × scale), ctrl-wheel during it ignored',
+    gestureZoom.preventedStart && gestureZoom.afterScale2 === 2
+      && gestureZoom.afterWheelDuringGesture === 2 && gestureZoom.afterScale3 === 3,
+    JSON.stringify(gestureZoom));
+  await new Promise((r) => setTimeout(r, 300));
   await new Promise((r) => setTimeout(r, 300));
 
   // drag a subject-area rectangle on the left part of the image

@@ -540,12 +540,22 @@ export class InspectorUI {
     // the browser: the wrap pans a zoomed image, the page scrolls at fit.
     // Registered on the overlay too: it covers the wrap as a sibling (not a
     // child), so wheel events over the viewer land on it, not the wrap.
+    // Safari's pinch wheel deltas are fractional and far smaller than Chrome's —
+    // if its gesture events ever don't fire, the ctrl+wheel fallback needs a
+    // much larger gain there to reach the same zoom speed.
+    const isSafari = /Safari\/\d/.test(navigator.userAgent) && !/Chrome|Chromium|CriOS|Edg\//.test(navigator.userAgent);
+    let gestureActive = false; // a Safari gesture* pinch is in flight (see below)
     const onWheel = (e) => {
       if (e.ctrlKey) {
         e.preventDefault();
+        // During a Safari gesture, the gesture stream (below) drives the zoom
+        // absolutely; concurrent ctrl+wheel events must not fight it (their
+        // increments would be wiped by the next gesturechange — and with
+        // Safari's tiny deltas that made pinch feel far too slow).
+        if (gestureActive) return;
         // pinch deltas are small and frequent; gentler gain than notch steps,
         // clamped per event so a coarse delta can't jump the zoom
-        const factor = clamp(Math.exp(-e.deltaY * 0.005), 1 / 1.4, 1.4);
+        const factor = clamp(Math.exp(-e.deltaY * (isSafari ? 0.015 : 0.005)), 1 / 1.4, 1.4);
         this.setZoom(clamp(this.state.zoom * factor, 1, 64), e);
       } else if (this.state.scrollToZoom) {
         e.preventDefault();
@@ -571,22 +581,36 @@ export class InspectorUI {
     el.imageWrap.addEventListener('wheel', onWheel, { passive: false, signal });
     el.overlay.addEventListener('wheel', onWheel, { passive: false, signal });
     // Safari trackpad pinch: proprietary gesture events with a cumulative scale
-    // (1 at gesturestart). Zoom absolutely from the gesture's start zoom so the
-    // event stream's rate doesn't matter; preventDefault stops page zoom.
+    // (1 at gesturestart) — the authoritative path there (absolute zoom tracks
+    // the fingers regardless of event rate). preventDefault stops page zoom.
+    // Registered on the overlay AND the wrap (targets differ by what's under
+    // the cursor; gesturechange is absolute/idempotent so a double delivery
+    // would still compute the same zoom). gestureActive suppresses the
+    // concurrent ctrl+wheel stream in onWheel (see above).
     let gestureStartZoom = null;
-    el.overlay.addEventListener('gesturestart', (e) => {
+    const onGestureStart = (e) => {
       e.preventDefault();
-      gestureStartZoom = this.state.zoom;
-    }, { passive: false, signal });
-    el.overlay.addEventListener('gesturechange', (e) => {
-      e.preventDefault();
+      gestureActive = true;
       if (gestureStartZoom == null) gestureStartZoom = this.state.zoom;
-      this.setZoom(clamp(gestureStartZoom * e.scale, 1, 64), e);
-    }, { passive: false, signal });
-    el.overlay.addEventListener('gestureend', (e) => {
+    };
+    const onGestureChange = (e) => {
       e.preventDefault();
+      gestureActive = true;
+      if (gestureStartZoom == null) gestureStartZoom = this.state.zoom;
+      if (Number.isFinite(e.scale) && e.scale > 0) {
+        this.setZoom(clamp(gestureStartZoom * e.scale, 1, 64), e);
+      }
+    };
+    const onGestureEnd = (e) => {
+      e.preventDefault();
+      gestureActive = false;
       gestureStartZoom = null;
-    }, { passive: false, signal });
+    };
+    for (const target of [el.overlay, el.imageWrap]) {
+      target.addEventListener('gesturestart', onGestureStart, { passive: false, signal });
+      target.addEventListener('gesturechange', onGestureChange, { passive: false, signal });
+      target.addEventListener('gestureend', onGestureEnd, { passive: false, signal });
+    }
 
     // when zoomed, the canvas covers only the visible crop — pan must re-render around
     // the new area (cheap: pane-sized box-average of the cached full-res develop)

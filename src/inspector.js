@@ -547,13 +547,20 @@ export class InspectorUI {
     // much larger gain there to reach the same zoom speed.
     const isSafari = /Safari\/\d/.test(navigator.userAgent) && !/Chrome|Chromium|CriOS|Edg\//.test(navigator.userAgent);
     let gestureActive = false; // a Safari gesture* pinch is in flight (see below)
+    let previewAnchor = null; // {vx, vy} viewport-px pinch/cursor point of the active preview
     // ---- shared zoom preview (gesture pinch + wheel zoom) ----
-    // Both preview via a compositor CSS transform of holder+overlay about the
+    // Both preview via a compositor CSS transform of the holder about the
     // cursor/pinch point (no layout, no renders start), and commit the real
     // zoom once: at gestureend for gestures, after a 150ms settle for wheel.
     // Per-event setZoom renders (JS box-average of the visible window) are
     // what made wheel zoom laggy in Chrome; the transform is ~free per event.
+    // The overlay strokes are NOT transformed (a transform can only scale the
+    // already-clipped viewport snapshot — box edges outside at preview start
+    // would stay invisible until commit); instead drawOverlay redraws them
+    // each change at the prospective geometry, so edges leaving/entering the
+    // viewport appear/disappear live.
     const clearZoomPreview = () => {
+      previewAnchor = null;
       el.holder.style.transform = '';
       el.overlay.style.transform = '';
       el.previewCanvas.style.display = 'none';
@@ -563,9 +570,20 @@ export class InspectorUI {
     };
     const applyZoomPreview = (prospective, baseZoom, suffix = '') => {
       if (baseZoom == null || prospective == null) return;
-      const preview = `scale(${prospective / baseZoom})`;
-      el.holder.style.transform = preview;
-      el.overlay.style.transform = preview;
+      const ratio = prospective / baseZoom;
+      el.holder.style.transform = `scale(${ratio})`;
+      // overlay: redraw strokes at the prospective geometry (see above)
+      if (previewAnchor) {
+        const wrap = el.imageWrap;
+        const full = this.fittedRect();
+        const rect = { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
+        this.drawOverlay(null, {
+          x: previewAnchor.vx + (rect.x - previewAnchor.vx) * ratio,
+          y: previewAnchor.vy + (rect.y - previewAnchor.vy) * ratio,
+          w: rect.w * ratio,
+          h: rect.h * ratio,
+        });
+      }
       // the prospective-zoom readout is a debug affordance: only churn the
       // badge during previews when debug views are enabled (otherwise it
       // keeps showing the last committed zoom)
@@ -584,7 +602,7 @@ export class InspectorUI {
       const cx = vx + el.imageWrap.scrollLeft - el.holder.offsetLeft;
       const cy = vy + el.imageWrap.scrollTop - el.holder.offsetTop;
       el.holder.style.transformOrigin = `${cx}px ${cy}px`;
-      el.overlay.style.transformOrigin = `${vx}px ${vy}px`;
+      previewAnchor = { vx, vy };
       if (this._renderedCrop) {
         const bitmap = this.session.cachedFitBitmap(this.state.mode, this.state.selectedIdx,
           this.currentRenderParams().anchor);
@@ -1461,7 +1479,7 @@ export class InspectorUI {
     if (this.el.zoomBadge.style.bottom !== badgeBottom) this.el.zoomBadge.style.bottom = badgeBottom;
   }
 
-  drawOverlay(liveRect = null) {
+  drawOverlay(liveRect = null, rectOverride = null) {
     const wrap = this.el.imageWrap;
     this.positionOverlay();
     const overlay = this.el.overlay;
@@ -1470,10 +1488,11 @@ export class InspectorUI {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, overlay.width / dpr, overlay.height / dpr);
     const full = this.fittedRect();
-    if (!full.w) return;
+    if (!full.w && !rectOverride) return;
     // the overlay covers the viewport box (see positionOverlay), so the
-    // full-image-extent geometry shifts by the wrap's scroll offset
-    const rect = { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
+    // full-image-extent geometry shifts by the wrap's scroll offset;
+    // rectOverride is the prospective-zoom rect during gesture/wheel previews
+    const rect = rectOverride || { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
 
     // committed subject area: box boundary only (color from the toolbar setting), no
     // darkened surround — the photo views must stay readable inside and outside the box

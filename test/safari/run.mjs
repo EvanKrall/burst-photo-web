@@ -476,7 +476,24 @@ async function main() {
     insp.setZoom(4, { clientX: r.left + 100, clientY: r.top + 100 });
     for (let i = 0; i < 60 && !insp._renderedCrop; i++) await new Promise((res) => setTimeout(res, 100));
     const cropped = !!insp._renderedCrop;
+    if (!insp.state.roi) insp.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 });
     fire('gesturestart', 1);
+    // zoom out first: box edges outside at gesture start must paint during preview
+    fire('gesturechange', 0.25);
+    const wrapEl = document.getElementById('inspImageWrap');
+    const full0 = insp.fittedRect();
+    const rect0 = { x: full0.x - wrapEl.scrollLeft, y: full0.y - wrapEl.scrollTop, w: full0.w, h: full0.h };
+    const pvx = r.width / 2, pvy = r.height / 2;
+    const prect = { x: pvx + (rect0.x - pvx) * 0.25, y: pvy + (rect0.y - pvy) * 0.25, w: rect0.w * 0.25, h: rect0.h * 0.25 };
+    const roiNow = insp.state.roi;
+    const ex = prect.x + roiNow.x0 * prect.w;
+    const ey = prect.y + ((roiNow.y0 + roiNow.y1) / 2) * prect.h;
+    const dprOv = Math.min(window.devicePixelRatio || 1, 2);
+    const ovCtx = ov.getContext('2d');
+    let edgeAlpha = 0;
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+      edgeAlpha = Math.max(edgeAlpha, ovCtx.getImageData(Math.round(ex * dprOv) + dx, Math.round(ey * dprOv) + dy, 1, 1).data[3]);
+    }
     fire('gesturechange', 2);
     const immediateTransform = holder.style.transform; // preview must not wait for the swap
     for (let i = 0; i < 60 && preview.style.display !== 'block'; i++) await new Promise((res) => setTimeout(res, 100));
@@ -487,10 +504,10 @@ async function main() {
     fire('gestureend');
     const after = { zoom: insp.state.zoom, display: preview.style.display, transform: holder.style.transform };
     insp.setZoom(1);
-    return { cropped, immediateTransform, swapped, after };
+    return { cropped, immediateTransform, swapped, after, edgeAlpha };
   })()`);
   check('gesture at cropped zoom previews with full-frame bitmap, clears at end',
-    cropPreview?.cropped && cropPreview.immediateTransform === 'scale(2)'
+    cropPreview?.cropped && cropPreview.edgeAlpha > 0 && cropPreview.immediateTransform === 'scale(2)'
       && cropPreview.swapped?.display === 'block' && cropPreview.swapped?.w > 0
       && cropPreview.swapped?.centerAlpha > 0 && cropPreview.swapped?.transform === 'scale(2)'
       && cropPreview.after?.zoom === 8 && cropPreview.after?.display === 'none' && cropPreview.after?.transform === '',

@@ -613,6 +613,8 @@ export class InspectorUI {
       el.overlay.style.transform = '';
       el.previewCanvas.style.display = 'none';
       el.canvas.style.visibility = '';
+      // release the (potentially large) preview backing store
+      if (el.previewCanvas.width > 1) { el.previewCanvas.width = 1; el.previewCanvas.height = 1; }
     };
     const applyGesturePreview = () => {
       if (gestureStartZoom == null || gestureLatestScale == null) return;
@@ -648,8 +650,19 @@ export class InspectorUI {
         const params = this.currentRenderParams();
         const target = this.renderTargetSize();
         const full = this.fullCssSize();
+        // Preview resolution: as close to the full-res develop as caps allow.
+        // A fit-size bitmap upscaled 4× by the pinch gets very soft; the
+        // develop cache already holds the full-res image, so request up to
+        // ~20 MP / 8192px (Safari's texture cap — SR zoomed merges exceed it
+        // at full res) and never above the developed image's own size.
+        const devW = this.state.mode === 'merged' && this.mergedResult ? this.mergedResult.width : this.session.width;
+        const devH = this.state.mode === 'merged' && this.mergedResult ? this.mergedResult.height : this.session.height;
+        const fitLong = Math.max(target.outWidth, target.outHeight);
+        const fitPx = target.outWidth * target.outHeight;
+        const k = Math.max(1, Math.min(devW / target.outWidth, devH / target.outHeight,
+          8192 / fitLong, Math.sqrt(20_000_000 / fitPx), 4));
         this.session.renderFrame(this.state.selectedIdx,
-          { ...params, crop: null, outWidth: target.outWidth, outHeight: target.outHeight })
+          { ...params, crop: null, outWidth: Math.round(target.outWidth * k), outHeight: Math.round(target.outHeight * k) })
           .then(({ bitmap }) => {
             if (token !== gestureToken || !gestureActive) return;
             const pc = el.previewCanvas;
@@ -788,7 +801,10 @@ export class InspectorUI {
     // clear any in-flight gesture preview (the DOM elements outlive this view)
     if (this.el.holder) this.el.holder.style.transform = '';
     if (this.el.overlay) this.el.overlay.style.transform = '';
-    if (this.el.previewCanvas) this.el.previewCanvas.style.display = 'none';
+    if (this.el.previewCanvas) {
+      this.el.previewCanvas.style.display = 'none';
+      if (this.el.previewCanvas.width > 1) { this.el.previewCanvas.width = 1; this.el.previewCanvas.height = 1; }
+    }
     if (this.el.canvas) this.el.canvas.style.visibility = '';
     window.removeEventListener('keydown', this.keyHandler); // legacy no-op, kept for safety
     this.aborted = true;

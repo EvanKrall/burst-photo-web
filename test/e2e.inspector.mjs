@@ -1585,6 +1585,25 @@ try {
   }));
   check('custom plan controls appear for Custom (advanced) and DCT prior stays hidden',
     !customVis.controlsHidden && customVis.dctPriorHidden, JSON.stringify(customVis));
+  // the plan menus must fit the 320px left panel (no horizontal overflow,
+  // and the selected option text is not clipped in the closed select)
+  const planFit = await page.evaluate(() => {
+    const panel = document.getElementById('panel');
+    const controlsRect = panel.querySelector('.controls').getBoundingClientRect();
+    const selects = [...document.querySelectorAll('#planControls select')].map((s) => {
+      const r = s.getBoundingClientRect();
+      return { id: s.id, right: r.right, scrollWidth: s.scrollWidth, clientWidth: s.clientWidth };
+    });
+    return {
+      controlsRight: controlsRect.right,
+      panelScrollWidth: panel.scrollWidth, panelClientWidth: panel.clientWidth,
+      selects,
+    };
+  });
+  check('custom plan menus fit the left panel without clipping',
+    planFit.panelScrollWidth <= planFit.panelClientWidth + 1
+    && planFit.selects.every((s) => s.right <= planFit.controlsRight + 1 && s.scrollWidth <= s.clientWidth + 1),
+    JSON.stringify(planFit));
   await page.click('#actionBtn');
   try {
     await page.waitForFunction(() =>

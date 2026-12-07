@@ -68,7 +68,14 @@
       display: flex; flex-wrap: wrap; gap: 1.25rem; align-items: center;
       padding: 1rem; background: #181d24; border-radius: 12px;
     }
-    .controls label { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.8rem; color: #8a929c; }
+    .controls label { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.8rem; color: #8a929c; min-width: 0; max-width: 100%; }
+    .controls select { max-width: 100%; box-sizing: border-box; }
+    /* the custom-plan menus: full width of the controls box (never wider),
+       with slightly smaller text so the long provenance labels still fit;
+       the native dropdown popup shows the full option text regardless */
+    #planControls { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 1rem; }
+    #planControls label { width: 100%; }
+    #planControls select { width: 100%; font-size: 0.8rem; padding-left: 0.55rem; padding-right: 0.55rem; }
     select, button {
       background: #222a33; color: #d8dde4; border: 1px solid #3a4149;
       border-radius: 8px; padding: 0.4rem 0.8rem; font-size: 0.9rem;

@@ -566,7 +566,7 @@ export class InspectorUI {
       el.holder.style.transform = preview;
       el.overlay.style.transform = preview;
       el.zoomBadge.hidden = false;
-      el.zoomBadge.textContent = `×${prospective.toFixed(1)}${suffix}`;
+      el.zoomBadge.textContent = `${this.formatZoomPercent(prospective)}${suffix}`;
     };
     // Set transform origins for a preview anchored at (clientX, clientY), and
     // at cropped zoom swap in the cached fit-size bitmap (synchronously, a
@@ -1367,8 +1367,7 @@ export class InspectorUI {
     const ratio = scale / prevScale;
     wrap.scrollLeft = ax * (ratio - 1) + sl + (holder.offsetLeft - ox0);
     wrap.scrollTop = ay * (ratio - 1) + st + (holder.offsetTop - oy0);
-    this.el.zoomBadge.hidden = false;
-    this.el.zoomBadge.textContent = `×${zoom.toFixed(1)}  (double-click to reset)`;
+    this.updateZoomBadge();
     this.drawOverlay();
     // re-render at the new zoom: past fit, photo views re-render the visible crop at
     // pane device resolution (1:1 detail); back at fit they render the full frame
@@ -1539,6 +1538,32 @@ export class InspectorUI {
     return { w: t.outWidth * s, h: t.outHeight * s };
   }
 
+  /**
+   * True photographic magnification (image px → device px) for an internal
+   * zoom state: 100% = 1 image pixel per display pixel, 200% = 1→2×2, as in
+   * other photo programs. Derived from the CSS-extent geometry (independent
+   * of bitmap render sizes): (fullCssW / imageW / currentZoom) × zoom × dpr.
+   * Image width is the merged result's own dims in Merged mode (its pixels
+   * are the image there), else the frame's sensor width. Internal zoom 1 is
+   * still "fit" — only the displayed number changes.
+   */
+  zoomMagnification(zoom = this.state.zoom) {
+    const imgW = this.state.mode === 'merged' && this.mergedResult ? this.mergedResult.width : this.session.width;
+    if (!imgW || !this.state.zoom) return zoom;
+    const cssPerImagePx = this.fullCssSize().w / imgW / this.state.zoom;
+    return cssPerImagePx * zoom * (window.devicePixelRatio || 1);
+  }
+
+  formatZoomPercent(zoom = this.state.zoom) {
+    const m = this.zoomMagnification(zoom);
+    return `${m < 0.1 ? (m * 100).toFixed(1) : Math.round(m * 100)}%`;
+  }
+
+  updateZoomBadge(suffix = '  (double-click to reset)') {
+    this.el.zoomBadge.hidden = false;
+    this.el.zoomBadge.textContent = `${this.formatZoomPercent()}${suffix}`;
+  }
+
   currentRenderParams() {
     const s = this.state;
     const target = this.renderTargetSize();
@@ -1668,7 +1693,7 @@ export class InspectorUI {
         this._baseScaleWrap = wrapKey;
       }
       this.applyCanvasSize();
-      this.el.zoomBadge.hidden = this.state.zoom === 1;
+      this.updateZoomBadge(); // percent tracks mode/resize too (merged width, pane fit)
       // restore the pre-switch content point under the viewport center (zoom level is
       // untouched). At fit this degrades to plain centering; same-mode renders (frame
       // scrubs, anchor edits, target-size drift) keep the scroll exactly.

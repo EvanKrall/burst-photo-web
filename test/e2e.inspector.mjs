@@ -574,6 +574,31 @@ try {
     JSON.stringify(zoomBox).slice(0, 400));
   await new Promise((r) => setTimeout(r, 400)); // let the zoom-back renders land
 
+  // zoom badge shows true photographic magnification (100% = 1 image px per
+  // display px), not the internal fit-relative ×N: at internal zoom 1 ("fit")
+  // the badge is the pane-fit percentage, at internal zoom 4 it quadruples.
+  // Expected values derived independently from holder geometry.
+  const zoomPct = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const holder = document.getElementById('inspCanvasHolder');
+    const badge = document.getElementById('inspZoomBadge');
+    const dpr = window.devicePixelRatio || 1;
+    const expected = () => Math.round(holder.clientWidth / insp.session.width * dpr * 100);
+    insp.setZoom(1);
+    const fit = { text: badge.textContent, expected: expected() };
+    insp.setZoom(4, { clientX: 200, clientY: 200 });
+    const zoom4 = { text: badge.textContent, expected: expected() };
+    insp.setZoom(1);
+    return { fit, zoom4 };
+  });
+  const pctOf = (t) => parseFloat(t);
+  const near = (a, b) => Math.abs(a - b) <= Math.max(2, b * 0.03);
+  check('zoom badge shows true magnification % (100% = 1:1 device px), visible at fit too',
+    !zoomPct.fit.text.startsWith('×') && near(pctOf(zoomPct.fit.text), zoomPct.fit.expected)
+      && near(pctOf(zoomPct.zoom4.text), zoomPct.zoom4.expected)
+      && near(pctOf(zoomPct.zoom4.text), pctOf(zoomPct.fit.text) * 4),
+    JSON.stringify(zoomPct));
+
   // arrow-key scrub moves the selection (in frame order)
   await page.click('#inspColHead button[data-sort="0"]');
   await page.evaluate(() => {

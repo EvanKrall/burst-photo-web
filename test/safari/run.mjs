@@ -367,6 +367,21 @@ async function main() {
   check('merged view renders non-black',
     (merged?.mergedViewLit ?? 0) > 0, `${merged?.mergedViewLit}/${merged?.mergedViewTotal}`);
 
+  // zoom badge = true magnification (100% = 1 image px per device px; dpr matters here)
+  const zoomPct = await exec(`return (() => {
+    const insp = window.__inspector;
+    const holder = document.getElementById('inspCanvasHolder');
+    const badge = document.getElementById('inspZoomBadge');
+    const imgW = insp.state.mode === 'merged' && insp.mergedResult ? insp.mergedResult.width : insp.session.width;
+    return {
+      text: badge.textContent, dpr: window.devicePixelRatio || 1,
+      expected: Math.round(holder.clientWidth / imgW * (window.devicePixelRatio || 1) * 100),
+    };
+  })()`);
+  check('zoom badge shows true magnification % (device px, incl. retina dpr)',
+    Math.abs(parseFloat(zoomPct?.text) - zoomPct?.expected) <= Math.max(2, zoomPct.expected * 0.03),
+    JSON.stringify(zoomPct));
+
   // ---- 3. pinch/wheel handling with synthetic events (real pinch stream: recorder.mjs) ----
   const wheelModes = await exec(`return (async () => {
     const insp = window.__inspector;

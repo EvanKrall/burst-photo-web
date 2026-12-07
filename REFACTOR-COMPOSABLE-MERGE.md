@@ -713,6 +713,15 @@ Implemented incrementally after this report (each step gated on
   (Alignment/Trust/Merge/Zoom selects). Verified by smoke T20 and an e2e
   custom-plan merge; `test/plan.mjs` pins the validation matrix.
 
+- **Rounding adapter (follow-up):** float aligners (`pyramid+srLK`,
+  `pyramid+gnRefine`) now also feed `spatial-pairwise`/`freq-wiener`: the
+  float field is rounded to the nearest integer level-0 grid
+  (`computeRoundedRefinedGrids` in `burst/align.js`; CFA-phase safe, the
+  frequency kernel re-finds the residual per tile). Accepted trade-off:
+  the discarded residual is ≤ mosaic/2 sensor px — negligible on Bayer,
+  coarse (≤3 px) on X-Trans, where the matcher's own quantization already
+  behaves this way; use weighted-average/SR/LKR there for true sub-pixel.
+
 **Deferred (report §6.4/phase 6):** foreign-trust injection ports into
 `freq-wiener` (multi-role mismatch) and `sr-gather`; LKR `wtr` seeding /
 frozen motion; solver-field (`affineLocal`) samplers for gather/materialized

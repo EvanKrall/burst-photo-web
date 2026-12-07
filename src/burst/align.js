@@ -7,8 +7,8 @@
 
 import { packUniforms } from '../gpu.js';
 import { Plane, groups, prepareFrame, avgPool, blurPlane } from './planes.js';
-import { fitAffine } from '../lkr_host.js';
-import { alignmentGridGeometry } from './setup.js';
+import { fitAffine, noiseSigma } from '../lkr_host.js';
+import { alignmentGridGeometry, deriveAlignmentSetup, srGuideBlock, frameCfa, black3 } from './setup.js';
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
 // level i is avg_pool(blur(level i-1, kernel 2, mosaic 1), scale = downscale_list[i]).
@@ -429,4 +429,121 @@ export async function refineGridSubpixel(gpu, tex, { frame, refL0, downscale, ti
   compL0.buf.destroy();
   gridBuf.destroy();
   return f;
+}
+
+// ---- rounded float grids (float aligners -> integer spatial/freq merges) --
+
+// Run a float refinement (srLK or the GN grid refine) and round the result
+// back to the nearest integer level-0 grid, for operators that materialize
+// warps from integer grids (spatial-pairwise, freq-wiener). Rounding to
+// level-0 texels keeps every shift a mosaic multiple (CFA-phase safe; the
+// frequency kernel then re-finds the sub-pixel residual per tile). Quality
+// note: the discarded residual is ≤ mosaic/2 sensor px — ≤1 px on Bayer
+// (fine) but up to 3 px on X-Trans, where this is no better than the
+// matcher's own quantization; that's accepted for these operators.
+//
+// Returns prealigned-style grids parallel to `frames` (entry 0 = null):
+// [{texels: Int32Array, w, h} | null]. `prealigned` (inspection grids)
+// seeds the refinement when supplied; otherwise a fresh pyramid search runs.
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null }) {
+  if (align !== 'pyramid+srLK' && align !== 'pyramid+gnRefine') {
+    throw new Error(`computeRoundedRefinedGrids: unsupported aligner '${align}'`);
+  }
+  const mosaic = frames[0].mosaic ?? 2;
+  const W = frames[0].width, H = frames[0].height;
+  const setup = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
+  const { downscaleFactorArray, tileSizeArray, nLevels, padX, padY } = setup;
+  const downscale0 = downscaleFactorArray[0];
+  const geom = alignmentGridGeometry(
+    Math.floor((W + 2 * padX) / mosaic), Math.floor((H + 2 * padY) / mosaic),
+    downscaleFactorArray, tileSizeArray);
+  const { nTilesX, nTilesY } = geom;
+  const guideBlock = srGuideBlock(mosaic);
+  const lkRatio = downscale0 / guideBlock;
+  const lkTile = tileSizeArray[0] * lkRatio;
+  const meanBlack = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
+
+  const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
+  const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, meanBlack(frames[0]));
+
+  // srLK reference state (LK planes at guideBlock px, as in merge_superres)
+  let lkRef = null;
+  if (align === 'pyramid+srLK') {
+    const refL0 = avgPool(gpu, refPadded, guideBlock, meanBlack(frames[0]));
+    lkRef = { refL0, ...buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile }) };
+  }
+  refPadded.buf.destroy();
+
+  // Huber scale for the GN refine (LKR's rule: a few x the burst noise,
+  // clamped) from the reference's own MAD sigma when a CFA table is around.
+  let huber = 0.01;
+  if (align === 'pyramid+gnRefine') {
+    const cfa = frameCfa(frames[0]);
+    if (cfa) {
+      const blk3 = black3(frames[0]);
+      const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
+      const loadBlack = Array.from({ length: mosaic * mosaic }, (_, cell) =>
+        blk3[Math.min(2, Math.max(0, cfa[cell] | 0))]);
+      const ws = Array.from({ length: mosaic * mosaic }, (_, cell) =>
+        Math.max(1, white - blk3[Math.min(2, Math.max(0, cfa[cell] | 0))]));
+      const refNorm = new Float32Array(W * H);
+      const data = frames[0].data;
+      for (let y = 0; y < H; y++) {
+        const row = y * W, ry = (y % mosaic) * mosaic;
+        for (let xx = 0; xx < W; xx++) {
+          const cell = ry + (xx % mosaic);
+          refNorm[row + xx] = (data[row + xx] - loadBlack[cell]) / ws[cell];
+        }
+      }
+      const sigma = Math.max(noiseSigma(refNorm, H, W, cfa, mosaic), 1e-6);
+      huber = Math.min(0.05, Math.max(0.004, 4 * sigma));
+    }
+  }
+
+  const grids = new Array(frames.length).fill(null);
+  for (let f = 1; f < frames.length; f++) {
+    const comp = frames[f];
+    const pre = prealigned ? prealigned[f] : null;
+    if (pre && (pre.w !== nTilesX || pre.h !== nTilesY)) {
+      throw new Error(`rounded float alignment: prealigned grid ${pre.w}×${pre.h} does not match the derived tile grid ${nTilesX}×${nTilesY}`);
+    }
+    let texInt = pre?.texels ?? null;
+    let compPadded = null;
+    if (!texInt) {
+      compPadded = await prepareFrame(gpu, comp, padX, padY);
+      const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
+        nLevels, downscaleFactorArray, tileSizeArray,
+        compBlackMean: meanBlack(comp), skipWarp: true,
+      });
+      texInt = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
+      alignment.buf.destroy();
+    }
+    let rounded;
+    if (align === 'pyramid+srLK') {
+      const flow0 = texelsToFloatFlow(gpu, texInt, nTilesX, nTilesY, lkRatio, `round-grid-${f}`);
+      compPadded ??= await prepareFrame(gpu, comp, padX, padY);
+      const compL0 = avgPool(gpu, compPadded, guideBlock, meanBlack(comp));
+      const flow = refineFlowLK(gpu, lkRef, compL0, flow0,
+        { lkTile, lkRatio, label: `round-lk-${f}` });
+      compL0.buf.destroy();
+      compPadded.buf.destroy();
+      const tex = new Float32Array(await gpu.readBack(flow.buf, nTilesX * nTilesY * 8));
+      flow.buf.destroy();
+      // LK-plane px -> level-0 px (divide by lkRatio), then round
+      rounded = Int32Array.from(tex, (v) => Math.round(v / lkRatio));
+    } else {
+      const floatTex = await refineGridSubpixel(gpu, texInt, {
+        frame: comp, refL0: refPyramid[0], downscale: downscale0,
+        tileSize0: tileSizeArray[0], nTilesX, nTilesY, padX, padY, huber,
+        preparedPadded: compPadded,
+      });
+      compPadded?.buf.destroy();
+      rounded = Int32Array.from(floatTex, (v) => Math.round(v));
+    }
+    grids[f] = { texels: rounded, w: nTilesX, h: nTilesY };
+  }
+
+  for (const p of refPyramid) p.buf.destroy();
+  if (lkRef) { lkRef.refL0.buf.destroy(); lkRef.refGrad.buf.destroy(); lkRef.hess.buf.destroy(); }
+  return grids;
 }

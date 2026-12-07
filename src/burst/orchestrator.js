@@ -13,6 +13,7 @@ import { alignMergeFrequencyDomain } from '../merge_frequency.js';
 import { alignMergeSuperres } from '../merge_superres.js';
 import { alignMergeLkr } from '../merge_lkreloaded.js';
 import { alignMergeWeightedAverage } from './mergeWeightedAverage.js';
+import { computeRoundedRefinedGrids } from './align.js';
 
 export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal'];
 export const TRUSTS = ['spatial', 'freqMismatch', 'srRhat', 'lkrIterative', 'none'];
@@ -35,11 +36,13 @@ const MERGE_ZOOM = {
   'lkr-hqs': [1, 2],
   'weighted-average': [1, 1],
 };
-// Float fields (sub-pixel refined grids) may only drive merges that gather
-// samples or run a forward model — materializing them on the mosaic plane
-// would mix CFA colors (report §5.1). 'pyramid' (integer grid) is universal.
+// Float fields (sub-pixel refined grids): gather/forward-model merges
+// consume them directly; materializing merges (spatial-pairwise,
+// freq-wiener) consume them rounded to the nearest integer level-0 grid
+// (computeRoundedRefinedGrids in mergeBurst — CFA-phase safe, residual
+// ≤ mosaic/2 sensor px discarded; fine on Bayer, coarse on X-Trans).
 const FLOAT_ALIGNERS = ['pyramid+srLK', 'pyramid+gnRefine'];
-const FLOAT_OK_MERGES = ['sr-gather', 'lkr-hqs', 'weighted-average'];
+const FLOAT_OK_MERGES = ['sr-gather', 'lkr-hqs', 'weighted-average', 'spatial-pairwise', 'freq-wiener'];
 
 /**
  * A preset plan for one of the UI's algorithm values:
@@ -132,11 +135,26 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
   let result;
   switch (plan.merge) {
     case 'spatial-pairwise':
-      result = await alignMergeSpatial(gpu, frames, opts, onProgress);
+    case 'freq-wiener': {
+      // Float aligner -> round to integer level-0 grids and feed the
+      // operator's prealigned path (bit-identical warp/trust/merge).
+      let opOpts = opts;
+      if (FLOAT_ALIGNERS.includes(plan.align)) {
+        opOpts = {
+          ...opts,
+          prealigned: await computeRoundedRefinedGrids(gpu, frames, {
+            align: plan.align,
+            tileSize: options.tileSize ?? 32,
+            searchDistance: options.searchDistance ?? 64,
+            prealigned: options.prealigned ?? null,
+          }),
+        };
+      }
+      result = plan.merge === 'spatial-pairwise'
+        ? await alignMergeSpatial(gpu, frames, opOpts, onProgress)
+        : await alignMergeFrequencyDomain(gpu, frames, opOpts, onProgress);
       break;
-    case 'freq-wiener':
-      result = await alignMergeFrequencyDomain(gpu, frames, opts, onProgress);
-      break;
+    }
     case 'sr-gather':
       result = await alignMergeSuperres(gpu, frames, opts, onProgress);
       break;

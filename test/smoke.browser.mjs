@@ -1518,6 +1518,8 @@ try {
         waSrLKFloatSpatial: makePlan({ align: 'pyramid+srLK', trust: 'spatial', merge: 'weighted-average' }),
         waFreqTrust: makePlan({ align: 'pyramid', trust: 'freqMismatch', merge: 'weighted-average' }),
         waSrTrust: makePlan({ align: 'pyramid', trust: 'srRhat', merge: 'weighted-average' }),
+        roundedSrLKToSpatial: makePlan({ align: 'pyramid+srLK', trust: 'spatial', merge: 'spatial-pairwise' }),
+        roundedGnToFreq: makePlan({ align: 'pyramid+gnRefine', trust: 'freqMismatch', merge: 'freq-wiener' }),
       };
       for (const [name, plan] of Object.entries(combos)) {
         const idRes = await mergeBurst(gpu, [ref, mkFrame()], plan, opts, null);
@@ -1842,6 +1844,14 @@ try {
       out.t20.waSrTrust.identical.nonFinite === 0 && out.t20.waSrTrust.identical.mean < 3
       && out.t20.waSrTrust.shifted.mean < 8,
       JSON.stringify(out.t20.waSrTrust));
+    check('T20 rounded srLK float -> spatial-pairwise: identical reproduces ref, shifted tracks',
+      out.t20.roundedSrLKToSpatial.identical.nonFinite === 0 && out.t20.roundedSrLKToSpatial.identical.mean < 3
+      && out.t20.roundedSrLKToSpatial.shifted.mean < 5,
+      JSON.stringify(out.t20.roundedSrLKToSpatial));
+    check('T20 rounded gnRefine float -> freq-wiener: identical reproduces ref, shifted tracks',
+      out.t20.roundedGnToFreq.identical.nonFinite === 0 && out.t20.roundedGnToFreq.identical.mean < 3
+      && out.t20.roundedGnToFreq.shifted.mean < 6,
+      JSON.stringify(out.t20.roundedGnToFreq));
     check('T20 weighted-average merge is deterministic', out.t20.deterministic === true);
     check('T20 weighted-average rejects a moved subject better than a naive average',
       out.t20.subject.waErr < out.t20.subject.naiveErr * 0.6,

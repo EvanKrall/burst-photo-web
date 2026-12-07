@@ -44,10 +44,10 @@ check('preset-equivalent custom plan validates',
   makePlan({ align: 'pyramid', trust: 'spatial', merge: 'spatial-pairwise' }).output === 'mosaic');
 
 // rejections (the §5 matrix)
-check('reject: float field driving spatial-pairwise (CFA-phase rule)',
-  throws(() => makePlan({ align: 'pyramid+srLK', trust: 'spatial', merge: 'spatial-pairwise' })));
-check('reject: float field driving freq-wiener directly',
-  throws(() => makePlan({ align: 'pyramid+gnRefine', trust: 'freqMismatch', merge: 'freq-wiener' })));
+check('valid (rounded): srLK float -> spatial-pairwise',
+  makePlan({ align: 'pyramid+srLK', trust: 'spatial', merge: 'spatial-pairwise' }).merge === 'spatial-pairwise');
+check('valid (rounded): gnRefine float -> freq-wiener',
+  makePlan({ align: 'pyramid+gnRefine', trust: 'freqMismatch', merge: 'freq-wiener' }).merge === 'freq-wiener');
 check('reject: lkrIterative (closed-loop) feeding weighted-average',
   throws(() => makePlan({ align: 'pyramid', trust: 'lkrIterative', merge: 'weighted-average' })));
 check('reject: gnRefine float not yet supported by weighted-average',

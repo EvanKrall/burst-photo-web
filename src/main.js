@@ -423,6 +423,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       // frame inclusion / crop / subject-area changes refresh the action button
       onMergeStateChange: () => updateActionButton(),
       debugViews: document.getElementById('debugViews').checked,
+      scrollToZoom: document.getElementById('scrollToZoom').checked,
       // "Make reference" re-aligns the burst against the chosen frame and rebuilds
       // this view with the user's decisions carried over
       onReferenceChange: (idx) => redesignateReference(idx),
@@ -940,7 +941,7 @@ actionBtn.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom'];
 
 function loadSettings() {
   let saved;
@@ -1002,6 +1003,11 @@ document.getElementById('lkrPrior').addEventListener('change', () => {
 document.getElementById('debugViews').addEventListener('change', (e) => {
   saveSettings();
   inspector?.setDebugViews(e.target.checked);
+});
+// Wheel-over-image zoom vs natural scroll (trackpad pinch always zooms).
+document.getElementById('scrollToZoom').addEventListener('change', (e) => {
+  saveSettings();
+  inspector?.setScrollToZoom(e.target.checked);
 });
 // "Inspect alignment first" and "Auto-download when done" only affect the flow,
 // not the result, so they persist without changing the action button state.

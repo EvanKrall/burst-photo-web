@@ -81,6 +81,7 @@ export class InspectorUI {
    *           onReferenceChange?: (frameIdx: number) => void,
    *           onRemerge?: (rect: {x0:number,y0:number,x1:number,y1:number}) => boolean,
    *           debugViews?: boolean,
+   *           scrollToZoom?: boolean,
    *           initialRoi?: {x0:number,y0:number,x1:number,y1:number}|null }} opts
    *   initialRoi: subject area detected from the reference frame's AF metadata; when
    *   omitted (or arriving late via applyAfAreaRoi), the centered half is used.
@@ -92,8 +93,10 @@ export class InspectorUI {
    *   (Merge / Re-process burst / Download DNG) from it. Merging itself is main.js's
    *   job now (the bottom-right action button), not this view's.
    *   debugViews: show the gated SR diagnostic tabs (Contribution/Weights/Σ Weights).
+   *   scrollToZoom: plain mouse wheel over the image zooms (vs scrolls naturally);
+   *   trackpad pinch (ctrl+wheel / gesture events) always zooms.
    */
-  constructor(session, { onMergeStateChange = null, onReferenceChange = null, onRemerge = null, debugViews = false, initialRoi = null }) {
+  constructor(session, { onMergeStateChange = null, onReferenceChange = null, onRemerge = null, debugViews = false, scrollToZoom = true, initialRoi = null }) {
     this.onReferenceChange = onReferenceChange;
     this.onRemerge = onRemerge;
     this.onMergeStateChange = onMergeStateChange;
@@ -156,6 +159,7 @@ export class InspectorUI {
       diffGain: 4.0,
       srDiagGamma: false, // SR diagnostic planes render linear by default; γ lifts holes but flattens magnitudes
       debugViews: !!debugViews, // gate the Contribution/Weights/Σ Weights tabs (settings checkbox)
+      scrollToZoom: !!scrollToZoom, // plain wheel zooms the image (settings checkbox); pinch always does
       matchExposure: true,
       anchor: null, // {u, v, tileX, tileY} | null
       anchorManual: false,
@@ -528,16 +532,46 @@ export class InspectorUI {
     }, { signal });
     overlay.addEventListener('pointercancel', () => { drag = null; this.drawOverlay(); }, { signal });
 
-    // wheel: zoom centered on the cursor (ctrl+wheel = trackpad pinch; browser zoom is blocked).
-    // Also on the overlay: it now covers the wrap as a sibling (not a child), so
-    // wheel events over the viewer land on it and no longer bubble through the wrap.
+    // Wheel-zoom over the image, centered on the cursor. Trackpad pinch arrives
+    // as ctrl+wheel events in Chrome/Firefox (and as gesture* events in Safari,
+    // handled below) — pinch always zooms (preventDefault also stops the browser
+    // page-zoom it would otherwise trigger). A plain wheel zooms only with the
+    // "Scroll wheel zooms" option on (mouse compatibility); off, it is left to
+    // the browser: the wrap pans a zoomed image, the page scrolls at fit.
+    // Registered on the overlay too: it covers the wrap as a sibling (not a
+    // child), so wheel events over the viewer land on it, not the wrap.
     const onWheel = (e) => {
-      e.preventDefault();
-      const factor = Math.exp(-e.deltaY * 0.0015);
-      this.setZoom(clamp(this.state.zoom * factor, 1, 64), e);
+      if (e.ctrlKey) {
+        e.preventDefault();
+        // pinch deltas are small and frequent; gentler gain than notch steps,
+        // clamped per event so a coarse delta can't jump the zoom
+        const factor = clamp(Math.exp(-e.deltaY * 0.0025), 1 / 1.2, 1.2);
+        this.setZoom(clamp(this.state.zoom * factor, 1, 64), e);
+      } else if (this.state.scrollToZoom) {
+        e.preventDefault();
+        const factor = Math.exp(-e.deltaY * 0.0015);
+        this.setZoom(clamp(this.state.zoom * factor, 1, 64), e);
+      }
     };
     el.imageWrap.addEventListener('wheel', onWheel, { passive: false, signal });
     el.overlay.addEventListener('wheel', onWheel, { passive: false, signal });
+    // Safari trackpad pinch: proprietary gesture events with a cumulative scale
+    // (1 at gesturestart). Zoom absolutely from the gesture's start zoom so the
+    // event stream's rate doesn't matter; preventDefault stops page zoom.
+    let gestureStartZoom = null;
+    el.overlay.addEventListener('gesturestart', (e) => {
+      e.preventDefault();
+      gestureStartZoom = this.state.zoom;
+    }, { passive: false, signal });
+    el.overlay.addEventListener('gesturechange', (e) => {
+      e.preventDefault();
+      if (gestureStartZoom == null) gestureStartZoom = this.state.zoom;
+      this.setZoom(clamp(gestureStartZoom * e.scale, 1, 64), e);
+    }, { passive: false, signal });
+    el.overlay.addEventListener('gestureend', (e) => {
+      e.preventDefault();
+      gestureStartZoom = null;
+    }, { passive: false, signal });
 
     // when zoomed, the canvas covers only the visible crop — pan must re-render around
     // the new area (cheap: pane-sized box-average of the cached full-res develop)
@@ -698,6 +732,11 @@ export class InspectorUI {
   setDebugViews(enabled) {
     this.state.debugViews = !!enabled;
     this.applyAlgorithmModes(); // hides/shows the tabs and moves off a gated mode
+  }
+
+  /** Plain wheel zooms vs scrolls (settings checkbox, live); pinch always zooms. */
+  setScrollToZoom(enabled) {
+    this.state.scrollToZoom = !!enabled;
   }
 
   /** Show/hide the algorithm-specific tabs + manual refinement for the algorithm. */

@@ -606,6 +606,46 @@ try {
   await page.evaluate(() => { window.__inspector.state.zoom = 1; window.__inspector.applyCanvasSize(); });
   await new Promise((r) => setTimeout(r, 200));
 
+  // "Scroll wheel zooms" option: a plain wheel over the image zooms only when the
+  // option is on (off: left to the browser to scroll, event not prevented), while
+  // ctrl+wheel — how Chrome/Firefox deliver trackpad pinch — always zooms.
+  const wheelModes = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const ov = document.getElementById('inspOverlay');
+    const r = ov.getBoundingClientRect();
+    const dispatchWheel = (opts) => {
+      const ev = new WheelEvent('wheel', {
+        bubbles: true, cancelable: true,
+        clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, ...opts,
+      });
+      ov.dispatchEvent(ev);
+      return { prevented: ev.defaultPrevented, zoom: insp.state.zoom };
+    };
+    const scrollToZoom = document.getElementById('scrollToZoom');
+    const setEnabled = (v) => {
+      scrollToZoom.checked = v;
+      scrollToZoom.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    insp.setZoom(1);
+    const plainEnabled = dispatchWheel({ deltaY: -120 });
+    insp.setZoom(1);
+    setEnabled(false);
+    const plainDisabled = dispatchWheel({ deltaY: 240 });
+    const pinchDisabled = dispatchWheel({ deltaY: -60, ctrlKey: true });
+    insp.setZoom(1);
+    setEnabled(true);
+    const pinchEnabled = dispatchWheel({ deltaY: -60, ctrlKey: true });
+    insp.setZoom(1);
+    return { plainEnabled, plainDisabled, pinchDisabled, pinchEnabled };
+  });
+  check('wheel option: plain wheel zooms only when enabled; ctrl-wheel (pinch) always zooms',
+    wheelModes.plainEnabled.prevented && wheelModes.plainEnabled.zoom > 1
+      && !wheelModes.plainDisabled.prevented && wheelModes.plainDisabled.zoom === 1
+      && wheelModes.pinchDisabled.prevented && wheelModes.pinchDisabled.zoom > 1
+      && wheelModes.pinchEnabled.prevented && wheelModes.pinchEnabled.zoom > 1,
+    JSON.stringify(wheelModes));
+  await new Promise((r) => setTimeout(r, 300));
+
   // drag a subject-area rectangle on the left part of the image
   await page.mouse.move(cx - overlayBox.width * 0.3, cy - overlayBox.height * 0.2);
   await page.mouse.down();

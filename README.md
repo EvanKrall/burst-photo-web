@@ -268,7 +268,9 @@ processing (reopen it with the «/» toggle at its edge).
 The inspector's controls mirror the Swift app: click sets an **anchor point**
 (alignment/flow views show the field relative to it, difference fits
 brightness locally and robustly around it), drag marks the **subject area**
-(drag a rectangle on the image), the wheel zooms, ↑/↓ scrub frames,
+(drag a rectangle on the image), the wheel zooms (uncheck *Scroll wheel
+zooms* in the settings to let it scroll/pan instead; trackpad pinch always
+zooms), ↑/↓ scrub frames,
 ←/→ switches modes, space toggles a frame's checkbox, esc clears the
 subject area, and **r** (or the merge bar's *Make reference* button)
 designates the selected frame as the burst's reference — the whole burst is

@@ -1845,9 +1845,11 @@ fn deconvolute_frequency_domain(@builtin(global_invocation_id) gid3: vec3<u32>) 
 // CFA generalization: every stage that touches individual mosaic samples
 // (the guide's channel means, the merge gather's color lookup) is driven by
 // the mosaic repeat width + the mosaic² CFA table, so Bayer 2×2 and Fujifilm
-// X-Trans 6×6 bursts share one code path. The guide is one texel per CFA
-// cell (2×2 Bayer quad / 6×6 X-Trans block) instead of the paper's fixed
-// half-res quad average; the gather window (3×3 by default) is the smallest
+// X-Trans 6×6 bursts share one code path. The guide is one texel per
+// guideBlock×guideBlock sensor block (2×2 Bayer quad / 3×3 X-Trans block —
+// every 3×3 quadrant of the X-Trans cell carries all three colors) instead
+// of the paper's fixed half-res quad average; the gather window (3×3 by
+// default) is the smallest
 // window that still contains every color for BOTH mosaics (verified for the
 // X-Trans table: worst 3×3 window 1R/5G/1B), and the nearest same-color site
 // of any point is within √2 px for both — the kernel σ floor's guarantee
@@ -1884,14 +1886,17 @@ fn deconvolute_frequency_domain(@builtin(global_invocation_id) gid3: vec3<u32>) 
 
 // ---------------------------------------------------------------- sr_guide
 // RGB guide image (+ luma in .w) from the padded CFA plane: one guide pixel
-// per block×block CFA cell (block = the mosaic repeat width — 2 for Bayer,
-// 6 for X-Trans), each channel the MEAN of that color's samples in the block
-// (Bayer quad: 1R/2G/1B; X-Trans cell: 8R/20G/8B), luma = block mean.
-// Channel roles come from the cfa table (0=R, 1=G, 2=B, indexed by the
-// block-local cell) so any mosaic pattern — Bayer rotations or the X-Trans
-// 6×6 — gets correctly labelled channels.
-// Params: frame_w, frame_h, pad_x, pad_y, block, cfa[36]
-struct SgParams { frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, block: i32, cfa: array<i32, 36>, };
+// per block×block sensor block (block = the guide texel size — 2 for Bayer,
+// 3 for X-Trans), each channel the MEAN of that color's samples in the block
+// (Bayer quad: 1R/2G/1B; X-Trans 3×3 block: 2R/5G/2B on real RAF phase),
+// luma = block mean. Channel roles come from the period×period CFA table
+// (0=R, 1=G, 2=B) indexed by GLOBAL sensor coordinates modulo the period,
+// so a guide block smaller than the CFA cell (X-Trans 3 inside the 6×6
+// repeat) still labels every sample correctly — the four 3×3 quadrants of
+// the X-Trans cell are two transposes of each other.
+// Params: frame_w, frame_h, pad_x, pad_y, block (guide texel size),
+//         period (CFA repeat width), cfa[36]
+struct SgParams { frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, block: i32, period: i32, cfa: array<i32, 36>, };
 @group(0) @binding(0) var<storage, read>       sg_plane: array<f32>;
 @group(0) @binding(1) var<storage, read_write> sg_out:   array<vec4<f32>>;
 @group(0) @binding(2) var<uniform>             sg_p:     SgParams;
@@ -1911,7 +1916,8 @@ fn sr_guide(@builtin(global_invocation_id) gid3: vec3<u32>) {
     for (var ly = 0; ly < sg_p.block; ly++) {
         for (var lx = 0; lx < sg_p.block; lx++) {
             let v = sg_plane[(y0 + ly) * wp + (x0 + lx)];
-            let ch = sg_p.cfa[ly * sg_p.block + lx];
+            let ch = sg_p.cfa[((gy * sg_p.block + ly) % sg_p.period) * sg_p.period
+                            + ((gx * sg_p.block + lx) % sg_p.period)];
             if (ch == 0) { r += v; nr += 1.0; }
             else if (ch == 1) { g += v; ng += 1.0; }
             else { b += v; nb += 1.0; }
@@ -1938,10 +1944,11 @@ fn sr_guide(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // model is block²× that (independent samples average down by the cell size),
 // scaled on the JS side. Deviation: the reference uses calibrated per-channel
 // DNG NoiseProfile values — we scale our single global fit.
-// Params: frame_w, frame_h, pad_x, pad_y, block, cfa[36], alpha_s, beta_s,
+// Params: frame_w, frame_h, pad_x, pad_y, block (guide texel size),
+//         period (CFA repeat width), cfa[36], alpha_s, beta_s,
 //         white, lut_bins — size of the gain LUT (sgg_lut); 0 disables it
 struct SgGParams {
-    frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, block: i32, cfa: array<i32, 36>,
+    frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, block: i32, period: i32, cfa: array<i32, 36>,
     alpha_s: f32, beta_s: f32, white: f32, lut_bins: i32,
 };
 @group(0) @binding(0) var<storage, read>       sgg_plane: array<f32>;
@@ -1987,7 +1994,8 @@ fn sr_guide_gat(@builtin(global_invocation_id) gid3: vec3<u32>) {
             let v = sgg_plane[(y0 + ly) * wp + (x0 + lx)] / sgg_p.white;
             let vi = sgg_gat(v, a, b) * sgg_gain(v);
             luma += vi;
-            let ch = sgg_p.cfa[ly * sgg_p.block + lx];
+            let ch = sgg_p.cfa[((gy * sgg_p.block + ly) % sgg_p.period) * sgg_p.period
+                            + ((gx * sgg_p.block + lx) % sgg_p.period)];
             if (ch == 0) { r += vi; nr += 1.0; }
             else if (ch == 1) { g += vi; ng += 1.0; }
             else { bsum += vi; nb += 1.0; }
@@ -2120,13 +2128,14 @@ fn sr_stats(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // guide-px² units (pixel sigmas squared).
 // Params: w, h (guide dims),
 //         k_detail, k_denoise, d_th, d_tr, k_stretch, k_shrink, w_min,
-//         grad_scale — 2/mosaic: guide-texel gradients are scene gradients per
-//         (mosaic sensor px); scaling by 2/mosaic puts them in the Bayer
-//         per-2-sensor-px units the kernel law's D thresholds are tuned for,
-//         so the same scene structure yields the same λ1 → same D → same Ω on
-//         any mosaic (1.0 for Bayer — a no-op). Without it, X-Trans gradients
-//         are 3× smaller (6-px texels), λ1 lands 9× low and the detail/denoise
-//         law widens every kernel ~3× relative to the CFA geometry.
+//         grad_scale — 2/guideBlock: guide-texel gradients are scene gradients
+//         per (guideBlock sensor px); scaling by 2/guideBlock puts them in
+//         the Bayer per-2-sensor-px units the kernel law's D thresholds are
+//         tuned for, so the same scene structure yields the same λ1 → same D
+//         → same Ω on any mosaic (1.0 for Bayer — a no-op). Without it,
+//         X-Trans gradients are smaller per texel (3-px texels), λ1 lands
+//         low and the detail/denoise law widens every kernel relative to
+//         the CFA geometry.
 struct TxParams {
     w: i32, h: i32,
     k_detail: f32, k_denoise: f32, d_th: f32, d_tr: f32, k_stretch: f32, k_shrink: f32, w_min: f32,
@@ -2266,9 +2275,11 @@ fn sr_hessian(@builtin(global_invocation_id) gid3: vec3<u32>) {
 }
 
 // ----------------------------------------------------- sr_grid_i32_to_f32
-// Cast an integer alignment grid (vec2<i32>, level-0 px) to float texels.
+// Cast an integer alignment grid (vec2<i32>, level-0 px) to float texels,
+// scaled into LK-plane px (2 for X-Trans: 6-px level-0 → 3-px LK plane;
+// 1 for Bayer where the two coincide).
 // Params: n (texel count — exact-dispatch guard, like every other kernel)
-struct GiParams { n: u32, };
+struct GiParams { n: u32, scale: f32, };
 @group(0) @binding(0) var<storage, read>       gi_in:  array<vec2<i32>>;
 @group(0) @binding(1) var<storage, read_write> gi_out: array<vec2<f32>>;
 @group(0) @binding(2) var<uniform>             gi_p:   GiParams;
@@ -2278,7 +2289,7 @@ fn sr_grid_i32_to_f32(@builtin(global_invocation_id) gid3: vec3<u32>) {
     if (gid3.x >= gi_p.n) { return; }  // exact-dispatch guard — without it, whole
     // workgroups write past the grid and WebGPU clamps those writes back INTO the
     // buffer, corrupting neighboring texels (seen as 1.06e9-valued flow texels)
-    gi_out[gid3.x] = vec2<f32>(gi_in[gid3.x]);
+    gi_out[gid3.x] = vec2<f32>(gi_in[gid3.x]) * gi_p.scale;
 }
 
 // ============================================ reduce_artifacts_tile_border
@@ -2321,9 +2332,12 @@ fn reduce_artifacts_tile_border(@builtin(global_invocation_id) gid3: vec3<u32>) 
 // as the derivative approximation — the paper's "refine the block matching
 // alignment vectors by three iterations of Lucas-Kanade optical flow image
 // warping"). residual = ref − warp(comp, flow) sampled bilinearly;
-// Δ = H⁻¹·Σ ∇ref·residual, clamped to ±1 level-0 px per iteration; flow += Δ.
-// Params: w, h (level-0 dims), n_tiles_x, n_tiles_y, tile (level-0 px)
-struct LkParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, };
+// Δ = H⁻¹·Σ ∇ref·residual, clamped to ±clamp_px LK-plane px per iteration
+// (callers pass the ratio alignment-downscale/LK-plane-scale so the sensor-px
+// correction range matches the old level-0 clamp: ±6 sensor px on X-Trans);
+// flow += Δ.
+// Params: w, h (LK-plane dims), n_tiles_x, n_tiles_y, tile (LK-plane px)
+struct LkParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, clamp_px: f32, };
 @group(0) @binding(0) var<storage, read>       lk_ref:      array<f32>;
 @group(0) @binding(1) var<storage, read>       lk_mov:      array<f32>;
 @group(0) @binding(2) var<storage, read>       lk_grad:     array<vec4<f32>>;
@@ -2356,7 +2370,7 @@ fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let flow = lk_flow_in[tile_idx];
     let h = lk_hess[tile_idx];
     // flat tiles (ill-conditioned Hessian) barely move — the +1e-6 guard keeps
-    // the update bounded; Δ itself is clamped to ±1 px per iteration
+    // the update bounded; Δ itself is clamped to ±clamp_px plane px per iteration
     let det = h.x * h.z - h.y * h.y + 1e-6;
     let x0 = tx * (tile / 2);
     let y0 = ty * (tile / 2);
@@ -2373,8 +2387,8 @@ fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
             by += g.y * res;
         }
     }
-    let ddx = clamp((h.z * bx - h.y * by) / det, -1.0, 1.0);
-    let ddy = clamp((h.x * by - h.y * bx) / det, -1.0, 1.0);
+    let ddx = clamp((h.z * bx - h.y * by) / det, -lk_p.clamp_px, lk_p.clamp_px);
+    let ddy = clamp((h.x * by - h.y * bx) / det, -lk_p.clamp_px, lk_p.clamp_px);
     lk_flow_out[tile_idx] = flow + vec2<f32>(ddx, ddy);
 }
 
@@ -2552,7 +2566,9 @@ fn sr_erode(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // Params: w, h (UNPADDED frame dims — the plane stride is w + 2·pad_x),
 //         pad_x, pad_y, out_w, strip_y0, strip_y1, zoom,
 //         n_tiles_x, n_tiles_y, tile_s, downscale, guide_w, guide_h, is_ref,
-//         mosaic (CFA repeat width), CFA cfa[36] (0=R, 1=G, 2=B, indexed
+//         mosaic (CFA repeat width), guide_block (guide texel size in sensor
+//         px — 2 Bayer, 3 X-Trans; Ω/R sampling divides by this, NOT mosaic),
+//         CFA cfa[36] (0=R, 1=G, 2=B, indexed
 //         (y % mosaic)*mosaic + x % mosaic), radius (gather window half-size),
 //         x0, x1 (output-pixel WINDOW: this dispatch merges only ox ∈ [x0, x1)
 //         into a (y1−y0)×(x1−x0) buffer — the full merge passes 0/out_w; the
@@ -2562,7 +2578,7 @@ struct MgParams {
     out_w: i32, strip_y0: i32, strip_y1: i32, zoom: i32,
     n_tiles_x: i32, n_tiles_y: i32, tile_s: i32, downscale: i32,
     guide_w: i32, guide_h: i32, is_ref: i32,
-    mosaic: i32, cfa: array<i32, 36>,
+    mosaic: i32, guide_block: i32, cfa: array<i32, 36>,
     radius: i32, x0: i32, x1: i32,
     area_min: f32, area_max: f32,     // Jacobian (local input-area) clamp for the gather weights
 };
@@ -2626,9 +2642,9 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let my = sy + fy;
 
     // kernel covariance at the scene point (bilinear upsample through the
-    // guide grid — one guide texel per mosaic×mosaic cell), then inverted:
-    // dᵀΩ⁻¹d for the Gaussian RBF weight (eq. 2)
-    let o = sr_sample_v4(&mg_omega, mg_p.guide_w, mg_p.guide_h, sx / f32(mg_p.mosaic), sy / f32(mg_p.mosaic));
+    // guide grid — one guide texel per guide_block×guide_block cell), then
+    // inverted: dᵀΩ⁻¹d for the Gaussian RBF weight (eq. 2)
+    let o = sr_sample_v4(&mg_omega, mg_p.guide_w, mg_p.guide_h, sx / f32(mg_p.guide_block), sy / f32(mg_p.guide_block));
     let det = max(o.x * o.y - o.z * o.z, 1e-9);
     let ixx = o.y / det;
     let iyy = o.x / det;
@@ -2639,8 +2655,8 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
     // every channel (sr_robust broadcasts it into .xyz)
     var r = array<f32, 3>(1.0, 1.0, 1.0);
     if (mg_p.is_ref == 0) {
-        let ri = clampu(i32(floor(sy / f32(mg_p.mosaic))), u32(mg_p.guide_h)) * u32(mg_p.guide_w)
-               + clampu(i32(floor(sx / f32(mg_p.mosaic))), u32(mg_p.guide_w));
+        let ri = clampu(i32(floor(sy / f32(mg_p.guide_block))), u32(mg_p.guide_h)) * u32(mg_p.guide_w)
+               + clampu(i32(floor(sx / f32(mg_p.guide_block))), u32(mg_p.guide_w));
         let rob = mg_rob[ri].x;
         r[0] = rob;
         r[1] = rob;

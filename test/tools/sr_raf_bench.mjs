@@ -151,10 +151,11 @@ try {
       else { minV = Math.min(minV, v); maxV = Math.max(maxV, v); }
     }
     const med = (a) => { const s = a.slice().sort((p, q) => p - q); return s.length ? s[s.length >> 1] : 0; };
+    const lkScale = M === 6 ? 3 : M;   // SR flows are LK-plane px (guideBlock sensor px)
     const flowSummary = res.flows.map((fl) => {
       const tx = [], ty = [];
       for (let k = 0; k < fl.texels.length; k += 2) { tx.push(fl.texels[k]); ty.push(fl.texels[k + 1]); }
-      return { dx: med(tx), dy: med(ty) };   // level-0 px (= M sensor px)
+      return { dx: med(tx) * lkScale, dy: med(ty) * lkScale };   // sensor px
     });
 
     // Independently measure each frame's content shift vs the reference (green-plane
@@ -291,7 +292,7 @@ try {
             b64: bmpToPng(srFlowBitmap(fl, {
               frameW: frames[0].width, frameH: frames[0].height, zoom: res.zoom,
               padX: res.debug.padX, padY: res.debug.padY,
-              tileSensor: res.debug.tileSize, downscale: 1,
+              tileSensor: res.debug.tileSize, downscale: frames[0].mosaic === 6 ? 3 : (frames[0].mosaic ?? 2), // SR flows are LK-plane px
               outFullW: res.width, outFullH: res.height,
             }, fl.w * 12, fl.h * 12, { white })),
           });
@@ -372,10 +373,10 @@ try {
     // job is catching order-of-magnitude errors (wrong seed/pitch/units), which
     // land hundreds of px off.
     const flowOK = out.truths?.length === out.flowSummary?.length &&
-      out.truths.every((t, i) => Math.abs(out.flowSummary[i].dx * 6 - t.x) < 15 && Math.abs(out.flowSummary[i].dy * 6 - t.y) < 15);
+      out.truths.every((t, i) => Math.abs(out.flowSummary[i].dx - t.x) < 15 && Math.abs(out.flowSummary[i].dy - t.y) < 15);
     check('LK-refined flow tracks the independently measured inter-frame shifts (±15 sensor px — handheld burst, median-vs-global estimators)',
       flowOK,
-      out.flowSummary?.map((f, i) => `flow·6 (${(f.dx * 6).toFixed(1)},${(f.dy * 6).toFixed(1)}) vs measured (${out.truths[i]?.x},${out.truths[i]?.y})`).join(' '));
+      out.flowSummary?.map((f, i) => `flow (${f.dx.toFixed(1)},${f.dy.toFixed(1)}) vs measured (${out.truths[i]?.x},${out.truths[i]?.y})`).join(' '));
     check('linear DNG written', out.dngMB > 0, `${out.dngMB} MB`);
     await mkdir(outDir, { recursive: true });
     const bytes = Buffer.from(out.dngB64, 'base64');
@@ -397,7 +398,7 @@ try {
     console.log('noise:', JSON.stringify(out.noise));
     console.log('kernelParams:', JSON.stringify(out.kernelParams));
     console.log('black3:', JSON.stringify(out.black3));
-    console.log('flows (level-0 px):', out.flowSummary.map((f) => `(${f.dx.toFixed(2)},${f.dy.toFixed(2)})`).join(' '));
+    console.log('flows (sensor px):', out.flowSummary.map((f) => `(${f.dx.toFixed(2)},${f.dy.toFixed(2)})`).join(' '));
     console.log('measured shifts (sensor px):', out.truths.map((t) => `(${t.x},${t.y})`).join(' '));
     if (out.machineDump) {
       for (const img of out.machineDump.images) {

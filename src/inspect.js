@@ -22,7 +22,7 @@ import {
   TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup,
   placeF32, convertToRGBA, calculateRms, calculateAbsDiff, calculateMismatch, normalizeMismatch,
 } from './merge_frequency.js';
-import { ROBUSTNESS as SR_ROBUSTNESS, buildSrReferenceDiagnostics, srMergeDispatch } from './merge_superres.js';
+import { ROBUSTNESS as SR_ROBUSTNESS, buildSrReferenceDiagnostics, srMergeDispatch, srGuideBlock } from './merge_superres.js';
 import {
   alignmentStats, alignmentVariationInRoi, normalizeRoi,
   brightnessMatchValues, robustBrightnessMatchValues, medianOfSorted,
@@ -916,18 +916,22 @@ export class InspectionSession {
     const cfa = Array.isArray(ref.cfa) && ref.cfa.length === mosaic * mosaic ? ref.cfa : null;
     if (!cfa && mosaic === 2) cfa = [0, 1, 1, 2]; // Bayer default (merge_superres parity)
     if (!cfa) throw new Error('inspection: super-res mask needs the mosaic² CFA pattern');
-    const gw = Math.floor(W / mosaic), gh = Math.floor(H / mosaic);
+    const guideBlock = srGuideBlock(mosaic);
+    const gw = Math.floor(W / guideBlock), gh = Math.floor(H / guideBlock);
     const nTilesX = this.tileInfo.w, nTilesY = this.tileInfo.h;
     const tile = this.tileInfo.tileSize; // level-0 px, same value the merge passes
     // tile pitch in sensor px for the grid lookups — merge_superres parity
     // (Bayer: tile size; X-Trans: mosaic·tile/2 = warp_xtrans node spacing)
     const tileSensor = (tile * mosaic) / 2;
+    // LK planes at guideBlock px (merge parity): tile window scaled into
+    // LK-plane px; seed flow scales by downscale/guideBlock (see merge_superres)
+    const lkTile = (tile * downscale) / guideBlock;
 
     const refPadded = await prepareFrame(this.gpu, ref, this.padX, this.padY);
-    const refL0 = avgPool(this.gpu, refPadded, downscale, blackMean);
+    const refL0 = avgPool(this.gpu, refPadded, guideBlock, blackMean);
     const guideUniforms = packUniforms(
-      ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
-      [W, H, this.padX, this.padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
+      ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
+      [W, H, this.padX, this.padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
     const refGuide = new Plane(this.gpu.zeros('sr-guide-ref', gw * gh * 16), gw, gh);
     this.gpu.dispatch('sr_guide',
       [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms }], groups(gw, gh));
@@ -971,10 +975,10 @@ export class InspectionSession {
     this.gpu.dispatch('sr_hessian',
       [{ buffer: refGrad.buf }, { buffer: hess.buf },
        { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
-         [refL0.w, refL0.h, nTilesX, nTilesY, tile]) }], groups(nTilesX, nTilesY));
+         [refL0.w, refL0.h, nTilesX, nTilesY, lkTile]) }], groups(nTilesX, nTilesY));
     refPadded.buf.destroy();
 
-    this._srRef = { refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh, nTilesX, nTilesY, tile, tileSensor, downscale, mosaic, cfa };
+    this._srRef = { refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh, nTilesX, nTilesY, tile, lkTile, tileSensor, downscale, mosaic, guideBlock, cfa };
     return this._srRef;
   }
 
@@ -983,7 +987,7 @@ export class InspectionSession {
     const comp = this.framesIn[idx];
     const blackMean = Math.max(0, comp.blackLevel.reduce((x, y) => x + y, 0) / comp.blackLevel.length);
     const compPadded = await prepareFrame(this.gpu, comp, this.padX, this.padY);
-    const compL0 = avgPool(this.gpu, compPadded, st.downscale, blackMean);
+    const compL0 = avgPool(this.gpu, compPadded, st.guideBlock, blackMean);
 
     // the merge refines the (reused) integer inspection grids with 3 LK iterations —
     // replicate exactly so the mask shows the flow the merge actually uses
@@ -991,15 +995,15 @@ export class InspectionSession {
     let flow = new Plane(this.gpu.zeros('sr-grid', gridBytes), st.nTilesX, st.nTilesY);
     this.gpu.dispatch('sr_grid_i32_to_f32',
       [{ buffer: this.gridBufferFor(idx) }, { buffer: flow.buf },
-       { buffer: packUniforms(['u32'], [st.nTilesX * st.nTilesY]) }],
+       { buffer: packUniforms(['u32', 'f32'], [st.nTilesX * st.nTilesY, st.downscale / st.guideBlock]) }],
       [Math.ceil(st.nTilesX * st.nTilesY / 64), 1, 1]);
     for (let it = 0; it < 3; it++) {
       const next = new Plane(this.gpu.zeros('sr-lk', gridBytes), st.nTilesX, st.nTilesY);
       this.gpu.dispatch('sr_lk',
         [{ buffer: st.refL0.buf }, { buffer: compL0.buf }, { buffer: st.refGrad.buf }, { buffer: st.hess.buf },
          { buffer: flow.buf }, { buffer: next.buf },
-         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
-           [st.refL0.w, st.refL0.h, st.nTilesX, st.nTilesY, st.tile]) }],
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
+           [st.refL0.w, st.refL0.h, st.nTilesX, st.nTilesY, st.lkTile, st.downscale / st.guideBlock]) }],
         groups(st.nTilesX, st.nTilesY));
       flow.buf.destroy(); // safe after submit — keep only the latest ping alive
       flow = next;
@@ -1011,13 +1015,13 @@ export class InspectionSession {
     this.gpu.dispatch('sr_motion_s',
       [{ buffer: flow.buf }, { buffer: sMap.buf },
        { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32'],
-         [st.nTilesX, st.nTilesY, SR_ROBUSTNESS.m_th, SR_ROBUSTNESS.s_static, SR_ROBUSTNESS.s_motion]) }],
+         [st.nTilesX, st.nTilesY, SR_ROBUSTNESS.m_th / st.guideBlock, SR_ROBUSTNESS.s_static, SR_ROBUSTNESS.s_motion]) }],
       groups(st.nTilesX, st.nTilesY));
 
     // comparison guide → local means → monochrome robustness (eq. 5-9) → 5×5 erosion (eq. 9)
     const guideUniforms = packUniforms(
-      ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
-      [this.width, this.height, this.padX, this.padY, st.mosaic,
+      ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
+      [this.width, this.height, this.padX, this.padY, st.guideBlock, st.mosaic,
        ...Array.from({ length: 36 }, (_, i) => st.cfa[i % st.cfa.length] | 0)]);
     const compGuide = new Plane(this.gpu.zeros('sr-guide', st.gw * st.gh * 16), st.gw, st.gh);
     this.gpu.dispatch('sr_guide',
@@ -1034,7 +1038,7 @@ export class InspectionSession {
       [{ buffer: st.refMeans.buf }, { buffer: st.refVars.buf }, { buffer: compMeans.buf },
        { buffer: flow.buf }, { buffer: sMap.buf }, { buffer: rob.buf },
        { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32'],
-         [st.gw, st.gh, st.nTilesX, st.nTilesY, st.tileSensor, st.downscale, st.mosaic,
+         [st.gw, st.gh, st.nTilesX, st.nTilesY, st.tileSensor, st.guideBlock, st.guideBlock,
           st.alpha, st.beta, st.white, SR_ROBUSTNESS.t, this.padX, this.padY]) }],
       groups(st.gw, st.gh));
     compMeans.buf.destroy();
@@ -1255,6 +1259,7 @@ export class InspectionSession {
   async srDiagMergeBand(idx, slot, st, wx0, wy0, wx1, wy1) {
     const gpu = this.gpu;
     const { mosaic, cfa, gw, gh } = st;
+    const guideBlock = st.guideBlock ?? srGuideBlock(mosaic);
     const isRef = slot === 0;
     const compPadded = await prepareFrame(gpu, this.framesIn[idx], st.padX, st.padY);
     let grid, rob;
@@ -1276,12 +1281,12 @@ export class InspectionSession {
         gpu.dispatch('sr_motion_s',
           [{ buffer: grid.buf }, { buffer: sMap.buf },
            { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32'],
-             [st.nTilesX, st.nTilesY, SR_ROBUSTNESS.m_th, SR_ROBUSTNESS.s_static, SR_ROBUSTNESS.s_motion]) }],
+             [st.nTilesX, st.nTilesY, SR_ROBUSTNESS.m_th / st.guideBlock, SR_ROBUSTNESS.s_static, SR_ROBUSTNESS.s_motion]) }],
           groups(st.nTilesX, st.nTilesY));
         // comp guide → local means → monochrome robustness (eq. 5-9) → 5×5 erosion
         const guideUniforms = packUniforms(
-          ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
-          [st.W, st.H, st.padX, st.padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
+          ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
+          [st.W, st.H, st.padX, st.padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
         const compGuide = new Plane(gpu.zeros('sr-hr-guide', gw * gh * 16), gw, gh);
         gpu.dispatch('sr_guide',
           [{ buffer: compPadded.buf }, { buffer: compGuide.buf }, { buffer: guideUniforms }], groups(gw, gh));
@@ -1297,7 +1302,7 @@ export class InspectionSession {
           [{ buffer: st.refMeans.buf }, { buffer: st.refVars.buf }, { buffer: compMeans.buf },
            { buffer: grid.buf }, { buffer: sMap.buf }, { buffer: robP.buf },
            { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32'],
-             [gw, gh, st.nTilesX, st.nTilesY, st.tileSensor, st.downscale, mosaic,
+             [gw, gh, st.nTilesX, st.nTilesY, st.tileSensor, guideBlock, guideBlock,
               st.alpha, st.beta, st.white, SR_ROBUSTNESS.t, st.padX, st.padY]) }],
           groups(gw, gh));
         compMeans.buf.destroy();
@@ -1313,8 +1318,8 @@ export class InspectionSession {
       const den = new Plane(gpu.zeros('sr-hr-den', bandW * bandH * 16), bandW, bandH);
       srMergeDispatch(gpu, compPadded, grid, st.omega, rob, num, den, {
         W: st.W, H: st.H, padX: st.padX, padY: st.padY, outW: st.outW, zoom: st.zoom,
-        nTilesX: st.nTilesX, nTilesY: st.nTilesY, tileSensor: st.tileSensor, downscale: st.downscale,
-        guideW: gw, guideH: gh, isRef: isRef ? 1 : 0, mosaic, cfa, radius: st.radius,
+        nTilesX: st.nTilesX, nTilesY: st.nTilesY, tileSensor: st.tileSensor, downscale: guideBlock,
+        guideW: gw, guideH: gh, isRef: isRef ? 1 : 0, mosaic, guideBlock, cfa, radius: st.radius,
         x0: wx0, x1: wx1,
       }, { y0: wy0, y1: wy1 });
       const numF = new Float32Array(await gpu.readBack(num.buf, bandW * bandH * 16));
@@ -1529,7 +1534,7 @@ export class InspectionSession {
       padX: this.padX, padY: this.padY,
       zoom: diag.zoom ?? this.mergedResult?.mergeContext?.zoom ?? (this.mergedResult ? this.mergedResult.width / this.width : 1),
       tileSensor: (this.alignmentSetup?.tileSizeArray?.[0] ?? this.tileInfo.tileSize) * mosaic / 2,
-      downscale: this.tileInfo.downscale,
+      downscale: srGuideBlock(mosaic), // retained SR flows are in LK-plane (guideBlock) px
       outFullW: diag.outW, outFullH: diag.outH,
     };
   }
@@ -1563,7 +1568,7 @@ export class InspectionSession {
         const info = algorithm === 'hq'
           ? `frequency merge mismatch weight per ${2 * TILE_MERGE}-sensor-px tile · clamp(1 − 10·(mismatch − 0.2)), interior mean → 0.12 · black = tile discarded${mean}`
           : algorithm === 'sr'
-            ? `monochrome robustness R̂ (Wronski 2019 eq. 5–9, fig. 11; channel-summed color distance) · motion prior s = 2 where tile flow varies > ${SR_ROBUSTNESS.m_th} l0-px · 5×5 erosion applied${mean}`
+            ? `monochrome robustness R̂ (Wronski 2019 eq. 5–9, fig. 11; channel-summed color distance) · motion prior s = 2 where tile flow varies > ${SR_ROBUSTNESS.m_th} sensor px · 5×5 erosion applied${mean}`
             : `spatial merge weight · clamp(1 − |Δblur|/(noise σ ${(m.noiseSd ?? 0).toFixed(1)} / robustness ${(m.robustness ?? 0).toFixed(3)})) per Bayer quad · black = discarded${mean}`;
         return { bitmap: { rgba: m.rgba, width: m.width, height: m.height }, info };
       }

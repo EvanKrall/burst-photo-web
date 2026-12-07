@@ -16,9 +16,11 @@
 // λ1/λ2 claim, per-frame vs reference-only tensors, etc.).
 //
 // CFA: works on any mosaic repeat cell — Bayer 2×2 and Fujifilm X-Trans 6×6.
-// The guide is one texel per CFA cell (per-color means of the cell's samples),
-// the merge gather looks each site's color up in the mosaic² CFA table, and the
-// alignment pyramid base is the frame divided by the mosaic width (the same
+// The guide is one texel per guideBlock×guideBlock sensor block (per-color
+// means of the block's samples; guideBlock = 2 Bayer, 3 X-Trans — every 3×3
+// quadrant of the X-Trans cell carries all three colors), the merge gather
+// looks each site's color up in the mosaic² CFA table, and the alignment
+// pyramid base is still the frame divided by the mosaic width (the same
 // convention as the spatial/frequency pipelines). The kernel law, gather radius
 // and σ floor are the Bayer-tuned values unchanged: every 3×3 window of the
 // X-Trans table still contains all three colors (worst 1R/5G/1B) and the
@@ -93,7 +95,21 @@ const GAT_LUT_BINS = 128;
 // would be several GB — at diagnostic resolution they are ~10 MB each). Override the
 // width with options.diagWidth (tests use D = 1 exactness on small frames).
 const SR_DIAG_TARGET_W = 1024;
-export const ROBUSTNESS = { t: 0.12, s_static: 12, s_motion: 2, m_th: 0.8 }; // level-0 px units
+// m_th is in SENSOR px (dispatched as m_th/downscale): 1.6 sensor px at any
+// mosaic — Bayer level-0 0.8 (the paper's tuned value), X-Trans level-0
+// 1.6/6 ≈ 0.267. (Previously 0.8 level-0 px at every mosaic, i.e. 4.8 sensor
+// px on X-Trans — 3× more tile-flow span tolerated before s_motion engages.)
+export const ROBUSTNESS = { t: 0.12, s_static: 12, s_motion: 2, m_th: 1.6 }; // m_th in sensor px
+
+// Guide texel size in sensor px: the CFA repeat width for Bayer (2), but 3
+// for X-Trans — each 3×3 quadrant of the 6×6 cell (two transposes of each
+// other on real RAF phase) contains all three colors, so the guide keeps
+// 3-px texels and the unchanged 3×3 sr_stats window spans 9×9 sensor px
+// (vs 18×18 at block=6, 6×6 on Bayer). The alignment pyramid base stays at
+// the mosaic width — guideBlock is a guide/robustness/Ω quantity only.
+export function srGuideBlock(mosaic) {
+  return mosaic === 6 ? 3 : mosaic;
+}
 
 // Jacobian (local input-area) clamp for the sr_merge gather weights: each output
 // pixel's gathered weights are scaled by det(I + ∇flow) — the input-space area it
@@ -219,10 +235,10 @@ export function srMergeDispatch(gpu, plane, grid, omega, rob, num, den, p, strip
     [{ buffer: plane.buf }, { buffer: grid.buf }, { buffer: omega.buf }, { buffer: rob.buf },
      { buffer: num.buf }, { buffer: den.buf },
      { buffer: packUniforms(
-       [...Array(16).fill('i32'), ...Array(36).fill('i32'), 'i32', 'i32', 'i32', 'f32', 'f32'],
+       [...Array(17).fill('i32'), ...Array(36).fill('i32'), 'i32', 'i32', 'i32', 'f32', 'f32'],
        [p.W, p.H, p.padX, p.padY, p.outW, strip.y0, strip.y1, p.zoom,
         p.nTilesX, p.nTilesY, p.tileSensor, p.downscale, p.guideW, p.guideH, p.isRef,
-        p.mosaic, ...Array.from({ length: 36 }, (_, i) => p.cfa[i % p.cfa.length] | 0),
+        p.mosaic, p.guideBlock ?? p.mosaic, ...Array.from({ length: 36 }, (_, i) => p.cfa[i % p.cfa.length] | 0),
         p.radius, p.x0, p.x1, p.areaMin ?? SR_AREA_MIN, p.areaMax ?? SR_AREA_MAX]) }],
     groups(p.x1 - p.x0, strip.y1 - strip.y0));
 }
@@ -245,10 +261,11 @@ export async function buildSrReferenceDiagnostics(gpu, refFrame, { padX, padY, w
   const blackMean = Math.max(0, refFrame.blackLevel.reduce((a, b) => a + b, 0) / refFrame.blackLevel.length);
 
   const refPadded = await prepareFrame(gpu, refFrame, padX, padY);
-  const gw = Math.floor(W / mosaic), gh = Math.floor(H / mosaic);
+  const guideBlock = srGuideBlock(mosaic);
+  const gw = Math.floor(W / guideBlock), gh = Math.floor(H / guideBlock);
   const guideUniforms = packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
-    [W, H, padX, padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
+    [W, H, padX, padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
   const refGuide = new Plane(gpu.zeros('sr-dg-guide', gw * gh * 16), gw, gh);
   gpu.dispatch('sr_guide', [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms }], groups(gw, gh));
 
@@ -285,9 +302,9 @@ export async function buildSrReferenceDiagnostics(gpu, refFrame, { padX, padY, w
   // GAT pass 1 (unit gains) → residual check → empirical per-bin gain LUT → pass 2
   const gatGuide = new Plane(gpu.zeros('sr-dg-gat', gw * gh * 16), gw, gh);
   const gatUniforms = (lut) => packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
-    [W, H, padX, padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
-     mosaic * mosaic * Math.max(alpha, 1e-6), mosaic * mosaic * Math.max(beta, 1e-6), white, lut]);
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
+    [W, H, padX, padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
+     guideBlock * guideBlock * Math.max(alpha, 1e-6), guideBlock * guideBlock * Math.max(beta, 1e-6), white, lut]);
   const lutA = gpu.storageFromData('sr-dg-lut-a', new Float32Array(GAT_LUT_BINS).fill(1));
   gpu.dispatch('sr_guide_gat',
     [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(GAT_LUT_BINS) }, { buffer: lutA }],
@@ -318,11 +335,11 @@ export async function buildSrReferenceDiagnostics(gpu, refFrame, { padX, padY, w
        ['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
        [gw, gh, kernelParams.k_detail, kernelParams.k_denoise, kernelParams.d_th,
         kernelParams.d_tr, kernelParams.k_stretch, kernelParams.k_shrink, KERNEL_SIGMA_MIN,
-        2 / mosaic]) }],
+        2 / guideBlock]) }],
     groups(gw, gh));
   gatGuide.buf.destroy();
   refPadded.buf.destroy();
-  return { omega, refMeans, refVars, gw, gh, mosaic, cfa, alpha, beta };
+  return { omega, refMeans, refVars, gw, gh, mosaic, guideBlock, cfa, alpha, beta };
 }
 
 
@@ -342,10 +359,12 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const zoom = Math.max(1, Math.min(3, Math.round(options.zoom ?? 1)));
   const { tileSize, searchDistance } = options;
 
-  // CFA repeat-cell width: 2 (Bayer) or 6 (X-Trans) — scales the pyramid base,
-  // the guide cell and the merge gather's color lookup (same convention as the
-  // spatial pipeline / LK-Reloaded).
+  // CFA repeat-cell width: 2 (Bayer) or 6 (X-Trans) — scales the pyramid base
+  // and the merge gather's color lookup (same convention as the spatial
+  // pipeline / LK-Reloaded). The guide texel is guideBlock px (3 for
+  // X-Trans — see srGuideBlock), decoupled from the CFA period.
   const mosaic = frames[0].mosaic ?? 2;
+  const guideBlock = srGuideBlock(mosaic);
   const cfa = Array.isArray(frames[0].cfa) && frames[0].cfa.length === mosaic * mosaic
     ? frames[0].cfa
     : (mosaic === 2 ? [0, 1, 1, 2] : null);
@@ -364,6 +383,16 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   // node spacing on its normalized span; sub-pixel vs the exact node centers,
   // irrelevant against integer level-0 texels + LK refinement).
   const tileSensor = (alignment.tileSizeArray[0] * mosaic) / 2;
+  // LK refinement planes at guideBlock px (3 for X-Trans, 2 Bayer — the guide
+  // texel size), NOT the alignment level-0 size (mosaic): the pyramid/block
+  // search stays at mosaic px, but LK gradients/Hessians are computed on the
+  // finer grid the robustness stage judges at. lkRatio converts between the
+  // two unit systems (seed flow ×lkRatio into LK px; LK clamp ±lkRatio plane
+  // px preserves the old ±6 sensor px/iteration correction range). Bayer:
+  // lkScale == downscale == 2, lkRatio == 1 — a no-op.
+  const lkScale = guideBlock;
+  const lkRatio = downscale / lkScale;
+  const lkTile = alignment.tileSizeArray[0] * lkRatio;
 
   const blackMean = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
   const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
@@ -374,14 +403,15 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   // ---- reference frame: padded plane, level-0 pyramid base, guide, stats ----
   onProgress?.({ stage: 'prepare', frame: 0, total: nImages });
   const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
-  const refL0 = avgPool(gpu, refPadded, downscale, blackMean(frames[0]));
+  const refL0 = avgPool(gpu, refPadded, lkScale, blackMean(frames[0])); // LK plane (guideBlock px)
 
-  // guide image + local stats of the reference — one texel per CFA cell
-  const gw = Math.floor(W / mosaic), gh = Math.floor(H / mosaic);
+  // guide image + local stats of the reference — one texel per
+  // guideBlock×guideBlock sensor block
+  const gw = Math.floor(W / guideBlock), gh = Math.floor(H / guideBlock);
   const refGuide = new Plane(gpu.zeros('sr-guide-ref', gw * gh * 16), gw, gh);
   const guideUniforms = () => packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
-    [W, H, padX, padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
+    [W, H, padX, padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
   gpu.dispatch('sr_guide',
     [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms() }],
     groups(gw, gh));
@@ -434,11 +464,12 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const gatGuide = new Plane(gpu.zeros('sr-guide-gat', gw * gh * 16), gw, gh);
   const lutA = gpu.storageFromData('sr-gat-lut-a', new Float32Array(GAT_LUT_BINS).fill(1));
   // per-sample noise model = block²× the guide fit (the guide luma averages
-  // mosaic² independent samples — 4 for a Bayer quad, 36 for an X-Trans cell)
+  // guideBlock² independent samples — 4 for a Bayer quad, 9 for an X-Trans
+  // guide block)
   const gatUniforms = (lut) => packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
-    [W, H, padX, padY, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
-     mosaic * mosaic * Math.max(alpha, 1e-6), mosaic * mosaic * Math.max(beta, 1e-6), white, lut]);
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
+    [W, H, padX, padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
+     guideBlock * guideBlock * Math.max(alpha, 1e-6), guideBlock * guideBlock * Math.max(beta, 1e-6), white, lut]);
   gpu.dispatch('sr_guide_gat',
     [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(GAT_LUT_BINS) }, { buffer: lutA }],
     groups(gw, gh));
@@ -480,7 +511,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
        ['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
        [gw, gh, kParams.k_detail, kParams.k_denoise, kParams.d_th,
         kParams.d_tr, kParams.k_stretch, kParams.k_shrink, KERNEL_SIGMA_MIN,
-        2 / mosaic]) }],   // gradient units: guide px → Bayer per-2-sensor-px
+        2 / guideBlock]) }],   // gradient units: guide px → Bayer per-2-sensor-px
     groups(gw, gh));
   gatGuide.buf.destroy();
   lutB.destroy();
@@ -496,7 +527,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   gpu.dispatch('sr_hessian',
     [{ buffer: refGrad.buf }, { buffer: hess.buf },
      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
-       [refL0.w, refL0.h, nTilesX, nTilesY, alignment.tileSizeArray[0]]) }],
+       [refL0.w, refL0.h, nTilesX, nTilesY, lkTile]) }],
     groups(nTilesX, nTilesY));
 
   // reference pyramid only needed when fresh pyramid searches happen below
@@ -556,8 +587,8 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   }
   const zeroGrid = new Plane(gpu.zeros('sr-zero-grid', nTilesX * nTilesY * 8), nTilesX, nTilesY);
   const mergeCommon = {
-    W, H, padX, padY, outW, zoom, nTilesX, nTilesY, tileSensor, downscale,
-    guideW: gw, guideH: gh, mosaic, cfa,
+    W, H, padX, padY, outW, zoom, nTilesX, nTilesY, tileSensor, downscale: lkScale,
+    guideW: gw, guideH: gh, mosaic, guideBlock, cfa,
     radius: options.gatherRadius ?? GATHER_RADIUS,
     x0: 0, x1: outW,
   };
@@ -597,7 +628,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
       const inBuf = gpu.storageFromData(`sr-grid-in-${f}`, pre.texels);
       grid = new Plane(gpu.zeros(`sr-grid-${f}`, gridBytes), nTilesX, nTilesY);
       gpu.dispatch('sr_grid_i32_to_f32', [{ buffer: inBuf }, { buffer: grid.buf },
-        { buffer: packUniforms(['u32'], [nTilesX * nTilesY]) }],
+        { buffer: packUniforms(['u32', 'f32'], [nTilesX * nTilesY, lkRatio]) }],
         [Math.ceil(nTilesX * nTilesY / 64), 1, 1]);
       inBuf.destroy();
     } else {
@@ -608,14 +639,14 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
       });
       grid = new Plane(gpu.zeros(`sr-grid-${f}`, gridBytes), nTilesX, nTilesY);
       gpu.dispatch('sr_grid_i32_to_f32', [{ buffer: grid32.buf }, { buffer: grid.buf },
-        { buffer: packUniforms(['u32'], [nTilesX * nTilesY]) }],
+        { buffer: packUniforms(['u32', 'f32'], [nTilesX * nTilesY, lkRatio]) }],
         [Math.ceil(nTilesX * nTilesY / 64), 1, 1]);
       grid32.buf.destroy();
     }
     const tGrid = performance.now();
 
-    // 3 Lucas-Kanade iterations on the level-0 planes → subpixel flow
-    const compL0 = avgPool(gpu, compPadded, alignment.downscaleFactorArray[0], blackMean(comp));
+    // 3 Lucas-Kanade iterations on the LK planes (guideBlock px) → subpixel flow
+    const compL0 = avgPool(gpu, compPadded, lkScale, blackMean(comp));
     let flow = grid;
     let initialTexels = null;
     if (DIAG) initialTexels = new Float32Array(await gpu.readBack(flow.buf, gridBytes));
@@ -624,8 +655,8 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
       gpu.dispatch('sr_lk',
         [{ buffer: refL0.buf }, { buffer: compL0.buf }, { buffer: refGrad.buf }, { buffer: hess.buf },
          { buffer: flow.buf }, { buffer: next.buf },
-         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
-           [refL0.w, refL0.h, nTilesX, nTilesY, alignment.tileSizeArray[0]]) }],
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
+           [refL0.w, refL0.h, nTilesX, nTilesY, lkTile, lkRatio]) }],
         groups(nTilesX, nTilesY));
       flow.buf.destroy(); // safe after submit — keep only the latest ping alive
       flow = next;
@@ -639,7 +670,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     gpu.dispatch('sr_motion_s',
       [{ buffer: flow.buf }, { buffer: sMap.buf },
        { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32'],
-         [nTilesX, nTilesY, ROBUSTNESS.m_th, ROBUSTNESS.s_static, ROBUSTNESS.s_motion]) }],
+         [nTilesX, nTilesY, ROBUSTNESS.m_th / lkScale, ROBUSTNESS.s_static, ROBUSTNESS.s_motion]) }],
       groups(nTilesX, nTilesY));
 
     // comp guide → local means → monochrome robustness → 5×5 erosion
@@ -660,7 +691,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
       [{ buffer: refMeans.buf }, { buffer: refVars.buf }, { buffer: compMeans.buf },
        { buffer: flow.buf }, { buffer: sMap.buf }, { buffer: rob.buf },
        { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32'],
-         [gw, gh, nTilesX, nTilesY, tileSensor, downscale, mosaic, alpha, beta, white, ROBUSTNESS.t, padX, padY]) }],
+         [gw, gh, nTilesX, nTilesY, tileSensor, lkScale, guideBlock, alpha, beta, white, ROBUSTNESS.t, padX, padY]) }],
       groups(gw, gh));
     compMeans.buf.destroy();
     sMap.buf.destroy();

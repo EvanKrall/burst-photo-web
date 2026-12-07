@@ -679,8 +679,8 @@ try {
         const om = gpu.zeros('sr-gg-omega', gw2 * gh2 * 16);
         const rggb = [0, 1, 1, 2];
         const guideUni = (a, b) => packUniforms(
-          ['i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
-          [Wg, Hg, 0, 0, 2, ...Array.from({ length: 36 }, (_, i) => rggb[i % 4]), a, b, WHITEg, 0]);   // lut_bins=0 → unit gains
+          ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
+          [Wg, Hg, 0, 0, 2, 2, ...Array.from({ length: 36 }, (_, i) => rggb[i % 4]), a, b, WHITEg, 0]);   // block=period=2 (Bayer); lut_bins=0 → unit gains
         const dummyLut = gpu.storageFromData('sr-gg-lut', new Float32Array(4).fill(1));
         const tensorUni = packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
           [gw2, gh2, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0, 0.0, 1.0]);   // w_min = 0: the raw law; grad_scale 1 (Bayer)
@@ -1454,7 +1454,7 @@ try {
       const rsXC = await alignMergeSuperres(gpu, [mkFrameXTS(0, 0, true, 'smooth'), mkFrameXTS(0, 0, true, 'smooth')], srOptsXT, null);
       t19.colored = errVsSiteXTS(rsXC, mkFrameXTS(0, 0, true, 'smooth'));
 
-      // (12,12) shift = (2,2) level-0 px: the LK-refined flow must report that
+      // (12,12) shift = (4,4) LK-plane px (3-px planes): the LK-refined flow must report that
       // magnitude and the merge must land far below the unaligned baseline —
       // this is the canary for the mosaic-scaled grid pitch (tileSensor)
       const xtShiftS = mkFrameXTS(12, 12);
@@ -1763,10 +1763,10 @@ try {
     check('T19 1× identical textured X-Trans frames track the reference (interior, mean < 16 — the pair-averaging floor is ~9; unaligned is 98)',
       out.t19.identical.nonFinite === 0 && out.t19.identical.mean < 16,
       `mean=${out.t19.identical.mean?.toFixed(2)} max=${out.t19.identical.max?.toFixed(1)} dims=${out.t19.dims1.w}×${out.t19.dims1.h}`);
-    check('T19 (12,12)-shifted frame: LK flow reports (±2,±2) level-0 px and the merge beats the unaligned baseline',
-      Math.abs(Math.abs(out.t19.flow.medDx) - 2) <= 0.5 && Math.abs(Math.abs(out.t19.flow.medDy) - 2) <= 0.5
+    check('T19 (12,12)-shifted frame: LK flow reports (±4,±4) LK-plane px and the merge beats the unaligned baseline',
+      Math.abs(Math.abs(out.t19.flow.medDx) - 4) <= 0.5 && Math.abs(Math.abs(out.t19.flow.medDy) - 4) <= 0.5
       && out.t19.shifted.nonFinite === 0 && out.t19.shifted.mean < out.t19.unalignedMean * 0.5,
-      `flow=(${out.t19.flow.medDx},${out.t19.flow.medDy}) l0-px, merged mean=${out.t19.shifted.mean?.toFixed(2)} vs unaligned ${out.t19.unalignedMean?.toFixed(1)}`);
+      `flow=(${out.t19.flow.medDx},${out.t19.flow.medDy}) lk-px, merged mean=${out.t19.shifted.mean?.toFixed(2)} vs unaligned ${out.t19.unalignedMean?.toFixed(1)}`);
     check('T19 merge is deterministic across runs', out.t19.deterministic);
     check('T19 inspection-grid reuse is bit-identical to fresh alignment', out.t19.reuseIdentical);
     check('T19 2× zoom output is 768×512 RGB, finite',

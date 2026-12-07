@@ -55,11 +55,11 @@ try {
        'i32', 'i32', 'i32', 'i32', 'i32',
        'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32',
        'f32', 'f32', 'f32', 'f32', 'i32', 'i32', 'i32',
-       'i32', ...Array(36).fill('i32')],
+       'i32', ...Array(3).fill('i32'), ...Array(36).fill('i32')],
       [n, n, s, K, n, n, 0, 1,   // mode 1: r = U z
        XT_CFA[0], XT_CFA[1], XT_CFA[2], XT_CFA[3], 0,
        0, 0, 33554432, 1 / 33554432, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-       6, ...XT_CFA]);
+       6, 0, 0, 0, ...XT_CFA]);
 
     const zBuf = gpu.storageFromData('probe-z', z);
     const yBuf = gpu.storageFromData('probe-y', y);
@@ -114,11 +114,11 @@ try {
        'i32', 'i32', 'i32', 'i32', 'i32',
        'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32',
        'f32', 'f32', 'f32', 'f32', 'i32', 'i32', 'i32',
-       'i32', ...Array(36).fill('i32')],
+       'i32', ...Array(3).fill('i32'), ...Array(36).fill('i32')],
       [H, W, 1, 1, H, W, 16, 0,   // kOff = 16 like the merge
        XT_CFA[0], XT_CFA[1], XT_CFA[2], XT_CFA[3], 0,
        0.5, 1.0, 33554432, 1 / 33554432, 1e-9, 0, 0.98, 0.1, 0, 0, 0, 1, 0, 0, 0,
-       6, ...XT_CFA]);
+       6, 0, 0, 0, ...XT_CFA]);
     const zR = gpu.storageFromData('probe-zr', zNorm);
     const yR = gpu.storageFromData('probe-yr', yNorm);
     const pR = gpu.storageFromData('probe-pr', new Float32Array([1, 0, 0, 0, 1, 0]));
@@ -150,11 +150,11 @@ try {
       ['i32', 'i32', 'i32', 'i32', 'i32', 'i32',
        'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32',
        'f32', 'f32', 'i32', 'i32', 'i32', 'i32',
-       'i32', ...Array(72).fill('f32')],
+       'i32', ...Array(3).fill('i32'), ...Array(72).fill('f32')],
       [W, H, 0, 0, W, 0,
        black[0], black[1], black[2], black[3],
        ws[0], ws[1], ws[2], ws[3], 1.0, 2.0, 0, 0, 0, 0,
-       6, ...black, ...ws]);
+       6, 0, 0, 0, ...black, ...ws]);
     gpu.dispatch('lk_load', [{ buffer: rawBuf }, { buffer: yLoad }, { buffer: loadParams }], [3, 3, 1]);
     const yl = new Float32Array(await gpu.readBack(yLoad, 4 * W * H));
     let badLoad = 0, worstLoad = '';

@@ -930,8 +930,8 @@ export class InspectionSession {
     const refPadded = await prepareFrame(this.gpu, ref, this.padX, this.padY);
     const refL0 = avgPool(this.gpu, refPadded, guideBlock, blackMean);
     const guideUniforms = packUniforms(
-      ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
-      [W, H, this.padX, this.padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
+      ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32')],
+      [W, H, this.padX, this.padY, guideBlock, mosaic, 0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
     const refGuide = new Plane(this.gpu.zeros('sr-guide-ref', gw * gh * 16), gw, gh);
     this.gpu.dispatch('sr_guide',
       [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms }], groups(gw, gh));
@@ -1020,8 +1020,8 @@ export class InspectionSession {
 
     // comparison guide → local means → monochrome robustness (eq. 5-9) → 5×5 erosion (eq. 9)
     const guideUniforms = packUniforms(
-      ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
-      [this.width, this.height, this.padX, this.padY, st.guideBlock, st.mosaic,
+      ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32')],
+      [this.width, this.height, this.padX, this.padY, st.guideBlock, st.mosaic, 0, 0,
        ...Array.from({ length: 36 }, (_, i) => st.cfa[i % st.cfa.length] | 0)]);
     const compGuide = new Plane(this.gpu.zeros('sr-guide', st.gw * st.gh * 16), st.gw, st.gh);
     this.gpu.dispatch('sr_guide',
@@ -1285,8 +1285,8 @@ export class InspectionSession {
           groups(st.nTilesX, st.nTilesY));
         // comp guide → local means → monochrome robustness (eq. 5-9) → 5×5 erosion
         const guideUniforms = packUniforms(
-          ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
-          [st.W, st.H, st.padX, st.padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
+          ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32')],
+          [st.W, st.H, st.padX, st.padY, guideBlock, mosaic, 0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
         const compGuide = new Plane(gpu.zeros('sr-hr-guide', gw * gh * 16), gw, gh);
         gpu.dispatch('sr_guide',
           [{ buffer: compPadded.buf }, { buffer: compGuide.buf }, { buffer: guideUniforms }], groups(gw, gh));

@@ -149,7 +149,10 @@ export function aligned4(n) {
 }
 
 // Pack scalars into an ArrayBuffer matching a WGSL uniform struct of scalars only.
-// Order of entries must match the WGSL struct field order.
+// Order of entries must match the WGSL struct field order. Uniform structs
+// containing arrays (the CFA/black tables) declare them array<vec4<...>, 9>
+// (16-byte uniform stride — Safari/Metal enforces it); callers include the
+// pad scalars that align such a table to a 16-byte offset as extra entries.
 export function packUniforms(types, values) {
   let size = 0;
   const offsets = [];

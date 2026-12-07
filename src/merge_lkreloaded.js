@@ -401,10 +401,9 @@ function packPadded(types, values) {
   return bytes;
 }
 
-// Pack the shared LkParams uniform: 28 scalar fields + mosaic + the 36-entry
-// CFA table = 65 × 4 bytes. Field order matches struct LkSolverParams in
-// kernels.js; the table is packed TIGHTLY (Chrome's WGSL gives uniform arrays
-// a 4-byte element stride — verified by test/tools/probe_lkr_cfa.mjs).
+// Pack the shared LkParams uniform: 29 scalar fields + 3 alignment pads +
+// the 36-entry CFA table (vec4-strided in the shader — see SgParams in
+// kernels.js). Field order matches struct LkSolverParams in kernels.js.
 function lkParams(o) {
   const cfa = o.cfa36;
   return packPadded(
@@ -412,12 +411,12 @@ function lkParams(o) {
      'i32', 'i32', 'i32', 'i32', 'i32',
      'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32',
      'f32', 'f32', 'f32', 'f32', 'i32', 'i32', 'i32',
-     'i32', ...Array(36).fill('i32')],
+     'i32', ...Array(3).fill('i32'), ...Array(36).fill('i32')],
     [o.h, o.w, o.s, o.K, o.H, o.W, o.kOff, o.mode,
      o.cfa0, o.cfa1, o.cfa2, o.cfa3, o.G,
      o.eta, o.mu, o.scale, o.invScale, o.f0, o.f1, o.f2, o.f3,
      o.robA, o.robB, o.robK, o.robOn, o.hfMode ?? 0, 0, 0,
-     o.mosaic ?? 2, ...Array.from({ length: 36 }, (_, i) => (cfa?.[i % cfa.length] ?? 0) | 0)]);
+     o.mosaic ?? 2, 0, 0, 0, ...Array.from({ length: 36 }, (_, i) => (cfa?.[i % cfa.length] ?? 0) | 0)]);
 }
 
 // Pack DctParams (20 × 4 = 80 bytes). Field order matches struct DctParams.
@@ -431,22 +430,21 @@ function dctParams(o) {
      o.darkLevel, o.darkCap, o.darkLuma, 0]);
 }
 
-// Pack LkLoadParams: 20 scalar fields + mosaic + 36 per-position black
-// levels + 36 white-scale denominators = 93 × 4 bytes (the two uniform
-// arrays are packed tightly — see lkParams). See struct LkLoadParams in
-// kernels.js.
+// Pack LkLoadParams: 21 scalar fields (incl. mosaic) + 3 alignment pads +
+// 36 per-position black levels + 36 white-scale denominators (vec4-strided
+// in the shader — see lkParams). See struct LkLoadParams in kernels.js.
 function lkLoadParams(o) {
   const black = o.black, ws = o.ws;
   return packPadded(
     ['i32', 'i32', 'i32', 'i32', 'i32', 'i32',
      'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32',
      'f32', 'f32', 'i32', 'i32', 'i32', 'i32',
-     'i32', ...Array(72).fill('f32')],
+     'i32', ...Array(3).fill('i32'), ...Array(72).fill('f32')],
     [o.W, o.H, o.gx, o.gy, o.n, o.k,
      o.black0, o.black1, o.black2, o.black3,
      o.ws0, o.ws1, o.ws2, o.ws3,
      o.gain, o.clip, 0, 0, 0, 0,
-     o.mosaic ?? 2,
+     o.mosaic ?? 2, 0, 0, 0,
      ...Array.from({ length: 36 }, (_, i) => black[i % black.length] ?? 0),
      ...Array.from({ length: 36 }, (_, i) => ws[i % ws.length] ?? 1)]);
 }

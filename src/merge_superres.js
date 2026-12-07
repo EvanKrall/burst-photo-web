@@ -235,11 +235,11 @@ export function srMergeDispatch(gpu, plane, grid, omega, rob, num, den, p, strip
     [{ buffer: plane.buf }, { buffer: grid.buf }, { buffer: omega.buf }, { buffer: rob.buf },
      { buffer: num.buf }, { buffer: den.buf },
      { buffer: packUniforms(
-       [...Array(17).fill('i32'), ...Array(36).fill('i32'), 'i32', 'i32', 'i32', 'f32', 'f32'],
+       [...Array(17).fill('i32'), ...Array(3).fill('i32'), ...Array(36).fill('i32'), 'i32', 'i32', 'i32', 'f32', 'f32', ...Array(3).fill('i32')],
        [p.W, p.H, p.padX, p.padY, p.outW, strip.y0, strip.y1, p.zoom,
         p.nTilesX, p.nTilesY, p.tileSensor, p.downscale, p.guideW, p.guideH, p.isRef,
-        p.mosaic, p.guideBlock ?? p.mosaic, ...Array.from({ length: 36 }, (_, i) => p.cfa[i % p.cfa.length] | 0),
-        p.radius, p.x0, p.x1, p.areaMin ?? SR_AREA_MIN, p.areaMax ?? SR_AREA_MAX]) }],
+        p.mosaic, p.guideBlock ?? p.mosaic, 0, 0, 0, ...Array.from({ length: 36 }, (_, i) => p.cfa[i % p.cfa.length] | 0),
+        p.radius, p.x0, p.x1, p.areaMin ?? SR_AREA_MIN, p.areaMax ?? SR_AREA_MAX, 0, 0, 0]) }],
     groups(p.x1 - p.x0, strip.y1 - strip.y0));
 }
 
@@ -264,8 +264,8 @@ export async function buildSrReferenceDiagnostics(gpu, refFrame, { padX, padY, w
   const guideBlock = srGuideBlock(mosaic);
   const gw = Math.floor(W / guideBlock), gh = Math.floor(H / guideBlock);
   const guideUniforms = packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
-    [W, H, padX, padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32')],
+    [W, H, padX, padY, guideBlock, mosaic, 0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
   const refGuide = new Plane(gpu.zeros('sr-dg-guide', gw * gh * 16), gw, gh);
   gpu.dispatch('sr_guide', [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms }], groups(gw, gh));
 
@@ -302,8 +302,8 @@ export async function buildSrReferenceDiagnostics(gpu, refFrame, { padX, padY, w
   // GAT pass 1 (unit gains) → residual check → empirical per-bin gain LUT → pass 2
   const gatGuide = new Plane(gpu.zeros('sr-dg-gat', gw * gh * 16), gw, gh);
   const gatUniforms = (lut) => packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
-    [W, H, padX, padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
+    [W, H, padX, padY, guideBlock, mosaic, 0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
      guideBlock * guideBlock * Math.max(alpha, 1e-6), guideBlock * guideBlock * Math.max(beta, 1e-6), white, lut]);
   const lutA = gpu.storageFromData('sr-dg-lut-a', new Float32Array(GAT_LUT_BINS).fill(1));
   gpu.dispatch('sr_guide_gat',
@@ -410,8 +410,8 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const gw = Math.floor(W / guideBlock), gh = Math.floor(H / guideBlock);
   const refGuide = new Plane(gpu.zeros('sr-guide-ref', gw * gh * 16), gw, gh);
   const guideUniforms = () => packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32')],
-    [W, H, padX, padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32')],
+    [W, H, padX, padY, guideBlock, mosaic, 0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
   gpu.dispatch('sr_guide',
     [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms() }],
     groups(gw, gh));
@@ -467,8 +467,8 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   // guideBlock² independent samples — 4 for a Bayer quad, 9 for an X-Trans
   // guide block)
   const gatUniforms = (lut) => packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
-    [W, H, padX, padY, guideBlock, mosaic, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
+    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
+    [W, H, padX, padY, guideBlock, mosaic, 0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
      guideBlock * guideBlock * Math.max(alpha, 1e-6), guideBlock * guideBlock * Math.max(beta, 1e-6), white, lut]);
   gpu.dispatch('sr_guide_gat',
     [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(GAT_LUT_BINS) }, { buffer: lutA }],

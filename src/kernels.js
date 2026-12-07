@@ -1896,7 +1896,15 @@ fn deconvolute_frequency_domain(@builtin(global_invocation_id) gid3: vec3<u32>) 
 // the X-Trans cell are two transposes of each other.
 // Params: frame_w, frame_h, pad_x, pad_y, block (guide texel size),
 //         period (CFA repeat width), cfa[36]
-struct SgParams { frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, block: i32, period: i32, cfa: array<i32, 36>, };
+// NOTE on uniform CFA tables (SgParams/SgGParams/MgParams/LkSolverParams/
+// LkLoadParams below): they are array<vec4<...>, 9>, NOT array<..., 36>.
+// Uniform-address-space arrays must have a 16-byte stride (WGSL host-shareable
+// layout; Safari's Metal backend enforces it and rejects the whole module
+// otherwise — Chrome's Tint tolerates the tight 4-byte stride, which is how
+// this shipped). The flattened contents are identical (36 scalars sequential
+// across the 9 vec4s); JS callers insert pad scalars before the table so it
+// starts at a 16-byte boundary in the packed buffer.
+struct SgParams { frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, block: i32, period: i32, cfa: array<vec4<i32>, 9>, };
 @group(0) @binding(0) var<storage, read>       sg_plane: array<f32>;
 @group(0) @binding(1) var<storage, read_write> sg_out:   array<vec4<f32>>;
 @group(0) @binding(2) var<uniform>             sg_p:     SgParams;
@@ -1916,8 +1924,10 @@ fn sr_guide(@builtin(global_invocation_id) gid3: vec3<u32>) {
     for (var ly = 0; ly < sg_p.block; ly++) {
         for (var lx = 0; lx < sg_p.block; lx++) {
             let v = sg_plane[(y0 + ly) * wp + (x0 + lx)];
-            let ch = sg_p.cfa[((gy * sg_p.block + ly) % sg_p.period) * sg_p.period
-                            + ((gx * sg_p.block + lx) % sg_p.period)];
+            let cfaIdx = ((gy * sg_p.block + ly) % sg_p.period) * sg_p.period
+                       + ((gx * sg_p.block + lx) % sg_p.period);
+            let cfa4 = sg_p.cfa[cfaIdx >> 2];
+            let ch = cfa4[cfaIdx & 3];
             if (ch == 0) { r += v; nr += 1.0; }
             else if (ch == 1) { g += v; ng += 1.0; }
             else { b += v; nb += 1.0; }
@@ -1948,7 +1958,7 @@ fn sr_guide(@builtin(global_invocation_id) gid3: vec3<u32>) {
 //         period (CFA repeat width), cfa[36], alpha_s, beta_s,
 //         white, lut_bins — size of the gain LUT (sgg_lut); 0 disables it
 struct SgGParams {
-    frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, block: i32, period: i32, cfa: array<i32, 36>,
+    frame_w: i32, frame_h: i32, pad_x: i32, pad_y: i32, block: i32, period: i32, cfa: array<vec4<i32>, 9>,
     alpha_s: f32, beta_s: f32, white: f32, lut_bins: i32,
 };
 @group(0) @binding(0) var<storage, read>       sgg_plane: array<f32>;
@@ -1994,8 +2004,10 @@ fn sr_guide_gat(@builtin(global_invocation_id) gid3: vec3<u32>) {
             let v = sgg_plane[(y0 + ly) * wp + (x0 + lx)] / sgg_p.white;
             let vi = sgg_gat(v, a, b) * sgg_gain(v);
             luma += vi;
-            let ch = sgg_p.cfa[((gy * sgg_p.block + ly) % sgg_p.period) * sgg_p.period
-                            + ((gx * sgg_p.block + lx) % sgg_p.period)];
+            let cfaIdx = ((gy * sgg_p.block + ly) % sgg_p.period) * sgg_p.period
+                       + ((gx * sgg_p.block + lx) % sgg_p.period);
+            let cfa4 = sgg_p.cfa[cfaIdx >> 2];
+            let ch = cfa4[cfaIdx & 3];
             if (ch == 0) { r += vi; nr += 1.0; }
             else if (ch == 1) { g += vi; ng += 1.0; }
             else { bsum += vi; nb += 1.0; }
@@ -2578,7 +2590,7 @@ struct MgParams {
     out_w: i32, strip_y0: i32, strip_y1: i32, zoom: i32,
     n_tiles_x: i32, n_tiles_y: i32, tile_s: i32, downscale: i32,
     guide_w: i32, guide_h: i32, is_ref: i32,
-    mosaic: i32, guide_block: i32, cfa: array<i32, 36>,
+    mosaic: i32, guide_block: i32, cfa: array<vec4<i32>, 9>,
     radius: i32, x0: i32, x1: i32,
     area_min: f32, area_max: f32,     // Jacobian (local input-area) clamp for the gather weights
 };
@@ -2680,7 +2692,8 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
             // mosaic=2 reproduces the Bayer quad expression (iy & 1)*2 + (ix & 1)
             // exactly (iy, ix ≥ 0 here); mosaic=6 walks the X-Trans 6×6 table.
             let cell = (iy % mg_p.mosaic) * mg_p.mosaic + (ix % mg_p.mosaic);
-            let ch = mg_p.cfa[cell];
+            let cfa4 = mg_p.cfa[cell >> 2];
+            let ch = cfa4[cell & 3];
 
             let v = mg_plane[(iy + mg_p.pad_y) * wp + (ix + mg_p.pad_x)];
             let dx = f32(ix) + 0.5 - mx;
@@ -2825,7 +2838,7 @@ struct LkSolverParams {
     rob_a: f32, rob_b: f32, rob_k: f32, rob_on: f32,
     hf_mode: i32, _pad0: i32, _pad1: i32,
     mosaic: i32,
-    cfa36: array<i32, 36>,
+    cfa36: array<vec4<i32>, 9>,
 };
 
 // ---------------------------------------------------------------- helpers
@@ -2834,7 +2847,9 @@ struct LkSolverParams {
 // mosaic 6 (X-Trans).
 fn lkChanOf(P: LkSolverParams, i: i32, j: i32) -> i32 {
     if (P.mosaic == 6) {
-        return P.cfa36[(i % 6) * 6 + (j % 6)];
+        let idx = (i % 6) * 6 + (j % 6);
+        let cfa4 = P.cfa36[idx >> 2];
+        return cfa4[idx & 3];
     }
     let q = ((i & 1) << 1) | (j & 1);
     if (q == 0) { return P.cfa0; }
@@ -3773,11 +3788,11 @@ struct LkLoadParams {
     _pad2: i32, _pad3: i32,   // round the scalar block to the uniform 16-byte stride
     mosaic: i32,
     // mosaic² per-position black levels and white-scale denominators (indexed
-    // [(y % mosaic) * mosaic + (x % mosaic)]; packed tightly after mosaic —
-    // Chrome's WGSL gives uniform arrays a 4-byte element stride). Bayer keeps
-    // using black0..3 / ws0..3, so its packed layout is unchanged.
-    black: array<f32, 36>,
-    ws: array<f32, 36>,
+    // [(y % mosaic) * mosaic + (x % mosaic)]; vec4-strided like every uniform
+    // array here — see the note at SgParams). Bayer keeps using
+    // black0..3 / ws0..3, so its packed layout is unchanged.
+    black: array<vec4<f32>, 9>,
+    ws: array<vec4<f32>, 9>,
 };
 @group(0) @binding(0) var<storage, read>       lkL_raw: array<u32>;
 @group(0) @binding(1) var<storage, read_write> lkL_y:   array<f32>;
@@ -3798,8 +3813,10 @@ fn lk_load(@builtin(global_invocation_id) gid3: vec3<u32>) {
     var ws = P.ws0;
     if (P.mosaic == 6) {   // X-Trans: 36 per-position levels, repeat-cell indexed
         let cell = (y % 6) * 6 + (x % 6);
-        black = P.black[cell];
-        ws = P.ws[cell];
+        let black4 = P.black[cell >> 2];
+        let ws4 = P.ws[cell >> 2];
+        black = black4[cell & 3];
+        ws = ws4[cell & 3];
     } else {
         let cell = ((y & 1) << 1) | (x & 1);
         if (cell == 1) { black = P.black1; ws = P.ws1; }

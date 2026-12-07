@@ -679,8 +679,8 @@ try {
         const om = gpu.zeros('sr-gg-omega', gw2 * gh2 * 16);
         const rggb = [0, 1, 1, 2];
         const guideUni = (a, b) => packUniforms(
-          ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
-          [Wg, Hg, 0, 0, 2, 2, ...Array.from({ length: 36 }, (_, i) => rggb[i % 4]), a, b, WHITEg, 0]);   // block=period=2 (Bayer); lut_bins=0 → unit gains
+          ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
+          [Wg, Hg, 0, 0, 2, 2, 0, 0, ...Array.from({ length: 36 }, (_, i) => rggb[i % 4]), a, b, WHITEg, 0]);   // block=period=2 (Bayer); lut_bins=0 → unit gains
         const dummyLut = gpu.storageFromData('sr-gg-lut', new Float32Array(4).fill(1));
         const tensorUni = packUniforms(['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
           [gw2, gh2, 0.25, 3.0, 0.71, 1.0, 4.0, 2.0, 0.0, 1.0]);   // w_min = 0: the raw law; grad_scale 1 (Bayer)

@@ -938,12 +938,13 @@ try {
       }
 
       // T15m: the gather's area (Jacobian) factor — sr_merge's den must equal an
-      // independent JS reimplementation of the weighted gather × det(I + ∇flow):
-      // uniform flow (area ≡ 1), a compression ramp (∂Fx/∂sx = −0.5 → area 0.5
-      // exactly), and a folded ramp (det < 0 → clamped to SR_AREA_MIN). Validates
-      // the gradient math, scales, uniform packing and the clamp end to end.
+      // independent JS reimplementation of the weighted gather × clamped det(I + ∇flow):
+      // uniform flow (area ≡ 1), a compression ramp (area 0.25 exactly), a folded ramp
+      // (det < 0 → clamped to SR_AREA_MIN), and a stretch ramp (det 1.75 → clamped to
+      // SR_AREA_MAX = 1: stretch never upweights). Validates the gradient math, scales,
+      // uniform packing and both clamps end to end.
       try {
-        const { srMergeDispatch, SR_AREA_MIN } = await import('/src/merge_superres.js');
+        const { srMergeDispatch, SR_AREA_MIN, SR_AREA_MAX } = await import('/src/merge_superres.js');
         const { Plane } = await import('/src/pipeline.js');
         const W = 32, H = 32, OUT = 64, guideN = 16 * 16;
         const cfa = [0, 1, 1, 2];
@@ -968,7 +969,8 @@ try {
         // −2 l0 → −0.75/sensor → area 0.25; −8 l0 → −3/sensor → det −2 → clamp.
         const denA = await runCase(mk(0, 0, 0, 0, 0, 0, 0, 0));      // uniform flow → area ≡ 1
         const denB = await runCase(mk(0, 0, -2, 0, 0, 0, -2, 0));    // sensor ∂Fx/∂sx = −0.75 → area 0.25
-        const denC = await runCase(mk(0, 0, -8, 0, 0, 0, -8, 0));    // det = −2 → clamped
+        const denC = await runCase(mk(0, 0, -8, 0, 0, 0, -8, 0));    // det = −2 → clamped to min
+        const denD = await runCase(mk(0, 0, 2, 0, 0, 0, 2, 0));      // det = 1.75 → clamped to SR_AREA_MAX (1)
         // independent JS gather (R channel: cfa sites at (even,even); Ω = 0.0625·I → z = 8·d²)
         const ref = (coef, area) => {
           const out = new Float32Array(OUT * OUT);
@@ -1001,7 +1003,9 @@ try {
           uniform: +maxRel(denA, ref(0, 1)).toFixed(6),
           compress: +maxRel(denB, ref(-2, 0.25)).toFixed(6),
           folded: +maxRel(denC, ref(-8, SR_AREA_MIN)).toFixed(6),
+          stretch: +maxRel(denD, ref(2, SR_AREA_MAX)).toFixed(6),
           areaMin: SR_AREA_MIN,
+          areaMax: SR_AREA_MAX,
         };
       } catch (err) {
         t15.area = { error: String(err && err.stack || err).slice(0, 300) };
@@ -1671,8 +1675,8 @@ try {
         r && !r.error && r.hiIsHiRes && r.fitIsOverview && r.hiNonBlack && r.maxDiff <= 1,
         JSON.stringify(r));
     }
-    check('T15m gather area (Jacobian) factor (downscale 6): den == independent JS gather × area (uniform / compress×0.25 / folded→clamp)',
-      out.t15.area && !out.t15.area.error && out.t15.area.uniform < 2e-3 && out.t15.area.compress < 2e-3 && out.t15.area.folded < 2e-3,
+    check('T15m gather area (Jacobian) factor (downscale 6): den == independent JS gather × clamped area (uniform / compress×0.25 / folded→min / stretch→max=1)',
+      out.t15.area && !out.t15.area.error && out.t15.area.uniform < 2e-3 && out.t15.area.compress < 2e-3 && out.t15.area.folded < 2e-3 && out.t15.area.stretch < 2e-3 && out.t15.area.areaMax === 1,
       JSON.stringify(out.t15.area));
     check('T15n padded flow-grid lookup (padX/padY = 16): sr_robust + sr_merge read tile (1,1) at unpadded center (16,16)',
       out.t15.padFlow && !out.t15.padFlow.error && out.t15.padFlow.robAtCenter > 0.85 && Math.abs(out.t15.padFlow.mergedR - 118) < 0.05,

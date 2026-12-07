@@ -2618,9 +2618,12 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
     // which gives the Jacobian of the output→input map: J = det(I + ∇F). Where the
     // map compresses (J < 1 — a stripe of output pixels gathers from near the same
     // input site) the gathered weights shrink by J, so each input site's total
-    // output weight stays ~constant no matter how stretched it ends up; J ≤ 0
-    // (folds) clamps to area_min — the frame essentially abstains there. Uniform
-    // flow → J = 1 → weights unchanged (bit-identical to the uncorrected merge).
+    // output weight stays ~constant no matter how stretched it ends up. ASYMMETRIC
+    // clamp (area_max = 1): stretch never upweights — det > 1 in practice is bad-flow
+    // shear, not genuine zoom, and boosting it amplifies the least trustworthy frames
+    // (see SR_AREA_MAX in merge_superres.js). J ≤ 0 (folds) clamps to area_min — the
+    // frame essentially abstains there. Uniform flow → J = 1 → weights unchanged
+    // (bit-identical to the uncorrected merge).
     var fx = 0.0;
     var fy = 0.0;
     var area = 1.0;

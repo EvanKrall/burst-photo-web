@@ -114,11 +114,17 @@ export function srGuideBlock(mosaic) {
 // Jacobian (local input-area) clamp for the sr_merge gather weights: each output
 // pixel's gathered weights are scaled by det(I + ∇flow) — the input-space area it
 // actually covers — so an input site's total output weight stays ~fixed no matter
-// how stretched the (possibly many-to-one) warp makes it. Compressed/one-to-many
-// regions lean proportionally more on the other frames; folds (det ≤ 0) clamp to
-// the floor and effectively abstain. Uniform flow → det = 1 → bit-identical output.
+// how stretched the (possibly many-to-one) warp makes it. ASYMMETRIC: compression
+// (det < 1) downweights proportionally (many-to-one smear protection), but stretch
+// NEVER upweights (area_max = 1): the det>1 conservation correction only matters
+// for genuine perspective/distortion zoom, which perturbs local scale by a few
+// percent in real bursts, whereas the det>1 excursions seen in practice are
+// overwhelmingly bad-flow shear — boosting those frames amplifies exactly the
+// ones that should be distrusted (measured: 1.27×/1.67× boosts at two CFA-leak
+// speckle pixels whose flow shears onto a bright feature). Folds (det ≤ 0) clamp
+// to the floor and effectively abstain. Uniform flow → det = 1 → identical output.
 export const SR_AREA_MIN = 0.05;
-export const SR_AREA_MAX = 2.0;
+export const SR_AREA_MAX = 1.0;
 // SNR-dependent kernel tuning (lerp over SNR ∈ [6, 30] dB — supplemental
 // material values as published by the numba reference implementation)
 const lerpSNR = (snr, lo, hi) => lo + (hi - lo) * Math.min(1, Math.max(0, (snr - 6) / 24));

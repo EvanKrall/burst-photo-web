@@ -146,6 +146,58 @@ try {
   page.on('pageerror', (e) => pageErrors.push(String(e).slice(0, 300)));
   await page.setViewport({ width: 1280, height: 900 });
 
+  // fixed-height app shell (short viewport): the page itself must not scroll —
+  // the settings panel and the stage scroll internally instead, and the
+  // licence/source line lives in the intro's Credits, not in a page footer
+  await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
+  await page.setViewport({ width: 1280, height: 480 });
+  const shell = await page.evaluate(() => {
+    const panel = document.getElementById('panel');
+    const stage = document.getElementById('stage');
+    const app = document.getElementById('app').getBoundingClientRect();
+    const note = document.querySelector('#intro .license-note');
+    return {
+      bodyOverflowY: getComputedStyle(document.body).overflowY,
+      appBottom: app.bottom, innerH: window.innerHeight,
+      panelOverflowY: getComputedStyle(panel).overflowY,
+      panelScrollable: panel.scrollHeight > panel.clientHeight,
+      stageOverflowY: getComputedStyle(stage).overflowY,
+      stageScrollable: stage.scrollHeight > stage.clientHeight,
+      frameListOverflowY: getComputedStyle(document.getElementById('inspFrameList')).overflowY,
+      footerGone: !document.getElementById('licenseFooter'),
+      noteInIntro: !!note && note.textContent.includes('GNU GPL v3') && !!document.getElementById('sourceLink'),
+    };
+  });
+  check('fixed-height shell: body does not scroll, panel/stage/frame-list scroll internally, licence note in intro Credits',
+    shell.bodyOverflowY === 'hidden' && shell.appBottom <= shell.innerH
+    && shell.panelOverflowY === 'auto' && shell.panelScrollable
+    && shell.stageOverflowY === 'auto' && shell.stageScrollable
+    && shell.frameListOverflowY === 'auto'
+    && shell.footerGone && shell.noteInIntro,
+    JSON.stringify(shell));
+  // same shell stacked on a phone-sized viewport: panel capped and internally
+  // scrollable, stage takes the remaining height, page still does not scroll
+  await page.setViewport({ width: 390, height: 844 });
+  const mobileShell = await page.evaluate(() => {
+    const panel = document.getElementById('panel').getBoundingClientRect();
+    const stage = document.getElementById('stage').getBoundingClientRect();
+    const panelEl = document.getElementById('panel');
+    return {
+      bodyOverflowY: getComputedStyle(document.body).overflowY,
+      panelBottom: panel.bottom, stageTop: stage.top, stageBottom: stage.bottom,
+      innerH: window.innerHeight,
+      panelScrollable: panelEl.scrollHeight > panelEl.clientHeight,
+      stageScrollable: document.getElementById('stage').scrollHeight > document.getElementById('stage').clientHeight,
+    };
+  });
+  check('mobile stacked shell: panel capped and scrollable, stage fills the rest, no page scroll',
+    mobileShell.bodyOverflowY === 'hidden'
+    && mobileShell.panelBottom <= mobileShell.stageTop
+    && mobileShell.stageBottom <= mobileShell.innerH + 1
+    && mobileShell.panelScrollable && mobileShell.stageScrollable,
+    JSON.stringify(mobileShell));
+  await page.setViewport({ width: 1280, height: 900 });
+
   // inject the synthetic burst through the file input (with auto-download off —
   // the default-on setting would otherwise save DNGs to ~/Downloads here); a fresh
   // page.goto each call also resets all app state and the log between passes

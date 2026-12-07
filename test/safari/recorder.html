@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pinch event recorder (Safari)</title>
+<style>
+  body { margin: 0; font-family: -apple-system, sans-serif; background: #111418; color: #d8dde4; }
+  #target {
+    height: 62vh; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 0.75rem; text-align: center; background: #181d24; border-bottom: 2px dashed #3a4149;
+    font-size: 1.25rem; padding: 1rem; touch-action: none;
+  }
+  #target .small { font-size: 0.85rem; color: #8a929c; max-width: 640px; }
+  #summary { padding: 1rem; font-family: ui-monospace, monospace; font-size: 0.8rem; white-space: pre-wrap; }
+  #last { color: #8a929c; }
+  button { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 8px; padding: 0.4rem 0.8rem; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="target">
+  <div>Pinch here (in and out, slow then fast)</div>
+  <div class="small">Records wheel / gesture / touch events as Safari delivers them and saves the log
+  to the recorder server on this machine (test/safari/pinch-log.json). Ctrl+wheel and gesture
+  events are preventDefault-ed so the page itself doesn't zoom while you pinch.</div>
+  <div>
+    <button id="downloadBtn" type="button">Download JSON</button>
+    <button id="clearBtn" type="button">Clear log</button>
+  </div>
+  <div id="last">waiting for events…</div>
+</div>
+<div id="summary"></div>
+<script>
+(function () {
+  const events = [];
+  let t0 = null;
+  let saveTimer = null;
+  const summaryEl = document.getElementById('summary');
+  const lastEl = document.getElementById('last');
+
+  function save() {
+    const payload = { userAgent: navigator.userAgent, savedAt: new Date().toISOString(), events };
+    // fire-and-forget with keepalive so page close/zoom doesn't lose the tail
+    fetch('/log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), keepalive: true })
+      .catch(() => { /* server down: the Download button is the fallback */ });
+  }
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(save, 400);
+  }
+
+  function describe(e) {
+    const parts = [e.type];
+    if (e.ctrlKey) parts.push('ctrl');
+    if (e.deltaY !== undefined) parts.push(`dy=${e.deltaY} dx=${e.deltaX} mode=${e.deltaMode}`);
+    if (e.scale !== undefined) parts.push(`scale=${e.scale}`);
+    return parts.join(' ');
+  }
+
+  function render() {
+    const byType = {};
+    for (const e of events) (byType[e.type] ??= []).push(e);
+    const lines = [`${events.length} events`];
+    for (const [type, evs] of Object.entries(byType)) {
+      let s = `  ${type}: ${evs.length}`;
+      const dys = evs.map((e) => e.deltaY).filter((v) => v != null);
+      if (dys.length) s += ` deltaY[min=${Math.min(...dys)}, max=${Math.max(...dys)}] ctrl=${evs.filter((e) => e.ctrlKey).length}/${evs.length} modes=${[...new Set(evs.map((e) => e.deltaMode))].join(',')}`;
+      const scales = evs.map((e) => e.scale).filter((v) => v != null);
+      if (scales.length) s += ` scale[min=${Math.min(...scales)}, max=${Math.max(...scales)}]`;
+      lines.push(s);
+    }
+    summaryEl.textContent = lines.join('\n');
+  }
+
+  function record(type) {
+    return (e) => {
+      if (t0 === null) t0 = performance.now();
+      if (type === 'wheel' && e.ctrlKey) e.preventDefault();
+      if (type.startsWith('gesture')) e.preventDefault();
+      events.push({
+        t: Math.round(performance.now() - t0),
+        type,
+        ctrlKey: !!e.ctrlKey,
+        deltaX: e.deltaX ?? null,
+        deltaY: e.deltaY ?? null,
+        deltaMode: e.deltaMode ?? null,
+        scale: e.scale ?? null,
+        clientX: Math.round(e.clientX ?? 0),
+        clientY: Math.round(e.clientY ?? 0),
+      });
+      lastEl.textContent = describe(e);
+      render();
+      scheduleSave();
+    };
+  }
+
+  for (const t of ['wheel', 'gesturestart', 'gesturechange', 'gestureend', 'touchstart', 'touchmove', 'touchend']) {
+    document.addEventListener(t, record(t), { capture: true, passive: false });
+  }
+  document.getElementById('downloadBtn').addEventListener('click', () => {
+    const payload = { userAgent: navigator.userAgent, savedAt: new Date().toISOString(), events };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 1)], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'safari-pinch-log.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  });
+  document.getElementById('clearBtn').addEventListener('click', () => {
+    events.length = 0;
+    t0 = null;
+    lastEl.textContent = 'log cleared';
+    render();
+    save();
+  });
+  window.addEventListener('beforeunload', save);
+})();
+</script>
+</body>
+</html>

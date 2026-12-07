@@ -4,19 +4,23 @@
 //
 //   npm run test:safari                 synthetic-event checks (GPU probe,
 //                                       synthetic burst merge, gesture/wheel)
-//   npm run safari:pinch-capture        interactive: records the REAL
-//                                       trackpad pinch event stream (you pinch
-//                                       in the Safari window while it waits)
+//   npm run safari:pinch-capture        interactive recorder (recorder.mjs):
+//                                       records the REAL trackpad pinch event
+//                                       stream in your own Safari window — a
+//                                       driver-controlled window refuses
+//                                       manual interaction, so capture cannot
+//                                       happen through this harness.
 //
 // If safaridriver is missing or remote automation is disabled, this exits 0
 // with a SKIP line instead of failing — it is opt-in tooling, not a gate.
 //
-// Why this exists: Safari's WebGPU returns all-zero merge output (black
-// views/DNG) while Chrome works, and Safari pinch-to-zoom behaves differently
-// (gesture* events + fractional ctrl+wheel deltas). These probes isolate
-// WebGPU limits/readback and the app's pipeline in the Safari engine.
+// Why this exists: Safari's WebGPU rejected the app's WGSL module (uniform
+// array stride), returning all-zero merge output while Chrome worked, and
+// Safari pinch-to-zoom behaves differently (gesture* events + fractional
+// ctrl+wheel deltas). These probes isolate WebGPU and the app's pipeline in
+// the Safari engine.
 //
-// Usage: node test/safari/run.mjs [--capture-pinch]
+// Usage: node test/safari/run.mjs
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
@@ -27,7 +31,6 @@ import { fileURLToPath } from 'node:url';
 import { writeDNG } from '../../src/dng_writer.js';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
-const capturePinch = process.argv.includes('--capture-pinch');
 const SAFARIDRIVER = '/usr/bin/safaridriver';
 const DRIVER_PORT = 4445;
 const HTTP_PORT = 8125;
@@ -403,40 +406,10 @@ async function main() {
     wheelModes?.preventedStart === true && wheelModes.gestureZoom === 2.5 && wheelModes.wheelDuringGesture === 2.5,
     JSON.stringify(wheelModes));
 
-  // ---- 4. optional: record the REAL trackpad pinch stream ----
-  if (capturePinch) {
-    await exec(`{
-      window.__pinchLog = [];
-      const t0 = performance.now();
-      const rec = (type) => (e) => {
-        window.__pinchLog.push({
-          t: Math.round(performance.now() - t0), type,
-          ctrlKey: !!e.ctrlKey, deltaX: e.deltaX ?? null, deltaY: e.deltaY ?? null,
-          deltaMode: e.deltaMode ?? null, scale: e.scale ?? null,
-          clientX: Math.round(e.clientX ?? 0), clientY: Math.round(e.clientY ?? 0),
-        });
-      };
-      for (const t of ['wheel', 'gesturestart', 'gesturechange', 'gestureend', 'touchstart', 'touchmove', 'touchend']) {
-        document.addEventListener(t, rec(t), { capture: true, passive: true });
-      }
-      return true;
-    }`);
-    console.log('\n>>> Pinch in the Safari window now (over the image; ~90s). Try slow + fast pinches, in and out. <<<');
-    await new Promise((r) => setTimeout(r, 90000));
-    const log = await exec(`return window.__pinchLog || []`);
-    const byType = {};
-    for (const e of log) (byType[e.type] ??= []).push(e);
-    console.log('real pinch event summary:');
-    for (const [type, evs] of Object.entries(byType)) {
-      const deltas = evs.map((e) => e.deltaY).filter((v) => v != null);
-      const scales = evs.map((e) => e.scale).filter((v) => v != null);
-      console.log(`  ${type}: ${evs.length} events` +
-        (deltas.length ? ` deltaY[min=${Math.min(...deltas)}, max=${Math.max(...deltas)}] ctrl=${evs.filter((e) => e.ctrlKey).length}/${evs.length} deltaModes=${[...new Set(evs.map((e) => e.deltaMode))].join(',')}` : '') +
-        (scales.length ? ` scale[min=${Math.min(...scales)}, max=${Math.max(...scales)}]` : ''));
-    }
-    console.log('zoom after capture:', await exec(`return window.__inspector?.state.zoom`));
-    console.log('full log (first 40):', JSON.stringify(log.slice(0, 40)));
-  }
+  // NOTE: recording a REAL trackpad pinch cannot happen through this
+  // harness — a driver-controlled Safari window refuses manual interaction
+  // ("stop the current automated test session"). Use the recorder instead:
+  // npm run safari:pinch-capture (test/safari/recorder.mjs).
 }
 
 main()

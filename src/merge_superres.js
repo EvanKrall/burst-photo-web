@@ -68,6 +68,9 @@ import {
   Plane, groups, prepareFrame, avgPool, buildPyramid, alignTextureEx,
   deriveAlignmentSetup, alignmentGridGeometry, sumToScalar,
 } from './pipeline.js';
+import { srGuideBlock, frameCfa } from './burst/setup.js';
+
+export { srGuideBlock };
 
 const LK_ITERATIONS = 3;   // paper Section 3.2
 const GATHER_RADIUS = 1;   // paper: 3×3 Bayer samples (2 → 5×5, as in the CUDA reference)
@@ -101,15 +104,7 @@ const SR_DIAG_TARGET_W = 1024;
 // px on X-Trans — 3× more tile-flow span tolerated before s_motion engages.)
 export const ROBUSTNESS = { t: 0.12, s_static: 12, s_motion: 2, m_th: 1.6 }; // m_th in sensor px
 
-// Guide texel size in sensor px: the CFA repeat width for Bayer (2), but 3
-// for X-Trans — each 3×3 quadrant of the 6×6 cell (two transposes of each
-// other on real RAF phase) contains all three colors, so the guide keeps
-// 3-px texels and the unchanged 3×3 sr_stats window spans 9×9 sensor px
-// (vs 18×18 at block=6, 6×6 on Bayer). The alignment pyramid base stays at
-// the mosaic width — guideBlock is a guide/robustness/Ω quantity only.
-export function srGuideBlock(mosaic) {
-  return mosaic === 6 ? 3 : mosaic;
-}
+// srGuideBlock lives in src/burst/setup.js (phase 1) and is re-exported above.
 
 // Jacobian (local input-area) clamp for the sr_merge gather weights: each output
 // pixel's gathered weights are scaled by det(I + ∇flow) — the input-space area it

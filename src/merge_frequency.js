@@ -51,8 +51,11 @@ import {
   Plane, groups, prepareFrame, cropRectFn, alignTextureEx, warpPlane, buildPyramid,
   alignmentGridGeometry, deriveAlignmentSetup, sumToScalar,
 } from './pipeline.js';
+import { TILE_MERGE, deriveFrequencySetup } from './burst/setup.js';
 
-export const TILE_MERGE = 8; // merge tile size in RGBA px (fixed by the Swift implementation)
+// TILE_MERGE / deriveFrequencySetup live in src/burst/setup.js (phase 1) and
+// are re-exported for existing importers (inspect.js, tests).
+export { TILE_MERGE, deriveFrequencySetup };
 
 // Per-iteration zero-padding shifts, port of:
 //   shift_left   = i % 2 == 0 ? ts : 0;  shift_right = i % 2 == 1 ? ts : 0;
@@ -65,32 +68,6 @@ export const ITERATION_SHIFTS = [
   { left: 0, right: TILE_MERGE, top: 0, bottom: TILE_MERGE },
   { left: TILE_MERGE, right: 0, top: 0, bottom: TILE_MERGE },
 ];
-
-/**
- * Merge-stage geometry, port of the padding math in align_merge_frequency_domain. The
- * alignment pyramid uses deriveAlignmentSetup (shared with the spatial pipeline); the
- * merge canvas fits image + tile_size_merge plus enough margin that
- * (W + 8 + 2·pad_merge) is a multiple of the 16-px merge-tile period. Sensor-pixel dims.
- */
-export function deriveFrequencySetup(width, height, alignment) {
-  const tileFactor = alignment.tileSizeArray[alignment.nLevels - 1]
-    * alignment.downscaleFactorArray.reduce((a, b) => a * b, 1);
-  const padAlignX = Math.trunc((Math.ceil((width + TILE_MERGE) / tileFactor) * tileFactor - width - TILE_MERGE) / 2);
-  const padAlignY = Math.trunc((Math.ceil((height + TILE_MERGE) / tileFactor) * tileFactor - height - TILE_MERGE) / 2);
-  // Swift: crop_merge = floor(pad_align / (2·tile_size_merge)) · 2·tile_size_merge.
-  // The canvas here already IS the post-crop size, so only the remainder survives as
-  // pad_merge (the 0..15 px margin each side inside the canvas).
-  const padMergeX = padAlignX % (2 * TILE_MERGE);
-  const padMergeY = padAlignY % (2 * TILE_MERGE);
-  const canvasW = width + TILE_MERGE + 2 * padMergeX;
-  const canvasH = height + TILE_MERGE + 2 * padMergeY;
-  const nTilesX = canvasW / (2 * TILE_MERGE);
-  const nTilesY = canvasH / (2 * TILE_MERGE);
-  if (!Number.isInteger(nTilesX) || !Number.isInteger(nTilesY)) {
-    throw new Error(`frequency merge geometry: canvas ${canvasW}×${canvasH} is not a multiple of the ${2 * TILE_MERGE}-px merge-tile period`);
-  }
-  return { canvasW, canvasH, rgbaW: canvasW / 2, rgbaH: canvasH / 2, nTilesX, nTilesY, padMergeX, padMergeY };
-}
 
 // Robustness parameter derivation, port of the uniform-exposure path of
 // align_merge_frequency_domain (exposure_corr1 == exposure_corr2 == 1).

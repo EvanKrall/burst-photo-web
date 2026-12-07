@@ -20,57 +20,16 @@
 // returns { width, height, pixels: Uint16Array, timings: {...} }
 
 import { packUniforms } from './gpu.js';
+import {
+  Plane, groups, prepareFrame, blurPlane, avgPool, crop, cropRectFn, sumToScalar,
+} from './burst/planes.js';
+import { deriveAlignmentSetup, alignmentGridGeometry } from './burst/setup.js';
 
-const WORKGROUP = 8;
-
-function groups(d1, d2, d3) {
-  return [Math.ceil(d1 / WORKGROUP), Math.max(1, Math.ceil(d2 / WORKGROUP)), d3 || 1];
-}
-
-// Layer of the pyramid / intermediate plane: {buf, w, h}
-export class Plane {
-  constructor(buf, w, h) {
-    this.buf = buf;
-    this.w = w;
-    this.h = h;
-  }
-  get size() {
-    return this.w * this.h * 4;
-  }
-}
-
-export { groups, WORKGROUP };
-
-// Derivation of the pyramid/padding parameters shared verbatim by the merge pipeline
-// (alignMergeSpatial), the frequency-domain merge and the alignment inspector
-// (src/inspect.js) — all must use exactly the same alignment setup so the visualization
-// shows what the merge would use. `mosaic` is the CFA repeat-cell width (2 Bayer,
-// 6 X-Trans): the pyramid BASE is the frame downscaled by it (Swift's
-// downscale_factor_array[0] = mosaic_pattern_width), so tile grids and warps are
-// defined on that base.
-// Returns { downscaleFactorArray, searchDistArray, tileSizeArray, nLevels, padX, padY }.
-export function deriveAlignmentSetup(width, height, tileSize, searchDistance, mosaic = 2) {
-  const minImageDim = Math.min(width, height);
-  const downscaleFactorArray = [mosaic];
-  const searchDistArray = [2];
-  const tileSizeArray = [tileSize];
-  let res = minImageDim / downscaleFactorArray[0];
-  while (res > searchDistance) {
-    downscaleFactorArray.push(2);
-    searchDistArray.push(2);
-    tileSizeArray.push(Math.max(tileSizeArray[tileSizeArray.length - 1] / 2, 8));
-    res /= 2;
-  }
-  const nLevels = downscaleFactorArray.length;
-
-  // padding so every pyramid level is a multiple of its tile size
-  const tileFactor = tileSizeArray[nLevels - 1] * downscaleFactorArray.reduce((a, b) => a * b, 1);
-  const padAlignX = Math.ceil(width / tileFactor);
-  const padX = Math.trunc((padAlignX * tileFactor - width) / 2);
-  const padAlignY = Math.ceil(height / tileFactor);
-  const padY = Math.trunc((padAlignY * tileFactor - height) / 2);
-  return { downscaleFactorArray, searchDistArray, tileSizeArray, nLevels, padX, padY };
-}
+// Plane/stage helpers and the alignment-setup derivation now live in
+// src/burst/{planes,setup}.js (REFACTOR-COMPOSABLE-MERGE.md phase 1) and are
+// re-exported here so existing imports (inspect.js, tests, tools) keep working.
+export { Plane, groups, WORKGROUP, prepareFrame, blurPlane, avgPool, crop, cropRectFn, sumToScalar } from './burst/planes.js';
+export { deriveAlignmentSetup, alignmentGridGeometry } from './burst/setup.js';
 
 export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   const t0 = performance.now();
@@ -217,25 +176,8 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
 }
 
 // ---------------------------------------------------------------------------
-// stage helpers (also used by the alignment inspector — see src/inspect.js)
-
-export async function prepareFrame(gpu, frame, padX, padY) {
-  // prepare_bayer is a plain black-level-neutral copy + zero-pad — identical to Swift's
-  // prepare_texture_bayer/_xtrans for uniform exposure without hot-pixel suppression,
-  // so it is CFA-agnostic (the kernel name is historical)
-  const { width: W, height: H } = frame;
-  // pack two 16-bit samples per u32 (zero-copy view over the Uint16Array)
-  const packed = new Uint32Array(frame.data.buffer, frame.data.byteOffset, Math.floor((W * H) / 2));
-  const rawBuf = gpu.storageFromData('raw-in', packed);
-  const out = new Plane(gpu.zeros(`prepared-${frame.name ?? ''}`, (W + 2 * padX) * (H + 2 * padY) * 4), W + 2 * padX, H + 2 * padY);
-  gpu.dispatch('prepare_bayer',
-    [{ buffer: rawBuf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32'], [W, H, padX, padY]) }], groups(W, H));
-  // rawBuf: queue.writeBuffer already ran; destroy after the work is enqueued is fine,
-  // but keep it alive until submit — dispatch submits synchronously, so destroy now.
-  rawBuf.destroy();
-  return out;
-}
+// stage helpers (plane stages live in src/burst/planes.js; buildPyramid below
+// is the pyramid builder used by the alignment search in src/burst/align.js)
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
 // level i is avg_pool(blur(level i-1, kernel 2, mosaic 1), scale = downscale_list[i]).
@@ -254,47 +196,6 @@ export function buildPyramid(gpu, basePadded, downscaleFactorArray, blackMean) {
     cur = pooled;
   }
   return pyramid;
-}
-
-export function blurPlane(gpu, plane, kernelSize, mosaicPatternWidth) {
-  const tmp = new Plane(gpu.zeros('blur-tmp', plane.size), plane.w, plane.h);
-  const out = new Plane(gpu.zeros('blur-out', plane.size), plane.w, plane.h);
-  const mkParams = (size, dir) =>
-    packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'], [plane.w, plane.h, size, kernelSize, mosaicPatternWidth, dir]);
-  gpu.dispatch('blur', [{ buffer: plane.buf }, { buffer: tmp.buf }, { buffer: mkParams(plane.w, 0) }], groups(plane.w, plane.h));
-  gpu.dispatch('blur', [{ buffer: tmp.buf }, { buffer: out.buf }, { buffer: mkParams(plane.h, 1) }], groups(plane.w, plane.h));
-  tmp.buf.destroy();
-  return out;
-}
-
-export function avgPool(gpu, plane, scale, blackLevel) {
-  const outW = Math.floor(plane.w / scale);
-  const outH = Math.floor(plane.h / scale);
-  const out = new Plane(gpu.zeros('pool-out', outW * outH * 4), outW, outH);
-  gpu.dispatch('avg_pool',
-    [{ buffer: plane.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'f32'], [plane.w, outW, outH, scale, blackLevel]) }], groups(outW, outH));
-  return out;
-}
-
-export function crop(gpu, plane, padX, padY) {
-  const outW = plane.w - 2 * padX;
-  const outH = plane.h - 2 * padY;
-  const out = new Plane(gpu.zeros('crop-out', outW * outH * 4), outW, outH);
-  gpu.dispatch('crop',
-    [{ buffer: plane.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [plane.w, outW, outH, padX, padY]) }], groups(outW, outH));
-  return out;
-}
-
-// Asymmetric crop (out_w × out_h at offset (x0, y0)) — used by the frequency-domain
-// merge for the per-iteration canvas crop and the mismatch-mean tile rectangle.
-export function cropRectFn(gpu, plane, outW, outH, x0, y0) {
-  const out = new Plane(gpu.zeros('crop-rect', outW * outH * 4), outW, outH);
-  gpu.dispatch('crop_rect',
-    [{ buffer: plane.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [plane.w, outW, outH, x0, y0]) }], groups(outW, outH));
-  return out;
 }
 
 function upsampleNearest(gpu, align, outW, outH) {
@@ -410,26 +311,6 @@ export function warpWithGrid(gpu, refPyramid, compPadded, align, { downscaleFact
     alignmentGridGeometry(refPyramid[0].w, refPyramid[0].h, downscaleFactorArray, tileSizeArray));
 }
 
-/**
- * Tile geometry of the level-0 alignment grid for a padded frame: tiles of `tileSize`
- * level-0 px with 50% overlap (grid pitch = tileSize/2), tile (ix, iy) centered at
- * level-0 (ix+1, iy+1)*tileSize/2 (Bayer). `halfTile` is what the warp kernel receives —
- * Metal passes (downscale==2 ? 1 : downscale) * tile_size: for Bayer the grid PITCH in
- * sensor px (tile_size), for X-Trans the tile WIDTH in sensor px (downscale*tile_size,
- * named tile_width by the warp_xtrans kernel).
- */
-export function alignmentGridGeometry(paddedW, paddedH, downscaleFactorArray, tileSizeArray) {
-  const downscale = downscaleFactorArray[0];
-  return {
-    nTilesX: Math.floor(paddedW / (tileSizeArray[0] / 2)) - 1,
-    nTilesY: Math.floor(paddedH / (tileSizeArray[0] / 2)) - 1,
-    halfTile: (downscale === 2 ? 1 : downscale) * tileSizeArray[0],
-    downscale,
-    paddedW,   // whatever the caller passed — the LKR seed helpers require the
-    paddedH,   // PADDED SENSOR dims (the warp's node centers live in sensor px)
-  };
-}
-
 /** Warp with an explicit geometry (see alignmentGridGeometry) — used by the spatial
  *  pipeline and the frequency-domain merge (which warps on the alignment padding, then
  *  re-places the result into the per-iteration merge canvases). Bayer (downscale 2)
@@ -485,19 +366,4 @@ function accumulate(gpu, outPlane, plane, nImages) {
   gpu.dispatch('accumulate',
     [{ buffer: plane.buf }, { buffer: outPlane.buf },
      { buffer: packUniforms(['i32', 'i32', 'f32'], [plane.w, plane.h, nImages]) }], groups(plane.w, plane.h));
-}
-
-export async function sumToScalar(gpu, plane) {
-  const n = plane.w * plane.h;
-  const nPartials = Math.max(1, Math.ceil(n / 8192));
-  const partials = new Plane(gpu.zeros('sum-partials', nPartials * 4), nPartials, 1);
-  gpu.dispatch('sum_partials',
-    [{ buffer: plane.buf }, { buffer: partials.buf }, { buffer: packUniforms(['u32'], [n]) }], [nPartials, 1, 1]);
-  const scalar = new Plane(gpu.zeros('sum-final', 16), 1, 1);
-  gpu.dispatch('sum_final',
-    [{ buffer: partials.buf }, { buffer: scalar.buf }, { buffer: packUniforms(['u32'], [nPartials]) }], [1, 1, 1]);
-  partials.buf.destroy();
-  const data = await gpu.readBack(scalar.buf, 4);
-  scalar.buf.destroy();
-  return new Float32Array(data)[0];
 }

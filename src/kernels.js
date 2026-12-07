@@ -4452,4 +4452,124 @@ fn lk_halo_restore(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 
 
+
+// ===========================================================================
+// ==   WEIGHTED-AVERAGE MERGE + FLOAT PACKED WARP (composable plans)       ==
+// ===========================================================================
+// New for the phase-5 hybrid operators (src/burst/mergeWeightedAverage.js):
+// a global Sigma(w*x)/Sigma(w) combiner over materialized warped frames,
+// the small adapters that resample foreign trust maps into sensor-res
+// weights, and a float-field warp that operates on PACKED (2x2-grouped)
+// planes — per-phase interpolation, so fractional shifts never mix CFA
+// colors the way a float warp on the mosaic plane would.
+
+struct WaAccParams { w: i32, h: i32, _p0: u32, _p1: u32, };
+@group(0) @binding(0) var<storage, read>       wa_plane:  array<f32>;
+@group(0) @binding(1) var<storage, read>       wa_weight: array<f32>;
+@group(0) @binding(2) var<storage, read_write> wa_num:    array<f32>;
+@group(0) @binding(3) var<storage, read_write> wa_den:    array<f32>;
+@group(0) @binding(4) var<uniform>             wa_p:      WaAccParams;
+
+@compute @workgroup_size(8, 8)
+fn wa_accumulate(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x); let y = i32(gid3.y);
+    if (x >= wa_p.w || y >= wa_p.h) { return; }
+    let i = y * wa_p.w + x;
+    let wt = wa_weight[i];
+    wa_num[i] += wt * wa_plane[i];
+    wa_den[i] += wt;
+}
+
+struct WaDivParams { w: i32, h: i32, _p0: u32, _p1: u32, };
+@group(0) @binding(0) var<storage, read>       wd_num: array<f32>;
+@group(0) @binding(1) var<storage, read>       wd_den: array<f32>;
+@group(0) @binding(2) var<storage, read_write> wd_out: array<f32>;
+@group(0) @binding(3) var<uniform>             wd_p:   WaDivParams;
+
+@compute @workgroup_size(8, 8)
+fn wa_divide(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x); let y = i32(gid3.y);
+    if (x >= wd_p.w || y >= wd_p.h) { return; }
+    let i = y * wd_p.w + x;
+    let d = wd_den[i];
+    wd_out[i] = select(wd_num[i] / d, 0.0, d <= 1e-6);
+}
+
+struct WaChParams { n: u32, _p0: u32, _p1: u32, _p2: u32, };
+@group(0) @binding(0) var<storage, read>       wc_in:  array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> wc_out: array<f32>;
+@group(0) @binding(2) var<uniform>             wc_p:   WaChParams;
+
+@compute @workgroup_size(256)
+fn wa_extract_x(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = gid3.x;
+    if (i >= wc_p.n) { return; }
+    wc_out[i] = wc_in[i].x;
+}
+
+@group(0) @binding(0) var<storage, read>       wm_in:  array<f32>;
+@group(0) @binding(1) var<storage, read_write> wm_out: array<f32>;
+@group(0) @binding(2) var<uniform>             wm_p:   WaChParams;
+
+@compute @workgroup_size(256)
+fn wa_mismatch_weight(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = gid3.x;
+    if (i >= wm_p.n) { return; }
+    wm_out[i] = clamp(1.0 - 10.0 * (wm_in[i] - 0.2), 0.0, 1.0);
+}
+
+// Float-grid warp on a packed vec4 plane. The grid holds flow in LK-plane px
+// (srLK convention): sensor displacement = flow * (guideBlock), packed-px
+// displacement = flow * flow_scale with flow_scale = guideBlock/2. Texel
+// centers are at integer+0.5 in sensor coords; the packed texel (x,y)
+// covers sensor (2x,2y)+0.5-ish, and every channel's sample point in its own
+// plane is exactly (x + disp.x, y + disp.y) (the per-channel offsets cancel
+// between the channel's sensor position and its plane index).
+struct WfpParams {
+    in_w: i32, in_h: i32, n_tiles_x: i32, n_tiles_y: i32,
+    tile_s: f32, flow_scale: f32, _p0: u32, _p1: u32,
+};
+@group(0) @binding(0) var<storage, read>       wf_in:   array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> wf_out:  array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       wf_grid: array<vec2<f32>>;
+@group(0) @binding(3) var<uniform>             wf_p:    WfpParams;
+
+fn wf_sample(x: f32, y: f32) -> vec4<f32> {
+    let x0 = clampi(i32(floor(x)), 0, wf_p.in_w - 1);
+    let y0 = clampi(i32(floor(y)), 0, wf_p.in_h - 1);
+    let x1 = clampi(x0 + 1, 0, wf_p.in_w - 1);
+    let y1 = clampi(y0 + 1, 0, wf_p.in_h - 1);
+    let fx = clamp(x - f32(x0), 0.0, 1.0);
+    let fy = clamp(y - f32(y0), 0.0, 1.0);
+    let a = wf_in[y0 * wf_p.in_w + x0];
+    let b = wf_in[y0 * wf_p.in_w + x1];
+    let c = wf_in[y1 * wf_p.in_w + x0];
+    let d = wf_in[y1 * wf_p.in_w + x1];
+    return mix(mix(a, b, fx), mix(c, d, fx), fy);
+}
+
+@compute @workgroup_size(8, 8)
+fn warp_float_packed(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x); let y = i32(gid3.y);
+    if (x >= wf_p.in_w || y >= wf_p.in_h) { return; }
+    // bilinear grid lookup at this texel's padded-sensor position
+    // (same index math as sr_grid_lookup: u = (sx + 0.5)/tile_s - 1)
+    let px = f32(2 * x + 1);
+    let py = f32(2 * y + 1);
+    let u = (px + 0.5) / wf_p.tile_s - 1.0;
+    let v = (py + 0.5) / wf_p.tile_s - 1.0;
+    let x0 = clampi(i32(floor(u)), 0, wf_p.n_tiles_x - 1);
+    let y0 = clampi(i32(floor(v)), 0, wf_p.n_tiles_y - 1);
+    let x1 = clampi(x0 + 1, 0, wf_p.n_tiles_x - 1);
+    let y1 = clampi(y0 + 1, 0, wf_p.n_tiles_y - 1);
+    let gu = clamp(u - f32(x0), 0.0, 1.0);
+    let gv = clamp(v - f32(y0), 0.0, 1.0);
+    let a = wf_grid[y0 * wf_p.n_tiles_x + x0];
+    let b = wf_grid[y0 * wf_p.n_tiles_x + x1];
+    let c = wf_grid[y1 * wf_p.n_tiles_x + x0];
+    let d = wf_grid[y1 * wf_p.n_tiles_x + x1];
+    let fl = mix(mix(a, b, gu), mix(c, d, gu), gv) * wf_p.flow_scale;
+    wf_out[y * wf_p.in_w + x] = wf_sample(f32(x) + fl.x, f32(y) + fl.y);
+}
+
 `;

@@ -1497,6 +1497,54 @@ try {
                     bad: [...rsXT3.pixels].filter((v) => !Number.isFinite(v)).length };
     }
 
+    // ---- T20: composable-plan hybrids (weighted-average operator) ----
+    const t20 = {};
+    {
+      const { mergeBurst, makePlan } = await import('/src/burst/orchestrator.js');
+      const errInterior = (res, refF) => {
+        let sum = 0, max = 0, n = 0, bad = 0;
+        for (let y = interior.y0; y < interior.y1; y++) {
+          for (let x = interior.x0; x < interior.x1; x++) {
+            const v = res.pixels[y * W + x];
+            if (!Number.isFinite(v)) bad++;
+            const d = Math.abs(v - refF.data[y * W + x]);
+            sum += d; max = Math.max(max, d); n++;
+          }
+        }
+        return { mean: sum / n, max, nonFinite: bad };
+      };
+      const combos = {
+        waSpatialInt: makePlan({ align: 'pyramid', trust: 'spatial', merge: 'weighted-average' }),
+        waSrLKFloatSpatial: makePlan({ align: 'pyramid+srLK', trust: 'spatial', merge: 'weighted-average' }),
+        waFreqTrust: makePlan({ align: 'pyramid', trust: 'freqMismatch', merge: 'weighted-average' }),
+        waSrTrust: makePlan({ align: 'pyramid', trust: 'srRhat', merge: 'weighted-average' }),
+      };
+      for (const [name, plan] of Object.entries(combos)) {
+        const idRes = await mergeBurst(gpu, [ref, mkFrame()], plan, opts, null);
+        const shRes = await mergeBurst(gpu, [ref, mkFrame(2, 1)], plan, opts, null);
+        t20[name] = { identical: errInterior(idRes, ref), shifted: errInterior(shRes, ref), plan: idRes.plan?.merge };
+      }
+      // determinism: same combo twice -> bit-identical
+      const d1 = await mergeBurst(gpu, [ref, mkFrame(2, 1)], combos.waSpatialInt, opts, null);
+      const d2 = await mergeBurst(gpu, [ref, mkFrame(2, 1)], combos.waSpatialInt, opts, null);
+      let drift = 0;
+      for (let i = 0; i < d1.pixels.length; i++) drift = Math.max(drift, Math.abs(d1.pixels[i] - d2.pixels[i]));
+      t20.deterministic = drift === 0;
+      // moved-subject rejection under foreign (spatial) trust in the generic combiner
+      const subj = mkSubject();
+      const waSubj = await mergeBurst(gpu, [burst[0], subj], combos.waSpatialInt, { tileSize: 16, searchDistance: 32, noiseReduction: 13 }, null);
+      let waErr = 0, naiveErr = 0, n = 0;
+      for (let y = 44; y < 84; y++) {
+        for (let x = 44; x < 84; x++) {
+          const rv = burst[0].data[y * WI + x];
+          waErr += Math.abs(waSubj.pixels[y * WI + x] - rv);
+          naiveErr += Math.abs((rv + subj.data[y * WI + x]) / 2 - rv);
+          n++;
+        }
+      }
+      t20.subject = { waErr: waErr / n, naiveErr: naiveErr / n };
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -1519,6 +1567,7 @@ try {
       t17,
       t18,
       t19,
+      t20,
     };
   });
 
@@ -1777,6 +1826,27 @@ try {
       out.t19.zoom2.w === 768 && out.t19.zoom2.h === 512 && out.t19.zoom2.bad === 0,
       JSON.stringify(out.t19.zoom2));
     console.log('T19 details:', JSON.stringify(out.t19, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
+    check('T20 weighted-average + spatial trust (int warp): identical reproduces ref, shifted tracks',
+      out.t20.waSpatialInt.identical.nonFinite === 0 && out.t20.waSpatialInt.identical.mean < 3
+      && out.t20.waSpatialInt.shifted.mean < 5,
+      JSON.stringify(out.t20.waSpatialInt));
+    check('T20 weighted-average + SR-LK float field + spatial trust (packed warp): identical exact, shifted tracks',
+      out.t20.waSrLKFloatSpatial.identical.nonFinite === 0 && out.t20.waSrLKFloatSpatial.identical.mean < 3
+      && out.t20.waSrLKFloatSpatial.shifted.mean < 8,
+      JSON.stringify(out.t20.waSrLKFloatSpatial));
+    check('T20 weighted-average + freq-mismatch trust: identical reproduces ref, shifted tracks',
+      out.t20.waFreqTrust.identical.nonFinite === 0 && out.t20.waFreqTrust.identical.mean < 3
+      && out.t20.waFreqTrust.shifted.mean < 6,
+      JSON.stringify(out.t20.waFreqTrust));
+    check('T20 weighted-average + SR R-hat trust: identical reproduces ref, shifted tracks',
+      out.t20.waSrTrust.identical.nonFinite === 0 && out.t20.waSrTrust.identical.mean < 3
+      && out.t20.waSrTrust.shifted.mean < 8,
+      JSON.stringify(out.t20.waSrTrust));
+    check('T20 weighted-average merge is deterministic', out.t20.deterministic === true);
+    check('T20 weighted-average rejects a moved subject better than a naive average',
+      out.t20.subject.waErr < out.t20.subject.naiveErr * 0.6,
+      `waErr=${out.t20.subject.waErr?.toFixed(2)} naive=${out.t20.subject.naiveErr?.toFixed(2)}`);
+    console.log('T20 details:', JSON.stringify(out.t20));
   }
 } catch (err) {
   console.log('FAIL  smoke test crashed —', String(err?.stack || err).slice(0, 1200));

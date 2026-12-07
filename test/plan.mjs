@@ -1,0 +1,73 @@
+// CPU checks for the composable merge plans (src/burst/orchestrator.js):
+// presets reconstruct the four algorithms, validation enforces the
+// compatibility matrix (REFACTOR-COMPOSABLE-MERGE.md §5).
+
+let failures = 0;
+function check(name, cond, detail = '') {
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? ' — ' + detail : ''}`);
+  if (!cond) failures++;
+}
+function throws(fn) {
+  try { fn(); return false; } catch { return true; }
+}
+
+const { PRESETS, planForAlgorithm, validatePlan, makePlan } =
+  await import('../src/burst/orchestrator.js');
+
+// presets
+check('preset fast = pyramid + spatial + spatial-pairwise/mosaic',
+  PRESETS.fast.align === 'pyramid' && PRESETS.fast.trust === 'spatial'
+  && PRESETS.fast.merge === 'spatial-pairwise' && PRESETS.fast.output === 'mosaic');
+check('preset hq = pyramid + freqMismatch + freq-wiener/mosaic',
+  PRESETS.hq.trust === 'freqMismatch' && PRESETS.hq.merge === 'freq-wiener' && PRESETS.hq.output === 'mosaic');
+check('preset sr2 zoom scaling + sr-gather/linearRGB',
+  PRESETS.sr2.zoom === 2 && PRESETS.sr2.merge === 'sr-gather' && PRESETS.sr2.output === 'linearRGB'
+  && PRESETS.sr2.align === 'pyramid+srLK' && PRESETS.sr2.trust === 'srRhat');
+check('preset lk1 = affineLocal seed + lkrIterative + lkr-hqs/linearRGB',
+  PRESETS.lk1.align === 'pyramid+affineLocal' && PRESETS.lk1.trust === 'lkrIterative'
+  && PRESETS.lk1.merge === 'lkr-hqs' && PRESETS.lk1.output === 'linearRGB');
+for (const [name, plan] of Object.entries(PRESETS)) {
+  check(`preset ${name} validates`, validatePlan({ ...plan }) === plan || validatePlan({ ...plan }).merge === plan.merge);
+}
+check('planForAlgorithm sr clamps zoom to 3', planForAlgorithm('sr', 9).zoom === 3);
+check('planForAlgorithm lkr clamps zoom to 2', planForAlgorithm('lkr', 9).zoom === 2);
+check('planForAlgorithm unknown throws', throws(() => planForAlgorithm('nope')));
+
+// valid hybrids
+check('hybrid: srLK float + freq trust + weighted-average validates',
+  makePlan({ align: 'pyramid+srLK', trust: 'freqMismatch', merge: 'weighted-average' }).output === 'mosaic');
+check('hybrid: int pyramid + srRhat trust + weighted-average validates',
+  makePlan({ align: 'pyramid', trust: 'srRhat', merge: 'weighted-average' }).merge === 'weighted-average');
+check('hybrid: pyramid + none trust + weighted-average validates',
+  makePlan({ align: 'pyramid', trust: 'none', merge: 'weighted-average' }).trust === 'none');
+check('preset-equivalent custom plan validates',
+  makePlan({ align: 'pyramid', trust: 'spatial', merge: 'spatial-pairwise' }).output === 'mosaic');
+
+// rejections (the §5 matrix)
+check('reject: float field driving spatial-pairwise (CFA-phase rule)',
+  throws(() => makePlan({ align: 'pyramid+srLK', trust: 'spatial', merge: 'spatial-pairwise' })));
+check('reject: float field driving freq-wiener directly',
+  throws(() => makePlan({ align: 'pyramid+gnRefine', trust: 'freqMismatch', merge: 'freq-wiener' })));
+check('reject: lkrIterative (closed-loop) feeding weighted-average',
+  throws(() => makePlan({ align: 'pyramid', trust: 'lkrIterative', merge: 'weighted-average' })));
+check('reject: gnRefine float not yet supported by weighted-average',
+  throws(() => makePlan({ align: 'pyramid+gnRefine', trust: 'spatial', merge: 'weighted-average' })));
+check('reject: affineLocal seeding a non-LKR merge',
+  throws(() => makePlan({ align: 'pyramid+affineLocal', trust: 'spatial', merge: 'weighted-average' })));
+check('reject: foreign trust into sr-gather (no injection port yet)',
+  throws(() => makePlan({ align: 'pyramid+srLK', trust: 'spatial', merge: 'sr-gather' })));
+check('reject: foreign trust into freq-wiener (multi-role mismatch)',
+  throws(() => makePlan({ align: 'pyramid', trust: 'srRhat', merge: 'freq-wiener' })));
+check('reject: zoom out of operator range',
+  throws(() => makePlan({ align: 'pyramid+srLK', trust: 'srRhat', merge: 'sr-gather', zoom: 4 })));
+check('reject: weighted-average zoom > 1',
+  throws(() => makePlan({ align: 'pyramid', trust: 'spatial', merge: 'weighted-average', zoom: 2 })));
+check('reject: output domain mismatching the operator',
+  throws(() => validatePlan({ align: 'pyramid', trust: 'spatial', merge: 'spatial-pairwise', output: 'linearRGB', zoom: 1 })));
+check('reject: unknown stage names',
+  throws(() => makePlan({ align: 'nope', trust: 'spatial', merge: 'weighted-average' }))
+  && throws(() => makePlan({ align: 'pyramid', trust: 'nope', merge: 'weighted-average' }))
+  && throws(() => makePlan({ align: 'pyramid', trust: 'spatial', merge: 'nope' })));
+
+console.log(failures === 0 ? '\nAll plan checks passed.' : `\n${failures} plan check(s) FAILED`);
+process.exit(failures ? 1 : 0);

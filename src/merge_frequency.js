@@ -82,7 +82,7 @@ export function frequencyMergeParams(noiseReduction) {
 // (the mismatch-chain wrappers are also used by the alignment inspector's
 // Robustness view — src/inspect.js — so they are exported)
 
-function convertToBayer(gpu, rgbaPlane) {
+export function convertToBayer(gpu, rgbaPlane) {
   const outW = rgbaPlane.w * 2, outH = rgbaPlane.h * 2;
   const out = new Plane(gpu.zeros('bayer', outW * outH * 4), outW, outH);
   gpu.dispatch('convert_to_bayer',

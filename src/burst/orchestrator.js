@@ -12,10 +12,11 @@ import { alignMergeSpatial } from '../pipeline.js';
 import { alignMergeFrequencyDomain } from '../merge_frequency.js';
 import { alignMergeSuperres } from '../merge_superres.js';
 import { alignMergeLkr } from '../merge_lkreloaded.js';
+import { alignMergeWeightedAverage } from './mergeWeightedAverage.js';
 
 export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal'];
 export const TRUSTS = ['spatial', 'freqMismatch', 'srRhat', 'lkrIterative', 'none'];
-export const MERGES = ['spatial-pairwise', 'freq-wiener', 'sr-gather', 'lkr-hqs'];
+export const MERGES = ['spatial-pairwise', 'freq-wiener', 'sr-gather', 'lkr-hqs', 'weighted-average'];
 export const OUTPUTS = ['mosaic', 'linearRGB'];
 
 // Output domain each merge operator produces (the operator determines it;
@@ -25,18 +26,20 @@ const MERGE_OUTPUT = {
   'freq-wiener': 'mosaic',
   'sr-gather': 'linearRGB',
   'lkr-hqs': 'linearRGB',
+  'weighted-average': 'mosaic',
 };
 const MERGE_ZOOM = {
   'spatial-pairwise': [1, 1],
   'freq-wiener': [1, 1],
   'sr-gather': [1, 3],
   'lkr-hqs': [1, 2],
+  'weighted-average': [1, 1],
 };
 // Float fields (sub-pixel refined grids) may only drive merges that gather
 // samples or run a forward model — materializing them on the mosaic plane
 // would mix CFA colors (report §5.1). 'pyramid' (integer grid) is universal.
 const FLOAT_ALIGNERS = ['pyramid+srLK', 'pyramid+gnRefine'];
-const FLOAT_OK_MERGES = ['sr-gather', 'lkr-hqs'];
+const FLOAT_OK_MERGES = ['sr-gather', 'lkr-hqs', 'weighted-average'];
 
 /**
  * A preset plan for one of the UI's algorithm values:
@@ -95,6 +98,18 @@ export function validatePlan(plan) {
   // Intrinsic-stage rules: these operators compute their trust (and, for
   // freq, confirm the mismatch chain) internally — a foreign trust name is
   // only meaningful once the operator grows an injection port (phase 5/6).
+  if (merge === 'weighted-average') {
+    if (align === 'pyramid+affineLocal') {
+      throw new Error(`aligner 'pyramid+affineLocal' seeds the LKR solver's affine+local field; merge 'weighted-average' has no affineLocal sampler (use 'pyramid' or 'pyramid+srLK')`);
+    }
+    if (trust === 'lkrIterative') {
+      throw new Error(`trust 'lkrIterative' is closed-loop inside the LKR solver and cannot feed 'weighted-average' (use a finished solve's pooled weights via a two-pass hybrid, or spatial/freqMismatch/srRhat)`);
+    }
+    if (align === 'pyramid+gnRefine') {
+      throw new Error(`aligner 'pyramid+gnRefine' is not yet supported by 'weighted-average' (its packed warp consumes srLK flow); use 'pyramid+srLK'`);
+    }
+    return plan;
+  }
   const nativeTrust = { 'spatial-pairwise': 'spatial', 'freq-wiener': 'freqMismatch', 'sr-gather': 'srRhat', 'lkr-hqs': 'lkrIterative' }[merge];
   if (trust !== nativeTrust && trust !== 'none') {
     throw new Error(`merge '${merge}' consumes its intrinsic trust '${nativeTrust}', not '${trust}' (foreign trust injection is not implemented for this operator yet)`);
@@ -113,7 +128,7 @@ export function validatePlan(plan) {
  */
 export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
   validatePlan(plan);
-  const opts = { ...options, zoom: plan.zoom ?? options.zoom ?? 1 };
+  const opts = { ...options, zoom: plan.zoom ?? options.zoom ?? 1, plan };
   let result;
   switch (plan.merge) {
     case 'spatial-pairwise':
@@ -128,8 +143,20 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
     case 'lkr-hqs':
       result = await alignMergeLkr(gpu, frames, opts, onProgress);
       break;
+    case 'weighted-average':
+      result = await alignMergeWeightedAverage(gpu, frames, opts, onProgress);
+      break;
     default:
       throw new Error(`mergeBurst: unimplemented merge operator '${plan.merge}'`);
   }
   return { ...result, plan: { ...plan } };
+}
+
+/**
+ * Build (and validate) a custom plan from UI stage selects. Output domain
+ * follows the merge operator. Throws the validatePlan reason on invalid
+ * combinations — callers surface it verbatim.
+ */
+export function makePlan({ align, trust, merge, zoom = 1, algorithm = 'custom' } = {}) {
+  return validatePlan({ algorithm, align, trust, merge, output: MERGE_OUTPUT[merge], zoom });
 }

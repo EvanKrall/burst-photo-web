@@ -1493,6 +1493,45 @@ try {
     !restored.alignmentHidden && !restored.maskHidden && !restored.refineHidden && restored.dctPriorHidden,
     JSON.stringify(restored));
 
+  // ---- custom plan (advanced selects): SR-LK float alignment + frequency
+  // mismatch trust + weighted-average merge, through the real UI ----
+  await page.select('#mergeAlgorithm', 'custom');
+  await page.select('#planAlign', 'pyramid+srLK');
+  await page.select('#planTrust', 'freqMismatch');
+  await page.select('#planMerge', 'weighted-average');
+  await page.select('#planZoom', '1');
+  const customVis = await page.evaluate(() => ({
+    controlsHidden: document.getElementById('planControls').hidden,
+    dctPriorHidden: document.getElementById('lkrPriorWrap').hidden,
+  }));
+  check('custom plan controls appear for Custom (advanced) and DCT prior stays hidden',
+    !customVis.controlsHidden && customVis.dctPriorHidden, JSON.stringify(customVis));
+  await page.click('#actionBtn');
+  try {
+    await page.waitForFunction(() =>
+      window.__inspector?.mergedResult?.mergeContext?.plan?.merge === 'weighted-average',
+      { timeout: 120000 });
+  } catch (err) {
+    const dbg = await page.evaluate(() => ({
+      btn: document.getElementById('actionBtn')?.textContent,
+      btnDisabled: document.getElementById('actionBtn')?.disabled,
+      planMerge: window.__inspector?.mergedResult?.mergeContext?.plan?.merge,
+      logTail: document.getElementById('log')?.textContent?.slice(-400),
+    })).catch(() => null);
+    throw new Error(`custom merge timeout; debug=${JSON.stringify(dbg)}`);
+  }
+  const customInfo = await page.evaluate(() => {
+    const m = window.__inspector.mergedResult;
+    let bad = 0;
+    for (let i = 0; i < m.pixels.length; i++) if (!Number.isFinite(m.pixels[i])) bad++;
+    return { plan: m.mergeContext.plan, bad, w: m.width, h: m.height, linear: m.linear };
+  });
+  check('custom weighted-average plan merges (float alignment + freq trust) to a finite mosaic',
+    customInfo.plan.align === 'pyramid+srLK' && customInfo.plan.trust === 'freqMismatch'
+    && customInfo.bad === 0 && !customInfo.linear && customInfo.w === 256 && customInfo.h === 256,
+    JSON.stringify(customInfo));
+  await page.select('#mergeAlgorithm', 'fast');
+
   // ---- pass 2: refinement + deferred Merged-view region update ----
   // A fresh burst with "Inspect alignment first" on: merge all 4 frames with the
   // ORIGINAL (misaligned) grids, then refine the subject frame from another tab. The

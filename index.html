@@ -231,8 +231,44 @@
               <option value="lk1">&nbsp;&nbsp;LK-Reloaded 1× (RGB)</option>
               <option value="lk2">&nbsp;&nbsp;LK-Reloaded 2× (RGB)</option>
             </optgroup>
+            <option value="custom">Custom (advanced)…</option>
           </select>
         </label>
+        <div id="planControls" hidden>
+          <label>Alignment
+            <select id="planAlign">
+              <option value="pyramid" selected>Pyramid grid</option>
+              <option value="pyramid+srLK">Pyramid + SR Lucas-Kanade</option>
+              <option value="pyramid+gnRefine">Pyramid + grid refine</option>
+              <option value="pyramid+affineLocal">Pyramid → affine/local seed</option>
+            </select>
+          </label>
+          <label>Trust (robustness)
+            <select id="planTrust">
+              <option value="spatial" selected>Spatial</option>
+              <option value="freqMismatch">Frequency mismatch</option>
+              <option value="srRhat">Wronski R̂</option>
+              <option value="lkrIterative">LK-Reloaded iterative</option>
+              <option value="none">None (weight 1)</option>
+            </select>
+          </label>
+          <label>Merge
+            <select id="planMerge">
+              <option value="weighted-average" selected>Weighted average</option>
+              <option value="spatial-pairwise">Spatial pairwise</option>
+              <option value="freq-wiener">Frequency Wiener</option>
+              <option value="sr-gather">Wronski gather</option>
+              <option value="lkr-hqs">LK-Reloaded HQS</option>
+            </select>
+          </label>
+          <label>Zoom
+            <select id="planZoom">
+              <option value="1" selected>1×</option>
+              <option value="2">2×</option>
+              <option value="3">3×</option>
+            </select>
+          </label>
+        </div>
         <label>Noise reduction
           <select id="noiseReduction">
             <option>0</option><option>4</option><option>8</option><option>12</option>

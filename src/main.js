@@ -9,7 +9,7 @@
 
 import { initGPU, GPUContext } from './gpu.js';
 import { WGSL } from './kernels.js';
-import { planForAlgorithm, mergeBurst } from './burst/orchestrator.js';
+import { planForAlgorithm, makePlan, mergeBurst } from './burst/orchestrator.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
 import { decodeRaw, cropBayerFrame } from './raw.js';
@@ -135,9 +135,32 @@ function planStageWidths(nShots, algorithm = 'fast') {
 // 'lk1' | 'lk2' select the LK-Reloaded merge at a scale factor.
 function algorithmSetting() {
   const value = document.getElementById('mergeAlgorithm').value;
+  if (value === 'custom') return { algorithm: 'custom', zoom: Number(document.getElementById('planZoom')?.value) || 1 };
   if (value.startsWith('sr')) return { algorithm: 'sr', zoom: Number(value.slice(2)) || 1 };
   if (value.startsWith('lk')) return { algorithm: 'lkr', zoom: Number(value.slice(2)) || 1 };
   return { algorithm: value === 'hq' ? 'hq' : 'fast', zoom: 1 };
+}
+
+// The plan the current UI selection describes (custom builds from the
+// advanced selects and may throw on an incompatible combination — callers
+// that only need inspector context use planForCurrentSelectionOrNull).
+function planFromUI() {
+  const algo = algorithmSetting();
+  if (algo.algorithm !== 'custom') return planForAlgorithm(algo.algorithm, algo.zoom);
+  return makePlan({
+    align: document.getElementById('planAlign').value,
+    trust: document.getElementById('planTrust').value,
+    merge: document.getElementById('planMerge').value,
+    zoom: algo.zoom,
+  });
+}
+function planForCurrentSelectionOrNull() {
+  try { return planFromUI(); } catch { return null; }
+}
+// Preset-equivalent label for logging/timing when the plan is custom.
+function logAlgorithmForPlan(plan, algorithm) {
+  if (algorithm !== 'custom') return algorithm;
+  return { 'spatial-pairwise': 'fast', 'freq-wiener': 'hq', 'sr-gather': 'sr', 'lkr-hqs': 'lkr', 'weighted-average': 'fast' }[plan?.merge] ?? 'fast';
 }
 
 let loadedFrames = []; // [{ name, width, height, data, blackLevel, whiteLevel, cfa, colorMatrix, make, model }]
@@ -430,7 +453,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     });
     // the Robustness view mirrors the merge settings (algorithm + noise reduction)
     const algo = algorithmSetting();
-    inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForAlgorithm(algo.algorithm, algo.zoom) });
+    inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForCurrentSelectionOrNull() });
     window.__inspector = inspector; // exposed for tests
     inspector.restoreState(carried);
     updateActionButton();
@@ -533,8 +556,15 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   const algorithm = overrides?.algorithm ?? algoSel.algorithm;
   const zoom = overrides?.zoom ?? algoSel.zoom;
   // Composable merge plan (phase 4): a stored plan (region-update re-merge)
-  // wins; otherwise derive the preset from the algorithm select.
-  const plan = overrides?.plan ?? planForAlgorithm(algorithm, zoom);
+  // wins; otherwise derive the preset / custom plan from the UI selection.
+  let plan;
+  try {
+    plan = overrides?.plan ?? planFromUI();
+  } catch (err) {
+    log(`Invalid plan combination: ${err.message}`);
+    throw err;
+  }
+  const logAlgo = logAlgorithmForPlan(plan, algorithm);
   const options = {
     tileSize: Number(document.getElementById('tileSize').value),
     searchDistance: Number(document.getElementById('searchDistance').value),
@@ -557,7 +587,9 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
       }
     }
   }
-  const algoName = algorithm === 'hq'
+  const algoName = algorithm === 'custom'
+    ? `custom plan (${plan.merge}, ${plan.align} + ${plan.trust})`
+    : algorithm === 'hq'
     ? 'frequency domain (higher quality)'
     : algorithm === 'sr'
       ? `super-resolution ${zoom}× (Wronski 2019) — RGB output, linear DNG`
@@ -578,11 +610,11 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   });
 
   if (!quiet) {
-    if (algorithm === 'hq') {
+    if (logAlgo === 'hq') {
       log(`align+merge: ${result.timings.totalMs.toFixed(0)} ms ` +
           `(align ${result.timings.alignMs.toFixed(0)} ms, 4 merge iterations ${result.timings.mergeMs.toFixed(0)} ms) — ` +
           `robustness_norm=${result.params.robustnessNorm.toFixed(2)}, read_noise=${result.params.readNoise.toFixed(0)}, max_motion_norm=${result.params.maxMotionNorm.toFixed(2)}, merge canvas ${result.freq.canvasW}×${result.freq.canvasH}`);
-    } else if (algorithm === 'sr') {
+    } else if (logAlgo === 'sr') {
       log(`align+merge: ${result.timings.totalMs.toFixed(0)} ms — ` +
           `zoom ${zoom}× → ${result.width}×${result.height} RGB, ` +
           `SNR ≈ ${result.noise.snr.toFixed(1)} dB (k_detail=${result.kernelParams.k_detail.toFixed(2)}, k_denoise=${result.kernelParams.k_denoise.toFixed(1)}, D_th=${result.kernelParams.d_th.toFixed(2)}), ` +
@@ -597,7 +629,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
         for (let k = 0; k < fl.texels.length; k += 2) { mx.push(fl.texels[k]); my.push(fl.texels[k + 1]); }
         log(`frame ${i + 1}: LK flow median (${med(mx).toFixed(2)}, ${med(my).toFixed(2)}) level-0 px`);
       }
-    } else if (algorithm === 'lkr') {
+    } else if (logAlgo === 'lkr') {
       log(`align+merge: ${result.timings.totalMs.toFixed(0)} ms — ` +
           `${result.zoom}× → ${result.width}×${result.height} RGB, ${result.params.tiles} tiles of ${result.params.tile} px ` +
           `(${result.params.iterations} HQS iterations × ${result.params.zSteps} image steps${result.params.prior ? ', sliding-DCT prior' : ', no prior'})`);
@@ -607,7 +639,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
       if (sm) log(`refined tile translations (last tile, px): ${sm}`);
     } else {
       log(`align+merge: ${result.timings.alignMergeMs.toFixed(0)} ms ` +
-          `(prepare ${result.timings.prepareMs.toFixed(0)} ms, finalize ${result.timings.finalizeMs.toFixed(0)} ms) — noise_sd=${result.noiseSd.toFixed(2)}`);
+          `(prepare ${result.timings.prepareMs.toFixed(0)} ms, finalize ${result.timings.finalizeMs.toFixed(0)} ms) — noise_sd=${result.noiseSd?.toFixed(2) ?? 'n/a'}`);
     }
   }
   // Per-shot pipeline cost for the bar's width estimate (per algorithm — the
@@ -615,9 +647,9 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   // the spatial one). totalMs is used deliberately: the CPU-side loop finishes
   // enqueueing long before the GPU drains, and the drain lands in the final
   // readBack.
-  const timingKey = algorithm === 'hq' ? 'alignMergePerShotHQ'
-    : algorithm === 'sr' ? 'alignMergePerShotSR'
-    : algorithm === 'lkr' ? 'alignMergePerShotLKR'
+  const timingKey = logAlgo === 'hq' ? 'alignMergePerShotHQ'
+    : logAlgo === 'sr' ? 'alignMergePerShotSR'
+    : logAlgo === 'lkr' ? 'alignMergePerShotLKR'
     : 'alignMergePerShot';
   recordTiming(timingKey, result.timings.totalMs / frames.length);
 
@@ -810,7 +842,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     const rawMB = (payload.pixels.length * 2 / 1e6).toFixed(1);
     log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB${payload.linear ? `, LJPEG-compressed from ${rawMB} MB raw` : ''})${payload.linear ? ' — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, lossless-JPEG raw)' : ''}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
     const blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
-    const filename = payload.name.replace(/\.dng$/i, '') + (payload.linear ? (payload.mergeContext.algorithm === 'lkr' ? `_lkreloaded${payload.mergeContext.zoom}x_web.dng` : `_superres${payload.mergeContext.zoom}x_web.dng`) : '_merged_web.dng');
+    const filename = payload.name.replace(/\.dng$/i, '') + (payload.linear ? (payload.mergeContext.plan?.merge === 'lkr-hqs' || payload.mergeContext.algorithm === 'lkr' ? `_lkreloaded${payload.mergeContext.zoom}x_web.dng` : `_superres${payload.mergeContext.zoom}x_web.dng`) : '_merged_web.dng');
     const outName = payload.crop
       ? filename.replace(/\.dng$/i, `_crop${payload.crop.x1 - payload.crop.x0}x${payload.crop.y1 - payload.crop.y0}_${payload.crop.x0}-${payload.crop.y0}.dng`)
       : filename;
@@ -863,6 +895,7 @@ function currentSettingsSnapshot() {
     tileSize: Number(document.getElementById('tileSize').value),
     searchDistance: Number(document.getElementById('searchDistance').value),
     dctPrior: document.getElementById('lkrPrior').checked,
+    plan: (() => { const pl = planForCurrentSelectionOrNull(); return pl ? JSON.stringify([pl.align, pl.trust, pl.merge, pl.zoom]) : null; })(),
   };
 }
 
@@ -876,6 +909,7 @@ function mergedSettingsMismatch() {
   if (ctx.tileSize !== undefined && ctx.tileSize !== cur.tileSize) return true;
   if (ctx.searchDistance !== undefined && ctx.searchDistance !== cur.searchDistance) return true;
   if (ctx.algorithm === 'lkr' && ctx.dctPrior !== undefined && ctx.dctPrior !== cur.dctPrior) return true;
+  if (ctx.plan && cur.plan && JSON.stringify([ctx.plan.align, ctx.plan.trust, ctx.plan.merge, ctx.plan.zoom]) !== cur.plan) return true;
   return false;
 }
 
@@ -937,7 +971,7 @@ actionBtn.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom'];
 
 function loadSettings() {
   let saved;
@@ -973,12 +1007,17 @@ function saveSettings() {
 
 /** The LK-Reloaded DCT-prior checkbox only exists for LK-Reloaded merges. */
 function updateLkrPriorVisibility() {
-  document.getElementById('lkrPriorWrap').hidden = algorithmSetting().algorithm !== 'lkr';
+  const sel = document.getElementById('mergeAlgorithm').value;
+  document.getElementById('planControls').hidden = sel !== 'custom';
+  const isLkr = sel === 'custom'
+    ? document.getElementById('planMerge')?.value === 'lkr-hqs'
+    : algorithmSetting().algorithm === 'lkr';
+  document.getElementById('lkrPriorWrap').hidden = !isLkr;
 }
 
 loadSettings();
 updateLkrPriorVisibility(); // in case a saved LK-Reloaded algorithm was restored
-for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm']) {
+for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm', 'planAlign', 'planTrust', 'planMerge', 'planZoom']) {
   document.getElementById(id).addEventListener('change', () => {
     saveSettings();
     updateLkrPriorVisibility();
@@ -986,7 +1025,7 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
     // an open inspector's Robustness view mirrors the merge settings live
     if (inspector) {
       const algo = algorithmSetting();
-      inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForAlgorithm(algo.algorithm, algo.zoom) });
+      inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForCurrentSelectionOrNull() });
     }
   });
 }

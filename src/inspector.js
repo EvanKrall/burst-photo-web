@@ -952,7 +952,14 @@ export class InspectorUI {
   setMergeContext({ algorithm, noiseReduction, plan }) {
     if (algorithm !== undefined) this.state.algorithm = algorithm;
     if (noiseReduction !== undefined) this.state.noiseReduction = noiseReduction;
-    if (plan !== undefined) this.state.plan = plan;
+    if (plan !== undefined) {
+      this.state.plan = plan;
+      // Custom plans have no preset enum: the mask view follows the trust
+      // provider (its algorithm's mask chain), tabs follow plan.merge.
+      if (plan?.algorithm === 'custom' && plan.trust) {
+        this.state.algorithm = { spatial: 'fast', freqMismatch: 'hq', srRhat: 'sr', lkrIterative: 'lkr', none: 'fast' }[plan.trust] ?? this.state.algorithm;
+      }
+    }
     this.applyAlgorithmModes();
     this.lastThumbKey = null;
     this.scheduleRender();
@@ -967,6 +974,7 @@ export class InspectorUI {
     const planMerge = this.state.plan?.merge;
     if (planMerge === 'lkr-hqs') algorithm = 'lkr';
     else if (planMerge === 'sr-gather') algorithm = 'sr';
+    else if (planMerge) algorithm = 'fast'; // e.g. weighted-average: grid views, no solver/SR tabs
     const known = this.mergedResult ? [...MODES, ...LKR_MODES, ...SR_MODES, 'merged'] : [...MODES, ...LKR_MODES, ...SR_MODES];
     let modes;
     if (algorithm === 'lkr') {

@@ -445,6 +445,33 @@ export async function refineGridSubpixel(gpu, tex, { frame, refL0, downscale, ti
 // Returns prealigned-style grids parallel to `frames` (entry 0 = null):
 // [{texels: Int32Array, w, h} | null]. `prealigned` (inspection grids)
 // seeds the refinement when supplied; otherwise a fresh pyramid search runs.
+// Huber scale for the GN grid refine (LKR's rule: a few x the burst noise,
+// clamped) from the reference frame's own MAD sigma when a CFA table is
+// around; 0.01 fallback otherwise.
+function gridRefineHuber(frame) {
+  const mosaic = frame.mosaic ?? 2;
+  const cfa = frameCfa(frame);
+  if (!cfa) return 0.01;
+  const W = frame.width, H = frame.height;
+  const blk3 = black3(frame);
+  const white = frame.whiteLevel > 0 ? frame.whiteLevel : 65535;
+  const loadBlack = Array.from({ length: mosaic * mosaic }, (_, cell) =>
+    blk3[Math.min(2, Math.max(0, cfa[cell] | 0))]);
+  const ws = Array.from({ length: mosaic * mosaic }, (_, cell) =>
+    Math.max(1, white - blk3[Math.min(2, Math.max(0, cfa[cell] | 0))]));
+  const refNorm = new Float32Array(W * H);
+  const data = frame.data;
+  for (let y = 0; y < H; y++) {
+    const row = y * W, ry = (y % mosaic) * mosaic;
+    for (let xx = 0; xx < W; xx++) {
+      const cell = ry + (xx % mosaic);
+      refNorm[row + xx] = (data[row + xx] - loadBlack[cell]) / ws[cell];
+    }
+  }
+  const sigma = Math.max(noiseSigma(refNorm, H, W, cfa, mosaic), 1e-6);
+  return Math.min(0.05, Math.max(0.004, 4 * sigma));
+}
+
 export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null }) {
   if (align === 'pyramid+affineLocal') {
     const sampled = await sampleAffineLocalGrids(gpu, frames, { tileSize, searchDistance, prealigned });
@@ -486,31 +513,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   }
   refPadded.buf.destroy();
 
-  // Huber scale for the GN refine (LKR's rule: a few x the burst noise,
-  // clamped) from the reference's own MAD sigma when a CFA table is around.
-  let huber = 0.01;
-  if (align === 'pyramid+gnRefine') {
-    const cfa = frameCfa(frames[0]);
-    if (cfa) {
-      const blk3 = black3(frames[0]);
-      const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
-      const loadBlack = Array.from({ length: mosaic * mosaic }, (_, cell) =>
-        blk3[Math.min(2, Math.max(0, cfa[cell] | 0))]);
-      const ws = Array.from({ length: mosaic * mosaic }, (_, cell) =>
-        Math.max(1, white - blk3[Math.min(2, Math.max(0, cfa[cell] | 0))]));
-      const refNorm = new Float32Array(W * H);
-      const data = frames[0].data;
-      for (let y = 0; y < H; y++) {
-        const row = y * W, ry = (y % mosaic) * mosaic;
-        for (let xx = 0; xx < W; xx++) {
-          const cell = ry + (xx % mosaic);
-          refNorm[row + xx] = (data[row + xx] - loadBlack[cell]) / ws[cell];
-        }
-      }
-      const sigma = Math.max(noiseSigma(refNorm, H, W, cfa, mosaic), 1e-6);
-      huber = Math.min(0.05, Math.max(0.004, 4 * sigma));
-    }
-  }
+  const huber = align === 'pyramid+gnRefine' ? gridRefineHuber(frames[0]) : 0.01;
 
   const grids = new Array(frames.length).fill(null);
   for (let f = 1; f < frames.length; f++) {
@@ -611,31 +614,36 @@ export async function sampleAffineLocalGrids(gpu, frames, { tileSize, searchDist
   const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
   const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, meanBlack(frames[0]));
   refPadded.buf.destroy();
+  const huber = gridRefineHuber(frames[0]);
 
   const grids = new Array(frames.length).fill(null);
   for (let f = 1; f < frames.length; f++) {
     const comp = frames[f];
     const pre = prealigned ? prealigned[f] : null;
     let texInt = pre?.texels ?? null;
-    if (pre && (pre.w !== nTilesX || pre.h !== nTilesY)) {
-      throw new Error(`affine-local sampling: prealigned grid ${pre.w}×${pre.h} does not match the derived tile grid ${nTilesX}×${nTilesY}`);
-    }
+    let compPadded = null;
     if (!texInt) {
-      const compPadded = await prepareFrame(gpu, comp, padX, padY);
+      compPadded = await prepareFrame(gpu, comp, padX, padY);
       const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
         nLevels, downscaleFactorArray, tileSizeArray,
         compBlackMean: meanBlack(comp), skipWarp: true,
       });
       texInt = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
       alignment.buf.destroy();
-      compPadded.buf.destroy();
     }
-    const A = gridAffineSeed(texInt, geomForSeeds, padX, padY);
+    // LKR seed pipeline: GN-refine the grid first, then decompose it.
+    const texFloat = await refineGridSubpixel(gpu, texInt, {
+      frame: comp, refL0: refPyramid[0], downscale: downscale0,
+      tileSize0: tileSizeArray[0], nTilesX, nTilesY, padX, padY, huber,
+      preparedPadded: compPadded,
+    });
+    compPadded?.buf.destroy();
+    const A = gridAffineSeed(texFloat, geomForSeeds, padX, padY);
     const dlocCache = new Map();
     const dlocForTile = (ji) => {
       if (!dlocCache.has(ji)) {
         const { gx, gy } = jobs[ji];
-        dlocCache.set(ji, localFieldSeed(texInt, A, geomForSeeds, {
+        dlocCache.set(ji, localFieldSeed(texFloat, A, geomForSeeds, {
           gx, gy, tileEdge, block: BLOCK, padX, padY, localSeedMax, nblocks,
         }));
       }
@@ -667,7 +675,7 @@ export async function sampleAffineLocalGrids(gpu, frames, { tileSize, searchDist
       for (let nx = 0; nx < nTilesX; nx++) {
         const x = centersX[nx] - padX, y = centersY[ny] - padY;
         const gi = (ny * nTilesX + nx) * 2;
-        let ux = x + texInt[gi] * downscale0, uy = y + texInt[gi + 1] * downscale0;
+        let ux = x + texFloat[gi] * downscale0, uy = y + texFloat[gi + 1] * downscale0;
         for (let it = 0; it < 3; it++) {
           const [tx, ty] = totalAt(ux, uy);
           ux = x - tx; uy = y - ty;

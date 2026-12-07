@@ -114,7 +114,7 @@
     #inspRefine.active { background: #1c4e80; color: #fff; font-weight: 600; }
     #inspRefine:disabled { opacity: 0.4; cursor: default; }
     #inspRoiColor { font-size: 0.75rem; }
-    #inspMain { flex: 1; display: flex; min-height: 0; }
+    #inspMain { flex: 1; display: flex; min-height: 0; position: relative; }
     #inspSidebar {
       flex: 0 0 252px; display: flex; flex-direction: column; min-height: 0;
       background: #111418; border-right: 1px solid #22272e;
@@ -173,7 +173,10 @@
     #inspImageWrap { flex: 1; position: relative; overflow: auto; background: #000; display: flex; }
     #inspCanvasHolder { position: relative; margin: auto; flex-shrink: 0; }
     #inspCanvas, #inspOverlay { position: absolute; left: 0; top: 0; display: block; }
-    #inspOverlay { cursor: crosshair; }
+    /* the overlay is an absolutely-positioned sibling of the scroll wrap (see
+       src/inspector.js positionOverlay): exactly the viewer's box, outside the
+       scroller, so page scroll/overscroll moves it together with the image */
+    #inspOverlay { cursor: crosshair; width: 0; height: 0; }
     #inspCanvasHolder.pixelated #inspCanvas { image-rendering: pixelated; }
     #inspZoomBadge {
       position: absolute; right: 10px; bottom: 10px; font-size: 0.68rem; color: #fff;
@@ -386,11 +389,11 @@
           <div id="inspImageWrap">
             <div id="inspCanvasHolder">
               <canvas id="inspCanvas"></canvas>
-              <canvas id="inspOverlay"></canvas>
             </div>
             <div id="inspZoomBadge" hidden></div>
             <div id="inspSpinner" hidden>rendering…</div>
           </div>
+          <canvas id="inspOverlay"></canvas>
         </div>
         <div id="inspStatsBar">
           <div id="inspStatsLine"></div>

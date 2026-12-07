@@ -476,6 +476,29 @@ try {
     box.border[3] === 255 && box.border[0] > 200 && box.border[1] < 60 && box.border[2] < 60,
     `border px=${box.border}`);
 
+  // the overlay canvas overlays the viewer box exactly: an absolutely-positioned
+  // sibling of the scroller in #inspMain (same size/origin as the wrap's client
+  // box), so page scroll and rubber-band overscroll — which translate the wrap —
+  // move it together with the image. (It used to be position:fixed, which stays
+  // put while the content bounces beneath it.)
+  const overlayGeom = await page.evaluate(() => {
+    const ov = document.getElementById('inspOverlay');
+    const wrap = document.getElementById('inspImageWrap');
+    const r = ov.getBoundingClientRect(), w = wrap.getBoundingClientRect();
+    return {
+      position: getComputedStyle(ov).position,
+      parentId: ov.parentElement?.id,
+      insideWrap: wrap.contains(ov),
+      dx: r.left - w.left, dy: r.top - w.top,
+      wDiff: r.width - wrap.clientWidth, hDiff: r.height - wrap.clientHeight,
+    };
+  });
+  check('overlay canvas exactly overlays the viewer (absolute sibling of the scroller)',
+    overlayGeom.position === 'absolute' && overlayGeom.parentId === 'inspMain' && !overlayGeom.insideWrap
+      && Math.abs(overlayGeom.dx) <= 1 && Math.abs(overlayGeom.dy) <= 1
+      && overlayGeom.wDiff === 0 && overlayGeom.hDiff === 0,
+    JSON.stringify(overlayGeom));
+
   // zoomed photo views render the visible crop at pane device resolution (1:1 detail
   // at any zoom depth), not a CSS-stretched fit-size bitmap
   await page.click('#inspModes button[data-mode="original"]');

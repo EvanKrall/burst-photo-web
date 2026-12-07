@@ -528,12 +528,16 @@ export class InspectorUI {
     }, { signal });
     overlay.addEventListener('pointercancel', () => { drag = null; this.drawOverlay(); }, { signal });
 
-    // wheel: zoom centered on the cursor (ctrl+wheel = trackpad pinch; browser zoom is blocked)
-    el.imageWrap.addEventListener('wheel', (e) => {
+    // wheel: zoom centered on the cursor (ctrl+wheel = trackpad pinch; browser zoom is blocked).
+    // Also on the overlay: it now covers the wrap as a sibling (not a child), so
+    // wheel events over the viewer land on it and no longer bubble through the wrap.
+    const onWheel = (e) => {
       e.preventDefault();
       const factor = Math.exp(-e.deltaY * 0.0015);
       this.setZoom(clamp(this.state.zoom * factor, 1, 64), e);
-    }, { passive: false, signal });
+    };
+    el.imageWrap.addEventListener('wheel', onWheel, { passive: false, signal });
+    el.overlay.addEventListener('wheel', onWheel, { passive: false, signal });
 
     // when zoomed, the canvas covers only the visible crop — pan must re-render around
     // the new area (cheap: pane-sized box-average of the cached full-res develop)
@@ -542,9 +546,9 @@ export class InspectorUI {
       this.drawOverlay();   // overlay geometry is viewport-local — redraw at the new offset
       if (this._renderedCrop) this.scheduleRender();
     }, { passive: true, signal });
-    // the overlay is page-fixed: keep it glued to the wrap when the page itself
-    // scrolls (wrap RESIZES re-render, which repositions through drawOverlay)
-    window.addEventListener('scroll', () => this.positionOverlay(), { passive: true, signal });
+    // no window-scroll listener needed: the overlay is an in-flow sibling of the
+    // wrap (positionOverlay), so page scroll/overscroll moves them together;
+    // wrap RESIZES re-render, which repositions through drawOverlay
 
     // merge / download live on the single bottom-right action button in the merge
     // bar, owned by main.js (its label tracks settings/selection vs the last merge)
@@ -1061,8 +1065,9 @@ export class InspectorUI {
   overlayPos(e) {
     const r = this.el.overlay.getBoundingClientRect();
     const wrap = this.el.imageWrap;
-    // the overlay is viewport-glued (positionOverlay) — return coordinates in the
-    // full-image-extent (content) space the pointer handlers and setZoom share
+    // the overlay exactly covers the wrap's viewport box (positionOverlay), so
+    // client-relative coords + scroll = wrap-content coords — the space the
+    // pointer handlers and setZoom share
     return { x: e.clientX - r.left + wrap.scrollLeft, y: e.clientY - r.top + wrap.scrollTop };
   }
 
@@ -1141,27 +1146,32 @@ export class InspectorUI {
     this.positionOverlay();
   }
 
-  /** Keep the overlay canvas glued to the wrap's viewport: a viewport-sized backing
-   *  store (crisp strokes at device resolution) at a FIXED page position. Fixed —
-   *  not absolutely positioned at the scroll offset inside the holder — because an
-   *  in-holder overlay extends the holder's scrollable overflow by its own offset,
-   *  which keeps stale scroll offsets reachable after the content shrinks (and the
-   *  whole-image-extent backing this replaces blew past browser canvas limits at
-   *  high zoom). */
+  /** Position the overlay canvas exactly over the wrap's viewport box: same size
+   *  as the viewer (clientWidth/Height — a viewport-sized backing store gives
+   *  crisp strokes at device resolution), placed at the wrap's offset inside
+   *  #inspMain. The canvas is an absolutely-positioned SIBLING of the scroller
+   *  (not inside it, and not fixed): page scroll and Chrome's rubber-band
+   *  overscroll translate the wrap and the overlay together, so they stay
+   *  overlapped under every scroll state; inner (image) scrolling never moves
+   *  the element and is handled purely in drawOverlay's coordinates. Outside
+   *  the scroller it also cannot extend the scrollable overflow the way an
+   *  in-holder overlay at the scroll offset did (stale scroll offsets stayed
+   *  reachable after the content shrank), and a viewport-sized backing store
+   *  avoids the canvas-size limits a whole-image-extent overlay would hit at
+   *  high zoom. */
   positionOverlay() {
     const wrap = this.el.imageWrap;
     const o = this.el.overlay;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(1, wrap.clientWidth), h = Math.max(1, wrap.clientHeight);
-    const r = wrap.getBoundingClientRect();
     const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
     if (o.width !== bw) o.width = bw;
     if (o.height !== bh) o.height = bh;
-    o.style.position = 'fixed';
+    o.style.position = 'absolute';
     o.style.width = `${w}px`;
     o.style.height = `${h}px`;
-    o.style.left = `${r.left}px`;
-    o.style.top = `${r.top}px`;
+    o.style.left = `${wrap.offsetLeft}px`;
+    o.style.top = `${wrap.offsetTop}px`;
   }
 
   drawOverlay(liveRect = null) {
@@ -1174,8 +1184,8 @@ export class InspectorUI {
     ctx.clearRect(0, 0, overlay.width / dpr, overlay.height / dpr);
     const full = this.fittedRect();
     if (!full.w) return;
-    // the overlay is glued to the viewport (see positionOverlay), so the
-    // full-image-extent geometry shifts by the scroll offset
+    // the overlay covers the viewport box (see positionOverlay), so the
+    // full-image-extent geometry shifts by the wrap's scroll offset
     const rect = { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
 
     // committed subject area: box boundary only (color from the toolbar setting), no

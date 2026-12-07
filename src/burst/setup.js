@@ -58,6 +58,18 @@ export function alignmentGridGeometry(paddedW, paddedH, downscaleFactorArray, ti
 // Merge tile size in RGBA px (fixed by Swift's frequency implementation).
 export const TILE_MERGE = 8;
 
+// Per-iteration zero-padding shifts, port of:
+//   shift_left   = i % 2 == 0 ? ts : 0;  shift_right = i % 2 == 1 ? ts : 0;
+//   shift_top    = i < 3       ? ts : 0;  shift_bottom = i >= 3      ? ts : 0;
+// The four displaced merge-tile grids suppress frequency-tiling artifacts; the four
+// runs' results are averaged.
+export const ITERATION_SHIFTS = [
+  { left: 0, right: TILE_MERGE, top: TILE_MERGE, bottom: 0 },
+  { left: TILE_MERGE, right: 0, top: TILE_MERGE, bottom: 0 },
+  { left: 0, right: TILE_MERGE, top: 0, bottom: TILE_MERGE },
+  { left: TILE_MERGE, right: 0, top: 0, bottom: TILE_MERGE },
+];
+
 /**
  * Frequency-merge geometry, port of the padding math in
  * align_merge_frequency_domain. The alignment pyramid uses

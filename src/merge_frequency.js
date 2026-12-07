@@ -51,23 +51,18 @@ import {
   Plane, groups, prepareFrame, cropRectFn, alignTextureEx, warpPlane, buildPyramid,
   alignmentGridGeometry, deriveAlignmentSetup, sumToScalar,
 } from './pipeline.js';
-import { TILE_MERGE, deriveFrequencySetup } from './burst/setup.js';
+import { TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup } from './burst/setup.js';
+import {
+  placeF32, convertToRGBA, calculateRms, calculateAbsDiff, calculateMismatch, normalizeMismatch,
+  computeFrequencyMismatch,
+} from './burst/trust.js';
 
 // TILE_MERGE / deriveFrequencySetup live in src/burst/setup.js (phase 1) and
 // are re-exported for existing importers (inspect.js, tests).
-export { TILE_MERGE, deriveFrequencySetup };
-
-// Per-iteration zero-padding shifts, port of:
-//   shift_left   = i % 2 == 0 ? ts : 0;  shift_right = i % 2 == 1 ? ts : 0;
-//   shift_top    = i < 3       ? ts : 0;  shift_bottom = i >= 3      ? ts : 0;
-// The four displaced merge-tile grids suppress frequency-tiling artifacts; the four
-// runs' results are averaged.
-export const ITERATION_SHIFTS = [
-  { left: 0, right: TILE_MERGE, top: TILE_MERGE, bottom: 0 },
-  { left: TILE_MERGE, right: 0, top: TILE_MERGE, bottom: 0 },
-  { left: 0, right: TILE_MERGE, top: 0, bottom: TILE_MERGE },
-  { left: TILE_MERGE, right: 0, top: 0, bottom: TILE_MERGE },
-];
+export { TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup };
+// The mismatch-chain wrappers live in src/burst/trust.js (phase 3) and are
+// re-exported for existing importers (inspect.js, tests).
+export { placeF32, convertToRGBA, calculateRms, calculateAbsDiff, calculateMismatch, normalizeMismatch };
 
 // Robustness parameter derivation, port of the uniform-exposure path of
 // align_merge_frequency_domain (exposure_corr1 == exposure_corr2 == 1).
@@ -87,24 +82,6 @@ export function frequencyMergeParams(noiseReduction) {
 // (the mismatch-chain wrappers are also used by the alignment inspector's
 // Robustness view — src/inspect.js — so they are exported)
 
-export function placeF32(gpu, src, outW, outH, ox, oy) {
-  const out = new Plane(gpu.zeros(`place-${ox},${oy}`, outW * outH * 4), outW, outH);
-  gpu.dispatch('place_f32',
-    [{ buffer: src.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'], [src.w, src.h, outW, outH, ox, oy]) }],
-    groups(outW, outH));
-  return out;
-}
-
-export function convertToRGBA(gpu, canvas) {
-  const out = new Plane(gpu.zeros('rgba', canvas.w * canvas.h * 4), canvas.w / 2, canvas.h / 2); // vec4: ×16 B/px = ×4/px of the f32 canvas
-  gpu.dispatch('convert_to_rgba',
-    [{ buffer: canvas.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32'], [canvas.w, out.w, out.h]) }],
-    groups(out.w, out.h));
-  return out;
-}
-
 function convertToBayer(gpu, rgbaPlane) {
   const outW = rgbaPlane.w * 2, outH = rgbaPlane.h * 2;
   const out = new Plane(gpu.zeros('bayer', outW * outH * 4), outW, outH);
@@ -113,39 +90,6 @@ function convertToBayer(gpu, rgbaPlane) {
      { buffer: packUniforms(['i32'], [outW]) }],
     groups(outW / 2, outH / 2));
   return out;
-}
-
-export function calculateRms(gpu, refRGBA, nTiles) {
-  const out = new Plane(gpu.zeros('rms', nTiles.x * nTiles.y * 16), nTiles.x, nTiles.y); // vec4
-  gpu.dispatch('calculate_rms_rgba',
-    [{ buffer: refRGBA.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32'], [refRGBA.w, nTiles.x, nTiles.y]) }],
-    groups(nTiles.x, nTiles.y));
-  return out;
-}
-
-export function calculateAbsDiff(gpu, refRGBA, compRGBA) {
-  const out = new Plane(gpu.zeros('absdiff', refRGBA.w * refRGBA.h * 16), refRGBA.w, refRGBA.h); // vec4
-  gpu.dispatch('calculate_abs_diff_rgba',
-    [{ buffer: refRGBA.buf }, { buffer: compRGBA.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32'], [refRGBA.w, refRGBA.h]) }],
-    groups(refRGBA.w, refRGBA.h));
-  return out;
-}
-
-export function calculateMismatch(gpu, absDiff, rms, nTiles) {
-  const out = new Plane(gpu.zeros('mismatch', nTiles.x * nTiles.y * 4), nTiles.x, nTiles.y);
-  gpu.dispatch('calculate_mismatch_rgba',
-    [{ buffer: absDiff.buf }, { buffer: rms.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32'], [absDiff.w, absDiff.h, nTiles.x]) }],
-    groups(nTiles.x, nTiles.y));
-  return out;
-}
-
-export function normalizeMismatch(gpu, mismatch, mean) {
-  gpu.dispatch('normalize_mismatch',
-    [{ buffer: mismatch.buf }, { buffer: packUniforms(['u32', 'f32'], [mismatch.w * mismatch.h, mean]) }],
-    [Math.ceil((mismatch.w * mismatch.h) / 64), 1, 1]);
 }
 
 function forwardFft(gpu, rgbaPlane, nTiles) {
@@ -310,22 +254,7 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
       const compRGBA = convertToRGBA(gpu, compCanvas);
       compCanvas.buf.destroy();
 
-      const absDiff = calculateAbsDiff(gpu, refRGBA, compRGBA);
-      const mismatch = calculateMismatch(gpu, absDiff, rms, nTiles);
-      absDiff.buf.destroy();
-
-      // port of Swift's texture_mean(crop_texture(mismatch, shift/tile_size_merge, …)):
-      // interior tile mean, then normalize so that mean maps to 0.12
-      const cropL = shift.left / TILE_MERGE, cropR = shift.right / TILE_MERGE;
-      const cropT = shift.top / TILE_MERGE, cropB = shift.bottom / TILE_MERGE;
-      const meanW = nTiles.x - cropL - cropR, meanH = nTiles.y - cropT - cropB;
-      let meanMismatch = 0.12; // degenerate interior fallback
-      if (meanW > 0 && meanH > 0) {
-        const interior = cropRectFn(gpu, mismatch, meanW, meanH, cropL, cropT);
-        meanMismatch = await sumToScalar(gpu, interior) / (meanW * meanH);
-        interior.buf.destroy();
-      }
-      normalizeMismatch(gpu, mismatch, meanMismatch);
+      const mismatch = await computeFrequencyMismatch(gpu, refRGBA, compRGBA, rms, nTiles, shift);
       accumulate(gpu, totalMismatch, mismatch, nImages); // total += mismatch / n_images
 
       const compFT = forwardFft(gpu, compRGBA, nTiles);

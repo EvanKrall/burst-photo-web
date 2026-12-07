@@ -25,6 +25,7 @@ import {
 } from './burst/planes.js';
 import { deriveAlignmentSetup, alignmentGridGeometry } from './burst/setup.js';
 import { buildPyramid, alignTextureEx, alignTexture, warpWithGrid, warpPlane } from './burst/align.js';
+import { colorDifference, buildSpatialRefState, computeSpatialWeight, spatialRobustnessFromNR } from './burst/trust.js';
 
 // Plane/stage helpers and the alignment-setup derivation now live in
 // src/burst/{planes,setup}.js (REFACTOR-COMPOSABLE-MERGE.md phase 1) and are
@@ -34,6 +35,8 @@ export { deriveAlignmentSetup, alignmentGridGeometry } from './burst/setup.js';
 // The pyramid search + materialized warps live in src/burst/align.js
 // (phase 2), likewise re-exported for existing importers.
 export { buildPyramid, alignTextureEx, warpWithGrid, warpPlane } from './burst/align.js';
+// colorDifference lives in src/burst/trust.js (phase 3), re-exported here.
+export { colorDifference };
 
 export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   const t0 = performance.now();
@@ -49,10 +52,7 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   const { tileSize, searchDistance, noiseReduction } = options;
 
   // ---- port of align_merge_spatial_domain parameter derivation -------------
-  // robustness: 4 steps in noise_reduction => factor 2 in the robustness norm
-  const robustnessRev = 0.5 * (36.0 - Math.round(noiseReduction));
-  const robustness = 0.12 * Math.pow(1.3, robustnessRev) - 0.4529822;
-  const blurKernelSize = 16; // binomial filter kernel for the merge stage
+  const robustness = spatialRobustnessFromNR(noiseReduction);
 
   const { downscaleFactorArray, searchDistArray, tileSizeArray, nLevels, padX, padY } =
     deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
@@ -71,10 +71,9 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   // reference pyramid (port of build_pyramid; see note on buildPyramid below)
   const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, refBlackMean);
 
-  // noise estimate: mean color difference between ref and ref_blurred
-  const refBlurred = blurPlane(gpu, refCropped, blurKernelSize, mosaic);
-  const noiseDiff = colorDifference(gpu, refCropped, refBlurred, mosaic);
-  const noiseSd = await sumToScalar(gpu, noiseDiff) / (noiseDiff.w * noiseDiff.h);
+  // noise estimate + blurred reference (spatial trust reference state)
+  const spatialRef = await buildSpatialRefState(gpu, refCropped, mosaic);
+  const { refBlurred, noiseSd } = spatialRef;
 
   // ---- comparison frames ----------------------------------------------------
   // optional precomputed alignment grids (e.g. from an inspection session): entries
@@ -107,12 +106,8 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
     await device.queue.onSubmittedWorkDone();
     const tAligned = performance.now();
 
-    // robust spatial merge (port of robust_merge)
-    const compBlurred = blurPlane(gpu, aligned, blurKernelSize, mosaic);
-    const texDiff = colorDifference(gpu, refBlurred, compBlurred, mosaic);
-    const weight = new Plane(gpu.zeros('merge-weight', texDiff.size), texDiff.w, texDiff.h);
-    gpu.dispatch('compute_merge_weight',
-      [{ buffer: texDiff.buf }, { buffer: weight.buf }, { buffer: packUniforms(['i32', 'i32', 'f32', 'f32'], [texDiff.w, texDiff.h, noiseSd, robustness]) }], groups(texDiff.w, texDiff.h));
+    // robust spatial merge (port of robust_merge): per-cell trust weight
+    const { weight } = computeSpatialWeight(gpu, spatialRef, aligned, noiseReduction);
 
     const weightUp = upsampleBilinear(gpu, weight, W, H);
     const merged = addWeighted(gpu, refCropped, aligned, weightUp);
@@ -120,7 +115,7 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
 
     // free per-frame intermediates
     for (const b of [compPadded.buf, alignedPadded.buf, aligned.buf,
-                     compBlurred.buf, texDiff.buf, weight.buf, weightUp.buf, merged.buf]) {
+                     weight.buf, weightUp.buf, merged.buf]) {
       b.destroy();
     }
     if (preBuf) preBuf.destroy();
@@ -182,16 +177,6 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
 // ---------------------------------------------------------------------------
 // stage helpers (plane stages live in src/burst/planes.js; buildPyramid below
 // is the pyramid builder used by the alignment search in src/burst/align.js)
-
-export function colorDifference(gpu, plane1, plane2, mosaic) {
-  const outW = Math.floor(plane1.w / mosaic);
-  const outH = Math.floor(plane1.h / mosaic);
-  const out = new Plane(gpu.zeros('color-diff', outW * outH * 4), outW, outH);
-  gpu.dispatch('color_difference',
-    [{ buffer: plane1.buf }, { buffer: plane2.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32'], [plane1.w, outH, mosaic]) }], groups(outW, outH));
-  return out;
-}
 
 function upsampleBilinear(gpu, plane, outW, outH) {
   const out = new Plane(gpu.zeros('ups-bl', outW * outH * 4), outW, outH);

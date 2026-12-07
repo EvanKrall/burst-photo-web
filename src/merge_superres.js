@@ -70,8 +70,12 @@ import {
 } from './pipeline.js';
 import { srGuideBlock, frameCfa } from './burst/setup.js';
 import { buildLKGradHess, intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlowLK } from './burst/align.js';
+import {
+  SR_ROBUSTNESS, GAT_LUT_BINS, calibrateGatGains, srGuidePlane, fitSrNoiseModel,
+  buildSrRefStats, buildSrKernelCovariance, computeSrTrust,
+} from './burst/trust.js';
 
-export { srGuideBlock };
+export { srGuideBlock, calibrateGatGains };
 
 const LK_ITERATIONS = 3;   // paper Section 3.2
 const GATHER_RADIUS = 1;   // paper: 3×3 Bayer samples (2 → 5×5, as in the CUDA reference)
@@ -91,8 +95,8 @@ const GATHER_RADIUS = 1;   // paper: 3×3 Bayer samples (2 → 5×5, as in the C
 // the far-side sample's blend rises from 1e-14 to 3e-4).
 const KERNEL_SIGMA_MIN = 0.25;
 const DIAG = false;        // true: also read back the pre-LK flow grids (flows[].initial)
-// Brightness bins of the GAT gain LUT (merge + inspector diagnostics recompute share it)
-const GAT_LUT_BINS = 128;
+// GAT_LUT_BINS is defined in src/burst/trust.js (phase 3) and imported above.
+export { GAT_LUT_BINS };
 // Per-frame merge diagnostics (inspector Contribution / Weights / Σ Weights tabs):
 // the strip accumulators are box-downsampled to ≈ this width and read back after
 // every frame's merge dispatches (13 frames × 2 planes at full 2× output resolution
@@ -103,7 +107,7 @@ const SR_DIAG_TARGET_W = 1024;
 // mosaic — Bayer level-0 0.8 (the paper's tuned value), X-Trans level-0
 // 1.6/6 ≈ 0.267. (Previously 0.8 level-0 px at every mosaic, i.e. 4.8 sensor
 // px on X-Trans — 3× more tile-flow span tolerated before s_motion engages.)
-export const ROBUSTNESS = { t: 0.12, s_static: 12, s_motion: 2, m_th: 1.6 }; // m_th in sensor px
+export const ROBUSTNESS = SR_ROBUSTNESS; // defined in src/burst/trust.js (m_th in sensor px)
 
 // srGuideBlock lives in src/burst/setup.js (phase 1) and is re-exported above.
 
@@ -155,46 +159,7 @@ export function superresNoiseScale(noiseReduction) {
   return 2 ** ((nr - 13) / 10);
 }
 
-// Empirical GAT calibration (see the dispatch-site comment): per brightness bin
-// of the raw quad luma μ, the stabilized guide's median high-pass residual² is
-// driven to the design level. Residual vs a 3×3 box mean attenuates IID noise
-// by 8/9 in variance, so the target is 0.5²·(8/9). Texture can only inflate a
-// bin's residual → its gain shrinks → more smoothing — the failure direction
-// of the estimator is always the safe one. Empty bins interpolate between
-// their nearest measured neighbors; gains clamp to [0.25, 8].
-export function calibrateGatGains(chk, bins) {
-  const TARGET = 0.25 * 8 / 9;
-  const lists = Array.from({ length: bins }, () => []);
-  for (let i = 0; i < chk.length; i += 4) {
-    const mu = chk[i];
-    if (!Number.isFinite(mu)) continue;
-    const b = Math.min(bins - 1, Math.max(0, Math.round(mu * (bins - 1))));
-    lists[b].push(chk[i + 1]);
-  }
-  const med = (arr) => { const t = arr.slice().sort((p, q) => p - q); return t[t.length >> 1]; };
-  const gains = new Float32Array(bins).fill(1);
-  const preSigma = new Array(bins).fill(null);
-  const valid = [];
-  for (let b = 0; b < bins; b++) {
-    if (lists[b].length < 32) continue;
-    const m = med(lists[b]);
-    preSigma[b] = Math.sqrt(m);
-    gains[b] = Math.min(8, Math.max(0.25, Math.sqrt(TARGET / Math.max(m, 1e-12))));
-    valid.push(b);
-  }
-  // fill unmeasured bins from the nearest measured neighbors
-  for (let b = 0; b < bins; b++) {
-    if (preSigma[b] !== null) continue;
-    const lo = [...valid].reverse().find((v) => v < b);
-    const hi = valid.find((v) => v > b);
-    if (lo !== undefined && hi !== undefined) {
-      const t = (b - lo) / (hi - lo);
-      gains[b] = gains[lo] * (1 - t) + gains[hi] * t;
-    } else if (lo !== undefined) gains[b] = gains[lo];
-    else if (hi !== undefined) gains[b] = gains[hi];
-  }
-  return { gains, preSigma, target: Math.sqrt(TARGET) };
-}
+// calibrateGatGains lives in src/burst/trust.js (phase 3), re-exported above.
 
 /**
  * Shared display scale for the diagnostic views: a high percentile of the pooled
@@ -218,15 +183,7 @@ function srDiagWhite(planes, p = 0.995) {
 }
 
 // ---- thin GPU-stage wrappers ------------------------------------------------
-
-function blurRGBA(gpu, plane, direction) {
-  const out = new Plane(gpu.zeros(`sr-blur${direction}`, plane.w * plane.h * 16), plane.w, plane.h);
-  gpu.dispatch('blur_rgba',
-    [{ buffer: plane.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32'], [plane.w, plane.h, direction]) }],
-    groups(plane.w, plane.h));
-  return out;
-}
+// blurRGBA lives in src/burst/trust.js (phase 3).
 
 // The gather-merge dispatch (kernel sr_merge). `p.x0`/`p.x1` bound the output-pixel
 // window written into num/den (buffers of (strip.y1−strip.y0)×(p.x1−p.x0) texels):
@@ -265,81 +222,19 @@ export async function buildSrReferenceDiagnostics(gpu, refFrame, { padX, padY, w
   const refPadded = await prepareFrame(gpu, refFrame, padX, padY);
   const guideBlock = srGuideBlock(mosaic);
   const gw = Math.floor(W / guideBlock), gh = Math.floor(H / guideBlock);
-  const guideUniforms = packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32')],
-    [W, H, padX, padY, guideBlock, mosaic, 0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
-  const refGuide = new Plane(gpu.zeros('sr-dg-guide', gw * gh * 16), gw, gh);
-  gpu.dispatch('sr_guide', [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms }], groups(gw, gh));
+  const refGuide = srGuidePlane(gpu, refPadded,
+    { W, H, padX, padY, guideBlock, mosaic, cfa }, 'sr-dg-guide');
 
-  // noise-model fit (α, β) over the guide's high-frequency residual
-  const guideBlurred = blurRGBA(gpu, refGuide, 0);
-  const blurred2 = blurRGBA(gpu, guideBlurred, 1);
-  guideBlurred.buf.destroy();
-  const m0 = new Plane(gpu.zeros('sr-dg-m0', gw * gh * 4), gw, gh);
-  const m1 = new Plane(gpu.zeros('sr-dg-m1', gw * gh * 4), gw, gh);
-  const m2 = new Plane(gpu.zeros('sr-dg-m2', gw * gh * 4), gw, gh);
-  const m3 = new Plane(gpu.zeros('sr-dg-m3', gw * gh * 4), gw, gh);
-  gpu.dispatch('sr_noise_moments',
-    [{ buffer: refGuide.buf }, { buffer: blurred2.buf }, { buffer: m0.buf }, { buffer: m1.buf },
-     { buffer: m2.buf }, { buffer: m3.buf },
-     { buffer: packUniforms(['i32', 'i32', 'f32'], [gw, gh, white]) }],
-    groups(gw, gh));
-  blurred2.buf.destroy();
-  const [s0, s1, s2, s3] = await Promise.all([sumToScalar(gpu, m0), sumToScalar(gpu, m1), sumToScalar(gpu, m2), sumToScalar(gpu, m3)]);
-  m0.buf.destroy(); m1.buf.destroy(); m2.buf.destroy(); m3.buf.destroy();
-  const n = gw * gh;
-  const cov = s2 / n - (s0 / n) * (s3 / n);
-  const varMu = Math.max(s1 / n - (s0 / n) * (s0 / n), 1e-12);
-  const alpha = Math.max(0, cov / varMu);
-  const beta = Math.max(1e-8, s3 / n - alpha * (s0 / n));
+  // noise-model fit (alpha, beta) over the guide's high-frequency residual
+  const { alpha, beta } = await fitSrNoiseModel(gpu, refGuide, white);
 
   // robustness statistics of the reference guide
-  const refMeans = new Plane(gpu.zeros('sr-dg-means', gw * gh * 16), gw, gh);
-  const refVars = new Plane(gpu.zeros('sr-dg-vars', gw * gh * 16), gw, gh);
-  gpu.dispatch('sr_stats',
-    [{ buffer: refGuide.buf }, { buffer: refMeans.buf }, { buffer: refVars.buf },
-     { buffer: packUniforms(['i32', 'i32'], [gw, gh]) }],
-    groups(gw, gh));
+  const { refMeans, refVars } = buildSrRefStats(gpu, refGuide);
 
-  // GAT pass 1 (unit gains) → residual check → empirical per-bin gain LUT → pass 2
-  const gatGuide = new Plane(gpu.zeros('sr-dg-gat', gw * gh * 16), gw, gh);
-  const gatUniforms = (lut) => packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
-    [W, H, padX, padY, guideBlock, mosaic, 0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
-     guideBlock * guideBlock * Math.max(alpha, 1e-6), guideBlock * guideBlock * Math.max(beta, 1e-6), white, lut]);
-  const lutA = gpu.storageFromData('sr-dg-lut-a', new Float32Array(GAT_LUT_BINS).fill(1));
-  gpu.dispatch('sr_guide_gat',
-    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(GAT_LUT_BINS) }, { buffer: lutA }],
-    groups(gw, gh));
-  const gatBlur = blurRGBA(gpu, gatGuide, 0);
-  const check = new Plane(gpu.zeros('sr-dg-check', gw * gh * 16), gw, gh);
-  gpu.dispatch('sr_gat_check',
-    [{ buffer: refGuide.buf }, { buffer: gatGuide.buf }, { buffer: gatBlur.buf }, { buffer: check.buf },
-     { buffer: packUniforms(['i32', 'i32', 'f32'], [gw, gh, white]) }],
-    groups(gw, gh));
-  gatBlur.buf.destroy();
-  const chk = new Float32Array(await gpu.readBack(check.buf, gw * gh * 16));
-  check.buf.destroy();
+  // GAT x2 with empirical gain calibration + kernel covariance Omega
+  const { omega } = await buildSrKernelCovariance(gpu, refPadded, refGuide,
+    { W, H, padX, padY, gw, gh, guideBlock, mosaic, cfa, alpha, beta, white, kernelParams, sigmaMin: KERNEL_SIGMA_MIN });
   refGuide.buf.destroy();
-  const gains = calibrateGatGains(chk, GAT_LUT_BINS).gains;
-  lutA.destroy();
-  const lutB = gpu.storageFromData('sr-dg-lut-b', gains);
-  gpu.dispatch('sr_guide_gat',
-    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(GAT_LUT_BINS) }, { buffer: lutB }],
-    groups(gw, gh));
-  lutB.destroy();
-
-  // kernel covariance Ω from the stabilized guide's structure tensor
-  const omega = new Plane(gpu.zeros('sr-dg-omega', gw * gh * 16), gw, gh);
-  gpu.dispatch('sr_tensor',
-    [{ buffer: gatGuide.buf }, { buffer: omega.buf },
-     { buffer: packUniforms(
-       ['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
-       [gw, gh, kernelParams.k_detail, kernelParams.k_denoise, kernelParams.d_th,
-        kernelParams.d_tr, kernelParams.k_stretch, kernelParams.k_shrink, KERNEL_SIGMA_MIN,
-        2 / guideBlock]) }],
-    groups(gw, gh));
-  gatGuide.buf.destroy();
   refPadded.buf.destroy();
   return { omega, refMeans, refVars, gw, gh, mosaic, guideBlock, cfa, alpha, beta };
 }
@@ -410,114 +305,39 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   // guide image + local stats of the reference — one texel per
   // guideBlock×guideBlock sensor block
   const gw = Math.floor(W / guideBlock), gh = Math.floor(H / guideBlock);
-  const refGuide = new Plane(gpu.zeros('sr-guide-ref', gw * gh * 16), gw, gh);
-  const guideUniforms = () => packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32')],
-    [W, H, padX, padY, guideBlock, mosaic, 0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]);
-  gpu.dispatch('sr_guide',
-    [{ buffer: refPadded.buf }, { buffer: refGuide.buf }, { buffer: guideUniforms() }],
-    groups(gw, gh));
+  const refGuide = srGuidePlane(gpu, refPadded,
+    { W, H, padX, padY, guideBlock, mosaic, cfa }, 'sr-guide-ref');
 
   // noise-model fit: guide vs blurred guide → per-pixel moments → least squares
-  const guideBlurred = blurRGBA(gpu, refGuide, 0);
-  const blurred2 = blurRGBA(gpu, guideBlurred, 1);
-  guideBlurred.buf.destroy();
-  const m0 = new Plane(gpu.zeros('sr-nm-m0', gw * gh * 4), gw, gh);
-  const m1 = new Plane(gpu.zeros('sr-nm-m1', gw * gh * 4), gw, gh);
-  const m2 = new Plane(gpu.zeros('sr-nm-m2', gw * gh * 4), gw, gh);
-  const m3 = new Plane(gpu.zeros('sr-nm-m3', gw * gh * 4), gw, gh);
-  gpu.dispatch('sr_noise_moments',
-    [{ buffer: refGuide.buf }, { buffer: blurred2.buf }, { buffer: m0.buf }, { buffer: m1.buf },
-     { buffer: m2.buf }, { buffer: m3.buf },
-     { buffer: packUniforms(['i32', 'i32', 'f32'], [gw, gh, white]) }],
-    groups(gw, gh));
-  blurred2.buf.destroy();
-  const [s0, s1, s2, s3] = await Promise.all([sumToScalar(gpu, m0), sumToScalar(gpu, m1), sumToScalar(gpu, m2), sumToScalar(gpu, m3)]);
-  m0.buf.destroy(); m1.buf.destroy(); m2.buf.destroy(); m3.buf.destroy();
-  const n = gw * gh;
-  // least squares for σ² = α·μ + β over the per-pixel moments
-  const cov = s2 / n - (s0 / n) * (s3 / n);
-  const varMu = Math.max(s1 / n - (s0 / n) * (s0 / n), 1e-12);
-  let alpha = Math.max(0, cov / varMu);
-  let beta = Math.max(1e-8, s3 / n - alpha * (s0 / n));
+  const { alpha, beta, meanMu, meanMu2 } = await fitSrNoiseModel(gpu, refGuide, white);
   // SNR estimate from the fit (mean signal² / modeled variance), clipped to
   // the tuning range — the only input of the SR parameter selection (§7.2)
-  const meanMu2 = s1 / n;
-  const varAtMean = alpha * (s0 / n) + beta;
+  const varAtMean = alpha * meanMu + beta;
   const snr = Math.min(30, Math.max(6, 10 * Math.log10(Math.max(meanMu2 / Math.max(varAtMean, 1e-12), 1e-12))));
   const kParams = srKernelParams(snr, options.kernelScale ?? superresNoiseScale(options.noiseReduction));
 
   // 3×3 local means/variances of the reference guide (robustness statistics)
-  const refMeans = new Plane(gpu.zeros('sr-ref-means', gw * gh * 16), gw, gh);
-  const refVars = new Plane(gpu.zeros('sr-ref-vars', gw * gh * 16), gw, gh);
-  gpu.dispatch('sr_stats',
-    [{ buffer: refGuide.buf }, { buffer: refMeans.buf }, { buffer: refVars.buf },
-     { buffer: packUniforms(['i32', 'i32'], [gw, gh]) }],
-    groups(gw, gh));
+  const { refMeans, refVars } = buildSrRefStats(gpu, refGuide);
 
   // merge-kernel covariance Ω from the reference's structure tensor. The
   // tensor consumes the variance-stabilized guide (GAT per raw sample, then
-  // quad average — see sr_guide_gat): the kernel law's noise parameter D has
-  // its transition band at λ1 ∈ [~0.1, ~3] in stabilized units, which only
-  // discriminates noise (λ1 ≈ 1 post-GAT-first) from structure if the guide's
-  // post-GAT noise is σ = 1/2, matching the reference implementation.
-  // GAT pass 1 with unit gains — the calibration below measures the actual
-  // stabilized noise level and turns it into a per-brightness-bin gain LUT
-  const gatGuide = new Plane(gpu.zeros('sr-guide-gat', gw * gh * 16), gw, gh);
-  const lutA = gpu.storageFromData('sr-gat-lut-a', new Float32Array(GAT_LUT_BINS).fill(1));
-  // per-sample noise model = block²× the guide fit (the guide luma averages
-  // guideBlock² independent samples — 4 for a Bayer quad, 9 for an X-Trans
-  // guide block)
-  const gatUniforms = (lut) => packUniforms(
-    ['i32', 'i32', 'i32', 'i32', 'i32', 'i32', ...Array(2).fill('i32'), ...Array(36).fill('i32'), 'f32', 'f32', 'f32', 'i32'],
-    [W, H, padX, padY, guideBlock, mosaic, 0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0),
-     guideBlock * guideBlock * Math.max(alpha, 1e-6), guideBlock * guideBlock * Math.max(beta, 1e-6), white, lut]);
-  gpu.dispatch('sr_guide_gat',
-    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(GAT_LUT_BINS) }, { buffer: lutA }],
-    groups(gw, gh));
-
-  // Empirical VST calibration: the fitted σ² = α·μ + β cannot separate noise
-  // from real micro-texture (the global least-squares over-estimates in
-  // textured areas) and mis-estimates deep shadow (β floors), which pushes
-  // λ1 away from its design noise level and either over-smooths or — worse —
-  // leaves D = 0 in noise (topo-map contours). The GAT's design target is
-  // well-defined though: guide noise σ = 0.5 after stabilization. Measure the
-  // actual per-brightness residual on the stabilized guide and derive a gain
-  // LUT that equalizes it (rescaling the model by s is numerically I/√s, so
-  // the correction is a pure gain — see sgg_gain in kernels.js). Texture only
-  // ever inflates the measured residual → gains err toward MORE smoothing,
-  // never toward the banding direction.
-  const gatBlur = blurRGBA(gpu, gatGuide, 0);
-  const check = new Plane(gpu.zeros('sr-gat-check', gw * gh * 16), gw, gh);
-  gpu.dispatch('sr_gat_check',
-    [{ buffer: refGuide.buf }, { buffer: gatGuide.buf }, { buffer: gatBlur.buf }, { buffer: check.buf },
-     { buffer: packUniforms(['i32', 'i32', 'f32'], [gw, gh, white]) }],
-    groups(gw, gh));
-  gatBlur.buf.destroy();
-  const chk = new Float32Array(await gpu.readBack(check.buf, gw * gh * 16));
-  check.buf.destroy();
+  // quad average — see sr_guide_gat in burst/trust.js): the kernel law's
+  // noise parameter D has its transition band at λ1 ∈ [~0.1, ~3] in
+  // stabilized units, which only discriminates noise (λ1 ≈ 1 post-GAT-first)
+  // from structure if the guide's post-GAT noise is σ = 1/2, matching the
+  // reference implementation. The chain also carries the empirical VST
+  // calibration (see calibrateGatGains in burst/trust.js).
+  const { omega, calib } = await buildSrKernelCovariance(gpu, refPadded, refGuide,
+    { W, H, padX, padY, gw, gh, guideBlock, mosaic, cfa, alpha, beta, white, kernelParams: kParams, sigmaMin: KERNEL_SIGMA_MIN });
   refGuide.buf.destroy();
-  const calib = calibrateGatGains(chk, GAT_LUT_BINS);
-  lutA.destroy();
-  const lutB = gpu.storageFromData('sr-gat-lut-b', calib.gains);
-
-  // GAT pass 2 with the calibrated gains, then the tensor
-  gpu.dispatch('sr_guide_gat',
-    [{ buffer: refPadded.buf }, { buffer: gatGuide.buf }, { buffer: gatUniforms(GAT_LUT_BINS) }, { buffer: lutB }],
-    groups(gw, gh));
   if (options.debug) debugGat = calib;
-  const omega = new Plane(gpu.zeros('sr-omega', gw * gh * 16), gw, gh);
-  gpu.dispatch('sr_tensor',
-    [{ buffer: gatGuide.buf }, { buffer: omega.buf },
-     { buffer: packUniforms(
-       ['i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
-       [gw, gh, kParams.k_detail, kParams.k_denoise, kParams.d_th,
-        kParams.d_tr, kParams.k_stretch, kParams.k_shrink, KERNEL_SIGMA_MIN,
-        2 / guideBlock]) }],   // gradient units: guide px → Bayer per-2-sensor-px
-    groups(gw, gh));
-  gatGuide.buf.destroy();
-  lutB.destroy();
   if (options.debug) debugOmega = new Float32Array(await gpu.readBack(omega.buf, gw * gh * 16));
+
+  // SR trust reference state (shared object consumed by computeSrTrust)
+  const srTrustRef = {
+    refMeans, refVars, alpha, beta, white, gw, gh, nTilesX, nTilesY,
+    tileSensor, guideBlock, padX, padY,
+  };
 
   // LK inputs: reference gradients + per-tile Hessian (constant across frames)
   const { refGrad, hess } = buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile });
@@ -640,42 +460,8 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     await device.queue.onSubmittedWorkDone();
     const tLk = performance.now();
 
-    // motion prior (eq. 7-8) from the refined flow
-    const sMap = new Plane(gpu.zeros(`sr-s-${f}`, nTilesX * nTilesY * 8), nTilesX, nTilesY);
-    gpu.dispatch('sr_motion_s',
-      [{ buffer: flow.buf }, { buffer: sMap.buf },
-       { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'f32'],
-         [nTilesX, nTilesY, ROBUSTNESS.m_th / lkScale, ROBUSTNESS.s_static, ROBUSTNESS.s_motion]) }],
-      groups(nTilesX, nTilesY));
-
-    // comp guide → local means → monochrome robustness → 5×5 erosion
-    const compGuide = new Plane(gpu.zeros(`sr-guide-${f}`, gw * gh * 16), gw, gh);
-    gpu.dispatch('sr_guide',
-      [{ buffer: compPadded.buf }, { buffer: compGuide.buf }, { buffer: guideUniforms() }],
-      groups(gw, gh));
-    const compMeans = new Plane(gpu.zeros(`sr-means-${f}`, gw * gh * 16), gw, gh);
-    const compVars = new Plane(gpu.zeros(`sr-vars-${f}`, gw * gh * 16), gw, gh);
-    gpu.dispatch('sr_stats',
-      [{ buffer: compGuide.buf }, { buffer: compMeans.buf }, { buffer: compVars.buf },
-       { buffer: packUniforms(['i32', 'i32'], [gw, gh]) }],
-      groups(gw, gh));
-    compGuide.buf.destroy();
-    compVars.buf.destroy();
-    const rob = new Plane(gpu.zeros(`sr-rob-${f}`, gw * gh * 16), gw, gh);
-    gpu.dispatch('sr_robust',
-      [{ buffer: refMeans.buf }, { buffer: refVars.buf }, { buffer: compMeans.buf },
-       { buffer: flow.buf }, { buffer: sMap.buf }, { buffer: rob.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32'],
-         [gw, gh, nTilesX, nTilesY, tileSensor, lkScale, guideBlock, alpha, beta, white, ROBUSTNESS.t, padX, padY]) }],
-      groups(gw, gh));
-    compMeans.buf.destroy();
-    sMap.buf.destroy();
-    const robEroded = new Plane(gpu.zeros(`sr-robE-${f}`, gw * gh * 16), gw, gh);
-    gpu.dispatch('sr_erode',
-      [{ buffer: rob.buf }, { buffer: robEroded.buf },
-       { buffer: packUniforms(['i32', 'i32'], [gw, gh]) }],
-      groups(gw, gh));
-    rob.buf.destroy();
+    // motion prior + monochrome robustness + erosion (shared trust provider)
+    const robEroded = computeSrTrust(gpu, srTrustRef, compPadded, flow, { W, H, mosaic, cfa });
     await device.queue.onSubmittedWorkDone();
     const tRob = performance.now();
 

@@ -102,9 +102,6 @@ export function validatePlan(plan) {
   // freq, confirm the mismatch chain) internally — a foreign trust name is
   // only meaningful once the operator grows an injection port (phase 5/6).
   if (merge === 'weighted-average') {
-    if (align === 'pyramid+affineLocal') {
-      throw new Error(`aligner 'pyramid+affineLocal' seeds the LKR solver's affine+local field; merge 'weighted-average' has no affineLocal sampler (use 'pyramid' or 'pyramid+srLK')`);
-    }
     if (trust === 'lkrIterative') {
       throw new Error(`trust 'lkrIterative' is closed-loop inside the LKR solver and cannot feed 'weighted-average' (use a finished solve's pooled weights via a two-pass hybrid, or spatial/freqMismatch/srRhat)`);
     }
@@ -117,9 +114,10 @@ export function validatePlan(plan) {
   if (trust !== nativeTrust && trust !== 'none') {
     throw new Error(`merge '${merge}' consumes its intrinsic trust '${nativeTrust}', not '${trust}' (foreign trust injection is not implemented for this operator yet)`);
   }
-  if (align === 'pyramid+affineLocal' && merge !== 'lkr-hqs') {
-    throw new Error(`aligner 'pyramid+affineLocal' seeds the LKR solver's affine+local field; merge '${merge}' has no affineLocal sampler (use 'pyramid' or a float grid)`);
-  }
+  // 'pyramid+affineLocal' is sampled back onto the alignment grid
+  // (sampleAffineLocalGrids) for every merge: rounded integer grids for
+  // spatial/freq/SR-seed, packed float warp for weighted-average, and the
+  // solver's own seed for lkr-hqs.
   return plan;
 }
 
@@ -139,7 +137,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
       // Float aligner -> round to integer level-0 grids and feed the
       // operator's prealigned path (bit-identical warp/trust/merge).
       let opOpts = opts;
-      if (FLOAT_ALIGNERS.includes(plan.align)) {
+      if (FLOAT_ALIGNERS.includes(plan.align) || plan.align === 'pyramid+affineLocal') {
         opOpts = {
           ...opts,
           prealigned: await computeRoundedRefinedGrids(gpu, frames, {
@@ -155,9 +153,25 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
         : await alignMergeFrequencyDomain(gpu, frames, opOpts, onProgress);
       break;
     }
-    case 'sr-gather':
-      result = await alignMergeSuperres(gpu, frames, opts, onProgress);
+    case 'sr-gather': {
+      // affineLocal seeds SR via rounded sampled grids (then its usual
+      // int->float conversion + LK polish); other aligner labels alias to
+      // the operator's native pyramid+srLK pipeline.
+      let opOpts = opts;
+      if (plan.align === 'pyramid+affineLocal') {
+        opOpts = {
+          ...opts,
+          prealigned: await computeRoundedRefinedGrids(gpu, frames, {
+            align: plan.align,
+            tileSize: options.tileSize ?? 32,
+            searchDistance: options.searchDistance ?? 64,
+            prealigned: options.prealigned ?? null,
+          }),
+        };
+      }
+      result = await alignMergeSuperres(gpu, frames, opOpts, onProgress);
       break;
+    }
     case 'lkr-hqs':
       result = await alignMergeLkr(gpu, frames, opts, onProgress);
       break;

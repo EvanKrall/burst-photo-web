@@ -1520,6 +1520,9 @@ try {
         waSrTrust: makePlan({ align: 'pyramid', trust: 'srRhat', merge: 'weighted-average' }),
         roundedSrLKToSpatial: makePlan({ align: 'pyramid+srLK', trust: 'spatial', merge: 'spatial-pairwise' }),
         roundedGnToFreq: makePlan({ align: 'pyramid+gnRefine', trust: 'freqMismatch', merge: 'freq-wiener' }),
+        affineToSpatial: makePlan({ align: 'pyramid+affineLocal', trust: 'spatial', merge: 'spatial-pairwise' }),
+        affineToFreq: makePlan({ align: 'pyramid+affineLocal', trust: 'freqMismatch', merge: 'freq-wiener' }),
+        affineToWeighted: makePlan({ align: 'pyramid+affineLocal', trust: 'spatial', merge: 'weighted-average' }),
       };
       for (const [name, plan] of Object.entries(combos)) {
         const idRes = await mergeBurst(gpu, [ref, mkFrame()], plan, opts, null);
@@ -1852,6 +1855,18 @@ try {
       out.t20.roundedGnToFreq.identical.nonFinite === 0 && out.t20.roundedGnToFreq.identical.mean < 3
       && out.t20.roundedGnToFreq.shifted.mean < 6,
       JSON.stringify(out.t20.roundedGnToFreq));
+    check('T20 affine-local sampled -> spatial-pairwise: identical reproduces ref, shifted tracks',
+      out.t20.affineToSpatial.identical.nonFinite === 0 && out.t20.affineToSpatial.identical.mean < 3
+      && out.t20.affineToSpatial.shifted.mean < 5,
+      JSON.stringify(out.t20.affineToSpatial));
+    check('T20 affine-local sampled -> freq-wiener: identical reproduces ref, shifted tracks',
+      out.t20.affineToFreq.identical.nonFinite === 0 && out.t20.affineToFreq.identical.mean < 3
+      && out.t20.affineToFreq.shifted.mean < 6,
+      JSON.stringify(out.t20.affineToFreq));
+    check('T20 affine-local sampled -> weighted-average (packed warp): identical reproduces ref, shifted tracks',
+      out.t20.affineToWeighted.identical.nonFinite === 0 && out.t20.affineToWeighted.identical.mean < 3
+      && out.t20.affineToWeighted.shifted.mean < 8,
+      JSON.stringify(out.t20.affineToWeighted));
     check('T20 weighted-average merge is deterministic', out.t20.deterministic === true);
     check('T20 weighted-average rejects a moved subject better than a naive average',
       out.t20.subject.waErr < out.t20.subject.naiveErr * 0.6,

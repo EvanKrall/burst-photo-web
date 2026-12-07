@@ -446,6 +446,18 @@ export async function refineGridSubpixel(gpu, tex, { frame, refL0, downscale, ti
 // [{texels: Int32Array, w, h} | null]. `prealigned` (inspection grids)
 // seeds the refinement when supplied; otherwise a fresh pyramid search runs.
 export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null }) {
+  if (align === 'pyramid+affineLocal') {
+    const sampled = await sampleAffineLocalGrids(gpu, frames, { tileSize, searchDistance, prealigned });
+    const mosaic0 = frames[0].mosaic ?? 2;
+    const st = deriveAlignmentSetup(frames[0].width, frames[0].height, tileSize, searchDistance, mosaic0);
+    const gg = alignmentGridGeometry(
+      Math.floor((frames[0].width + 2 * st.padX) / mosaic0),
+      Math.floor((frames[0].height + 2 * st.padY) / mosaic0),
+      st.downscaleFactorArray, st.tileSizeArray);
+    return sampled.map((tex) => tex ? {
+      texels: Int32Array.from(tex, (v) => Math.round(v)), w: gg.nTilesX, h: gg.nTilesY,
+    } : null);
+  }
   if (align !== 'pyramid+srLK' && align !== 'pyramid+gnRefine') {
     throw new Error(`computeRoundedRefinedGrids: unsupported aligner '${align}'`);
   }
@@ -545,5 +557,127 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
 
   for (const p of refPyramid) p.buf.destroy();
   if (lkRef) { lkRef.refL0.buf.destroy(); lkRef.refGrad.buf.destroy(); lkRef.hess.buf.destroy(); }
+  return grids;
+}
+
+// ---- affine-local seed field sampling --------------------------------------
+
+// Sample the LKR seed field (global grid->affine fit + per-16px-block local
+// residuals, solver convention) back onto the alignment grid in grid
+// convention (d in level-0 px, warped(x) = comp(x + d)). The solver field
+// maps comp -> ref (q = u + total(u)); sampling at a ref node x inverts it
+// by fixed-point iteration (u <- x - total(u)), seeded with the node's own
+// grid displacement. Returns Float32Array level-0 texels per comparison
+// frame (entry 0 = null). This lets materialized/gather merges consume the
+// affine-local seed as an ordinary grid field; at the nodes themselves it
+// differs from the raw grid only where the local residual was clamped
+// (±localSeedMax around the affine prediction).
+export async function sampleAffineLocalGrids(gpu, frames, { tileSize, searchDistance, prealigned = null, localSeedMax: localSeedMaxOpt = null }) {
+  const mosaic = frames[0].mosaic ?? 2;
+  const W = frames[0].width, H = frames[0].height;
+  const setup = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
+  const { downscaleFactorArray, tileSizeArray, nLevels, padX, padY } = setup;
+  const downscale0 = downscaleFactorArray[0];
+  const geom = alignmentGridGeometry(
+    Math.floor((W + 2 * padX) / mosaic), Math.floor((H + 2 * padY) / mosaic),
+    downscaleFactorArray, tileSizeArray);
+  const { nTilesX, nTilesY, halfTile } = geom;
+  // seed helpers need PADDED SENSOR dims for node centers (see LKR)
+  const geomForSeeds = { ...geom, paddedW: W + 2 * padX, paddedH: H + 2 * padY };
+  const xtrans = downscale0 !== 2;
+  const centersX = gridNodes(nTilesX, halfTile, geomForSeeds.paddedW, xtrans).centers;
+  const centersY = gridNodes(nTilesY, halfTile, geomForSeeds.paddedH, xtrans).centers;
+  const localSeedMax = Math.max(4, Math.min(searchDistance,
+    Number.isFinite(localSeedMaxOpt) ? localSeedMaxOpt : 32));
+  const meanBlack = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
+
+  // LKR solve-tile schedule (512 px tiles, 32 px overlap; seed-only sampling
+  // uses the ~1 alignment like the plain solve)
+  const tileEdge = Math.min(512, W, H) & ~1;
+  const ov = Math.min(32, tileEdge >> 2) & ~1;
+  const step = tileEdge - ov;
+  const starts = (len) => {
+    const v = [];
+    if (len <= tileEdge) { v.push(0); return v; }
+    for (let q = 0; q + tileEdge < len; q += step) v.push(q);
+    v.push(len - tileEdge);
+    return v;
+  };
+  const jobs = [];
+  for (const gy of starts(H)) for (const gx of starts(W)) jobs.push({ gx, gy });
+  const BLOCK = 16;
+  const nblocks = Math.ceil(tileEdge / BLOCK);
+
+  const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
+  const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, meanBlack(frames[0]));
+  refPadded.buf.destroy();
+
+  const grids = new Array(frames.length).fill(null);
+  for (let f = 1; f < frames.length; f++) {
+    const comp = frames[f];
+    const pre = prealigned ? prealigned[f] : null;
+    let texInt = pre?.texels ?? null;
+    if (pre && (pre.w !== nTilesX || pre.h !== nTilesY)) {
+      throw new Error(`affine-local sampling: prealigned grid ${pre.w}×${pre.h} does not match the derived tile grid ${nTilesX}×${nTilesY}`);
+    }
+    if (!texInt) {
+      const compPadded = await prepareFrame(gpu, comp, padX, padY);
+      const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
+        nLevels, downscaleFactorArray, tileSizeArray,
+        compBlackMean: meanBlack(comp), skipWarp: true,
+      });
+      texInt = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
+      alignment.buf.destroy();
+      compPadded.buf.destroy();
+    }
+    const A = gridAffineSeed(texInt, geomForSeeds, padX, padY);
+    const dlocCache = new Map();
+    const dlocForTile = (ji) => {
+      if (!dlocCache.has(ji)) {
+        const { gx, gy } = jobs[ji];
+        dlocCache.set(ji, localFieldSeed(texInt, A, geomForSeeds, {
+          gx, gy, tileEdge, block: BLOCK, padX, padY, localSeedMax, nblocks,
+        }));
+      }
+      return dlocCache.get(ji);
+    };
+    const totalAt = (ux, uy) => {
+      // nearest tile center (Voronoi, mirroring lkrMotionAt)
+      let ji = 0, best = Infinity;
+      for (let j = 0; j < jobs.length; j++) {
+        const dx = jobs[j].gx + tileEdge / 2 - ux, dy = jobs[j].gy + tileEdge / 2 - uy;
+        const d = dx * dx + dy * dy;
+        if (d < best) { best = d; ji = j; }
+      }
+      const { gx, gy } = jobs[ji];
+      const ulx = ux - gx, uly = uy - gy;
+      const bx = Math.min(nblocks - 1, Math.max(0, Math.floor(ulx / BLOCK)));
+      const by = Math.min(nblocks - 1, Math.max(0, Math.floor(uly / BLOCK)));
+      const dl = dlocForTile(ji);
+      const o = (by * nblocks + bx) * 2;
+      const tx = A[0] * gx + A[1] * gy + A[2] - gx;
+      const ty = A[3] * gx + A[4] * gy + A[5] - gy;
+      return [
+        (A[0] - 1) * ulx + A[1] * uly + tx + dl[o],
+        A[3] * ulx + (A[4] - 1) * uly + ty + dl[o + 1],
+      ];
+    };
+    const out = new Float32Array(nTilesX * nTilesY * 2);
+    for (let ny = 0; ny < nTilesY; ny++) {
+      for (let nx = 0; nx < nTilesX; nx++) {
+        const x = centersX[nx] - padX, y = centersY[ny] - padY;
+        const gi = (ny * nTilesX + nx) * 2;
+        let ux = x + texInt[gi] * downscale0, uy = y + texInt[gi + 1] * downscale0;
+        for (let it = 0; it < 3; it++) {
+          const [tx, ty] = totalAt(ux, uy);
+          ux = x - tx; uy = y - ty;
+        }
+        out[gi] = (ux - x) / downscale0;
+        out[gi + 1] = (uy - y) / downscale0;
+      }
+    }
+    grids[f] = out;
+  }
+  for (const p of refPyramid) p.buf.destroy();
   return grids;
 }

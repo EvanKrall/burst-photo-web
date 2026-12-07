@@ -24,7 +24,7 @@ import {
 } from './setup.js';
 import {
   buildPyramid, alignTextureEx, warpWithGrid, buildLKGradHess,
-  intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlowLK,
+  intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlowLK, sampleAffineLocalGrids,
 } from './align.js';
 import {
   buildSpatialRefState, computeSpatialWeight, buildFrequencyMaskState,
@@ -50,8 +50,8 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
   const mosaic = frames[0].mosaic ?? 2;
   const align = options.plan?.align ?? options.align ?? 'pyramid';
   const trustKind = options.plan?.trust ?? options.trust ?? 'spatial';
-  if (align !== 'pyramid' && align !== 'pyramid+srLK') {
-    throw new Error(`weighted-average merge: aligner '${align}' is not supported (use 'pyramid' or 'pyramid+srLK')`);
+  if (align !== 'pyramid' && align !== 'pyramid+srLK' && align !== 'pyramid+affineLocal') {
+    throw new Error(`weighted-average merge: aligner '${align}' is not supported (use 'pyramid', 'pyramid+srLK' or 'pyramid+affineLocal')`);
   }
   if (!['spatial', 'freqMismatch', 'srRhat', 'none'].includes(trustKind)) {
     throw new Error(`weighted-average merge: trust '${trustKind}' is not supported (use spatial | freqMismatch | srRhat | none)`);
@@ -112,6 +112,13 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
   }
 
   const prealigned = options.prealigned ?? null;
+  // affine-local seed field sampled to level-0 grids (converted to LK units
+  // at upload below so the packed warp and srRhat trust share one scale)
+  const affineSampled = align === 'pyramid+affineLocal'
+    ? await sampleAffineLocalGrids(gpu, frames, {
+        tileSize: options.tileSize, searchDistance: options.searchDistance,
+        prealigned, localSeedMax: options.localSeedMax ?? null,
+      }) : null;
   const frameTimings = [];
   for (let f = 1; f < nImages; f++) {
     const tf0 = performance.now();
@@ -129,7 +136,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
       return refined;
     };
 
-    if (floatAlign) {
+    if (floatAlign || align === 'pyramid+affineLocal') {
       let gridFloat;
       if (pre) {
         if (pre.w !== nTilesX || pre.h !== nTilesY) {
@@ -144,7 +151,13 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
         gridFloat = intGridPlaneToFloatFlow(gpu, grid32, lkRatio, `wa-grid-${f}`);
         grid32.buf.destroy();
       }
-      flow = refineFlow(gridFloat);
+      if (floatAlign) {
+        flow = refineFlow(gridFloat);
+      } else {
+        // sampled level-0 texels -> LK units (packed warp + srRhat trust)
+        const texLK = Float32Array.from(affineSampled[f], (v) => v * lkRatio);
+        flow = new Plane(gpu.storageFromData(`wa-affine-${f}`, texLK), nTilesX, nTilesY, 'vec2f');
+      }
       // packed-channel warp: convert padded mosaic -> packed planes, warp
       // per phase plane, unpack. Zero flow is exact; fractional flow never
       // mixes CFA phases.

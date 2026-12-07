@@ -1155,6 +1155,44 @@ try {
   check('pass 2: Merged view re-rendered without blanking', mergedCanvas > 0.9,
     `lit=${(mergedCanvas * 100).toFixed(0)}%`);
 
+  // ---- crop-to-subject merge (the pass-2 burst is still loaded) ----
+  // Tick "Crop to subject" (the subject area is still the default centered half →
+  // sensor rect 64..192 on the 256px frames) and merge: the crop geometry must
+  // propagate to the merged payload, the DNG log line + filename, and the Merged
+  // view's info label.
+  await page.click('#inspCrop');
+  await page.click('#inspMerge');
+  await page.waitForFunction(() =>
+    document.getElementById('log').textContent.includes('Crop: merging'), { timeout: 180000 });
+  await page.waitForFunction(() => {
+    const b = document.getElementById('inspMergedMode');
+    return b && !b.hidden && b.classList.contains('active') && !document.getElementById('inspectorPane').hidden
+      && document.getElementById('inspInfoLine').textContent.includes('CROP');
+  }, { timeout: 60000 });
+  const cropMerge = await page.evaluate(() => {
+    const m = window.__inspector.mergedResult;
+    const line = document.getElementById('log').textContent.split('\n').findLast((l) => l.includes('DNG written'));
+    return {
+      crop: m.crop, width: m.width, height: m.height,
+      downloadName: document.getElementById('download').download,
+      dngLog: line,
+      info: document.getElementById('inspInfoLine').textContent,
+    };
+  });
+  check('crop merge: payload carries the sensor-px crop rect',
+    cropMerge.crop?.x0 === 64 && cropMerge.crop?.y0 === 64
+      && cropMerge.crop?.x1 === 192 && cropMerge.crop?.y1 === 192
+      && cropMerge.crop?.fullWidth === 256 && cropMerge.crop?.fullHeight === 256
+      && cropMerge.width === 128 && cropMerge.height === 128,
+    JSON.stringify(cropMerge.crop));
+  check('crop merge: DNG filename + log record crop size/origin',
+    /_crop128x128_64-64\.dng$/.test(cropMerge.downloadName)
+      && cropMerge.dngLog?.includes('— crop 128×128 of 256×256 at (x 64, y 64)'),
+    `${cropMerge.downloadName} — ${cropMerge.dngLog?.trim()}`);
+  check('crop merge: Merged view labels the crop',
+    cropMerge.info.includes('· CROP 128×128 of 256×256 at (x 64, y 64)'),
+    cropMerge.info.slice(0, 110));
+
   check('no page errors during e2e run', pageErrors.length === 0,
     pageErrors.slice(0, 3).join(' | '));
 } catch (err) {

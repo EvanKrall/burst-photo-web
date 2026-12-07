@@ -652,8 +652,10 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     srDiagnostics: result.srDiagnostics,
     kernelParams: result.kernelParams,
     exif,
-    // sensor-px rect of the frame this result covers (null = whole frame); the DNG
-    // writer tags it as a DefaultCrop-origin image and the inspector labels it
+    // sensor-px rect of the frame this result covers (null = whole frame). The DNG
+    // is written as a standalone image at the crop's own size (no DefaultCrop tags —
+    // see src/dng_writer.js); the crop's place on the sensor travels in the DNG
+    // filename (via payload.crop in processBurst) and the inspector's Merged label
     crop,
     // how this result was produced — the Merged-view region update reproduces it
     // frameIndices is MERGE order — reference first, matching the frames the merge

@@ -375,12 +375,15 @@ async function main() {
     const wrap = document.getElementById('inspImageWrap');
     const imgW = insp.state.mode === 'merged' && insp.mergedResult ? insp.mergedResult.width : insp.session.width;
     const b = badge.getBoundingClientRect(), w = wrap.getBoundingClientRect();
+    const ov = document.getElementById('inspOverlay');
     return {
       text: badge.textContent, dpr: window.devicePixelRatio || 1,
       expected: Math.round(holder.clientWidth / imgW * (window.devicePixelRatio || 1) * 100),
       parentId: badge.parentElement?.id,
       rightGap: (w.left + wrap.clientWidth) - b.right,
       bottomGap: (w.top + wrap.clientHeight) - b.bottom,
+      overlayParentId: ov.parentElement?.id,
+      clipOverflow: getComputedStyle(ov.parentElement).overflow,
     };
   })()`);
   check('zoom badge shows true magnification % (device px, incl. retina dpr)',
@@ -388,7 +391,8 @@ async function main() {
     JSON.stringify(zoomPct));
   check('zoom badge pinned to viewer bottom-right as sibling of the scroller',
     zoomPct?.parentId === 'inspMain'
-      && Math.abs(zoomPct.rightGap - 10) <= 1.5 && Math.abs(zoomPct.bottomGap - 10) <= 1.5,
+      && Math.abs(zoomPct.rightGap - 10) <= 1.5 && Math.abs(zoomPct.bottomGap - 10) <= 1.5
+      && zoomPct.overlayParentId === 'inspOverlayClip' && zoomPct.clipOverflow === 'hidden',
     JSON.stringify(zoomPct));
 
   // ---- 3. pinch/wheel handling with synthetic events (real pinch stream: recorder.mjs) ----

@@ -483,18 +483,26 @@ try {
   // put while the content bounces beneath it.)
   const overlayGeom = await page.evaluate(() => {
     const ov = document.getElementById('inspOverlay');
+    const clip = document.getElementById('inspOverlayClip');
     const wrap = document.getElementById('inspImageWrap');
-    const r = ov.getBoundingClientRect(), w = wrap.getBoundingClientRect();
+    const r = ov.getBoundingClientRect(), w = wrap.getBoundingClientRect(), c = clip.getBoundingClientRect();
     return {
       position: getComputedStyle(ov).position,
       parentId: ov.parentElement?.id,
+      clipParentId: clip.parentElement?.id,
+      clipOverflow: getComputedStyle(clip).overflow,
+      clipDx: c.left - w.left, clipDy: c.top - w.top,
+      clipWDiff: c.width - wrap.clientWidth, clipHDiff: c.height - wrap.clientHeight,
       insideWrap: wrap.contains(ov),
       dx: r.left - w.left, dy: r.top - w.top,
       wDiff: r.width - wrap.clientWidth, hDiff: r.height - wrap.clientHeight,
     };
   });
-  check('overlay canvas exactly overlays the viewer (absolute sibling of the scroller)',
-    overlayGeom.position === 'absolute' && overlayGeom.parentId === 'inspMain' && !overlayGeom.insideWrap
+  check('overlay canvas exactly overlays the viewer, clipped to it (absolute sibling of the scroller)',
+    overlayGeom.position === 'absolute' && overlayGeom.parentId === 'inspOverlayClip'
+      && overlayGeom.clipParentId === 'inspMain' && overlayGeom.clipOverflow === 'hidden' && !overlayGeom.insideWrap
+      && Math.abs(overlayGeom.clipDx) <= 1 && Math.abs(overlayGeom.clipDy) <= 1
+      && overlayGeom.clipWDiff === 0 && overlayGeom.clipHDiff === 0
       && Math.abs(overlayGeom.dx) <= 1 && Math.abs(overlayGeom.dy) <= 1
       && overlayGeom.wDiff === 0 && overlayGeom.hDiff === 0,
     JSON.stringify(overlayGeom));

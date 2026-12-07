@@ -129,6 +129,7 @@ export class InspectorUI {
       canvas: $('inspCanvas'),
       previewCanvas: $('inspPreviewCanvas'),
       overlay: $('inspOverlay'),
+      overlayClip: $('inspOverlayClip'),
       zoomBadge: $('inspZoomBadge'),
       spinner: $('inspSpinner'),
       statsLine: $('inspStatsLine'),
@@ -1426,20 +1427,29 @@ export class InspectorUI {
    *  in-holder overlay at the scroll offset did (stale scroll offsets stayed
    *  reachable after the content shrank), and a viewport-sized backing store
    *  avoids the canvas-size limits a whole-image-extent overlay would hit at
-   *  high zoom. */
+   *  high zoom. The canvas sits inside an overflow:hidden clip wrapper sized
+   *  to the same box: the gesture/wheel preview transform scales the canvas,
+   *  and without the clip its painting would spill over the surrounding UI
+   *  outside the viewer (the holder, inside the scroller, is clipped by the
+   *  wrap itself). */
   positionOverlay() {
     const wrap = this.el.imageWrap;
     const o = this.el.overlay;
+    const clip = this.el.overlayClip;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(1, wrap.clientWidth), h = Math.max(1, wrap.clientHeight);
     const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
     if (o.width !== bw) o.width = bw;
     if (o.height !== bh) o.height = bh;
+    clip.style.left = `${wrap.offsetLeft}px`;
+    clip.style.top = `${wrap.offsetTop}px`;
+    clip.style.width = `${w}px`;
+    clip.style.height = `${h}px`;
     o.style.position = 'absolute';
     o.style.width = `${w}px`;
     o.style.height = `${h}px`;
-    o.style.left = `${wrap.offsetLeft}px`;
-    o.style.top = `${wrap.offsetTop}px`;
+    o.style.left = '0px';
+    o.style.top = '0px';
     // The zoom badge is likewise a sibling of the scroller pinned to the
     // viewer's bottom-right corner (inside #inspMain, whose right/bottom edges
     // are the wrap's; the wrap's scrollbar gutter is added to the 10px inset).

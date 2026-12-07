@@ -175,8 +175,11 @@
     #inspCanvas, #inspOverlay { position: absolute; left: 0; top: 0; display: block; }
     /* the overlay is an absolutely-positioned sibling of the scroll wrap (see
        src/inspector.js positionOverlay): exactly the viewer's box, outside the
-       scroller, so page scroll/overscroll moves it together with the image */
-    #inspOverlay { cursor: crosshair; width: 0; height: 0; touch-action: none; }
+       scroller, so page scroll/overscroll moves it together with the image.
+       The clip wrapper (overflow:hidden, viewer-sized) keeps the gesture
+       preview transform from painting strokes over the surrounding UI. */
+    #inspOverlayClip { position: absolute; overflow: hidden; pointer-events: none; width: 0; height: 0; }
+    #inspOverlay { cursor: crosshair; width: 0; height: 0; touch-action: none; pointer-events: auto; }
     #inspCanvasHolder.pixelated #inspCanvas { image-rendering: pixelated; }
     /* full-frame preview bitmap swapped in only during a gesture pinch at
        cropped zoom (see inspector.js gesture handlers); hidden otherwise */
@@ -399,7 +402,7 @@
             </div>
             <div id="inspSpinner" hidden>rendering…</div>
           </div>
-          <canvas id="inspOverlay"></canvas>
+          <div id="inspOverlayClip"><canvas id="inspOverlay"></canvas></div>
           <div id="inspZoomBadge" hidden></div>
         </div>
         <div id="inspStatsBar">

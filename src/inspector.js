@@ -480,7 +480,7 @@ export class InspectorUI {
     const overlay = el.overlay;
     overlay.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
-      overlay.setPointerCapture(e.pointerId);
+      try { overlay.setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer */ }
       const rect = this.fittedRect();
       const pos = this.overlayPos(e);
       drag = { startX: pos.x, startY: pos.y, isRoi: false, liveRect: null,
@@ -587,21 +587,25 @@ export class InspectorUI {
     // sec, scale sweeping 1→4+ in ~300ms on a fast pinch), so element-targeted
     // bubble listeners on the overlay/wrap miss them entirely.
     //
-    // Crucially, gesturechange only RECORDS the latest scale (plus a HUD
-    // readout in the zoom badge); the zoom itself is applied once at
-    // gestureend. Calling setZoom on every event changes layout/scroll ~120×/
-    // sec, which either cancels Safari's gesture recognition mid-pinch or
+    // Crucially, gesturechange never calls setZoom (layout/scroll/render work
+    // ~120×/sec either cancels Safari's gesture recognition mid-pinch or
     // saturates the main thread past event delivery — measured result was
-    // ~10% zoom per pinch instead of the finger-scale amount. With no layout
-    // changes during the gesture, the full stream arrives (as in the recorder
-    // page) and the single apply at gestureend lands the full amount; the HUD
-    // shows the prospective zoom meanwhile. gestureActive suppresses the
-    // concurrent ctrl+wheel stream in onWheel.
+    // ~10% zoom per pinch). Instead it RECORDS the latest scale and shows a
+    // live preview via CSS transform only (compositor scale of the holder +
+    // overlay about the pinch point — no layout, no renders start), and the
+    // real zoom is applied once at gestureend, where the preview is removed
+    // and setZoom lands on the same visual geometry. The zoom badge shows the
+    // prospective zoom meanwhile. gestureActive suppresses the concurrent
+    // ctrl+wheel stream in onWheel.
     let gestureStartZoom = null;
     let gestureLatestScale = null;
     const inViewer = (e) => {
       const r = el.imageWrap.getBoundingClientRect();
       return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    };
+    const clearGesturePreview = () => {
+      el.holder.style.transform = '';
+      el.overlay.style.transform = '';
     };
     const onGestureStart = (e) => {
       if (!inViewer(e)) return;
@@ -609,6 +613,14 @@ export class InspectorUI {
       gestureActive = true;
       gestureStartZoom = this.state.zoom;
       gestureLatestScale = Number.isFinite(e.scale) && e.scale > 0 ? e.scale : 1;
+      // preview anchors: pinch point in holder coords (for the holder) and in
+      // viewport coords (for the overlay, which covers the viewport box)
+      const r = el.imageWrap.getBoundingClientRect();
+      const vx = e.clientX - r.left, vy = e.clientY - r.top;
+      const cx = vx + el.imageWrap.scrollLeft - el.holder.offsetLeft;
+      const cy = vy + el.imageWrap.scrollTop - el.holder.offsetTop;
+      el.holder.style.transformOrigin = `${cx}px ${cy}px`;
+      el.overlay.style.transformOrigin = `${vx}px ${vy}px`;
     };
     const onGestureChange = (e) => {
       if (!inViewer(e) || gestureStartZoom == null) return;
@@ -617,6 +629,9 @@ export class InspectorUI {
       if (Number.isFinite(e.scale) && e.scale > 0) {
         gestureLatestScale = e.scale;
         const prospective = clamp(gestureStartZoom * e.scale, 1, 64);
+        const preview = `scale(${prospective / gestureStartZoom})`;
+        el.holder.style.transform = preview;
+        el.overlay.style.transform = preview;
         el.zoomBadge.hidden = false;
         el.zoomBadge.textContent = `×${prospective.toFixed(1)} (pinch)`;
       }
@@ -628,6 +643,7 @@ export class InspectorUI {
       const scale = gestureLatestScale;
       gestureStartZoom = null;
       gestureLatestScale = null;
+      clearGesturePreview();
       if (startZoom != null && scale != null) {
         this.setZoom(clamp(startZoom * scale, 1, 64), e);
       }
@@ -635,6 +651,48 @@ export class InspectorUI {
     document.addEventListener('gesturestart', onGestureStart, { capture: true, passive: false, signal });
     document.addEventListener('gesturechange', onGestureChange, { capture: true, passive: false, signal });
     document.addEventListener('gestureend', onGestureEnd, { capture: true, passive: false, signal });
+
+    // Touchscreen pinch (Pointer Events, touch pointers only): zoom =
+    // zoomAtStart × currentFingerDistance / initialFingerDistance about the
+    // midpoint — applied live (touch pointer streams are not cancelled by
+    // layout changes the way Safari's gesture recognition is). Trackpad
+    // pinch never produces these (it is the gesture path above — a recorded
+    // Safari trackpad pinch contained zero touch/pointer events), so this is
+    // purely additive for touch devices. A second finger cancels any ROI
+    // drag in progress. (#inspOverlay has touch-action:none in CSS.)
+    const touchPinch = new Map(); // pointerId -> {x, y} client coords
+    let touchPinchStart = null; // {zoom, dist, cx, cy} at the second finger
+    el.overlay.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'touch') return;
+      touchPinch.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touchPinch.size === 2) {
+        const [a, b] = [...touchPinch.values()];
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        if (dist > 0) {
+          touchPinchStart = { zoom: this.state.zoom, dist, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
+          drag = null; // cancel any single-finger ROI drag
+          this.drawOverlay();
+        }
+      }
+    }, { signal });
+    el.overlay.addEventListener('pointermove', (e) => {
+      if (!touchPinch.has(e.pointerId)) return;
+      touchPinch.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touchPinchStart && touchPinch.size >= 2) {
+        const [a, b] = [...touchPinch.values()];
+        const d = Math.hypot(a.x - b.x, a.y - b.y);
+        if (d > 0) {
+          this.setZoom(clamp(touchPinchStart.zoom * d / touchPinchStart.dist, 1, 64),
+            { clientX: touchPinchStart.cx, clientY: touchPinchStart.cy });
+        }
+      }
+    }, { signal });
+    const endTouchPinch = (e) => {
+      touchPinch.delete(e.pointerId);
+      if (touchPinch.size < 2) touchPinchStart = null;
+    };
+    el.overlay.addEventListener('pointerup', endTouchPinch, { signal });
+    el.overlay.addEventListener('pointercancel', endTouchPinch, { signal });
 
     // when zoomed, the canvas covers only the visible crop — pan must re-render around
     // the new area (cheap: pane-sized box-average of the cached full-res develop)
@@ -683,6 +741,9 @@ export class InspectorUI {
   destroy() {
     if (this.paneObserver) this.paneObserver.disconnect();
     this.listeners?.abort(); // removes every DOM listener bound in bindEvents
+    // clear any in-flight gesture preview (the DOM elements outlive this view)
+    if (this.el.holder) this.el.holder.style.transform = '';
+    if (this.el.overlay) this.el.overlay.style.transform = '';
     window.removeEventListener('keydown', this.keyHandler); // legacy no-op, kept for safety
     this.aborted = true;
   }

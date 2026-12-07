@@ -674,7 +674,8 @@ try {
     insp.setZoom(1);
     const preventedStart = fire('gesturestart');
     fire('gesturechange', 2);
-    const duringGesture = insp.state.zoom; // zoom is deferred until gestureend
+    const duringGesture = insp.state.zoom; // real zoom deferred until gestureend…
+    const transformDuring = document.getElementById('inspCanvasHolder').style.transform; // …but previewed live via transform
     ov.dispatchEvent(new WheelEvent('wheel', {
       bubbles: true, cancelable: true, ctrlKey: true, deltaY: -40,
       clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
@@ -683,13 +684,30 @@ try {
     fire('gesturechange', 3);
     fire('gestureend');
     const afterEnd = insp.state.zoom;
+    const transformAfter = document.getElementById('inspCanvasHolder').style.transform;
+    // touchscreen pinch (Pointer Events): startZoom × current/initial distance
+    const firePointer = (type, id, x, y) => ov.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, cancelable: true, pointerId: id, pointerType: 'touch', clientX: x, clientY: y,
+    }));
+    const pcx = r.left + r.width / 2, pcy = r.top + r.height / 2;
     insp.setZoom(1);
-    return { preventedStart, duringGesture, afterWheelDuringGesture, afterEnd };
+    firePointer('pointerdown', 11, pcx - 50, pcy);
+    firePointer('pointerdown', 12, pcx + 50, pcy);
+    firePointer('pointermove', 12, pcx + 150, pcy); // distance 100 → 200
+    const touchPinchZoom = insp.state.zoom;
+    firePointer('pointerup', 12, pcx + 150, pcy);
+    firePointer('pointerup', 11, pcx - 50, pcy);
+    insp.setZoom(1);
+    return { preventedStart, duringGesture, transformDuring, afterWheelDuringGesture, afterEnd, transformAfter, touchPinchZoom };
   });
-  check('Safari gesture pinch applies start × scale at gestureend, ctrl-wheel during it ignored',
+  check('Safari gesture pinch previews via transform, applies start × scale at gestureend, ctrl-wheel during it ignored',
     gestureZoom.preventedStart && gestureZoom.duringGesture === 1
-      && gestureZoom.afterWheelDuringGesture === 1 && gestureZoom.afterEnd === 3,
+      && gestureZoom.transformDuring === 'scale(2)'
+      && gestureZoom.afterWheelDuringGesture === 1 && gestureZoom.afterEnd === 3
+      && gestureZoom.transformAfter === '',
     JSON.stringify(gestureZoom));
+  check('touch pointer pinch zooms by finger-distance ratio',
+    gestureZoom.touchPinchZoom === 2, JSON.stringify(gestureZoom));
   await new Promise((r) => setTimeout(r, 300));
   await new Promise((r) => setTimeout(r, 300));
 

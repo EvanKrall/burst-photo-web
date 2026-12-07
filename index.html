@@ -176,7 +176,7 @@
     /* the overlay is an absolutely-positioned sibling of the scroll wrap (see
        src/inspector.js positionOverlay): exactly the viewer's box, outside the
        scroller, so page scroll/overscroll moves it together with the image */
-    #inspOverlay { cursor: crosshair; width: 0; height: 0; }
+    #inspOverlay { cursor: crosshair; width: 0; height: 0; touch-action: none; }
     #inspCanvasHolder.pixelated #inspCanvas { image-rendering: pixelated; }
     #inspZoomBadge {
       position: absolute; right: 10px; bottom: 10px; font-size: 0.68rem; color: #fff;

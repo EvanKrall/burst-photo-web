@@ -392,20 +392,34 @@ async function main() {
     };
     const preventedStart = fire('gesturestart');
     fire('gesturechange', 2.5);
-    const duringGesture = insp.state.zoom; // deferred until gestureend
+    const duringGesture = insp.state.zoom; // deferred until gestureend…
+    const transformDuring = document.getElementById('inspCanvasHolder').style.transform; // …previewed via transform
     ov.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -40, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
     const wheelDuringGesture = insp.state.zoom;
     fire('gestureend');
     const gestureZoom = insp.state.zoom;
+    // touchscreen pinch (Pointer Events): startZoom × current/initial distance
+    const firePointer = (type, id, x, y) => ov.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, cancelable: true, pointerId: id, pointerType: 'touch', clientX: x, clientY: y,
+    }));
     insp.setZoom(1);
-    return { plain, ctrl, preventedStart, duringGesture, gestureZoom, wheelDuringGesture };
+    firePointer('pointerdown', 11, r.left + r.width / 2 - 50, r.top + r.height / 2);
+    firePointer('pointerdown', 12, r.left + r.width / 2 + 50, r.top + r.height / 2);
+    firePointer('pointermove', 12, r.left + r.width / 2 + 150, r.top + r.height / 2);
+    const touchPinchZoom = insp.state.zoom;
+    firePointer('pointerup', 12, r.left + r.width / 2 + 150, r.top + r.height / 2);
+    firePointer('pointerup', 11, r.left + r.width / 2 - 50, r.top + r.height / 2);
+    insp.setZoom(1);
+    return { plain, ctrl, preventedStart, duringGesture, transformDuring, gestureZoom, wheelDuringGesture, touchPinchZoom };
   }`);
   console.log('wheel/gesture:', JSON.stringify(wheelModes)?.slice(0, 1200));
   check('plain wheel zooms (scroll-to-zoom on)', wheelModes?.plain?.zoom > 1 && wheelModes.plain.prevented === true);
   check('ctrl+wheel zooms', wheelModes?.ctrl?.zoom > 1 && wheelModes.ctrl.prevented === true);
-  check('gesture events apply start × scale at gestureend, suppress ctrl+wheel mid-gesture',
+  check('gesture events preview via transform, apply start × scale at gestureend, suppress ctrl+wheel',
     wheelModes?.preventedStart === true && wheelModes.duringGesture === 1
-      && wheelModes.wheelDuringGesture === 1 && wheelModes.gestureZoom === 2.5,
+      && wheelModes.transformDuring === 'scale(2.5)'
+      && wheelModes.wheelDuringGesture === 1 && wheelModes.gestureZoom === 2.5
+      && wheelModes.touchPinchZoom === 2,
     JSON.stringify(wheelModes));
 
   // NOTE: recording a REAL trackpad pinch cannot happen through this

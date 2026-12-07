@@ -658,7 +658,7 @@ export class InspectorUI {
         if (gestureActive) return;
         // pinch deltas are small and frequent; gentler gain than notch steps,
         // clamped per event so a coarse delta can't jump the zoom
-        const factor = clamp(Math.exp(-e.deltaY * (isSafari ? 0.015 : 0.005)), 1 / 1.4, 1.4);
+        const factor = clamp(Math.exp(-e.deltaY * (isSafari ? 0.015 : 0.010)), 1 / 1.4, 1.4);
         applyWheelZoom(e, factor);
       } else if (this.state.scrollToZoom) {
         e.preventDefault();

@@ -581,16 +581,24 @@ export class InspectorUI {
     el.imageWrap.addEventListener('wheel', onWheel, { passive: false, signal });
     el.overlay.addEventListener('wheel', onWheel, { passive: false, signal });
     // Safari trackpad pinch: proprietary gesture events with a cumulative scale
-    // (1 at gesturestart) — the authoritative path there (absolute zoom tracks
-    // the fingers regardless of event rate). preventDefault stops page zoom.
-    // Listened for at DOCUMENT CAPTURE, filtered to the viewer rect: recorded
-    // real Safari pinches arrive as ~120 gesturechange/sec with scale sweeping
-    // 1→4 in ~300ms, yet element-targeted listeners on the overlay/wrap only
-    // caught a trickle of them (pinch felt far too slow) — Safari does not
-    // reliably deliver gesture events to bubble-phase element listeners over
-    // the viewer (canvas), while a capture listener sees the full stream.
-    // gestureActive suppresses the concurrent ctrl+wheel stream in onWheel.
+    // (1 at gesturestart) — the authoritative path there. preventDefault stops
+    // page zoom. Listened for at DOCUMENT CAPTURE, filtered to the viewer rect:
+    // recorded real Safari pinches are document-targeted (~120 gesturechange/
+    // sec, scale sweeping 1→4+ in ~300ms on a fast pinch), so element-targeted
+    // bubble listeners on the overlay/wrap miss them entirely.
+    //
+    // Crucially, gesturechange only RECORDS the latest scale (plus a HUD
+    // readout in the zoom badge); the zoom itself is applied once at
+    // gestureend. Calling setZoom on every event changes layout/scroll ~120×/
+    // sec, which either cancels Safari's gesture recognition mid-pinch or
+    // saturates the main thread past event delivery — measured result was
+    // ~10% zoom per pinch instead of the finger-scale amount. With no layout
+    // changes during the gesture, the full stream arrives (as in the recorder
+    // page) and the single apply at gestureend lands the full amount; the HUD
+    // shows the prospective zoom meanwhile. gestureActive suppresses the
+    // concurrent ctrl+wheel stream in onWheel.
     let gestureStartZoom = null;
+    let gestureLatestScale = null;
     const inViewer = (e) => {
       const r = el.imageWrap.getBoundingClientRect();
       return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
@@ -599,21 +607,30 @@ export class InspectorUI {
       if (!inViewer(e)) return;
       e.preventDefault();
       gestureActive = true;
-      if (gestureStartZoom == null) gestureStartZoom = this.state.zoom;
+      gestureStartZoom = this.state.zoom;
+      gestureLatestScale = Number.isFinite(e.scale) && e.scale > 0 ? e.scale : 1;
     };
     const onGestureChange = (e) => {
-      if (!inViewer(e)) return;
+      if (!inViewer(e) || gestureStartZoom == null) return;
       e.preventDefault();
       gestureActive = true;
-      if (gestureStartZoom == null) gestureStartZoom = this.state.zoom;
       if (Number.isFinite(e.scale) && e.scale > 0) {
-        this.setZoom(clamp(gestureStartZoom * e.scale, 1, 64), e);
+        gestureLatestScale = e.scale;
+        const prospective = clamp(gestureStartZoom * e.scale, 1, 64);
+        el.zoomBadge.hidden = false;
+        el.zoomBadge.textContent = `×${prospective.toFixed(1)} (pinch)`;
       }
     };
     const onGestureEnd = (e) => {
       e.preventDefault();
       gestureActive = false;
+      const startZoom = gestureStartZoom;
+      const scale = gestureLatestScale;
       gestureStartZoom = null;
+      gestureLatestScale = null;
+      if (startZoom != null && scale != null) {
+        this.setZoom(clamp(startZoom * scale, 1, 64), e);
+      }
     };
     document.addEventListener('gesturestart', onGestureStart, { capture: true, passive: false, signal });
     document.addEventListener('gesturechange', onGestureChange, { capture: true, passive: false, signal });

@@ -392,18 +392,20 @@ async function main() {
     };
     const preventedStart = fire('gesturestart');
     fire('gesturechange', 2.5);
-    const gestureZoom = insp.state.zoom;
+    const duringGesture = insp.state.zoom; // deferred until gestureend
     ov.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -40, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
     const wheelDuringGesture = insp.state.zoom;
     fire('gestureend');
+    const gestureZoom = insp.state.zoom;
     insp.setZoom(1);
-    return { plain, ctrl, preventedStart, gestureZoom, wheelDuringGesture };
+    return { plain, ctrl, preventedStart, duringGesture, gestureZoom, wheelDuringGesture };
   }`);
   console.log('wheel/gesture:', JSON.stringify(wheelModes)?.slice(0, 1200));
   check('plain wheel zooms (scroll-to-zoom on)', wheelModes?.plain?.zoom > 1 && wheelModes.plain.prevented === true);
   check('ctrl+wheel zooms', wheelModes?.ctrl?.zoom > 1 && wheelModes.ctrl.prevented === true);
-  check('gesture events zoom absolutely and suppress ctrl+wheel mid-gesture',
-    wheelModes?.preventedStart === true && wheelModes.gestureZoom === 2.5 && wheelModes.wheelDuringGesture === 2.5,
+  check('gesture events apply start × scale at gestureend, suppress ctrl+wheel mid-gesture',
+    wheelModes?.preventedStart === true && wheelModes.duringGesture === 1
+      && wheelModes.wheelDuringGesture === 1 && wheelModes.gestureZoom === 2.5,
     JSON.stringify(wheelModes));
 
   // NOTE: recording a REAL trackpad pinch cannot happen through this

@@ -674,21 +674,21 @@ try {
     insp.setZoom(1);
     const preventedStart = fire('gesturestart');
     fire('gesturechange', 2);
-    const afterScale2 = insp.state.zoom;
+    const duringGesture = insp.state.zoom; // zoom is deferred until gestureend
     ov.dispatchEvent(new WheelEvent('wheel', {
       bubbles: true, cancelable: true, ctrlKey: true, deltaY: -40,
       clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
     }));
     const afterWheelDuringGesture = insp.state.zoom;
     fire('gesturechange', 3);
-    const afterScale3 = insp.state.zoom;
     fire('gestureend');
+    const afterEnd = insp.state.zoom;
     insp.setZoom(1);
-    return { preventedStart, afterScale2, afterWheelDuringGesture, afterScale3 };
+    return { preventedStart, duringGesture, afterWheelDuringGesture, afterEnd };
   });
-  check('Safari gesture pinch zooms absolutely (start × scale), ctrl-wheel during it ignored',
-    gestureZoom.preventedStart && gestureZoom.afterScale2 === 2
-      && gestureZoom.afterWheelDuringGesture === 2 && gestureZoom.afterScale3 === 3,
+  check('Safari gesture pinch applies start × scale at gestureend, ctrl-wheel during it ignored',
+    gestureZoom.preventedStart && gestureZoom.duringGesture === 1
+      && gestureZoom.afterWheelDuringGesture === 1 && gestureZoom.afterEnd === 3,
     JSON.stringify(gestureZoom));
   await new Promise((r) => setTimeout(r, 300));
   await new Promise((r) => setTimeout(r, 300));

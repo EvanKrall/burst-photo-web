@@ -1027,7 +1027,14 @@ export class InspectorUI {
   fittedRect() {
     if (!this.currentBitmap) return { x: 0, y: 0, w: 0, h: 0 };
     const full = this.fullCssSize();
-    return { x: 0, y: 0, w: full.w, h: full.h };
+    // Origin in wrap-content coordinates = the holder's origin: while the image
+    // fits the pane the holder is centered there (margin:auto in index.html), so
+    // the offsets are > 0 at fit and collapse to 0 per axis once the image
+    // overflows that axis (scrolling takes over). Hardcoding 0 here drew the
+    // subject box / anchor marker shifted by exactly that centering offset —
+    // visibly drifting relative to the image during wheel zoom until both axes
+    // overflowed — and skewed every pointer mapping that uses this rect.
+    return { x: this.el.holder.offsetLeft, y: this.el.holder.offsetTop, w: full.w, h: full.h };
   }
 
   /** CSS px per bitmap px: the canvas element is sized bitmap*fit*zoom, so this is fit*zoom. */
@@ -1054,14 +1061,17 @@ export class InspectorUI {
   setZoom(zoom, anchorEvent = null) {
     const wrap = this.el.imageWrap;
     const prevScale = this.displayScale();
-    // anchor point in canvas CSS space: overlayPos is canvas-relative (measured against
-    // the overlay, which spans the canvas), so the content point under the cursor is
-    // overlayPos itself — no scroll term. Center anchor = viewport center in canvas space.
-    const ax = anchorEvent ? this.overlayPos(anchorEvent).x : wrap.clientWidth / 2 + wrap.scrollLeft;
-    const ay = anchorEvent ? this.overlayPos(anchorEvent).y : wrap.clientHeight / 2 + wrap.scrollTop;
-    const sl = wrap.scrollLeft, st = wrap.scrollTop;
     const holder = this.el.holder;
     const ox0 = holder.offsetLeft, oy0 = holder.offsetTop; // wrap-content → canvas translation
+    // anchor point in canvas CSS space (origin at the holder's top-left):
+    // overlayPos gives wrap-content coordinates, so subtract the holder origin.
+    // Treating the content coordinate as canvas-relative drifted the zoom anchor
+    // by ox0·(ratio−1) on every wheel step while the image still fit the pane
+    // (centered, ox0 > 0); it was exact only once overflowing (ox0 = 0).
+    // Center anchor = viewport center, likewise converted to canvas space.
+    const ax = (anchorEvent ? this.overlayPos(anchorEvent).x : wrap.clientWidth / 2 + wrap.scrollLeft) - ox0;
+    const ay = (anchorEvent ? this.overlayPos(anchorEvent).y : wrap.clientHeight / 2 + wrap.scrollTop) - oy0;
+    const sl = wrap.scrollLeft, st = wrap.scrollTop;
     this.state.zoom = zoom;
     this.applyCanvasSize(); // may clamp the scroll; restored explicitly below
     const scale = this.displayScale();
@@ -1249,10 +1259,14 @@ export class InspectorUI {
     if (s.mode !== 'alignment' && s.mode !== 'lkr-alignment' && s.mode !== 'lkr-weights' && s.mode !== 'difference' && s.mode !== 'mask' && s.zoom > 1) {
       const full = this.fullCssSize();
       const wrap = this.el.imageWrap;
-      const x0 = clamp(wrap.scrollLeft / full.w, 0, 1);
-      const y0 = clamp(wrap.scrollTop / full.h, 0, 1);
-      const x1 = clamp((wrap.scrollLeft + wrap.clientWidth) / full.w, 0, 1);
-      const y1 = clamp((wrap.scrollTop + wrap.clientHeight) / full.h, 0, 1);
+      // visible fraction of the IMAGE: measure from the holder origin in content
+      // coordinates (nonzero on an axis the image still fits and is centered on —
+      // there the scroll is 0 and the fractions clamp to the full extent, as before)
+      const ox = this.el.holder.offsetLeft, oy = this.el.holder.offsetTop;
+      const x0 = clamp((wrap.scrollLeft - ox) / full.w, 0, 1);
+      const y0 = clamp((wrap.scrollTop - oy) / full.h, 0, 1);
+      const x1 = clamp((wrap.scrollLeft - ox + wrap.clientWidth) / full.w, 0, 1);
+      const y1 = clamp((wrap.scrollTop - oy + wrap.clientHeight) / full.h, 0, 1);
       if (x1 - x0 > 0.01 && y1 - y0 > 0.01) {
         crop = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
         const dpr = Math.min(window.devicePixelRatio || 1, 2);

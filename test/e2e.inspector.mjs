@@ -480,6 +480,56 @@ try {
   await page.evaluate(() => { window.__inspector.setZoom(1); });
   await new Promise((r) => setTimeout(r, 400));
 
+  // subject box tracking through zoom: at fit the holder is CENTERED in the wrap
+  // (margin:auto → holder.offsetLeft/Top > 0), collapsing to 0 per axis as the
+  // image overflows. fittedRect() used to hardcode origin (0,0), so the box was
+  // shifted by the centering offset and drifted back into place while zooming
+  // (stopping once both scrollbars appeared). Derive the expected border position
+  // from the HOLDER geometry — not fittedRect(), which the box test above
+  // (self-referentially) used — at several zooms.
+  const zoomBox = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const ov = document.getElementById('inspOverlay');
+    const wrap = document.getElementById('inspImageWrap');
+    const holder = document.getElementById('inspCanvasHolder');
+    const sel = document.getElementById('inspRoiColor');
+    if (!insp.state.roi) insp.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 });
+    sel.value = 'red';
+    sel.dispatchEvent(new Event('change'));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ctx = ov.getContext('2d');
+    const samples = [];
+    for (const z of [1, 1.3, 1.6, 2.5, 4]) {
+      insp.setZoom(z); // synchronous: applies canvas size + redraws the overlay
+      const rect = insp.fittedRect();
+      const roi = insp.state.roi;
+      const exCss = holder.offsetLeft - wrap.scrollLeft + roi.x0 * holder.clientWidth;
+      const midCss = holder.offsetTop - wrap.scrollTop + ((roi.y0 + roi.y1) / 2) * holder.clientHeight;
+      const visible = exCss >= 0 && exCss <= wrap.clientWidth && midCss >= 0 && midCss <= wrap.clientHeight;
+      let border = null;
+      if (visible) {
+        for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+          const p = [...ctx.getImageData(Math.round(exCss * dpr) + dx, Math.round(midCss * dpr) + dy, 1, 1).data];
+          if (!border || p[3] > border[3]) border = p;
+        }
+      }
+      samples.push({
+        z, rectX: rect.x, holderX: holder.offsetLeft, rectY: rect.y, holderY: holder.offsetTop,
+        visible, border,
+      });
+    }
+    insp.setZoom(1);
+    sel.value = 'white';
+    sel.dispatchEvent(new Event('change'));
+    return samples;
+  });
+  check('subject box tracks the image through zoom (overlay origin = holder origin)',
+    zoomBox.every((s) => s.rectX === s.holderX && s.rectY === s.holderY)
+      && zoomBox.filter((s) => s.visible).length >= 2
+      && zoomBox.filter((s) => s.visible).every((s) => s.border?.[3] === 255 && s.border?.[0] > 200 && s.border?.[1] < 60),
+    JSON.stringify(zoomBox).slice(0, 400));
+  await new Promise((r) => setTimeout(r, 400)); // let the zoom-back renders land
+
   // arrow-key scrub moves the selection (in frame order)
   await page.click('#inspColHead button[data-sort="0"]');
   await page.evaluate(() => {

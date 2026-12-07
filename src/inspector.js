@@ -643,8 +643,13 @@ export class InspectorUI {
       // transform-scaling it reveals black holder area beyond the crop when
       // zooming out. Swap in a full-frame bitmap for the preview in that case
       // (the browser stretches it during the gesture; the committed zoom at
-      // gestureend re-renders the proper crop). Full-frame modes preview directly.
-      gesturePreviewReady = !this._renderedCrop;
+      // gestureend re-renders the proper crop). The preview transform applies
+      // immediately on the crop canvas either way — gating it on the swap
+      // (async cache lookup + a ~100MB copy) froze the first part of every
+      // pinch, then snapped to the current finger scale once the copy landed.
+      // Until the swap completes, zoom-out shows the crop's black borders
+      // briefly; the swap fills coverage mid-gesture with no geometry change.
+      gesturePreviewReady = true;
       if (this._renderedCrop) {
         const token = ++gestureToken;
         const params = this.currentRenderParams();

@@ -730,6 +730,9 @@ try {
     const cropped = !!insp._renderedCrop;
     fire('gesturestart', 1);
     fire('gesturechange', 2);
+    // transform preview applies immediately (on the crop canvas) — it must not
+    // wait for the async full-frame swap below
+    const immediate = { transform: holder.style.transform, display: preview.style.display };
     for (let i = 0; i < 40 && preview.style.display !== 'block'; i++) await new Promise((res) => setTimeout(res, 50));
     const swapped = {
       display: preview.style.display, w: preview.width, h: preview.height,
@@ -744,10 +747,11 @@ try {
       canvasVisibility: document.getElementById('inspCanvas').style.visibility,
     };
     insp.setZoom(1);
-    return { cropped, swapped, after };
+    return { cropped, immediate, swapped, after };
   });
   check('gesture at cropped zoom previews with full-frame bitmap (no black borders), clears at end',
-    cropPreview.cropped && cropPreview.swapped.display === 'block' && cropPreview.swapped.w > 0
+    cropPreview.cropped && cropPreview.immediate.transform === 'scale(2)' && cropPreview.immediate.display === 'none'
+      && cropPreview.swapped.display === 'block' && cropPreview.swapped.w > 0
       && cropPreview.swapped.centerAlpha > 0
       && cropPreview.swapped.transform === 'scale(2)' && cropPreview.swapped.canvasVisibility === 'hidden'
       && cropPreview.after.zoom === 8 && cropPreview.after.display === 'none'

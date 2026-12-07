@@ -367,8 +367,8 @@ async function main() {
   check('merged view renders non-black',
     (merged?.mergedViewLit ?? 0) > 0, `${merged?.mergedViewLit}/${merged?.mergedViewTotal}`);
 
-  // ---- 3. pinch/wheel handling with synthetic events (real pinch: --capture-pinch) ----
-  const wheelModes = await exec(`{
+  // ---- 3. pinch/wheel handling with synthetic events (real pinch stream: recorder.mjs) ----
+  const wheelModes = await exec(`return (async () => {
     const insp = window.__inspector;
     const ov = document.getElementById('inspOverlay');
     const r = ov.getBoundingClientRect();
@@ -378,9 +378,15 @@ async function main() {
       return { prevented: ev.defaultPrevented, ctrlKey: ev.ctrlKey, deltaY: ev.deltaY, deltaMode: ev.deltaMode, zoom: insp.state.zoom };
     };
     insp.setZoom(1);
-    const plain = dispatchWheel({ deltaY: -120 });
+    // wheel zoom previews during the burst and commits ~150ms after the last tick
+    const dispatchZoom = async (opts) => {
+      const r0 = dispatchWheel(opts);
+      await new Promise((res) => setTimeout(res, 250));
+      return { ...r0, zoom: insp.state.zoom };
+    };
+    const plain = await dispatchZoom({ deltaY: -120 });
     insp.setZoom(1);
-    const ctrl = dispatchWheel({ deltaY: -60, ctrlKey: true });
+    const ctrl = await dispatchZoom({ deltaY: -60, ctrlKey: true });
     insp.setZoom(1);
     // Safari gesture events (synthetic stand-ins carrying scale/coords)
     const fire = (type, scale) => {
@@ -411,7 +417,7 @@ async function main() {
     firePointer('pointerup', 11, r.left + r.width / 2 - 50, r.top + r.height / 2);
     insp.setZoom(1);
     return { plain, ctrl, preventedStart, duringGesture, transformDuring, gestureZoom, wheelDuringGesture, touchPinchZoom };
-  }`);
+  })()`);
   console.log('wheel/gesture:', JSON.stringify(wheelModes)?.slice(0, 1200));
   check('plain wheel zooms (scroll-to-zoom on)', wheelModes?.plain?.zoom > 1 && wheelModes.plain.prevented === true);
   check('ctrl+wheel zooms', wheelModes?.ctrl?.zoom > 1 && wheelModes.ctrl.prevented === true);

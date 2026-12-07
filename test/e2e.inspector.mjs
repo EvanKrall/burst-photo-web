@@ -609,7 +609,7 @@ try {
   // "Scroll wheel zooms" option: a plain wheel over the image zooms only when the
   // option is on (off: left to the browser to scroll, event not prevented), while
   // ctrl+wheel — how Chrome/Firefox deliver trackpad pinch — always zooms.
-  const wheelModes = await page.evaluate(() => {
+  const wheelModes = await page.evaluate(async () => {
     const insp = window.__inspector;
     const ov = document.getElementById('inspOverlay');
     const r = ov.getBoundingClientRect();
@@ -621,17 +621,24 @@ try {
       ov.dispatchEvent(ev);
       return { prevented: ev.defaultPrevented, zoom: insp.state.zoom };
     };
+    // wheel zoom now previews via transform during the burst and commits the
+    // real zoom ~150ms after the last tick — wait for the commit before reading zoom
+    const dispatchZoom = async (opts) => {
+      const { prevented } = dispatchWheel(opts);
+      await new Promise((res) => setTimeout(res, 250));
+      return { prevented, zoom: insp.state.zoom };
+    };
     const scrollToZoom = document.getElementById('scrollToZoom');
     const setEnabled = (v) => {
       scrollToZoom.checked = v;
       scrollToZoom.dispatchEvent(new Event('change', { bubbles: true }));
     };
     insp.setZoom(1);
-    const plainEnabled = dispatchWheel({ deltaY: -120 });
+    const plainEnabled = await dispatchZoom({ deltaY: -120 });
     insp.setZoom(1);
     setEnabled(false);
     const plainDisabled = dispatchWheel({ deltaY: 240 });
-    const pinchDisabled = dispatchWheel({ deltaY: -60, ctrlKey: true });
+    const pinchDisabled = await dispatchZoom({ deltaY: -60, ctrlKey: true });
     // zoomed in, plain wheel with the option off pans the image viewer itself
     // (the overlay sibling means a native wheel would scroll the page instead)
     const wrap = document.getElementById('inspImageWrap');
@@ -641,7 +648,7 @@ try {
     const panAfter = { x: wrap.scrollLeft, y: wrap.scrollTop };
     insp.setZoom(1);
     setEnabled(true);
-    const pinchEnabled = dispatchWheel({ deltaY: -60, ctrlKey: true });
+    const pinchEnabled = await dispatchZoom({ deltaY: -60, ctrlKey: true });
     insp.setZoom(1);
     return { plainEnabled, plainDisabled, pinchDisabled, pinchEnabled, panDisabled, panBefore, panAfter };
   });

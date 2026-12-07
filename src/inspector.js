@@ -546,6 +546,84 @@ export class InspectorUI {
     // much larger gain there to reach the same zoom speed.
     const isSafari = /Safari\/\d/.test(navigator.userAgent) && !/Chrome|Chromium|CriOS|Edg\//.test(navigator.userAgent);
     let gestureActive = false; // a Safari gesture* pinch is in flight (see below)
+    // ---- shared zoom preview (gesture pinch + wheel zoom) ----
+    // Both preview via a compositor CSS transform of holder+overlay about the
+    // cursor/pinch point (no layout, no renders start), and commit the real
+    // zoom once: at gestureend for gestures, after a 150ms settle for wheel.
+    // Per-event setZoom renders (JS box-average of the visible window) are
+    // what made wheel zoom laggy in Chrome; the transform is ~free per event.
+    const clearZoomPreview = () => {
+      el.holder.style.transform = '';
+      el.overlay.style.transform = '';
+      el.previewCanvas.style.display = 'none';
+      el.canvas.style.visibility = '';
+      // release the (potentially large) preview backing store
+      if (el.previewCanvas.width > 1) { el.previewCanvas.width = 1; el.previewCanvas.height = 1; }
+    };
+    const applyZoomPreview = (prospective, baseZoom, suffix = '') => {
+      if (baseZoom == null || prospective == null) return;
+      const preview = `scale(${prospective / baseZoom})`;
+      el.holder.style.transform = preview;
+      el.overlay.style.transform = preview;
+      el.zoomBadge.hidden = false;
+      el.zoomBadge.textContent = `×${prospective.toFixed(1)}${suffix}`;
+    };
+    // Set transform origins for a preview anchored at (clientX, clientY), and
+    // at cropped zoom swap in the cached fit-size bitmap (synchronously, a
+    // few-MP putImageData) so scaling down doesn't reveal black holder area
+    // beyond the crop window. On a cache miss the crop canvas previews as-is.
+    const startZoomPreview = (e) => {
+      const r = el.imageWrap.getBoundingClientRect();
+      const vx = e.clientX - r.left, vy = e.clientY - r.top;
+      const cx = vx + el.imageWrap.scrollLeft - el.holder.offsetLeft;
+      const cy = vy + el.imageWrap.scrollTop - el.holder.offsetTop;
+      el.holder.style.transformOrigin = `${cx}px ${cy}px`;
+      el.overlay.style.transformOrigin = `${vx}px ${vy}px`;
+      if (this._renderedCrop) {
+        const bitmap = this.session.cachedFitBitmap(this.state.mode, this.state.selectedIdx,
+          this.currentRenderParams().anchor);
+        if (bitmap) {
+          const pc = el.previewCanvas;
+          const full = this.fullCssSize();
+          pc.width = bitmap.width;
+          pc.height = bitmap.height;
+          pc.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+          pc.style.width = `${Math.round(full.w)}px`;
+          pc.style.height = `${Math.round(full.h)}px`;
+          pc.style.display = 'block';
+          el.canvas.style.visibility = 'hidden';
+        }
+      }
+    };
+    // Wheel-zoom burst state: target zoom accumulates per tick into the
+    // preview; the real setZoom commits after the wheel settles.
+    let wheelPreview = null; // {targetZoom, anchor:{clientX,clientY}, timer}
+    const commitWheelPreview = () => {
+      if (!wheelPreview) return;
+      const { targetZoom, anchor, baseZoom } = wheelPreview;
+      wheelPreview = null;
+      clearZoomPreview();
+      // a programmatic setZoom meanwhile (double-click reset, buttons) supersedes the burst
+      if (!this.aborted && this.state.zoom === baseZoom && targetZoom !== this.state.zoom) {
+        this.setZoom(targetZoom, anchor);
+      }
+    };
+    const applyWheelZoom = (e, factor) => {
+      if (wheelPreview && this.state.zoom !== wheelPreview.baseZoom) {
+        clearTimeout(wheelPreview.timer);
+        wheelPreview = null;
+        clearZoomPreview();
+      }
+      if (!wheelPreview) {
+        startZoomPreview(e);
+        wheelPreview = { baseZoom: this.state.zoom, targetZoom: this.state.zoom, anchor: { clientX: e.clientX, clientY: e.clientY }, timer: null };
+      }
+      wheelPreview.targetZoom = clamp(wheelPreview.targetZoom * factor, 1, 64);
+      wheelPreview.anchor = { clientX: e.clientX, clientY: e.clientY };
+      applyZoomPreview(wheelPreview.targetZoom, this.state.zoom, '');
+      clearTimeout(wheelPreview.timer);
+      wheelPreview.timer = setTimeout(commitWheelPreview, 150);
+    };
     const onWheel = (e) => {
       if (e.ctrlKey) {
         e.preventDefault();
@@ -557,11 +635,11 @@ export class InspectorUI {
         // pinch deltas are small and frequent; gentler gain than notch steps,
         // clamped per event so a coarse delta can't jump the zoom
         const factor = clamp(Math.exp(-e.deltaY * (isSafari ? 0.015 : 0.005)), 1 / 1.4, 1.4);
-        this.setZoom(clamp(this.state.zoom * factor, 1, 64), e);
+        applyWheelZoom(e, factor);
       } else if (this.state.scrollToZoom) {
         e.preventDefault();
         const factor = Math.exp(-e.deltaY * 0.0015);
-        this.setZoom(clamp(this.state.zoom * factor, 1, 64), e);
+        applyWheelZoom(e, factor);
       } else {
         // Scroll-to-scroll: pan the wrap ourselves. The overlay covers the wrap
         // as a sibling outside the scroller, so a native wheel's nearest
@@ -600,7 +678,6 @@ export class InspectorUI {
     // ctrl+wheel stream in onWheel.
     let gestureStartZoom = null;
     let gestureLatestScale = null;
-    let gesturePreviewReady = false;
     // per-gesture timing diagnostics, appended to the zoom badge at gestureend
     // (first-change latency / first painted frame / worst handler cost) — the
     // evidence for where any pinch start delay lives (delivery vs handler vs paint)
@@ -609,23 +686,9 @@ export class InspectorUI {
       const r = el.imageWrap.getBoundingClientRect();
       return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
     };
-    const clearGesturePreview = () => {
-      gesturePreviewReady = false;
-      el.holder.style.transform = '';
-      el.overlay.style.transform = '';
-      el.previewCanvas.style.display = 'none';
-      el.canvas.style.visibility = '';
-      // release the (potentially large) preview backing store
-      if (el.previewCanvas.width > 1) { el.previewCanvas.width = 1; el.previewCanvas.height = 1; }
-    };
     const applyGesturePreview = () => {
       if (gestureStartZoom == null || gestureLatestScale == null) return;
-      const prospective = clamp(gestureStartZoom * gestureLatestScale, 1, 64);
-      const preview = `scale(${prospective / gestureStartZoom})`;
-      el.holder.style.transform = preview;
-      el.overlay.style.transform = preview;
-      el.zoomBadge.hidden = false;
-      el.zoomBadge.textContent = `×${prospective.toFixed(1)} (pinch)`;
+      applyZoomPreview(clamp(gestureStartZoom * gestureLatestScale, 1, 64), gestureStartZoom, ' (pinch)');
     };
     const onGestureStart = (e) => {
       if (!inViewer(e)) return;
@@ -634,46 +697,7 @@ export class InspectorUI {
       gestureStats = { t0: performance.now(), firstChange: null, firstFrame: null, changes: 0, rejected: 0, maxHandlerMs: 0 };
       gestureStartZoom = this.state.zoom;
       gestureLatestScale = Number.isFinite(e.scale) && e.scale > 0 ? e.scale : 1;
-      // preview anchors: pinch point in holder coords (for the holder) and in
-      // viewport coords (for the overlay, which covers the viewport box)
-      const r = el.imageWrap.getBoundingClientRect();
-      const vx = e.clientX - r.left, vy = e.clientY - r.top;
-      const cx = vx + el.imageWrap.scrollLeft - el.holder.offsetLeft;
-      const cy = vy + el.imageWrap.scrollTop - el.holder.offsetTop;
-      el.holder.style.transformOrigin = `${cx}px ${cy}px`;
-      el.overlay.style.transformOrigin = `${vx}px ${vy}px`;
-      // At cropped zoom the visible canvas covers only the crop window, so
-      // transform-scaling it reveals black holder area beyond the crop when
-      // zooming out. Swap in a full-frame bitmap for the preview in that case
-      // (the browser stretches it during the gesture; the committed zoom at
-      // gestureend re-renders the proper crop). The preview transform applies
-      // immediately on the crop canvas either way — gating it on the swap
-      // (async cache lookup + a ~100MB copy) froze the first part of every
-      // pinch, then snapped to the current finger scale once the copy landed.
-      // Until the swap completes, zoom-out shows the crop's black borders
-      // briefly; the swap fills coverage mid-gesture with no geometry change.
-      gesturePreviewReady = true;
-      if (this._renderedCrop) {
-        // Populate from the cached FIT-size bitmap synchronously (a few-MP
-        // putImageData, ~10ms): the previous full-res populate (async decode
-        // + a ~100MB drawImage) blocked the first painted frame for ~400ms
-        // at pinch start (badge: first@57ms frame@453ms) — the delay this
-        // swap was supposed to avoid. On a cache miss, preview directly on
-        // the crop canvas (black borders transiently on zoom-out only).
-        const bitmap = this.session.cachedFitBitmap(this.state.mode, this.state.selectedIdx,
-          this.currentRenderParams().anchor);
-        if (bitmap) {
-          const pc = el.previewCanvas;
-          const full = this.fullCssSize();
-          pc.width = bitmap.width;
-          pc.height = bitmap.height;
-          pc.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
-          pc.style.width = `${Math.round(full.w)}px`;
-          pc.style.height = `${Math.round(full.h)}px`;
-          pc.style.display = 'block';
-          el.canvas.style.visibility = 'hidden';
-        }
-      }
+      startZoomPreview(e);
     };
     const onGestureChange = (e) => {
       const h0 = performance.now();
@@ -694,12 +718,7 @@ export class InspectorUI {
               requestAnimationFrame(() => { st.firstFrame = performance.now() - st.t0; });
             }
           }
-          if (gesturePreviewReady) applyGesturePreview();
-          else {
-            const prospective = clamp(gestureStartZoom * e.scale, 1, 64);
-            el.zoomBadge.hidden = false;
-            el.zoomBadge.textContent = `×${prospective.toFixed(1)} (pinch)`;
-          }
+          applyGesturePreview();
         }
       } finally {
         if (gestureStats) {
@@ -716,7 +735,7 @@ export class InspectorUI {
       gestureStartZoom = null;
       gestureLatestScale = null;
       gestureStats = null;
-      clearGesturePreview();
+      clearZoomPreview();
       if (startZoom != null && scale != null) {
         this.setZoom(clamp(startZoom * scale, 1, 64), e);
         if (stats) {

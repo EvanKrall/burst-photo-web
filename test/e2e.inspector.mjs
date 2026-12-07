@@ -1557,6 +1557,32 @@ try {
     customInfo.plan.align === 'pyramid+srLK' && customInfo.plan.trust === 'freqMismatch'
     && customInfo.bad === 0 && !customInfo.linear && customInfo.w === 256 && customInfo.h === 256,
     JSON.stringify(customInfo));
+  // an invalid trust change (spatial + freq-wiener) must not reset the
+  // display alignment to the seed grids: the last valid plan stays in effect
+  await page.select('#planMerge', 'freq-wiener');
+  await page.click('#inspModes button[data-mode="alignment"]');
+  await new Promise((r) => setTimeout(r, 1200));
+  const dispBefore = await page.evaluate(async () => {
+    const s = window.__inspector.session;
+    const f = s.frameList.find((fr) => !fr.isRef);
+    const t = await s.displayTexels(f.idx);
+    let sum = 0;
+    for (const v of t) sum += v;
+    return { align: s.displayPlan?.align, sum };
+  });
+  await page.select('#planTrust', 'spatial'); // invalid with freq-wiener
+  await new Promise((r) => setTimeout(r, 1200));
+  const dispAfter = await page.evaluate(async () => {
+    const s = window.__inspector.session;
+    const f = s.frameList.find((fr) => !fr.isRef);
+    const t = await s.displayTexels(f.idx);
+    let sum = 0;
+    for (const v of t) sum += v;
+    return { align: s.displayPlan?.align, sum };
+  });
+  check('invalid trust selection keeps the last valid display alignment',
+    dispBefore.align === 'pyramid+srLK' && dispAfter.align === 'pyramid+srLK' && dispAfter.sum === dispBefore.sum,
+    `before=${JSON.stringify(dispBefore)} after=${JSON.stringify(dispAfter)}`);
   await page.select('#mergeAlgorithm', 'fast');
 
   // ---- pass 2: refinement + deferred Merged-view region update ----

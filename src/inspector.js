@@ -958,25 +958,31 @@ export class InspectorUI {
    * thumbnail keys include them), so the view always shows the current merge's weights.
    */
   setMergeContext({ algorithm, noiseReduction, plan }) {
-    if (algorithm !== undefined) this.state.algorithm = algorithm;
     if (noiseReduction !== undefined) this.state.noiseReduction = noiseReduction;
-    if (plan !== undefined) {
+    // plan === null means the current UI selection is an invalid combination
+    // (planForCurrentSelectionOrNull): keep the last valid algorithm/plan —
+    // and with it the display alignment — instead of resetting the views to
+    // the seed grids. The merge itself will surface the validation error.
+    if (plan) {
+      if (algorithm !== undefined) this.state.algorithm = algorithm;
       this.state.plan = plan;
       // Custom plans have no preset enum: the mask view follows the trust
       // provider (its algorithm's mask chain), tabs follow plan.merge.
-      if (plan?.algorithm === 'custom' && plan.trust) {
+      if (plan.algorithm === 'custom' && plan.trust) {
         this.state.algorithm = { spatial: 'fast', freqMismatch: 'hq', srRhat: 'sr', lkrIterative: 'lkr', none: 'fast' }[plan.trust] ?? this.state.algorithm;
       }
-    }
-    // Warped/Alignment views follow the plan's aligner (integer-rounded
-    // for float aligners); refresh warped-derived calibration data.
-    if (plan !== undefined && this.session?.setDisplayPlan) {
-      const changed = this.session.setDisplayPlan(plan);
-      if (changed) {
-        this.session.recalibrateAllForDisplayPlan?.()
-          .then(() => this.scheduleRender())
-          .catch((err) => console.warn('display-plan recalibration failed', err));
+      // Warped/Alignment views follow the plan's aligner (integer-rounded
+      // for float aligners); refresh warped-derived calibration data.
+      if (this.session?.setDisplayPlan) {
+        const changed = this.session.setDisplayPlan(plan);
+        if (changed) {
+          this.session.recalibrateAllForDisplayPlan?.()
+            .then(() => this.scheduleRender())
+            .catch((err) => console.warn('display-plan recalibration failed', err));
+        }
       }
+    } else if (plan === undefined && algorithm !== undefined) {
+      this.state.algorithm = algorithm;
     }
     this.applyAlgorithmModes();
     this.lastThumbKey = null;

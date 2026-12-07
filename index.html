@@ -237,28 +237,28 @@
         <div id="planControls" hidden>
           <label>Alignment
             <select id="planAlign">
-              <option value="pyramid" selected>Pyramid grid</option>
-              <option value="pyramid+srLK">Pyramid + SR Lucas-Kanade</option>
-              <option value="pyramid+gnRefine">Pyramid + grid refine</option>
-              <option value="pyramid+affineLocal">Pyramid → affine/local seed</option>
+              <option value="pyramid" selected>Pyramid grid (spatial)</option>
+              <option value="pyramid+srLK">Pyramid + SR Lucas-Kanade (super-res)</option>
+              <option value="pyramid+gnRefine">Pyramid + grid refine (LK-Reloaded)</option>
+              <option value="pyramid+affineLocal">Pyramid → affine/local seed (LK-Reloaded)</option>
             </select>
           </label>
           <label>Trust (robustness)
             <select id="planTrust">
-              <option value="spatial" selected>Spatial</option>
-              <option value="freqMismatch">Frequency mismatch</option>
-              <option value="srRhat">Wronski R̂</option>
-              <option value="lkrIterative">LK-Reloaded iterative</option>
-              <option value="none">None (weight 1)</option>
+              <option value="spatial" selected>Spatial (spatial)</option>
+              <option value="freqMismatch">Frequency mismatch (frequency)</option>
+              <option value="srRhat">Wronski R̂ (super-res)</option>
+              <option value="lkrIterative">LK-Reloaded iterative (LK-Reloaded)</option>
+              <option value="none">None (custom)</option>
             </select>
           </label>
           <label>Merge
             <select id="planMerge">
-              <option value="weighted-average" selected>Weighted average</option>
-              <option value="spatial-pairwise">Spatial pairwise</option>
-              <option value="freq-wiener">Frequency Wiener</option>
-              <option value="sr-gather">Wronski gather</option>
-              <option value="lkr-hqs">LK-Reloaded HQS</option>
+              <option value="weighted-average" selected>Weighted average (custom)</option>
+              <option value="spatial-pairwise">Spatial pairwise (spatial)</option>
+              <option value="freq-wiener">Frequency Wiener (frequency)</option>
+              <option value="sr-gather">Wronski gather (super-res)</option>
+              <option value="lkr-hqs">LK-Reloaded HQS (LK-Reloaded)</option>
             </select>
           </label>
           <label>Zoom

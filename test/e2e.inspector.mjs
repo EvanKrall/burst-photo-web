@@ -814,6 +814,22 @@ try {
     /robustness_norm=[\d.]+, read_noise=\d+, max_motion_norm=[\d.]+, merge canvas \d+×\d+/.test(hqLog.summary || ''),
     hqLog.summary || '(missing)');
 
+  // Fingerprint of the Merged view's rendered pixels (direct session render at a fixed
+  // size): a re-merge must change the PIXELS, not just the info line / download name.
+  // Regression: setMerged invalidated the display-size overview cache but not the
+  // full-res developed-RGB cache ('merged'), so every re-merge re-rendered the FIRST
+  // merge's develop — changed settings / frame selection looked like a no-op on the tab.
+  const mergedFingerprint = () => page.evaluate(async () => {
+    const session = window.__inspector.session;
+    const { bitmap } = await session.renderFrame(window.__inspector.state.selectedIdx, {
+      mode: 'merged', outWidth: 320, outHeight: 240, alignmentScale: session.alignmentScale,
+    });
+    let sum = 0;
+    for (let i = 0; i < bitmap.rgba.length; i += 4) sum += bitmap.rgba[i] * 3 + bitmap.rgba[i + 1] * 5 + bitmap.rgba[i + 2] * 7;
+    return { sum, mergedWidth: window.__inspector.mergedResult.width };
+  });
+  const fpHq = await mergedFingerprint();
+
   // ---- re-merge with the super-resolution algorithm (2× zoom) through the UI ----
   // produces a linear RGB DNG at double resolution; the inspection alignment seeds
   // the Lucas-Kanade subpixel refinement
@@ -849,6 +865,10 @@ try {
   const srView = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
   check('super-res merged view renders developed linear RGB',
     srView.includes('linear RGB — no demosaic needed'), srView.slice(0, 110));
+  const fpSr = await mergedFingerprint();
+  check('re-merge updates the Merged view pixels (super-res vs frequency)',
+    fpSr.mergedWidth !== fpHq.mergedWidth && fpSr.sum !== fpHq.sum,
+    `width ${fpHq.mergedWidth}->${fpSr.mergedWidth}, fingerprint ${fpHq.sum}->${fpSr.sum}`);
 
   // the super-res merge's per-frame diagnostics: Contribution / Weights / Σ Weights
   // (the tabs only exist while a super-res algorithm is selected)
@@ -1003,6 +1023,10 @@ try {
   const lkrView = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
   check('LK-Reloaded merged view renders developed linear RGB',
     lkrView.includes('linear RGB — no demosaic needed'), lkrView.slice(0, 110));
+  const fpLkr = await mergedFingerprint();
+  check('re-merge updates the Merged view pixels (LK-Reloaded vs super-res)',
+    fpLkr.sum !== fpSr.sum,
+    `fingerprint ${fpSr.sum}->${fpLkr.sum}`);
 
   // the solver's own views: motion field + robustness weights from the merge result
   await page.evaluate(() => {

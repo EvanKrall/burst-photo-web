@@ -737,11 +737,24 @@ export class InspectorUI {
   setMerged(merged) {
     this.session.mergedResult = merged;
     this.session._mergedCache = null; // invalidate the rendered overview
+    // the full-res developed RGB cache is keyed only by 'merged' — without this a
+    // re-merge keeps displaying (and re-caching) the PREVIOUS merge's develop, so
+    // changed settings / frame selection appeared to have no effect on the tab
+    // (the same pair applyMergedPatch invalidates)
+    this.session._developCache.delete('merged');
     this.mergedResult = merged;
     this.pendingRemerge = null; // a fresh merge already used the refined grids
     this.el.mergedMode.hidden = false;
     this.el.downloadDng.hidden = false;
-    this.setMode('merged');
+    if (this.state.mode === 'merged') {
+      // setMode() no-ops for the already-active tab, but the data under it changed:
+      // force the re-render (nulling the queued key drops any stale queued request,
+      // the same pattern applyMergedPatch/refineAt use for in-place data changes)
+      this.lastQueuedKey = null;
+      this.scheduleRender();
+    } else {
+      this.setMode('merged');
+    }
   }
 
   /**

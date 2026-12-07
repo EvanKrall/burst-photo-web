@@ -1603,7 +1603,11 @@ export class InspectionSession {
           }
         }
         if (!bitmap && !params.crop) {
-          bitmap = this._mergedCache && this._mergedCache.w === outW && this._mergedCache.h === outH
+          // `for` ties the overview to the exact result object it was rendered from:
+          // a render of the previous merge still in flight when a re-merge lands
+          // must not resurrect its bitmap into the new result's cache entry
+          bitmap = this._mergedCache && this._mergedCache.for === m
+            && this._mergedCache.w === outW && this._mergedCache.h === outH
             ? this._mergedCache.bitmap : null;
           if (!bitmap) {
             try {
@@ -1629,7 +1633,7 @@ export class InspectionSession {
               }
               bitmap = grayBitmapFromValues(values, outW, outH, Math.max(max, 1e-6));
             }
-            this._mergedCache = { w: outW, h: outH, bitmap, developed };
+            this._mergedCache = { for: m, w: outW, h: outH, bitmap, developed };
           }
           developed = this._mergedCache.developed;
         }

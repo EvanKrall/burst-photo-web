@@ -14,13 +14,13 @@
 
 import {
   prepareFrame, buildPyramid, crop, alignTextureEx, avgPool, sumToScalar,
-  Plane, groups, deriveAlignmentSetup, blurPlane, colorDifference, cropRectFn,
+  Plane, groups, deriveAlignmentSetup,
   alignmentGridGeometry, warpPlane,
 } from './pipeline.js';
 import { packUniforms } from './gpu.js';
 import {
   TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup,
-  placeF32, convertToRGBA, calculateRms, calculateAbsDiff, calculateMismatch, normalizeMismatch,
+  placeF32, convertToRGBA,
 } from './merge_frequency.js';
 import { ROBUSTNESS as SR_ROBUSTNESS, buildSrReferenceDiagnostics, srMergeDispatch, srGuideBlock } from './merge_superres.js';
 import { buildLKGradHess, intGridPlaneToFloatFlow, refineFlowLK } from './burst/align.js';

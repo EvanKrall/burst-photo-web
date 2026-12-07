@@ -66,7 +66,7 @@
 import { packUniforms } from './gpu.js';
 import {
   Plane, groups, prepareFrame, avgPool, buildPyramid, alignTextureEx,
-  deriveAlignmentSetup, alignmentGridGeometry, sumToScalar,
+  deriveAlignmentSetup, alignmentGridGeometry,
 } from './pipeline.js';
 import { srGuideBlock, frameCfa } from './burst/setup.js';
 import { buildLKGradHess, intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlowLK } from './burst/align.js';

@@ -49,7 +49,7 @@
 import { packUniforms } from './gpu.js';
 import {
   Plane, groups, prepareFrame, cropRectFn, alignTextureEx, warpPlane, buildPyramid,
-  alignmentGridGeometry, deriveAlignmentSetup, sumToScalar,
+  alignmentGridGeometry, deriveAlignmentSetup,
 } from './pipeline.js';
 import { TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup } from './burst/setup.js';
 import {

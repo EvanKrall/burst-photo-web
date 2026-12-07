@@ -680,3 +680,42 @@ What you get: the current four algorithms as presets (bit-identical), a
 validated space of hybrids for experimentation, one implementation of each
 trust chain serving both merging and inspection, and a UI that exposes
 presets first and stages second.
+
+---
+
+## Implementation status
+
+Implemented incrementally after this report (each step gated on
+`npm test`, `npm run smoke`, and — from phase 4 — `npm run e2e`):
+
+- **Phase 1** — `src/burst/setup.js` (alignment/frequency geometry, CFA/black
+  helpers, `makeBurstSetup`) and `src/burst/planes.js` (`Plane` with
+  format/`bytes`, prepare/blur/pool/crop/reductions). Old modules re-export.
+- **Phase 2** — `src/burst/align.js`: pyramid search + materialized warps,
+  SR Lucas–Kanade providers (`buildLKGradHess`, `intGridPlaneToFloatFlow`,
+  `texelsToFloatFlow`, `refineFlowLK`), LKR grid refinement
+  (`refineGridSubpixel`), and grid→affine/local seed converters.
+- **Phase 3** — `src/burst/trust.js`: spatial/frequency/SR trust providers
+  with cached reference states; `inspect.js` mask chains (and the SR
+  diagnostics band) now call the same providers as the merges.
+- **Phase 4** — `src/burst/orchestrator.js`: `mergeBurst` + `PRESETS`
+  (`fast`/`hq`/`sr1-3`/`lk1-2`) reproducing the four algorithms
+  bit-identically; `validatePlan` encodes the §5 matrix; `main.js` merges
+  through plans and records `mergeContext.plan`; inspector tab gating is
+  capability-derived from `plan.merge`.
+- **Phase 5** — Tier-1/2 hybrids: the `weighted-average` operator
+  (`src/burst/mergeWeightedAverage.js`; global Σw·x/Σw over materialized
+  warps) with `wa_accumulate`/`wa_divide`/`wa_extract_x`/
+  `wa_mismatch_weight` kernels, trust resampling for all three foreign
+  trusts, and `warp_float_packed` (float srLK fields warped per packed
+  phase plane). Combinations such as *srLK alignment + frequency trust +
+  weighted-average merge* run from the new **Custom (advanced)** UI option
+  (Alignment/Trust/Merge/Zoom selects). Verified by smoke T20 and an e2e
+  custom-plan merge; `test/plan.mjs` pins the validation matrix.
+
+**Deferred (report §6.4/phase 6):** foreign-trust injection ports into
+`freq-wiener` (multi-role mismatch) and `sr-gather`; LKR `wtr` seeding /
+frozen motion; solver-field (`affineLocal`) samplers for gather/materialized
+merges; splitting the monolithic `kernels.js` WGSL string. These need a
+concrete hybrid requirement to justify their risk; the plan validation
+rejects them with reasons until then.

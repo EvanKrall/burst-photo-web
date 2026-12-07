@@ -600,7 +600,6 @@ export class InspectorUI {
     // ctrl+wheel stream in onWheel.
     let gestureStartZoom = null;
     let gestureLatestScale = null;
-    let gestureToken = 0; // invalidates a pending preview swap when the gesture ends
     let gesturePreviewReady = false;
     // per-gesture timing diagnostics, appended to the zoom badge at gestureend
     // (first-change latency / first painted frame / worst handler cost) — the
@@ -611,7 +610,6 @@ export class InspectorUI {
       return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
     };
     const clearGesturePreview = () => {
-      gestureToken++;
       gesturePreviewReady = false;
       el.holder.style.transform = '';
       el.overlay.style.transform = '';
@@ -656,48 +654,25 @@ export class InspectorUI {
       // briefly; the swap fills coverage mid-gesture with no geometry change.
       gesturePreviewReady = true;
       if (this._renderedCrop) {
-        const token = ++gestureToken;
-        const params = this.currentRenderParams();
-        const full = this.fullCssSize();
-        // Preview source: the full-res develop already in the session cache
-        // (the app retains every frame's mosaic and up to three full-res
-        // develops anyway, so one transient copy is not a new memory class).
-        // Drawn here directly — putImageData memcpy at native size, or a
-        // GPU-accelerated drawImage downscale when caps require it — instead
-        // of renderFrame's JS box-average over the whole image, whose
-        // synchronous cost at large sizes would stall the gesture stream.
-        // Caps: 8192px long side (Safari texture limit; SR-zoomed developed
-        // images exceed it) and ~27 MP (one source frame's worth).
-        this.session.photoSource(this.state.mode, this.state.selectedIdx, params.anchor)
-          .then(async (res) => {
-            if (!res || token !== gestureToken || !gestureActive) return;
-            const dev = res.dev;
-            const scale = Math.min(1,
-              8192 / Math.max(dev.width, dev.height),
-              Math.sqrt(27_000_000 / (dev.width * dev.height)));
-            const pc = el.previewCanvas;
-            pc.width = Math.max(1, Math.round(dev.width * scale));
-            pc.height = Math.max(1, Math.round(dev.height * scale));
-            const ctx = pc.getContext('2d');
-            // Async bitmap decode + GPU drawImage: a synchronous putImageData
-            // of a ~100MB image blocks the main thread mid-gesture and risks
-            // freezing the preview (and stranding queued gesture events) for
-            // its duration, right at gesture start.
-            const bmp = await createImageBitmap(new ImageData(dev.rgba, dev.width, dev.height));
-            if (token !== gestureToken || !gestureActive) { bmp.close?.(); return; }
-            ctx.imageSmoothingEnabled = true;
-            ctx.imageSmoothingQuality = 'high';
-            ctx.drawImage(bmp, 0, 0, pc.width, pc.height);
-            bmp.close?.();
-            if (token !== gestureToken || !gestureActive) return;
-            pc.style.width = `${Math.round(full.w)}px`;
-            pc.style.height = `${Math.round(full.h)}px`;
-            pc.style.display = 'block';
-            el.canvas.style.visibility = 'hidden';
-            gesturePreviewReady = true;
-            applyGesturePreview();
-          })
-          .catch(() => { /* preview unavailable — the end-apply still lands */ });
+        // Populate from the cached FIT-size bitmap synchronously (a few-MP
+        // putImageData, ~10ms): the previous full-res populate (async decode
+        // + a ~100MB drawImage) blocked the first painted frame for ~400ms
+        // at pinch start (badge: first@57ms frame@453ms) — the delay this
+        // swap was supposed to avoid. On a cache miss, preview directly on
+        // the crop canvas (black borders transiently on zoom-out only).
+        const bitmap = this.session.cachedFitBitmap(this.state.mode, this.state.selectedIdx,
+          this.currentRenderParams().anchor);
+        if (bitmap) {
+          const pc = el.previewCanvas;
+          const full = this.fullCssSize();
+          pc.width = bitmap.width;
+          pc.height = bitmap.height;
+          pc.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+          pc.style.width = `${Math.round(full.w)}px`;
+          pc.style.height = `${Math.round(full.h)}px`;
+          pc.style.display = 'block';
+          el.canvas.style.visibility = 'hidden';
+        }
       }
     };
     const onGestureChange = (e) => {

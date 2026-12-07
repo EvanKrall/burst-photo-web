@@ -730,8 +730,8 @@ try {
     const cropped = !!insp._renderedCrop;
     fire('gesturestart', 1);
     fire('gesturechange', 2);
-    // transform preview applies immediately (on the crop canvas) — it must not
-    // wait for the async full-frame swap below
+    // transform preview applies immediately, and the full-frame preview is
+    // populated synchronously from the fit-size cache (no async copy)
     const immediate = { transform: holder.style.transform, display: preview.style.display };
     for (let i = 0; i < 40 && preview.style.display !== 'block'; i++) await new Promise((res) => setTimeout(res, 50));
     const swapped = {
@@ -750,7 +750,7 @@ try {
     return { cropped, immediate, swapped, after };
   });
   check('gesture at cropped zoom previews with full-frame bitmap (no black borders), clears at end',
-    cropPreview.cropped && cropPreview.immediate.transform === 'scale(2)' && cropPreview.immediate.display === 'none'
+    cropPreview.cropped && cropPreview.immediate.transform === 'scale(2)' && cropPreview.immediate.display === 'block'
       && cropPreview.swapped.display === 'block' && cropPreview.swapped.w > 0
       && cropPreview.swapped.centerAlpha > 0
       && cropPreview.swapped.transform === 'scale(2)' && cropPreview.swapped.canvasVisibility === 'hidden'

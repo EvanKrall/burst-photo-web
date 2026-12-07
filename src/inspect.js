@@ -1145,6 +1145,29 @@ export class InspectionSession {
     return { dev, dx, dy };
   }
 
+  /**
+   * The already-computed fit-size display bitmap for a photo mode, if one is
+   * cached (synchronous peek, no rendering): the merged overview cache for
+   * Merged, the per-view RGB cache for Original/Warped/Reference. Used by the
+   * inspector's gesture preview, where populating from a full-res develop
+   * copy (~100MB putImageData/drawImage) blocked the main thread for hundreds
+   * of ms right at pinch start — a ~fit-size memcpy is ~10ms.
+   */
+  cachedFitBitmap(mode, idx, anchor) {
+    if (mode === 'merged') {
+      const c = this._mergedCache;
+      return c && c.for === this.mergedResult ? c.bitmap : null;
+    }
+    if (mode !== 'original' && mode !== 'warped' && mode !== 'reference') return null;
+    let dx = 0, dy = 0;
+    const f = this.frame(idx);
+    if (mode === 'original' && anchor && !f.isRef) {
+      [dx, dy] = this.texelOffset(idx, anchor.tileX, anchor.tileY);
+    }
+    const key = (mode === 'warped' ? `w:${idx}` : `p:${idx}`) + (dx || dy ? `:${dx},${dy}` : '');
+    return this._rgbCache.get(key)?.bitmap ?? null;
+  }
+
   async developedPhotoView(mode, idx, outW, outH, anchor, crop = null) {
     try {
       // develop source (cached, full resolution); the expensive part stays identical for

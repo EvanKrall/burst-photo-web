@@ -499,6 +499,36 @@ try {
       && overlayGeom.wDiff === 0 && overlayGeom.hDiff === 0,
     JSON.stringify(overlayGeom));
 
+  // the zoom badge is likewise a sibling of the scroller pinned to the viewer's
+  // bottom-right corner: inner scrolling must not move it (as a scroller child
+  // it anchored to the content box and drifted with the image)
+  const badgeGeom = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const badge = document.getElementById('inspZoomBadge');
+    const wrap = document.getElementById('inspImageWrap');
+    const meas = () => {
+      const b = badge.getBoundingClientRect(), w = wrap.getBoundingClientRect();
+      return {
+        parentId: badge.parentElement?.id, insideWrap: wrap.contains(badge),
+        rightGap: (w.left + wrap.clientWidth) - b.right,
+        bottomGap: (w.top + wrap.clientHeight) - b.bottom,
+      };
+    };
+    insp.setZoom(4, { clientX: 200, clientY: 200 });
+    const before = meas();
+    wrap.scrollLeft += 120;
+    wrap.scrollTop += 80;
+    const after = meas();
+    insp.setZoom(1);
+    return { before, after };
+  });
+  check('zoom badge pinned to viewer bottom-right, unmoved by inner scroll',
+    badgeGeom.before.parentId === 'inspMain' && !badgeGeom.before.insideWrap
+      && Math.abs(badgeGeom.before.rightGap - 10) <= 1.5 && Math.abs(badgeGeom.before.bottomGap - 10) <= 1.5
+      && Math.abs(badgeGeom.after.rightGap - badgeGeom.before.rightGap) <= 1.5
+      && Math.abs(badgeGeom.after.bottomGap - badgeGeom.before.bottomGap) <= 1.5,
+    JSON.stringify(badgeGeom));
+
   // zoomed photo views render the visible crop at pane device resolution (1:1 detail
   // at any zoom depth), not a CSS-stretched fit-size bitmap
   await page.click('#inspModes button[data-mode="original"]');

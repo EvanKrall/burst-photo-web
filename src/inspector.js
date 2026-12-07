@@ -1440,6 +1440,15 @@ export class InspectorUI {
     o.style.height = `${h}px`;
     o.style.left = `${wrap.offsetLeft}px`;
     o.style.top = `${wrap.offsetTop}px`;
+    // The zoom badge is likewise a sibling of the scroller pinned to the
+    // viewer's bottom-right corner (inside #inspMain, whose right/bottom edges
+    // are the wrap's; the wrap's scrollbar gutter is added to the 10px inset).
+    // As a child of the scroller it instead anchored to the content box and
+    // drifted/scrolled away with the image.
+    const badgeRight = `${wrap.offsetWidth - wrap.clientWidth + 10}px`;
+    if (this.el.zoomBadge.style.right !== badgeRight) this.el.zoomBadge.style.right = badgeRight;
+    const badgeBottom = `${wrap.offsetHeight - wrap.clientHeight + 10}px`;
+    if (this.el.zoomBadge.style.bottom !== badgeBottom) this.el.zoomBadge.style.bottom = badgeBottom;
   }
 
   drawOverlay(liveRect = null) {

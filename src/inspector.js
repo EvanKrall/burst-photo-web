@@ -960,6 +960,16 @@ export class InspectorUI {
         this.state.algorithm = { spatial: 'fast', freqMismatch: 'hq', srRhat: 'sr', lkrIterative: 'lkr', none: 'fast' }[plan.trust] ?? this.state.algorithm;
       }
     }
+    // Warped/Alignment views follow the plan's aligner (integer-rounded
+    // for float aligners); refresh warped-derived calibration data.
+    if (plan !== undefined && this.session?.setDisplayPlan) {
+      const changed = this.session.setDisplayPlan(plan);
+      if (changed) {
+        this.session.recalibrateAllForDisplayPlan?.()
+          .then(() => this.scheduleRender())
+          .catch((err) => console.warn('display-plan recalibration failed', err));
+      }
+    }
     this.applyAlgorithmModes();
     this.lastThumbKey = null;
     this.scheduleRender();
@@ -1815,7 +1825,7 @@ export class InspectorUI {
       if (MODE_IS_ALIGNMENT(s.mode)) {
         // thumbnails keep the blocky per-tile rendering: at 44×30 the bilinear field would
         // alias the flow wheel, and the per-tile look communicates the grid structure
-        const texels = f.isRef ? new Int32Array(this.session.tileInfo.w * this.session.tileInfo.h * 2) : f.texels;
+        const texels = f.isRef ? new Int32Array(this.session.tileInfo.w * this.session.tileInfo.h * 2) : (this.session.displayTexelsCached?.(f.idx) ?? f.texels);
         let ox = 0, oy = 0;
         if (s.anchor && !f.isRef) [ox, oy] = this.session.texelOffset(f.idx, s.anchor.tileX, s.anchor.tileY);
         bitmap = renderAlignmentField(texels, this.session.tileInfo.w, this.session.tileInfo.h, {

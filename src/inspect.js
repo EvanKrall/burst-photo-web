@@ -23,7 +23,7 @@ import {
   placeF32, convertToRGBA,
 } from './merge_frequency.js';
 import { ROBUSTNESS as SR_ROBUSTNESS, buildSrReferenceDiagnostics, srMergeDispatch, srGuideBlock } from './merge_superres.js';
-import { buildLKGradHess, intGridPlaneToFloatFlow, refineFlowLK } from './burst/align.js';
+import { buildLKGradHess, intGridPlaneToFloatFlow, refineFlowLK, computeRoundedRefinedGrids } from './burst/align.js';
 import {
   buildSpatialRefState, computeSpatialWeight, buildFrequencyMaskState,
   computeFrequencyMismatch, frequencyMismatchWeight, buildSrMaskRefState, computeSrTrust,
@@ -85,6 +85,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
     width: W, height: H, padX, padY, refCropped,
     tileInfo: { w: 0, h: 0, tileSize: tileSizeArray[0], downscale: downscaleFactorArray[0] },
     alignmentSetup: { downscaleFactorArray, tileSizeArray, nLevels },
+    searchDistance,
   });
 
   // ---- align every comparison frame, retaining only the small alignment grids
@@ -135,7 +136,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
  * until then.
  */
 export class InspectionSession {
-  constructor(gpu, frames, refIdx, { width, height, padX, padY, refCropped, tileInfo, alignmentSetup = null }) {
+  constructor(gpu, frames, refIdx, { width, height, padX, padY, refCropped, tileInfo, alignmentSetup = null, searchDistance = 64 }) {
     this.gpu = gpu;
     this.device = gpu.device;
     this.framesIn = frames;
@@ -147,6 +148,14 @@ export class InspectionSession {
     this.refCropped = refCropped;
     this.tileInfo = tileInfo;
     this.alignmentSetup = alignmentSetup;
+    this.searchDistance = searchDistance;
+    // Display plan for Warped/Alignment views: float/affine-local aligners
+    // are shown at their integer-rounded grids (see displayTexels).
+    this.displayPlan = null;
+    this._displayGridVersion = 0;
+    this._displayGridPromise = null; // {key, promise<Map<idx, Int32Array>>}
+    this._displayTexelsByIdx = null;
+    this._displayGridBuffers = new Map(); // idx -> GPUBuffer (rounded grids)
 
     this.frameList = []; // [{idx, name, isRef, texels, stats}]
     this.byIdx = new Map();
@@ -209,6 +218,7 @@ export class InspectionSession {
     this.refCropped?.buf.destroy();
     this._refL0?.buf.destroy();
     for (const b of this.gridBuffers.values()) b.destroy();
+    for (const b of this._displayGridBuffers.values()) b.destroy();
     this.zeroGrid?.destroy();
     this._spatialRef?.refBlurred.buf.destroy();
     if (this._freqRef) {
@@ -477,6 +487,7 @@ export class InspectionSession {
       old.destroy();
       this.gridBuffers.delete(idx); // gridBufferFor re-uploads the refined texels
     }
+    this._invalidateDisplayGrids();
     this.frameData.delete(idx);
     this.matchCache.delete(idx);
     for (const key of [...this.maskCache.keys()]) {
@@ -545,6 +556,101 @@ export class InspectionSession {
     return buf;
   }
 
+  /**
+   * Set the plan whose alignment the Warped/Alignment views should show
+   * (integer-rounded for float/affine-local aligners). Returns whether the
+   * aligner changed (callers then refresh warped-derived caches).
+   */
+  setDisplayPlan(plan) {
+    const align = plan?.align ?? null;
+    const changed = (this.displayPlan?.align ?? null) !== align;
+    this.displayPlan = plan ?? null;
+    if (changed) {
+      this._invalidateDisplayGrids();
+      this.maskCache.clear();
+    }
+    return changed;
+  }
+
+  _invalidateDisplayGrids() {
+    this._displayGridVersion++;
+    this._displayGridPromise = null;
+    this._displayTexelsByIdx = null;
+    for (const b of this._displayGridBuffers.values()) b.destroy();
+    this._displayGridBuffers.clear();
+  }
+
+  async _roundedDisplayTexelsMap() {
+    const align = this.displayPlan?.align;
+    const key = `${align}|v${this._displayGridVersion}`;
+    if (!this._displayGridPromise || this._displayGridPromise.key !== key) {
+      const promise = (async () => {
+        const orderedIdx = [this.refIdx, ...this.framesIn.map((_, i) => i).filter((i) => i !== this.refIdx)];
+        const orderedFrames = orderedIdx.map((i) => this.framesIn[i]);
+        const orderedPre = orderedIdx.map((i) => i === this.refIdx ? null : {
+          texels: this.frame(i).texels, w: this.tileInfo.w, h: this.tileInfo.h,
+        });
+        const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
+          align, tileSize: this.tileInfo.tileSize,
+          searchDistance: this.searchDistance, prealigned: orderedPre,
+        });
+        const map = new Map();
+        orderedIdx.forEach((idx, k) => { if (grids[k]) map.set(idx, grids[k].texels); });
+        this._displayTexelsByIdx = map;
+        return map;
+      })();
+      this._displayGridPromise = { key, promise };
+    }
+    return this._displayGridPromise.promise;
+  }
+
+  /** Texels the Warped/Alignment views should use for a frame (rounded for
+   *  float/affine-local display plans, session grids otherwise). */
+  async displayTexels(idx) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) return f?.texels ?? null;
+    const align = this.displayPlan?.align;
+    if (!align || align === 'pyramid') return f.texels;
+    try {
+      const map = await this._roundedDisplayTexelsMap();
+      return map.get(idx) ?? f.texels;
+    } catch (err) {
+      console.warn(`rounded display alignment failed (${align}); showing seed grid`, err);
+      return f.texels;
+    }
+  }
+
+  /** Synchronous peek for thumbnails: rounded texels once computed, else seed. */
+  displayTexelsCached(idx) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) return f?.texels ?? null;
+    return this._displayTexelsByIdx?.get(idx) ?? f.texels;
+  }
+
+  async displayGridBufferFor(idx) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) return this.gridBufferFor(idx);
+    const align = this.displayPlan?.align;
+    if (!align || align === 'pyramid') return this.gridBufferFor(idx);
+    let buf = this._displayGridBuffers.get(idx);
+    if (buf) return buf;
+    const texels = await this.displayTexels(idx);
+    buf = this.gpu.storageFromData(`align-display-${idx}`, texels);
+    const existing = this._displayGridBuffers.get(idx);
+    if (existing) { buf.destroy(); return existing; }
+    this._displayGridBuffers.set(idx, buf);
+    return buf;
+  }
+
+  /** Recompute warped/difference calibration data under the display plan. */
+  async recalibrateAllForDisplayPlan() {
+    if (this.destroyed) return;
+    for (const f of this.comparisonFrames()) {
+      if (this.destroyed) return;
+      await this.recalibrateFrame(f.idx);
+    }
+  }
+
   constantGridBuffer(dx, dy) {
     const n = this.tileInfo.w * this.tileInfo.h;
     const data = new Int32Array(n * 2);
@@ -569,7 +675,7 @@ export class InspectionSession {
       this.alignmentSetup?.downscaleFactorArray ?? [this.tileInfo.downscale ?? 2, 2],
       [this.tileInfo.tileSize, this.tileInfo.tileSize]);
     const out = warpPlane(this.gpu, compPadded,
-      new Plane(this.gridBufferFor(idx), this.tileInfo.w, this.tileInfo.h), geometry);
+      new Plane(await this.displayGridBufferFor(idx), this.tileInfo.w, this.tileInfo.h), geometry);
     const aligned = crop(this.gpu, out, this.padX, this.padY);
     compPadded.buf.destroy();
     out.buf.destroy();
@@ -836,7 +942,7 @@ export class InspectionSession {
     // st.nTilesX/Y are the frequency merge-tile grid; the warp grid geometry carries the
     // (smaller) alignment tile grid the session's retained grids live on
     const alignedPadded = warpPlane(this.gpu, compPadded,
-      new Plane(this.gridBufferFor(idx), st.geometry.nTilesX, st.geometry.nTilesY), st.geometry);
+      new Plane(await this.displayGridBufferFor(idx), st.geometry.nTilesX, st.geometry.nTilesY), st.geometry);
     compPadded.buf.destroy();
     const compCanvas = placeF32(this.gpu, alignedPadded, st.canvasW, st.canvasH, st.placeOx, st.placeOy);
     alignedPadded.buf.destroy();
@@ -1597,7 +1703,7 @@ export class InspectionSession {
         const halfTile = ti.downscale === 2 ? ti.tileSize : ti.downscale * ti.tileSize;
         const gridBuf = f.isRef
           ? this.gpu.zeros('align-field-grid', ti.w * ti.h * 8)  // zero grid → uniform black
-          : this.gpu.storageFromData('align-field-grid', f.texels);
+          : this.gpu.storageFromData('align-field-grid', await this.displayTexels(idx));
         const outW = params.outWidth, outH = params.outHeight;
         const out = this.gpu.zeros('align-rgba8', outW * outH * 4);
         this.gpu.dispatch('align_field_rgba8',

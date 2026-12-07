@@ -583,17 +583,26 @@ export class InspectorUI {
     // Safari trackpad pinch: proprietary gesture events with a cumulative scale
     // (1 at gesturestart) — the authoritative path there (absolute zoom tracks
     // the fingers regardless of event rate). preventDefault stops page zoom.
-    // Registered on the overlay AND the wrap (targets differ by what's under
-    // the cursor; gesturechange is absolute/idempotent so a double delivery
-    // would still compute the same zoom). gestureActive suppresses the
-    // concurrent ctrl+wheel stream in onWheel (see above).
+    // Listened for at DOCUMENT CAPTURE, filtered to the viewer rect: recorded
+    // real Safari pinches arrive as ~120 gesturechange/sec with scale sweeping
+    // 1→4 in ~300ms, yet element-targeted listeners on the overlay/wrap only
+    // caught a trickle of them (pinch felt far too slow) — Safari does not
+    // reliably deliver gesture events to bubble-phase element listeners over
+    // the viewer (canvas), while a capture listener sees the full stream.
+    // gestureActive suppresses the concurrent ctrl+wheel stream in onWheel.
     let gestureStartZoom = null;
+    const inViewer = (e) => {
+      const r = el.imageWrap.getBoundingClientRect();
+      return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    };
     const onGestureStart = (e) => {
+      if (!inViewer(e)) return;
       e.preventDefault();
       gestureActive = true;
       if (gestureStartZoom == null) gestureStartZoom = this.state.zoom;
     };
     const onGestureChange = (e) => {
+      if (!inViewer(e)) return;
       e.preventDefault();
       gestureActive = true;
       if (gestureStartZoom == null) gestureStartZoom = this.state.zoom;
@@ -606,11 +615,9 @@ export class InspectorUI {
       gestureActive = false;
       gestureStartZoom = null;
     };
-    for (const target of [el.overlay, el.imageWrap]) {
-      target.addEventListener('gesturestart', onGestureStart, { passive: false, signal });
-      target.addEventListener('gesturechange', onGestureChange, { passive: false, signal });
-      target.addEventListener('gestureend', onGestureEnd, { passive: false, signal });
-    }
+    document.addEventListener('gesturestart', onGestureStart, { capture: true, passive: false, signal });
+    document.addEventListener('gesturechange', onGestureChange, { capture: true, passive: false, signal });
+    document.addEventListener('gestureend', onGestureEnd, { capture: true, passive: false, signal });
 
     // when zoomed, the canvas covers only the visible crop — pan must re-render around
     // the new area (cheap: pane-sized box-average of the cached full-res develop)

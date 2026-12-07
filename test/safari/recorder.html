@@ -79,6 +79,7 @@
       events.push({
         t: Math.round(performance.now() - t0),
         type,
+        target: e.target ? (e.target.id || e.target.tagName) : null,
         ctrlKey: !!e.ctrlKey,
         deltaX: e.deltaX ?? null,
         deltaY: e.deltaY ?? null,

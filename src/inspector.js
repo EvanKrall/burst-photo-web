@@ -949,9 +949,10 @@ export class InspectorUI {
    * Changing either re-renders the mask view and its thumbnails (the render and
    * thumbnail keys include them), so the view always shows the current merge's weights.
    */
-  setMergeContext({ algorithm, noiseReduction }) {
+  setMergeContext({ algorithm, noiseReduction, plan }) {
     if (algorithm !== undefined) this.state.algorithm = algorithm;
     if (noiseReduction !== undefined) this.state.noiseReduction = noiseReduction;
+    if (plan !== undefined) this.state.plan = plan;
     this.applyAlgorithmModes();
     this.lastThumbKey = null;
     this.scheduleRender();
@@ -961,6 +962,11 @@ export class InspectorUI {
    *  LK-Reloaded drops the grid-dependent ones while Super-res adds its
    *  per-frame accumulator views (hidden for every other algorithm). */
   modesForAlgorithm(algorithm = this.state.algorithm) {
+    // Capability-driven (phase 4): the plan's merge operator decides when a
+    // plan is present; presets keep this identical to the algorithm enum.
+    const planMerge = this.state.plan?.merge;
+    if (planMerge === 'lkr-hqs') algorithm = 'lkr';
+    else if (planMerge === 'sr-gather') algorithm = 'sr';
     const known = this.mergedResult ? [...MODES, ...LKR_MODES, ...SR_MODES, 'merged'] : [...MODES, ...LKR_MODES, ...SR_MODES];
     let modes;
     if (algorithm === 'lkr') {
@@ -990,8 +996,9 @@ export class InspectorUI {
 
   /** Show/hide the algorithm-specific tabs + manual refinement for the algorithm. */
   applyAlgorithmModes() {
-    const lkr = this.state.algorithm === 'lkr';
-    const sr = this.state.algorithm === 'sr';
+    const planMerge = this.state.plan?.merge;
+    const lkr = planMerge ? planMerge === 'lkr-hqs' : this.state.algorithm === 'lkr';
+    const sr = planMerge ? planMerge === 'sr-gather' : this.state.algorithm === 'sr';
     for (const b of this.el.modes.querySelectorAll('button')) {
       if (LKR_HIDDEN_MODES.includes(b.dataset.mode)) b.hidden = lkr;
       if (LKR_MODES.includes(b.dataset.mode)) b.hidden = !lkr;

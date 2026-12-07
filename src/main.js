@@ -9,10 +9,7 @@
 
 import { initGPU, GPUContext } from './gpu.js';
 import { WGSL } from './kernels.js';
-import { alignMergeSpatial } from './pipeline.js';
-import { alignMergeFrequencyDomain } from './merge_frequency.js';
-import { alignMergeSuperres } from './merge_superres.js';
-import { alignMergeLkr } from './merge_lkreloaded.js';
+import { planForAlgorithm, mergeBurst } from './burst/orchestrator.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
 import { decodeRaw, cropBayerFrame } from './raw.js';
@@ -433,7 +430,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     });
     // the Robustness view mirrors the merge settings (algorithm + noise reduction)
     const algo = algorithmSetting();
-    inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value) });
+    inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForAlgorithm(algo.algorithm, algo.zoom) });
     window.__inspector = inspector; // exposed for tests
     inspector.restoreState(carried);
     updateActionButton();
@@ -535,6 +532,9 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   const algoSel = algorithmSetting();
   const algorithm = overrides?.algorithm ?? algoSel.algorithm;
   const zoom = overrides?.zoom ?? algoSel.zoom;
+  // Composable merge plan (phase 4): a stored plan (region-update re-merge)
+  // wins; otherwise derive the preset from the algorithm select.
+  const plan = overrides?.plan ?? planForAlgorithm(algorithm, zoom);
   const options = {
     tileSize: Number(document.getElementById('tileSize').value),
     searchDistance: Number(document.getElementById('searchDistance').value),
@@ -569,11 +569,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     if (prealigned) log(`reference: frame ${String(refIdxCapture).padStart(2, '0')} (inspection reference) — the per-frame pyramid search is skipped.`);
   }
 
-  const mergeFn = algorithm === 'hq' ? alignMergeFrequencyDomain
-    : algorithm === 'sr' ? alignMergeSuperres
-    : algorithm === 'lkr' ? alignMergeLkr
-    : alignMergeSpatial;
-  const result = await mergeFn(gpu, frames, { ...options, zoom, prealigned }, (p) => {
+  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned }, (p) => {
     if (quiet) return;
     const inner = p.total > 1 ? p.frame / p.total : 1;
     setProgress(stageProgress('alignMerge', inner), `${p.stage} ${p.frame}/${p.total}`);
@@ -628,7 +624,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   // ---- inspector payload (DNG write + download link stay with the UI-flow caller) ----
   const refMeta = frames[0];
   const n = frames.length;
-  const isLinear = algorithm === 'sr' || algorithm === 'lkr';   // full RGB (linear DNG) — black level per channel
+  const isLinear = (result.plan?.output ?? plan.output) === 'linearRGB';   // full RGB (linear DNG) — black level per channel
   const srBlack3 = isLinear
     ? (() => {
         const sum = [0, 0, 0], cnt = [0, 0, 0];
@@ -693,7 +689,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // pipelines actually received (and the slot order of per-frame diagnostics like
     // lkrDiagnostics/srDiagnostics). The inspector's slot mapping and the LKR/sr
     // views translate capture idx → merge slot with indexOf on this list.
-    mergeContext: { frameIndices: ordered, algorithm, zoom, noiseReduction: options.noiseReduction, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, cropRoi: crop ? { ...cropRoi } : null },
+    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, cropRoi: crop ? { ...cropRoi } : null },
   };
 }
 
@@ -990,7 +986,7 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
     // an open inspector's Robustness view mirrors the merge settings live
     if (inspector) {
       const algo = algorithmSetting();
-      inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value) });
+      inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForAlgorithm(algo.algorithm, algo.zoom) });
     }
   });
 }

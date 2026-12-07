@@ -1,0 +1,135 @@
+// Composable merge orchestrator (REFACTOR-COMPOSABLE-MERGE.md phase 4).
+//
+// A *plan* names the three composable choices — alignment provider, trust
+// provider, merge operator — plus the output domain. The four historical
+// algorithms are presets (bit-identical dispatch to the original entry
+// points); hybrids are plans that mix stages, validated against the
+// compatibility rules in validatePlan (see the report §5 for the matrix and
+// why every rule exists: CFA phase under float warps, pairwise-vs-global
+// normalization, multi-role frequency mismatch, closed-loop LKR trust).
+
+import { alignMergeSpatial } from '../pipeline.js';
+import { alignMergeFrequencyDomain } from '../merge_frequency.js';
+import { alignMergeSuperres } from '../merge_superres.js';
+import { alignMergeLkr } from '../merge_lkreloaded.js';
+
+export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal'];
+export const TRUSTS = ['spatial', 'freqMismatch', 'srRhat', 'lkrIterative', 'none'];
+export const MERGES = ['spatial-pairwise', 'freq-wiener', 'sr-gather', 'lkr-hqs'];
+export const OUTPUTS = ['mosaic', 'linearRGB'];
+
+// Output domain each merge operator produces (the operator determines it;
+// crossing domains needs a demosaic/remosaic adapter and is rejected).
+const MERGE_OUTPUT = {
+  'spatial-pairwise': 'mosaic',
+  'freq-wiener': 'mosaic',
+  'sr-gather': 'linearRGB',
+  'lkr-hqs': 'linearRGB',
+};
+const MERGE_ZOOM = {
+  'spatial-pairwise': [1, 1],
+  'freq-wiener': [1, 1],
+  'sr-gather': [1, 3],
+  'lkr-hqs': [1, 2],
+};
+// Float fields (sub-pixel refined grids) may only drive merges that gather
+// samples or run a forward model — materializing them on the mosaic plane
+// would mix CFA colors (report §5.1). 'pyramid' (integer grid) is universal.
+const FLOAT_ALIGNERS = ['pyramid+srLK', 'pyramid+gnRefine'];
+const FLOAT_OK_MERGES = ['sr-gather', 'lkr-hqs'];
+
+/**
+ * A preset plan for one of the UI's algorithm values:
+ * fast | hq | sr (zoom 1-3) | lkr (zoom 1-2). Pure data, no GPU work.
+ */
+export function planForAlgorithm(algorithm, zoom = 1) {
+  switch (algorithm) {
+    case 'fast':
+      return { algorithm, align: 'pyramid', trust: 'spatial', merge: 'spatial-pairwise', output: 'mosaic', zoom: 1 };
+    case 'hq':
+      return { algorithm, align: 'pyramid', trust: 'freqMismatch', merge: 'freq-wiener', output: 'mosaic', zoom: 1 };
+    case 'sr':
+      return { algorithm, align: 'pyramid+srLK', trust: 'srRhat', merge: 'sr-gather', output: 'linearRGB', zoom: Math.max(1, Math.min(3, zoom || 1)) };
+    case 'lkr':
+      return { algorithm, align: 'pyramid+affineLocal', trust: 'lkrIterative', merge: 'lkr-hqs', output: 'linearRGB', zoom: Math.max(1, Math.min(2, zoom || 1)) };
+    default:
+      throw new Error(`planForAlgorithm: unknown algorithm '${algorithm}'`);
+  }
+}
+
+export const PRESETS = Object.freeze({
+  fast: planForAlgorithm('fast'),
+  hq: planForAlgorithm('hq'),
+  sr1: planForAlgorithm('sr', 1),
+  sr2: planForAlgorithm('sr', 2),
+  sr3: planForAlgorithm('sr', 3),
+  lk1: planForAlgorithm('lkr', 1),
+  lk2: planForAlgorithm('lkr', 2),
+});
+
+/**
+ * Validate a plan against the compatibility matrix. Throws with the reason
+ * (and, where useful, the adapter that would make it valid). Stage names a
+ * merge operator has not yet been taught to consume are intrinsic to it
+ * (e.g. freq-wiener's mismatch is computed by its own driver, lkr-hqs's
+ * trust/motion are closed-loop) — those combinations must use the
+ * operator's native trust, which the preset does.
+ */
+export function validatePlan(plan) {
+  if (!plan || typeof plan !== 'object') throw new Error('validatePlan: plan must be an object');
+  const { align, trust, merge, output, zoom = 1 } = plan;
+  if (!ALIGNERS.includes(align)) throw new Error(`unknown aligner '${align}' (known: ${ALIGNERS.join(', ')})`);
+  if (!TRUSTS.includes(trust)) throw new Error(`unknown trust provider '${trust}' (known: ${TRUSTS.join(', ')})`);
+  if (!MERGES.includes(merge)) throw new Error(`unknown merge operator '${merge}' (known: ${MERGES.join(', ')})`);
+  if (!OUTPUTS.includes(output)) throw new Error(`unknown output domain '${output}' (known: ${OUTPUTS.join(', ')})`);
+  if (MERGE_OUTPUT[merge] !== output) {
+    throw new Error(`merge '${merge}' produces ${MERGE_OUTPUT[merge]} output, not '${output}' (cross-domain plans need a demosaic/remosaic adapter)`);
+  }
+  const [zLo, zHi] = MERGE_ZOOM[merge];
+  if (!Number.isInteger(zoom) || zoom < zLo || zoom > zHi) {
+    throw new Error(`merge '${merge}' supports zoom ${zLo}..${zHi}, got ${zoom}`);
+  }
+  if (FLOAT_ALIGNERS.includes(align) && !FLOAT_OK_MERGES.includes(merge)) {
+    throw new Error(`aligner '${align}' produces a float field, which cannot drive '${merge}' (materializing it on the mosaic plane mixes CFA colors); use 'pyramid', or a gather/forward-model merge`);
+  }
+  // Intrinsic-stage rules: these operators compute their trust (and, for
+  // freq, confirm the mismatch chain) internally — a foreign trust name is
+  // only meaningful once the operator grows an injection port (phase 5/6).
+  const nativeTrust = { 'spatial-pairwise': 'spatial', 'freq-wiener': 'freqMismatch', 'sr-gather': 'srRhat', 'lkr-hqs': 'lkrIterative' }[merge];
+  if (trust !== nativeTrust && trust !== 'none') {
+    throw new Error(`merge '${merge}' consumes its intrinsic trust '${nativeTrust}', not '${trust}' (foreign trust injection is not implemented for this operator yet)`);
+  }
+  if (align === 'pyramid+affineLocal' && merge !== 'lkr-hqs') {
+    throw new Error(`aligner 'pyramid+affineLocal' seeds the LKR solver's affine+local field; merge '${merge}' has no affineLocal sampler (use 'pyramid' or a float grid)`);
+  }
+  return plan;
+}
+
+/**
+ * Run one burst under a plan. Dispatches to the operator entry points with
+ * the caller's options (tileSize/searchDistance/noiseReduction/prealigned/
+ * zoom override, onProgress); the returned result gains `plan` (the
+ * validated descriptor, recorded in mergeContext by the caller).
+ */
+export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
+  validatePlan(plan);
+  const opts = { ...options, zoom: plan.zoom ?? options.zoom ?? 1 };
+  let result;
+  switch (plan.merge) {
+    case 'spatial-pairwise':
+      result = await alignMergeSpatial(gpu, frames, opts, onProgress);
+      break;
+    case 'freq-wiener':
+      result = await alignMergeFrequencyDomain(gpu, frames, opts, onProgress);
+      break;
+    case 'sr-gather':
+      result = await alignMergeSuperres(gpu, frames, opts, onProgress);
+      break;
+    case 'lkr-hqs':
+      result = await alignMergeLkr(gpu, frames, opts, onProgress);
+      break;
+    default:
+      throw new Error(`mergeBurst: unimplemented merge operator '${plan.merge}'`);
+  }
+  return { ...result, plan: { ...plan } };
+}

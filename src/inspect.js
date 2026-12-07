@@ -23,6 +23,7 @@ import {
   placeF32, convertToRGBA, calculateRms, calculateAbsDiff, calculateMismatch, normalizeMismatch,
 } from './merge_frequency.js';
 import { ROBUSTNESS as SR_ROBUSTNESS, buildSrReferenceDiagnostics, srMergeDispatch, srGuideBlock } from './merge_superres.js';
+import { buildLKGradHess, intGridPlaneToFloatFlow, refineFlowLK } from './burst/align.js';
 import {
   alignmentStats, alignmentVariationInRoi, normalizeRoi,
   brightnessMatchValues, robustBrightnessMatchValues, medianOfSorted,
@@ -967,15 +968,7 @@ export class InspectionSession {
     refGuide.buf.destroy();
 
     // LK inputs from the level-0 plane (reference gradients + per-tile Hessian)
-    const refGrad = new Plane(this.gpu.zeros('sr-ref-grad', refL0.w * refL0.h * 16), refL0.w, refL0.h);
-    this.gpu.dispatch('sr_grad',
-      [{ buffer: refL0.buf }, { buffer: refGrad.buf },
-       { buffer: packUniforms(['i32', 'i32'], [refL0.w, refL0.h]) }], groups(refL0.w, refL0.h));
-    const hess = new Plane(this.gpu.zeros('sr-hess', nTilesX * nTilesY * 16), nTilesX, nTilesY);
-    this.gpu.dispatch('sr_hessian',
-      [{ buffer: refGrad.buf }, { buffer: hess.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
-         [refL0.w, refL0.h, nTilesX, nTilesY, lkTile]) }], groups(nTilesX, nTilesY));
+    const { refGrad, hess } = buildLKGradHess(this.gpu, refL0, { nTilesX, nTilesY, lkTile });
     refPadded.buf.destroy();
 
     this._srRef = { refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh, nTilesX, nTilesY, tile, lkTile, tileSensor, downscale, mosaic, guideBlock, cfa };
@@ -990,24 +983,12 @@ export class InspectionSession {
     const compL0 = avgPool(this.gpu, compPadded, st.guideBlock, blackMean);
 
     // the merge refines the (reused) integer inspection grids with 3 LK iterations —
-    // replicate exactly so the mask shows the flow the merge actually uses
-    const gridBytes = st.nTilesX * st.nTilesY * 8;
-    let flow = new Plane(this.gpu.zeros('sr-grid', gridBytes), st.nTilesX, st.nTilesY);
-    this.gpu.dispatch('sr_grid_i32_to_f32',
-      [{ buffer: this.gridBufferFor(idx) }, { buffer: flow.buf },
-       { buffer: packUniforms(['u32', 'f32'], [st.nTilesX * st.nTilesY, st.downscale / st.guideBlock]) }],
-      [Math.ceil(st.nTilesX * st.nTilesY / 64), 1, 1]);
-    for (let it = 0; it < 3; it++) {
-      const next = new Plane(this.gpu.zeros('sr-lk', gridBytes), st.nTilesX, st.nTilesY);
-      this.gpu.dispatch('sr_lk',
-        [{ buffer: st.refL0.buf }, { buffer: compL0.buf }, { buffer: st.refGrad.buf }, { buffer: st.hess.buf },
-         { buffer: flow.buf }, { buffer: next.buf },
-         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
-           [st.refL0.w, st.refL0.h, st.nTilesX, st.nTilesY, st.lkTile, st.downscale / st.guideBlock]) }],
-        groups(st.nTilesX, st.nTilesY));
-      flow.buf.destroy(); // safe after submit — keep only the latest ping alive
-      flow = next;
-    }
+    // the shared provider, so the mask shows the flow the merge actually uses
+    let flow = intGridPlaneToFloatFlow(this.gpu,
+      new Plane(this.gridBufferFor(idx), st.nTilesX, st.nTilesY),
+      st.downscale / st.guideBlock, 'sr-grid');
+    flow = refineFlowLK(this.gpu, st, compL0, flow,
+      { lkTile: st.lkTile, lkRatio: st.downscale / st.guideBlock });
     compL0.buf.destroy();
 
     // motion prior s (eq. 7-8) from the refined flow

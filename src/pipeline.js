@@ -24,12 +24,16 @@ import {
   Plane, groups, prepareFrame, blurPlane, avgPool, crop, cropRectFn, sumToScalar,
 } from './burst/planes.js';
 import { deriveAlignmentSetup, alignmentGridGeometry } from './burst/setup.js';
+import { buildPyramid, alignTextureEx, alignTexture, warpWithGrid, warpPlane } from './burst/align.js';
 
 // Plane/stage helpers and the alignment-setup derivation now live in
 // src/burst/{planes,setup}.js (REFACTOR-COMPOSABLE-MERGE.md phase 1) and are
 // re-exported here so existing imports (inspect.js, tests, tools) keep working.
 export { Plane, groups, WORKGROUP, prepareFrame, blurPlane, avgPool, crop, cropRectFn, sumToScalar } from './burst/planes.js';
 export { deriveAlignmentSetup, alignmentGridGeometry } from './burst/setup.js';
+// The pyramid search + materialized warps live in src/burst/align.js
+// (phase 2), likewise re-exported for existing importers.
+export { buildPyramid, alignTextureEx, warpWithGrid, warpPlane } from './burst/align.js';
 
 export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   const t0 = performance.now();
@@ -178,162 +182,6 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
 // ---------------------------------------------------------------------------
 // stage helpers (plane stages live in src/burst/planes.js; buildPyramid below
 // is the pyramid builder used by the alignment search in src/burst/align.js)
-
-// Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
-// level i is avg_pool(blur(level i-1, kernel 2, mosaic 1), scale = downscale_list[i]).
-// downscale_list[0] is the mosaic pattern width (2 Bayer / 6 X-Trans), so the pyramid
-// BASE is the padded resolution divided by it — tile grids and the warp are defined on
-// that base.
-export function buildPyramid(gpu, basePadded, downscaleFactorArray, blackMean) {
-  const pyramid = [avgPool(gpu, basePadded, downscaleFactorArray[0], blackMean)];
-  let cur = pyramid[0];
-  for (let i = 1; i < downscaleFactorArray.length; i++) {
-    const scale = downscaleFactorArray[i];
-    const b1 = blurPlane(gpu, cur, 2, 1);
-    const pooled = avgPool(gpu, b1, scale, 0.0);
-    b1.buf.destroy();
-    pyramid.push(pooled);
-    cur = pooled;
-  }
-  return pyramid;
-}
-
-function upsampleNearest(gpu, align, outW, outH) {
-  const out = new Plane(gpu.zeros('align-up', outW * outH * 8), outW, outH); // vec2<i32>
-  gpu.dispatch('upsample_nearest_i32',
-    [{ buffer: align.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'f32', 'f32'], [align.w, align.h, outW, outH, outW / align.w, outH / align.h]) }], groups(outW, outH));
-  return out;
-}
-
-// Port of align_texture_ex(): coarse-to-fine pyramid alignment that also returns the final
-// alignment grid (the port of the rg16Sint alignment texture): a GPU buffer of
-// array<vec2<i32>> with one (dx, dy) texel per tile, shifts in pyramid level-0 pixels.
-// Multiply by `downscale` to get sensor-pixel shifts. The caller owns alignment.buf and must
-// destroy it (the plain alignTexture wrapper below does).
-// The returned tile geometry describes the level-0 grid: tiles of `tileSize` level-0 px with
-// 50% overlap, grid pitch = tileSize/2, tile (ix, iy) centered at level-0 (ix+1, iy+1)*tileSize/2
-// (see the warp kernel).
-export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false }) {
-  const compPyramid = buildPyramid(gpu, compPadded, downscaleFactorArray, compBlackMean);
-
-  // 1x1 initial alignment (all zeros)
-  let prevAlign = new Plane(gpu.zeros('align-0', 16), 1, 1);
-
-  let tileDiff = null;
-  for (let i = nLevels - 1; i >= 0; i--) {
-    const tile = tileSizeArray[i];
-    const scale = downscaleFactorArray[i];
-    const refLayer = refPyramid[i];
-    const compLayer = compPyramid[i];
-    const nTilesX = Math.floor(refLayer.w / (tile / 2)) - 1;
-    const nTilesY = Math.floor(refLayer.h / (tile / 2)) - 1;
-    const nPos1d = 2 * 2 + 1; // search_dist is always 2 per level in the spatial pipeline
-    const nPos2d = nPos1d * nPos1d;
-    const downscale = i < nLevels - 1 ? downscaleFactorArray[i + 1] : 0;
-    const useSsd = i !== 0 ? 1 : 0; // L2 on coarse levels, L1 on the finest level
-
-    const prevUpRaw = upsampleNearest(gpu, prevAlign, nTilesX, nTilesY);
-
-    // correct_upsampling_error: re-test each tile's upsampled vector against a neighbor's
-    // (see the kernel comment) — rescues tiles stranded on the wrong side of a motion
-    // boundary, where the true alignment lies outside compute_tile_differences' ±2 radius
-    const prevUp = new Plane(gpu.zeros('align-corrected', nTilesX * nTilesY * 8), nTilesX, nTilesY);
-    gpu.dispatch('correct_upsampling_error',
-      [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUpRaw.buf }, { buffer: prevUp.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-         [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, downscale, useSsd]) }], groups(nTilesX, nTilesY));
-    prevUpRaw.buf.destroy();
-
-    tileDiff = new Plane(gpu.zeros('tile-diff', nTilesX * nTilesY * nPos2d * 4), nTilesX * nPos2d, nTilesY);
-    const ctdResources = [
-      { buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUp.buf }, { buffer: tileDiff.buf },
-      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-        [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, 2, downscale, useSsd]) },
-    ];
-    if (tile <= 32) {
-      // 25-candidate fast path (one workgroup per tile, shared union loads);
-      // the generic kernel stays for larger tiles / other search distances
-      gpu.dispatch('compute_tile_differences25', ctdResources, [nTilesX, nTilesY, 1]);
-    } else {
-      gpu.dispatch('compute_tile_differences', ctdResources,
-        [Math.ceil(nTilesX / 8), Math.ceil(nTilesY / 8), nPos2d]);
-    }
-
-    const curAlign = new Plane(gpu.zeros('align-cur', nTilesX * nTilesY * 8), nTilesX, nTilesY);
-    gpu.dispatch('find_best_tile_alignment',
-      [{ buffer: tileDiff.buf }, { buffer: prevUp.buf }, { buffer: curAlign.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [nTilesX, nTilesY, nPos1d, 2, downscale]) }], groups(nTilesX, nTilesY));
-
-    if (prevAlign !== curAlign) prevAlign.buf.destroy();
-    prevAlign = curAlign;
-    prevUp.buf.destroy();
-    tileDiff.buf.destroy();
-  }
-
-  // warp the full-resolution comparison frame with the final alignment grid.
-  // Metal passes half_tile_size = (downscale==2 ? 1 : downscale) * tile_size,
-  // i.e. tile_size for Bayer, and the level-0 tile grid (computed on the
-  // half-resolution pyramid base).
-  // skipWarp: the LK-Reloaded fresh-align path only consumes the grid (its
-  // solver refines motion itself) — skipping the full-resolution warp saves
-  // a 24 MP resample + ~100 MB write per comparison frame.
-  const nTilesX = Math.floor(refPyramid[0].w / (tileSizeArray[0] / 2)) - 1;
-  const nTilesY = Math.floor(refPyramid[0].h / (tileSizeArray[0] / 2)) - 1;
-
-  const out = skipWarp ? null : warpWithGrid(gpu, refPyramid, compPadded, prevAlign, { downscaleFactorArray, tileSizeArray });
-
-  for (const p of compPyramid.slice(1)) p.buf.destroy();
-  // level 0 of the comparison pyramid is dead after the search loop (the
-  // warp reads the padded plane) — no caller ever consumes it, and waiting
-  // for GC left a ~24 MB GPU buffer per comparison frame in flight
-  compPyramid[0].buf.destroy();
-  return {
-    warped: out,
-    alignment: {
-      buf: prevAlign.buf,
-      w: nTilesX,
-      h: nTilesY,
-      tileSize: tileSizeArray[0],
-      downscale: downscaleFactorArray[0],
-    },
-  };
-}
-
-/**
- * Warp a padded comparison frame with an existing level-0 alignment grid (a Plane of
- * nTilesX×nTilesY vec2<i32> shifts — e.g. the freshly computed grid of alignTextureEx,
- * or a grid uploaded from an inspection session's retained texels). Shared by the
- * align+merge pipeline and the alignment-reuse path so the warp is defined in one place.
- */
-export function warpWithGrid(gpu, refPyramid, compPadded, align, { downscaleFactorArray, tileSizeArray }) {
-  return warpPlane(gpu, compPadded, align,
-    alignmentGridGeometry(refPyramid[0].w, refPyramid[0].h, downscaleFactorArray, tileSizeArray));
-}
-
-/** Warp with an explicit geometry (see alignmentGridGeometry) — used by the spatial
- *  pipeline and the frequency-domain merge (which warps on the alignment padding, then
- *  re-places the result into the per-iteration merge canvases). Bayer (downscale 2)
- *  uses the bilinear warp_bayer kernel; any other mosaic width (X-Trans 6) uses
- *  warp_xtrans — the same choice warp_texture() makes in Swift. */
-export function warpPlane(gpu, compPadded, align, { halfTile, nTilesX, nTilesY, downscale }) {
-  if (align.w !== nTilesX || align.h !== nTilesY) {
-    throw new Error(`alignment grid ${align.w}×${align.h} does not match the derived tile grid ${nTilesX}×${nTilesY}`);
-  }
-  const out = new Plane(gpu.zeros('warped', compPadded.size), compPadded.w, compPadded.h);
-  gpu.dispatch(downscale === 2 ? 'warp_bayer' : 'warp_xtrans',
-    [{ buffer: compPadded.buf }, { buffer: out.buf }, { buffer: align.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-       [compPadded.w, compPadded.h, halfTile, nTilesX, nTilesY, downscale]) }], groups(compPadded.w, compPadded.h));
-  return out;
-}
-
-// Plain align_texture(): only the warped texture is needed; the alignment grid is discarded.
-function alignTexture(gpu, refPyramid, compPadded, opts) {
-  const result = alignTextureEx(gpu, refPyramid, compPadded, opts);
-  result.alignment.buf.destroy();
-  return result.warped;
-}
 
 export function colorDifference(gpu, plane1, plane2, mosaic) {
   const outW = Math.floor(plane1.w / mosaic);

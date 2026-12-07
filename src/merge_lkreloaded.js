@@ -90,8 +90,13 @@ import {
 } from './pipeline.js';
 import {
   noiseSigma, noiseAB, mhcCoherent, demosaicBilinear, upsampleBilinear,
-  meanPreserve, shadowWeight, finishLookRest, binnedGrey, greyMedian, fitAffine,
+  meanPreserve, shadowWeight, finishLookRest, binnedGrey, greyMedian,
 } from './lkr_host.js';
+import { gridAffineSeed, localFieldSeed, refineGridSubpixel } from './burst/align.js';
+
+// The grid->affine/local seed converters live in src/burst/align.js
+// (phase 2) and are re-exported for existing importers/tests.
+export { gridAffineSeed, localFieldSeed };
 
 const TILE = 512;        // LR solve-tile edge (desktop default)
 const OVERLAP = 32;      // LR overlap between tiles (desktop default)
@@ -221,162 +226,8 @@ export function buildLkrWarpedThumbnails(diag, frames, { width = 64 } = {}) {
   return out;
 }
 
-// ---- coarse-seed helpers (unit-tested in test/lkr.mjs) --------------------
-// Conventions (all positions in sensor px, flows from the level-0 alignment
-// grid in half-res texels):
-//  * The warp kernel's grid-node pitch is `halfTile` sensor px (= tileSize for
-//    Bayer); node (tx,ty) covers [tx·halfTile, (tx+1)·halfTile) with center
-//    (tx+1)·halfTile − 0.5 (warp_bayer's x_grid = (x + 0.5)/halfTile − 1).
-//  * The grid flow d satisfies warped(ref) = comp(ref + d), i.e. the content
-//    at ref position x appears in the comparison frame at x + d. The solver's
-//    forward model samples the HR estimate at q = A·u + dloc(u) for the
-//    comparison sample u, which needs q = u − d, so the local-field seed is
-//    the comp→ref residual −(d − p) with p = (A − I)u the affine prediction.
-
-/**
- * Grid-node geometry shared by the seed helpers — the placement of node g's
- * center in PADDED sensor px, matching the warp kernel that consumes the
- * grid (warp_bayer vs warp_xtrans, chosen by `xtrans` = downscale !== 2):
- *  * Bayer: node g sits at (g+1)·halfTile − 0.5 (warp_bayer's bilinear grid,
- *    pitch halfTile = tileSize sensor px).
- *  * X-Trans: tile g's CENTER sits at floor(ths + g/(n−1)·(W − tw − 1)) on a
- *    normalized span (tw = halfTile = 6·tileSize sensor px, ths = tw/2) — a
- *    pitch of ≈ halfTile/2, NOT halfTile: seed samples pinned at the Bayer
- *    pitch would attribute flows measured near the frame center to positions
- *    up to 2× farther out and inflate any rotation/scale in the affine.
- * `locate` is the inverse: nearest node for a padded sensor position.
- */
-function gridNodes(nTiles, halfTile, paddedLen, xtrans) {
-  const n = Math.max(1, nTiles);
-  const centers = new Float64Array(n);
-  let locate;
-  if (!xtrans) {
-    for (let g = 0; g < n; g++) centers[g] = (g + 1) * halfTile - 0.5;
-    locate = (x) => Math.round((x + 0.5) / halfTile - 1);
-  } else {
-    const ths = halfTile / 2;
-    // padded frames are multiples of the tile factor, so span ≥ 0 whenever the
-    // grid exists at all; guard anyway (degenerate single-node grids)
-    const span = Math.max(1, paddedLen - halfTile - 1);
-    for (let g = 0; g < n; g++) {
-      centers[g] = Math.floor(ths + (n > 1 ? (g * span) / (n - 1) : 0));
-    }
-    locate = (x) => Math.round(((x - ths) * (n - 1)) / span);
-  }
-  const clamp = (g) => Math.min(n - 1, Math.max(0, g));
-  return { centers, locate: (x) => clamp(locate(x)) };
-}
-
-/**
- * Robust LS affine (comp→ref, 6 params) over the grid's per-node flows.
- * RANSAC over node triplets first (deterministic PRNG): the pyramid's integer
- * argmin flips ±1-2 texels on a sizable fraction of nodes under noise — too
- * many for median/MAD gates to hold — while the dominant rigid motion still
- * gathers a large consensus. The winning inlier set gets a least-squares fit,
- * then one tightening round. Small grids fall back to plain LS + gates.
- */
-export function gridAffineSeed(tex, { nTilesX, nTilesY, halfTile, downscale, paddedW, paddedH }, padX, padY) {
-  const nx = gridNodes(nTilesX, halfTile, paddedW ?? (nTilesX + 1) * halfTile / 2, downscale !== 2);
-  const ny = gridNodes(nTilesY, halfTile, paddedH ?? (nTilesY + 1) * halfTile / 2, downscale !== 2);
-  const samples = [];
-  for (let ty = 0; ty < nTilesY; ty++)
-    for (let tx = 0; tx < nTilesX; tx++) {
-      const o = (ty * nTilesX + tx) * 2;
-      const fx = tex[o], fy = tex[o + 1];
-      if (Math.abs(fx) > 1e6 || Math.abs(fy) > 1e6) continue;   // unset texel
-      const ux = nx.centers[tx] - padX;
-      const uy = ny.centers[ty] - padY;
-      samples.push([[ux, uy], [ux - fx * downscale, uy - fy * downscale]]);
-    }
-  const inliers = (A, gate) => {
-    const keep = [];
-    for (const [u, q] of samples) {
-      const qx = A[0] * u[0] + A[1] * u[1] + A[2];
-      const qy = A[3] * u[0] + A[4] * u[1] + A[5];
-      if (Math.hypot(qx - q[0], qy - q[1]) < gate) keep.push([u, q]);
-    }
-    return keep;
-  };
-
-  let A;
-  if (samples.length >= 12) {
-    // deterministic PRNG (mulberry32) so the same grid gives the same seed
-    let st = (0x9E3779B9 ^ samples.length) >>> 0;
-    const rnd = () => {
-      st |= 0; st = (st + 0x6D2B79F5) | 0;
-      let t = Math.imul(st ^ (st >>> 15), 1 | st);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-    const affineFrom3 = (i, j, k) => {
-      const [p1, q1] = samples[i], [p2, q2] = samples[j], [p3, q3] = samples[k];
-      // exact 6-param solve: two 3×3 systems sharing one design matrix
-      const det = p1[0] * (p2[1] - p3[1]) - p1[1] * (p2[0] - p3[0]) + (p2[0] * p3[1] - p3[0] * p2[1]);
-      if (Math.abs(det) < 1e-6) return null;   // collinear triplet
-      const solve = (b1, b2, b3) => [
-        (b1 * (p2[1] - p3[1]) - p1[1] * (b2 - b3) + (b2 * p3[1] - b3 * p2[1])) / det,
-        (p1[0] * (b2 - b3) - b1 * (p2[0] - p3[0]) + (p2[0] * b3 - p3[0] * b2)) / det,
-        (p1[0] * (p2[1] * b3 - p3[1] * b2) - p1[1] * (p2[0] * b3 - p3[0] * b2) + b1 * (p2[0] * p3[1] - p3[0] * p2[1])) / det,
-      ];
-      const ax = solve(q1[0], q2[0], q3[0]);
-      const ay = solve(q1[1], q2[1], q3[1]);
-      return [ax[0], ax[1], ax[2], ay[0], ay[1], ay[2]];
-    };
-    let best = null, bestN = 0;
-    for (let iter = 0; iter < 64; iter++) {
-      const i = (rnd() * samples.length) | 0;
-      let j = (rnd() * samples.length) | 0, k = (rnd() * samples.length) | 0;
-      if (i === j || j === k || i === k) continue;
-      const cand = affineFrom3(i, j, k);
-      if (!cand) continue;
-      const n = inliers(cand, 1.5).length;
-      if (n > bestN) { bestN = n; best = cand; }
-    }
-    A = bestN >= 6 ? fitAffine(inliers(best, 1.5)) : fitAffine(samples);
-  } else {
-    A = fitAffine(samples);
-  }
-  // two tightening rounds on the consensus set
-  for (const gate of [2.5, 1.5]) {
-    const keep = inliers(A, gate);
-    if (keep.length >= 6) A = fitAffine(keep);
-  }
-  return A;
-}
-
-/**
- * Per-block local translation field seed for one solve tile: for each BxB
- * block, the grid flow at the nearest node minus the tile affine's predicted
- * displacement, in solver sign convention (−(d − p), see above). Clamped to
- * ±localSeedMax — the full alignment range, not the GN convergence radius:
- * the pyramid matcher is what carries large motion into the solver.
- */
-export function localFieldSeed(tex, A, { nTilesX, nTilesY, halfTile, downscale, paddedW, paddedH },
-  { gx, gy, tileEdge, block, padX, padY, localSeedMax, nblocks }) {
-  const nx = gridNodes(nTilesX, halfTile, paddedW ?? (nTilesX + 1) * halfTile / 2, downscale !== 2);
-  const ny = gridNodes(nTilesY, halfTile, paddedH ?? (nTilesY + 1) * halfTile / 2, downscale !== 2);
-  const out = new Float32Array(nblocks * nblocks * 2);
-  for (let by = 0; by < nblocks; by++)
-    for (let bx = 0; bx < nblocks; bx++) {
-      const ulx = (bx + 0.5) * block, uly = (by + 0.5) * block;
-      const usx = ulx + gx, usy = uly + gy;
-      // predicted displacement of this block under the tile affine (LR px)
-      const px_ = (A[0] - 1) * ulx + A[1] * uly + (A[0] * gx + A[1] * gy + A[2] - gx);
-      const py_ = A[3] * ulx + (A[4] - 1) * uly + (A[3] * gx + A[4] * gy + A[5] - gy);
-      // nearest grid node at this position (padded sensor coords)
-      const cx = nx.locate(usx + padX);
-      const cy = ny.locate(usy + padY);
-      const o = (cy * nTilesX + cx) * 2;
-      let dx = -(tex[o] * downscale) - px_;
-      let dy = -(tex[o + 1] * downscale) - py_;
-      dx = Math.min(localSeedMax, Math.max(-localSeedMax, dx));
-      dy = Math.min(localSeedMax, Math.max(-localSeedMax, dy));
-      const bi = (by * nblocks + bx) * 2;
-      out[bi] = dx;
-      out[bi + 1] = dy;
-    }
-  return out;
-}
+// gridAffineSeed/localFieldSeed/gridNodes live in src/burst/align.js (phase 2)
+// and are imported/re-exported below.
 
 // "Noise reduction" select (0..23, 13 = repo-tuned) → prior strength scale:
 // higher NR = stronger shrinkage — priorGain scales the σ² the prior hands
@@ -1229,53 +1080,14 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   // a few × the burst noise, clamped so both silent and noisy bursts behave.
   const refineHuber = Math.min(0.05, Math.max(0.004, 4 * sigma));
 
-  const median3 = (v) => v.sort((a, b) => a - b)[4];
   const compBlackMean = (f) => f.blackLevel.reduce((p, q) => p + q, 0) / f.blackLevel.length;
-  // Sub-pixel refinement of one frame's integer grid (see lk_grid_refine):
-  // GN translation steps of each node's tile window against that frame's
-  // level-0 pyramid plane, seeded at the integer flows. Returns float texels.
-  // A 3×3 component-wise median runs first: under noise the pyramid's integer
-  // argmin flips by ±1 texel on a fraction of nodes, and Gauss-Newton only
-  // polishes the basin it lands in — the neighbourhood consensus outvotes the
-  // isolated flips (a genuine motion edge two-plus nodes wide survives).
-  // cpIn: a prepared padded plane for this frame the caller already uploaded
-  // (the fresh-align path reuses the alignment search's upload — the frame
-  // otherwise went up to the GPU twice per comparison frame).
-  const refineGrid = async (tex, frameIdx, refL0, cpIn = null) => {
-    const w = nTilesX, h = nTilesY;
-    const med = tex instanceof Float32Array ? tex : new Int32Array(tex.length);
-    if (!(tex instanceof Float32Array)) {
-      for (let ty = 0; ty < h; ty++)
-        for (let tx = 0; tx < w; tx++) {
-          const o = (ty * w + tx) * 2;
-          for (let c = 0; c < 2; c++) {
-            const v = [];
-            for (let dy = -1; dy <= 1; dy++)
-              for (let dx = -1; dx <= 1; dx++) {
-                const yy = Math.min(h - 1, Math.max(0, ty + dy));
-                const xx = Math.min(w - 1, Math.max(0, tx + dx));
-                v.push(tex[(yy * w + xx) * 2 + c]);
-              }
-            med[o + c] = median3(v);
-          }
-        }
-    }
-    const cp = cpIn ?? await prepareFrame(gpu, frames[frameIdx], padX, padY);
-    const compL0 = avgPool(gpu, cp, downscale, compBlackMean(frames[frameIdx]));
-    if (!cpIn) cp.buf.destroy();
-    const gridBuf = gpu.storageFromData('lkr-grid-int', med);
-    const out = new Plane(gpu.zeros('lkr-grid-sp', nTilesX * nTilesY * 8), nTilesX, nTilesY);
-    gpu.dispatch('lk_grid_refine',
-      [{ buffer: refL0.buf }, { buffer: compL0.buf }, { buffer: gridBuf }, { buffer: out.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
-         [refL0.w, refL0.h, nTilesX, nTilesY, alignment.tileSizeArray[0], 3, refineHuber]) }],
-      [nTilesX, nTilesY, 1]);
-    const f = new Float32Array(await gpu.readBack(out.buf, nTilesX * nTilesY * 8));
-    out.buf.destroy();
-    compL0.buf.destroy();
-    gridBuf.destroy();
-    return f;
-  };
+  // Sub-pixel refinement of one frame's integer grid (median prefilter +
+  // lk_grid_refine GN steps) — the shared provider in src/burst/align.js.
+  // cpIn rides the alignment search's upload on the fresh path.
+  const refineGrid = (tex, frameIdx, refL0, cpIn = null) => refineGridSubpixel(gpu, tex, {
+    frame: frames[frameIdx], refL0, downscale, tileSize0: alignment.tileSizeArray[0],
+    nTilesX, nTilesY, padX, padY, huber: refineHuber, preparedPadded: cpIn,
+  });
 
   const grids = new Array(nImages).fill(null);
   let alignMs = 0;

@@ -69,6 +69,7 @@ import {
   deriveAlignmentSetup, alignmentGridGeometry, sumToScalar,
 } from './pipeline.js';
 import { srGuideBlock, frameCfa } from './burst/setup.js';
+import { buildLKGradHess, intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlowLK } from './burst/align.js';
 
 export { srGuideBlock };
 
@@ -519,17 +520,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   if (options.debug) debugOmega = new Float32Array(await gpu.readBack(omega.buf, gw * gh * 16));
 
   // LK inputs: reference gradients + per-tile Hessian (constant across frames)
-  const refGrad = new Plane(gpu.zeros('sr-ref-grad', refL0.w * refL0.h * 16), refL0.w, refL0.h);
-  gpu.dispatch('sr_grad',
-    [{ buffer: refL0.buf }, { buffer: refGrad.buf },
-     { buffer: packUniforms(['i32', 'i32'], [refL0.w, refL0.h]) }],
-    groups(refL0.w, refL0.h));
-  const hess = new Plane(gpu.zeros('sr-hess', nTilesX * nTilesY * 16), nTilesX, nTilesY);
-  gpu.dispatch('sr_hessian',
-    [{ buffer: refGrad.buf }, { buffer: hess.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
-       [refL0.w, refL0.h, nTilesX, nTilesY, lkTile]) }],
-    groups(nTilesX, nTilesY));
+  const { refGrad, hess } = buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile });
 
   // reference pyramid only needed when fresh pyramid searches happen below
   const prealigned = options.prealigned ?? null;
@@ -626,22 +617,14 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
       }
       // upload the raw Int32Array texels — sr_grid_i32_to_f32 does the conversion.
       // (Converting to Float32Array here would upload float BITS for an i32 binding.)
-      const inBuf = gpu.storageFromData(`sr-grid-in-${f}`, pre.texels);
-      grid = new Plane(gpu.zeros(`sr-grid-${f}`, gridBytes), nTilesX, nTilesY);
-      gpu.dispatch('sr_grid_i32_to_f32', [{ buffer: inBuf }, { buffer: grid.buf },
-        { buffer: packUniforms(['u32', 'f32'], [nTilesX * nTilesY, lkRatio]) }],
-        [Math.ceil(nTilesX * nTilesY / 64), 1, 1]);
-      inBuf.destroy();
+      grid = texelsToFloatFlow(gpu, pre.texels, nTilesX, nTilesY, lkRatio, `sr-grid-${f}`);
     } else {
       const { alignment: grid32 } = alignTextureEx(gpu, refPyramid, compPadded, {
         nLevels: alignment.nLevels, downscaleFactorArray: alignment.downscaleFactorArray,
         tileSizeArray: alignment.tileSizeArray, compBlackMean: blackMean(comp),
         skipWarp: true, // only the alignment grid feeds the SR pipeline (LK refines it)
       });
-      grid = new Plane(gpu.zeros(`sr-grid-${f}`, gridBytes), nTilesX, nTilesY);
-      gpu.dispatch('sr_grid_i32_to_f32', [{ buffer: grid32.buf }, { buffer: grid.buf },
-        { buffer: packUniforms(['u32', 'f32'], [nTilesX * nTilesY, lkRatio]) }],
-        [Math.ceil(nTilesX * nTilesY / 64), 1, 1]);
+      grid = intGridPlaneToFloatFlow(gpu, grid32, lkRatio, `sr-grid-${f}`);
       grid32.buf.destroy();
     }
     const tGrid = performance.now();
@@ -651,17 +634,8 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     let flow = grid;
     let initialTexels = null;
     if (DIAG) initialTexels = new Float32Array(await gpu.readBack(flow.buf, gridBytes));
-    for (let it = 0; it < LK_ITERATIONS; it++) {
-      const next = new Plane(gpu.zeros(`sr-lk-${f}-${it}`, gridBytes), nTilesX, nTilesY);
-      gpu.dispatch('sr_lk',
-        [{ buffer: refL0.buf }, { buffer: compL0.buf }, { buffer: refGrad.buf }, { buffer: hess.buf },
-         { buffer: flow.buf }, { buffer: next.buf },
-         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
-           [refL0.w, refL0.h, nTilesX, nTilesY, lkTile, lkRatio]) }],
-        groups(nTilesX, nTilesY));
-      flow.buf.destroy(); // safe after submit — keep only the latest ping alive
-      flow = next;
-    }
+    flow = refineFlowLK(gpu, { refL0, refGrad, hess }, compL0, flow,
+      { lkTile, lkRatio, iterations: LK_ITERATIONS, label: `sr-lk-${f}` });
     compL0.buf.destroy();
     await device.queue.onSubmittedWorkDone();
     const tLk = performance.now();

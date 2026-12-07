@@ -12,6 +12,8 @@
     "postinstall": "node scripts/vendor.mjs",
     "smoke": "node test/smoke.browser.mjs",
     "e2e": "node test/e2e.inspector.mjs",
+    "test:safari": "node test/safari/run.mjs",
+    "safari:pinch-capture": "node test/safari/run.mjs --capture-pinch",
     "test:lkr": "node test/lkr.gpu.mjs"
   },
   "dependencies": {

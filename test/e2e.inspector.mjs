@@ -704,10 +704,13 @@ try {
       return ev.defaultPrevented;
     };
     insp.setZoom(1);
+    const badgeEl = document.getElementById('inspZoomBadge');
+    const badgeBefore = badgeEl.textContent;
     const preventedStart = fire('gesturestart');
     fire('gesturechange', 2);
     const duringGesture = insp.state.zoom; // real zoom deferred until gestureend…
     const transformDuring = document.getElementById('inspCanvasHolder').style.transform; // …but previewed live via transform
+    const badgeDuring = badgeEl.textContent; // debug off: preview badge stays at the committed zoom
     ov.dispatchEvent(new WheelEvent('wheel', {
       bubbles: true, cancelable: true, ctrlKey: true, deltaY: -40,
       clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
@@ -717,6 +720,16 @@ try {
     fire('gestureend');
     const afterEnd = insp.state.zoom;
     const transformAfter = document.getElementById('inspCanvasHolder').style.transform;
+    const badgeAfter = badgeEl.textContent; // debug off: no timing suffix appended
+    // with debug views ON, the prospective badge + timing suffix appear
+    insp.setZoom(1);
+    insp.setDebugViews(true);
+    fire('gesturestart');
+    fire('gesturechange', 2);
+    const badgeDuringDebug = badgeEl.textContent;
+    fire('gestureend');
+    const badgeAfterDebug = badgeEl.textContent;
+    insp.setDebugViews(false);
     // touchscreen pinch (Pointer Events): startZoom × current/initial distance
     const firePointer = (type, id, x, y) => ov.dispatchEvent(new PointerEvent(type, {
       bubbles: true, cancelable: true, pointerId: id, pointerType: 'touch', clientX: x, clientY: y,
@@ -730,13 +743,22 @@ try {
     firePointer('pointerup', 12, pcx + 150, pcy);
     firePointer('pointerup', 11, pcx - 50, pcy);
     insp.setZoom(1);
-    return { preventedStart, duringGesture, transformDuring, afterWheelDuringGesture, afterEnd, transformAfter, touchPinchZoom };
+    return {
+      preventedStart, duringGesture, transformDuring, afterWheelDuringGesture, afterEnd, transformAfter,
+      touchPinchZoom, badgeBefore, badgeDuring, badgeAfter, badgeDuringDebug, badgeAfterDebug,
+    };
   });
   check('Safari gesture pinch previews via transform, applies start × scale at gestureend, ctrl-wheel during it ignored',
     gestureZoom.preventedStart && gestureZoom.duringGesture === 1
       && gestureZoom.transformDuring === 'scale(2)'
       && gestureZoom.afterWheelDuringGesture === 1 && gestureZoom.afterEnd === 3
       && gestureZoom.transformAfter === '',
+    JSON.stringify(gestureZoom));
+  check('pinch/wheel preview badge + gesture timings hidden unless debug views enabled',
+    gestureZoom.badgeDuring === gestureZoom.badgeBefore
+      && !gestureZoom.badgeAfter.includes('first@')
+      && gestureZoom.badgeDuringDebug.includes('(pinch)')
+      && gestureZoom.badgeAfterDebug.includes('first@'),
     JSON.stringify(gestureZoom));
   check('touch pointer pinch zooms by finger-distance ratio',
     gestureZoom.touchPinchZoom === 2, JSON.stringify(gestureZoom));

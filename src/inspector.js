@@ -565,8 +565,13 @@ export class InspectorUI {
       const preview = `scale(${prospective / baseZoom})`;
       el.holder.style.transform = preview;
       el.overlay.style.transform = preview;
-      el.zoomBadge.hidden = false;
-      el.zoomBadge.textContent = `${this.formatZoomPercent(prospective)}${suffix}`;
+      // the prospective-zoom readout is a debug affordance: only churn the
+      // badge during previews when debug views are enabled (otherwise it
+      // keeps showing the last committed zoom)
+      if (this.state.debugViews) {
+        el.zoomBadge.hidden = false;
+        el.zoomBadge.textContent = `${this.formatZoomPercent(prospective)}${suffix}`;
+      }
     };
     // Set transform origins for a preview anchored at (clientX, clientY), and
     // at cropped zoom swap in the cached fit-size bitmap (synchronously, a
@@ -738,7 +743,7 @@ export class InspectorUI {
       clearZoomPreview();
       if (startZoom != null && scale != null) {
         this.setZoom(clamp(startZoom * scale, 1, 64), e);
-        if (stats) {
+        if (stats && this.state.debugViews) {
           const fmt = (v) => (v == null ? '–' : Math.round(v));
           el.zoomBadge.textContent += ` g${stats.changes} rej${stats.rejected} first@${fmt(stats.firstChange)}ms frame@${fmt(stats.firstFrame)}ms max${stats.maxHandlerMs.toFixed(1)}ms`;
         }

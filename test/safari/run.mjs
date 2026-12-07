@@ -411,8 +411,10 @@ async function main() {
       ov.dispatchEvent(ev);
       return ev.defaultPrevented;
     };
+    const badgeBefore = document.getElementById('inspZoomBadge').textContent;
     const preventedStart = fire('gesturestart');
     fire('gesturechange', 2.5);
+    const badgeDuring = document.getElementById('inspZoomBadge').textContent; // debug off: unchanged
     const duringGesture = insp.state.zoom; // deferred until gestureend…
     const transformDuring = document.getElementById('inspCanvasHolder').style.transform; // …previewed via transform
     ov.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -40, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
@@ -431,7 +433,7 @@ async function main() {
     firePointer('pointerup', 12, r.left + r.width / 2 + 150, r.top + r.height / 2);
     firePointer('pointerup', 11, r.left + r.width / 2 - 50, r.top + r.height / 2);
     insp.setZoom(1);
-    return { plain, ctrl, preventedStart, duringGesture, transformDuring, gestureZoom, wheelDuringGesture, touchPinchZoom };
+    return { plain, ctrl, preventedStart, duringGesture, transformDuring, gestureZoom, wheelDuringGesture, touchPinchZoom, badgeBefore, badgeDuring };
   })()`);
   console.log('wheel/gesture:', JSON.stringify(wheelModes)?.slice(0, 1200));
   check('plain wheel zooms (scroll-to-zoom on)', wheelModes?.plain?.zoom > 1 && wheelModes.plain.prevented === true);
@@ -440,7 +442,8 @@ async function main() {
     wheelModes?.preventedStart === true && wheelModes.duringGesture === 1
       && wheelModes.transformDuring === 'scale(2.5)'
       && wheelModes.wheelDuringGesture === 1 && wheelModes.gestureZoom === 2.5
-      && wheelModes.touchPinchZoom === 2,
+      && wheelModes.touchPinchZoom === 2
+      && wheelModes.badgeDuring === wheelModes.badgeBefore,
     JSON.stringify(wheelModes));
 
   // gesture preview at cropped zoom swaps in a full-frame bitmap (the crop

@@ -98,7 +98,7 @@ try {
   console.log(`loaded ${files.length} files into the page; waiting for alignment + auto-merge…`);
   await page.waitForFunction(() => {
     const b = document.getElementById('inspMergedMode');
-    return b && !b.hidden && b.classList.contains('active') && !document.getElementById('inspDownloadDng').hidden;
+    return b && !b.hidden && b.classList.contains('active') && document.getElementById('actionBtn')?.textContent === 'Download DNG';
   }, { timeout: 20 * 60 * 1000 });
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   const info = await page.evaluate(() => {
@@ -109,7 +109,7 @@ try {
       summary: lines.find((l) => l.includes('SNR ≈')),
       lk: lines.filter((l) => l.includes('LK flow median')),
       ref: (lines.find((l) => /reference/i.test(l) && /DSC|frame/i.test(l)) || '').trim(),
-      downloadName: document.getElementById('download').download,
+      downloadName: window.__inspector.mergedResult?.downloadName,
       view: document.getElementById('inspInfoLine').textContent,
     };
   });
@@ -119,7 +119,7 @@ try {
   console.log('  ' + info.lk.map((l) => l.trim()).join('\n  '));
   console.log('  download: ' + info.downloadName);
   const dlPromise = waitForDownload(180000);
-  await page.click('#inspDownloadDng');
+  await page.click('#actionBtn');
   const downloaded = await dlPromise;
   const src = join(downloadDir, downloaded[0]);
   copyFileSync(src, outArg);

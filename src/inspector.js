@@ -51,6 +51,10 @@ const LKR_MODES = ['lkr-alignment', 'lkr-weights'];
 // they are hidden for every other algorithm (and read "no merge result yet"
 // until an SR merge exists).
 const SR_MODES = ['contribution', 'weights', 'sumweights', 'srflow'];
+// The per-frame accumulator planes + total denominator are debug views: gated
+// behind the "Enable debug views" settings checkbox (state.debugViews), unlike
+// srflow, which stays available for SR merges like the other algorithm views.
+const DEBUG_MODES = ['contribution', 'weights', 'sumweights'];
 const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === 'merged' || m === 'sumweights'; // thumbnails keep previous mode
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
@@ -73,21 +77,27 @@ function maskThumbBitmap(entry) {
 export class InspectorUI {
   /**
    * @param {InspectionSession} session from performInspection()
-   * @param {{ onMerge: (includedFrames: Array) => void,
+   * @param {{ onMergeStateChange?: () => void,
    *           onReferenceChange?: (frameIdx: number) => void,
    *           onRemerge?: (rect: {x0:number,y0:number,x1:number,y1:number}) => boolean,
+   *           debugViews?: boolean,
    *           initialRoi?: {x0:number,y0:number,x1:number,y1:number}|null }} opts
    *   initialRoi: subject area detected from the reference frame's AF metadata; when
    *   omitted (or arriving late via applyAfAreaRoi), the centered half is used.
    *   onReferenceChange: designate the given frame as the new reference (re-inspects).
    *   onRemerge: background region update of the Merged view for a refined sensor-px
    *   rect; returns false when there is no merged result to update.
+   *   onMergeStateChange: merge-relevant state changed (frame inclusion, crop toggle,
+   *   subject area, new merged result) — main.js refreshes the single action button
+   *   (Merge / Re-process burst / Download DNG) from it. Merging itself is main.js's
+   *   job now (the bottom-right action button), not this view's.
+   *   debugViews: show the gated SR diagnostic tabs (Contribution/Weights/Σ Weights).
    */
-  constructor(session, { onMerge, onReferenceChange = null, onRemerge = null, initialRoi = null }) {
+  constructor(session, { onMergeStateChange = null, onReferenceChange = null, onRemerge = null, debugViews = false, initialRoi = null }) {
     this.onReferenceChange = onReferenceChange;
     this.onRemerge = onRemerge;
+    this.onMergeStateChange = onMergeStateChange;
     this.session = session;
-    this.onMerge = onMerge;
 
     const $ = (id) => document.getElementById(id);
     this.el = {
@@ -120,19 +130,16 @@ export class InspectorUI {
       statsLine: $('inspStatsLine'),
       infoLine: $('inspInfoLine'),
       mergeText: $('inspMergeText'),
-      mergeBtn: $('inspMerge'),
       makeRef: $('inspMakeRef'),
       mergedMode: $('inspMergedMode'),
-      downloadDng: $('inspDownloadDng'),
       refine: $('inspRefine'),
       refineAllWrap: $('inspRefineAllWrap'),
       refineAll: $('inspRefineAll'),
     };
-    // fresh view: no merged result yet (the buttons are revealed by setMerged; the DOM
-    // elements persist across inspections, so re-hide them here)
+    // fresh view: no merged result yet (the Merged tab is revealed by setMerged; the DOM
+    // elements persist across inspections, so re-hide it here)
     this.mergedResult = null;
     this.el.mergedMode.hidden = true;
-    this.el.downloadDng.hidden = true;
 
     // ---- UI state (port of InspectorContentView's @State vars) ----
     this.state = {
@@ -148,6 +155,7 @@ export class InspectorUI {
       diffShared: true,
       diffGain: 4.0,
       srDiagGamma: false, // SR diagnostic planes render linear by default; γ lifts holes but flattens magnitudes
+      debugViews: !!debugViews, // gate the Contribution/Weights/Σ Weights tabs (settings checkbox)
       matchExposure: true,
       anchor: null, // {u, v, tileX, tileY} | null
       anchorManual: false,
@@ -328,8 +336,6 @@ export class InspectorUI {
   updateMergeBar() {
     const included = this.includedFrames().length;
     const total = this.session.frameList.length;
-    this.el.mergeBtn.textContent = `Merge ${included} of ${total} images`;
-    this.el.mergeBtn.disabled = included < 2;
     // crop mode needs a subject box; reflect that in the checkbox and the hint
     const hasRoi = !!this.state.roi;
     this.el.crop.disabled = !hasRoi;
@@ -342,6 +348,8 @@ export class InspectorUI {
       : included === total
         ? 'Merging runs the pipeline on the checked images and reuses the inspection alignment; the result appears as the "Merged" view.'
         : 'Unchecked images are excluded from the merge; the inspection reference stays the reference and its alignment is reused.';
+    // the single bottom-right action button (main.js) tracks inclusion/crop/roi
+    this.onMergeStateChange?.();
   }
 
   /** Normalized subject-area rect to merge when crop mode is on (else null). */
@@ -538,21 +546,11 @@ export class InspectorUI {
     // scrolls (wrap RESIZES re-render, which repositions through drawOverlay)
     window.addEventListener('scroll', () => this.positionOverlay(), { passive: true, signal });
 
-    // merge
-    el.mergeBtn.addEventListener('click', () => {
-      const included = this.includedFrames();
-      if (included.length < 2) return;
-      this.onMerge(included.map((f) => f.idx));
-    }, { signal });
+    // merge / download live on the single bottom-right action button in the merge
+    // bar, owned by main.js (its label tracks settings/selection vs the last merge)
     // designate the selected frame as the reference (button + r key)
     el.makeRef.addEventListener('click', () => this.requestReferenceChange(), { signal });
     el.mergedMode.addEventListener('click', () => this.setMode('merged'), { signal });
-    // download the merged DNG via the app-wide download link (a click on the anchor
-    // with a blob href + download attribute saves the file)
-    el.downloadDng.addEventListener('click', () => {
-      const a = document.getElementById('download');
-      if (a && !a.classList.contains('disabled')) a.click();
-    }, { signal });
 
     // keyboard navigation (only while the inspector is visible and no text input has focus)
     this.keyHandler = (e) => {
@@ -677,14 +675,25 @@ export class InspectorUI {
    *  per-frame accumulator views (hidden for every other algorithm). */
   modesForAlgorithm(algorithm = this.state.algorithm) {
     const known = this.mergedResult ? [...MODES, ...LKR_MODES, ...SR_MODES, 'merged'] : [...MODES, ...LKR_MODES, ...SR_MODES];
+    let modes;
     if (algorithm === 'lkr') {
       // the LK-Reloaded views take the Alignment/Robustness positions
-      return ['lkr-alignment', 'lkr-weights',
+      modes = ['lkr-alignment', 'lkr-weights',
         ...known.filter((m) => !LKR_HIDDEN_MODES.includes(m) && !LKR_MODES.includes(m) && !SR_MODES.includes(m) && m !== 'merged'),
         ...known.filter((m) => m === 'merged')];
+    } else if (algorithm === 'sr') {
+      modes = known.filter((m) => !LKR_MODES.includes(m));
+    } else {
+      modes = known.filter((m) => !LKR_MODES.includes(m) && !SR_MODES.includes(m));
     }
-    if (algorithm === 'sr') return known.filter((m) => !LKR_MODES.includes(m));
-    return known.filter((m) => !LKR_MODES.includes(m) && !SR_MODES.includes(m));
+    // Contribution/Weights/Σ Weights are debug views (settings checkbox)
+    return this.state.debugViews ? modes : modes.filter((m) => !DEBUG_MODES.includes(m));
+  }
+
+  /** Enable/disable the gated SR diagnostic tabs (settings checkbox, live). */
+  setDebugViews(enabled) {
+    this.state.debugViews = !!enabled;
+    this.applyAlgorithmModes(); // hides/shows the tabs and moves off a gated mode
   }
 
   /** Show/hide the algorithm-specific tabs + manual refinement for the algorithm. */
@@ -694,7 +703,9 @@ export class InspectorUI {
     for (const b of this.el.modes.querySelectorAll('button')) {
       if (LKR_HIDDEN_MODES.includes(b.dataset.mode)) b.hidden = lkr;
       if (LKR_MODES.includes(b.dataset.mode)) b.hidden = !lkr;
-      if (SR_MODES.includes(b.dataset.mode)) b.hidden = !sr;
+      if (SR_MODES.includes(b.dataset.mode)) {
+        b.hidden = !sr || (DEBUG_MODES.includes(b.dataset.mode) && !this.state.debugViews);
+      }
     }
     this.el.refine.hidden = lkr;   // manual refinement edits the block grids
     if (lkr) {
@@ -721,6 +732,10 @@ export class InspectorUI {
     if (!sr && SR_MODES.includes(this.state.mode)) {
       this.setMode(this.mergedResult ? 'merged' : 'alignment');
     }
+    // disabling debug views moves off Contribution/Weights/Σ Weights (srflow stays)
+    if (!this.state.debugViews && DEBUG_MODES.includes(this.state.mode)) {
+      this.setMode(this.mergedResult ? 'merged' : 'alignment');
+    }
   }
 
   moveMode(delta) {
@@ -731,8 +746,9 @@ export class InspectorUI {
 
   /**
    * Hand a finished merge to the inspection view: the burst-level result becomes an
-   * extra "Merged" mode (like the Reference view), the mode is selected, and the merge
-   * bar gains a "Download DNG" button. Re-merging replaces the result.
+   * extra "Merged" mode (like the Reference view) and the mode is selected (main.js
+   * flips the bottom-right action button to "Download DNG" via onMergeStateChange).
+   * Re-merging replaces the result.
    */
   setMerged(merged) {
     this.session.mergedResult = merged;
@@ -745,7 +761,7 @@ export class InspectorUI {
     this.mergedResult = merged;
     this.pendingRemerge = null; // a fresh merge already used the refined grids
     this.el.mergedMode.hidden = false;
-    this.el.downloadDng.hidden = false;
+    this.onMergeStateChange?.(); // the action button now offers the DNG download
     if (this.state.mode === 'merged') {
       // setMode() no-ops for the already-active tab, but the data under it changed:
       // force the re-render (nulling the queued key drops any stale queued request,

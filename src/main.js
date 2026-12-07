@@ -27,16 +27,16 @@ const progressPane = document.getElementById('progressPane');
 const inspectorPane = document.getElementById('inspectorPane');
 const fileInput = document.getElementById('fileInput');
 const inspectFirst = document.getElementById('inspectFirst');
-const processBtn = document.getElementById('process');
-const processWrap = document.getElementById('processWrap'); // carries the tooltip: a disabled button swallows hover events, so titles on it never show
+const appEl = document.getElementById('app');
+const panelToggle = document.getElementById('panelToggle');
+const actionBtn = document.getElementById('actionBtn'); // the single bottom-right Merge/Re-process/Download button
 const progressFill = document.getElementById('progressFill');
 const progressText = document.getElementById('progressText');
-const downloadLink = document.getElementById('download');
 
 // Programmatic "save to Downloads": click a temp anchor with the blob URL. The URL
 // is revoked a minute later — immediately would risk cancelling the download, and
 // leaks of one URL per merge are harmless compared to the DNGs themselves.
-function autoDownloadDng(blob, filename) {
+function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -146,8 +146,32 @@ function algorithmSetting() {
 let loadedFrames = []; // [{ name, width, height, data, blackLevel, whiteLevel, cfa, colorMatrix, make, model }]
 let decoding = false; // a dropped burst is currently being decoded
 let processing = false; // the GPU pipeline is currently running
-let settingsDirty = false; // settings changed since the last completed run
 let inspector = null; // active InspectorUI (alignment inspection session)
+let lastDngBlob = null; // DNG of the last completed merge, for the Download action
+let lastDngName = null;
+let panelAutoCollapseDone = false; // the settings panel auto-collapses once per stack
+
+// ---- collapsible settings panel ----
+// Expanded by default; collapses itself once per dropped stack has finished
+// processing (inspection ready, or the auto-merge done — see maybeAutoCollapsePanel),
+// and anytime via the panel header toggle. The toggle state is not persisted.
+function setPanelCollapsed(collapsed) {
+  appEl.classList.toggle('panel-collapsed', collapsed);
+  panelToggle.textContent = collapsed ? '»' : '«';
+  panelToggle.title = collapsed ? 'Show the settings panel' : 'Collapse the settings panel';
+  panelToggle.setAttribute('aria-label', panelToggle.title);
+  panelToggle.setAttribute('aria-expanded', String(!collapsed));
+}
+panelToggle.addEventListener('click', () => {
+  setPanelCollapsed(!appEl.classList.contains('panel-collapsed'));
+});
+
+/** Collapse the panel by default once per stack, after processing finishes. */
+function maybeAutoCollapsePanel() {
+  if (panelAutoCollapseDone) return;
+  panelAutoCollapseDone = true;
+  setPanelCollapsed(true);
+}
 
 function disposeInspector() {
   if (inspector) {
@@ -159,6 +183,9 @@ function disposeInspector() {
   inspectionReuse = null;
   lastMergeContext = null;
   remergePending = null;
+  lastDngBlob = null;
+  lastDngName = null;
+  updateActionButton();
 }
 
 // ---- drag & drop + right-pane switching ----
@@ -209,10 +236,9 @@ async function loadFiles(fileList) {
   decoding = true;
   logEl.textContent = '';
   loadedFrames = [];
+  panelAutoCollapseDone = false; // a new stack: the panel may auto-collapse again when done
   disposeInspector();
-  updateProcessBtn(); // disabled + clears a stale "nothing changed" tooltip from the previous run
-  downloadLink.classList.add('disabled');
-  downloadLink.removeAttribute('href');
+  updateActionButton(); // clears the previous burst's Download state
   showPane('progress');
 
   // size the bar for this burst (the selected algorithm's per-shot merge cost)
@@ -381,11 +407,11 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
         [f.idx, f.isRef ? null : { texels: f.texels, w: session.tileInfo.w, h: session.tileInfo.h }]));
       return { refCaptureIdx: options.refIdx, grids };
     };
-    inspectionReuse = alignmentReuse; // also used by the "Process burst" button
-    // The inspector's Merge button and the auto-merge share this path: reuse the
-    // inspection alignment, and — the inspection view STAYS ALIVE — keep its grids
-    // enabling alignment reuse on re-merges, handing the merged result back as an
-    // extra "Merged" view instead of replacing the whole inspection.
+    inspectionReuse = alignmentReuse; // also used by the bottom-right action button
+    // The auto-merge shares the action button's path: reuse the inspection
+    // alignment, and — the inspection view STAYS ALIVE — keep its grids enabling
+    // alignment reuse on re-merges, handing the merged result back as an extra
+    // "Merged" view instead of replacing the whole inspection.
     const mergeIncluded = (includedIndices) => {
       const reuse = alignmentReuse();
       // crop mode: merge only the subject area (inspector toggle + box)
@@ -394,7 +420,9 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       return processBurst(includedIndices, { reuse, returnToInspector: true, cropRoi });
     };
     inspector = new InspectorUI(session, {
-      onMerge: (includedIndices) => mergeIncluded(includedIndices),
+      // frame inclusion / crop / subject-area changes refresh the action button
+      onMergeStateChange: () => updateActionButton(),
+      debugViews: document.getElementById('debugViews').checked,
       // "Make reference" re-aligns the burst against the chosen frame and rebuilds
       // this view with the user's decisions carried over
       onReferenceChange: (idx) => redesignateReference(idx),
@@ -407,6 +435,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value) });
     window.__inspector = inspector; // exposed for tests
     inspector.restoreState(carried);
+    updateActionButton();
     // apply the AF area (if any) as the subject area — by now it has usually finished
     // downloading/running alongside the alignment. On a "Make reference" re-inspection
     // the subject area was carried over, so there is nothing to apply or report.
@@ -438,7 +467,8 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       mergeIncluded(included.map((f) => f.idx));
     } else {
       await applyAfArea();
-      log('Merge the checked frames with the button in the inspector (or "Process burst" with all frames).');
+      log('Merge the checked frames with the bottom-right button in the inspector.');
+      maybeAutoCollapsePanel(); // processing this stack finished at the inspection
     }
   } catch (err) {
     log(`ERROR: ${err.message}`);
@@ -662,7 +692,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // pipelines actually received (and the slot order of per-frame diagnostics like
     // lkrDiagnostics/srDiagnostics). The inspector's slot mapping and the LKR/sr
     // views translate capture idx → merge slot with indexOf on this list.
-    mergeContext: { frameIndices: ordered, algorithm, zoom, noiseReduction: options.noiseReduction, cropRoi: crop ? { ...cropRoi } : null },
+    mergeContext: { frameIndices: ordered, algorithm, zoom, noiseReduction: options.noiseReduction, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, cropRoi: crop ? { ...cropRoi } : null },
   };
 }
 
@@ -705,7 +735,7 @@ function pumpMergedRegionUpdate() {
 
 async function runMergedRegionUpdate(rect) {
   processing = true;
-  processBtn.disabled = true;
+  updateActionButton(); // disabled while the region re-merge runs
   try {
     if (lastMergeContext?.cropRoi) {
       log('Not updating the Merged view after the refinement: the merge was a crop — merge again to apply the fix.');
@@ -731,7 +761,7 @@ async function runMergedRegionUpdate(rect) {
     console.error(err);
   } finally {
     processing = false;
-    updateProcessBtn();
+    updateActionButton();
     pumpMergedRegionUpdate(); // another refinement may have queued an update meanwhile
   }
 }
@@ -753,9 +783,8 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     return;
   }
   const tAll = performance.now(); // wall time of the whole merge (for the final summary)
-  settingsDirty = false;
   processing = true;
-  processBtn.disabled = true;
+  updateActionButton(); // disabled while merging
   if (!inspectorPane.hidden) showPane('progress'); // merging from the inspector pane
   try {
     const payload = await computeMergedPayload({ frameIndices: indices, reuse, cropRoi });
@@ -788,25 +817,25 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     const outName = payload.crop
       ? filename.replace(/\.dng$/i, `_crop${payload.crop.x1 - payload.crop.x0}x${payload.crop.y1 - payload.crop.y0}_${payload.crop.x0}-${payload.crop.y0}.dng`)
       : filename;
-    downloadLink.href = URL.createObjectURL(blob);
-    downloadLink.download = outName;
-    downloadLink.classList.remove('disabled');
-    if (autoDownload.checked) autoDownloadDng(blob, outName);
+    lastDngBlob = blob;
+    lastDngName = outName;
+    if (autoDownload.checked) downloadBlob(blob, outName);
 
     // hand the result to the inspection view (extra "Merged" tab) or finish on the intro
     // panel. The developed RGB preview is no longer rendered here: the Merged view
     // develops the DNG lazily (src/inspect.js) with the same flashraw chain.
-    const merged = { ...payload, dngBytes };
+    const merged = { ...payload, dngBytes, downloadName: outName };
     if (returnToInspector && inspector) {
       showPane('inspector'); // pane must be visible before the UI measures its canvas area
       inspector.setMerged(merged);
       setProgress(stageProgress('preview', 1), 'done');
-      log(`Merged result added to the inspector as the "Merged" view (${(merged.wallMs / 1000).toFixed(2)} s wall)${autoDownload.checked ? ' — DNG saved to your downloads' : ' — download the DNG from there'}.`);
+      log(`Merged result added to the inspector as the "Merged" view (${(merged.wallMs / 1000).toFixed(2)} s wall)${autoDownload.checked ? ' — DNG saved to your downloads' : ' — download it with the bottom-right button'}.`);
     } else {
       showPane('intro');
       setProgress(stageProgress('preview', 1), 'done');
-      log(`Done in ${((performance.now() - tAll) / 1000).toFixed(2)} s (wall)${autoDownload.checked ? ' — merged DNG saved to your downloads' : ' — "Download merged.dng" in the panel on the left'}.`);
+      log(`Done in ${((performance.now() - tAll) / 1000).toFixed(2)} s (wall)${autoDownload.checked ? ' — merged DNG saved to your downloads' : ' — the merged DNG is ready to download'}.`);
     }
+    maybeAutoCollapsePanel(); // processing this stack finished with a merge
     return merged;
   } catch (err) {
     log(`ERROR: ${err.message}`);
@@ -814,38 +843,104 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     setProgress(0, 'failed');
   } finally {
     processing = false;
-    updateProcessBtn();
+    updateActionButton();
     pumpMergedRegionUpdate(); // a refinement queued a Merged-view update while this ran
   }
 }
 
-processBtn.addEventListener('click', () => {
-  // with an active inspection session, "Process burst" merges the frames the inspector has
-  // still checked (same as the inspector's Merge button, including alignment reuse and the
-  // return to the inspector's "Merged" view); otherwise every loaded frame
-  processBurst(inspector ? inspector.includedFrames().map((f) => f.idx) : null,
-    { reuse: inspectionReuse ? inspectionReuse() : null, returnToInspector: !!inspector });
-});
-
-// "Process burst" is only clickable when a processed result is out of date:
-// greyed before any burst, during decode/processing, and right after a run
-// finishes. Changing any setting marks the result stale and re-enables it.
-// In the "greyed because nothing changed" state (a completed run with untouched
-// settings), the wrapper span explains why and what to do instead — the title lives
-// there because disabled buttons don't show their own title tooltips.
-const NO_CHANGES_HINT = 'No settings have changed. Change settings to re-process, or drag new photos on the right panel.';
-function updateProcessBtn() {
-  const busy = decoding || processing;
-  processBtn.disabled = busy || loadedFrames.length < 2 || !settingsDirty;
-  processWrap.title = !processBtn.disabled || busy || loadedFrames.length < 2 ? '' : NO_CHANGES_HINT;
+// ---- the single bottom-right action button ----
+// One button for the whole merge/download flow, its label driven by comparing
+// the current settings + frame selection (+ crop region) against the snapshot
+// of the last completed merge (lastMergeContext + the inspector's inclusion):
+//   - matches: "Download DNG" (saves the last merge's DNG)
+//   - settings differ: "Re-process burst"
+//   - not merged yet, or the selected frames/crop differ: "Merge M of N images"
+// Merging/re-processing always runs the currently checked frames with the
+// current settings (alignment reuse + crop handling as in mergeIncluded).
+function currentSettingsSnapshot() {
+  const algo = algorithmSetting();
+  return {
+    algorithm: algo.algorithm,
+    zoom: algo.zoom,
+    noiseReduction: Number(document.getElementById('noiseReduction').value),
+    tileSize: Number(document.getElementById('tileSize').value),
+    searchDistance: Number(document.getElementById('searchDistance').value),
+    dctPrior: document.getElementById('lkrPrior').checked,
+  };
 }
 
+/** Settings (only) of the last merge vs now. tile/search/dctPrior may be absent
+ *  on contexts recorded before they were snapshotted — treat absent as match. */
+function mergedSettingsMismatch() {
+  const ctx = lastMergeContext;
+  if (!ctx) return false;
+  const cur = currentSettingsSnapshot();
+  if (ctx.algorithm !== cur.algorithm || ctx.zoom !== cur.zoom || ctx.noiseReduction !== cur.noiseReduction) return true;
+  if (ctx.tileSize !== undefined && ctx.tileSize !== cur.tileSize) return true;
+  if (ctx.searchDistance !== undefined && ctx.searchDistance !== cur.searchDistance) return true;
+  if (ctx.algorithm === 'lkr' && ctx.dctPrior !== undefined && ctx.dctPrior !== cur.dctPrior) return true;
+  return false;
+}
+
+/** Frame selection + crop region of the last merge vs now. */
+function mergedSelectionMismatch() {
+  const ctx = lastMergeContext;
+  if (!ctx) return false;
+  const included = inspector ? inspector.includedFrames().map((f) => f.idx) : loadedFrames.map((_, i) => i);
+  const mergedSet = new Set(ctx.frameIndices);
+  if (included.length !== mergedSet.size || included.some((i) => !mergedSet.has(i))) return true;
+  const cropRoi = inspector?.cropMergeRoi() ?? null;
+  const mergedCrop = ctx.cropRoi ?? null;
+  if (!cropRoi !== !mergedCrop) return true;
+  if (cropRoi && (cropRoi.x0 !== mergedCrop.x0 || cropRoi.y0 !== mergedCrop.y0
+    || cropRoi.x1 !== mergedCrop.x1 || cropRoi.y1 !== mergedCrop.y1)) return true;
+  return false;
+}
+
+function updateActionButton() {
+  const included = inspector ? inspector.includedFrames().length : loadedFrames.length;
+  const total = loadedFrames.length;
+  const hasMerged = !!inspector?.mergedResult && !!lastMergeContext;
+  let label, action;
+  if (hasMerged && !mergedSettingsMismatch() && !mergedSelectionMismatch()) {
+    label = 'Download DNG';
+    action = 'download';
+  } else if (hasMerged && mergedSettingsMismatch()) {
+    label = 'Re-process burst';
+    action = 'merge';
+  } else {
+    label = `Merge ${included} of ${total} images`;
+    action = 'merge';
+  }
+  actionBtn.textContent = label;
+  actionBtn.dataset.action = action;
+  actionBtn.disabled = decoding || processing
+    || (action === 'merge' && included < 2)
+    || (action === 'download' && !lastDngBlob);
+  actionBtn.title = action === 'download'
+    ? 'Download the merged DNG (settings and selected images match the last merge)'
+    : hasMerged && mergedSettingsMismatch()
+      ? 'Settings have changed since the last merge — re-run it with the current settings'
+      : included < 2
+        ? 'Select at least 2 images to merge'
+        : 'Merge the checked images with the current settings';
+}
+
+actionBtn.addEventListener('click', () => {
+  if (actionBtn.dataset.action === 'download') {
+    if (lastDngBlob) downloadBlob(lastDngBlob, lastDngName);
+    return;
+  }
+  processBurst(inspector ? inspector.includedFrames().map((f) => f.idx) : null,
+    { reuse: inspectionReuse ? inspectionReuse() : null, returnToInspector: !!inspector, cropRoi: inspector?.cropMergeRoi() ?? null });
+});
+
 // ---- persisted settings ----
-// The six user-facing controls survive a page refresh: every change is written
+// The user-facing controls survive a page refresh: every change is written
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews'];
 
 function loadSettings() {
   let saved;
@@ -879,12 +974,18 @@ function saveSettings() {
   }
 }
 
+/** The LK-Reloaded DCT-prior checkbox only exists for LK-Reloaded merges. */
+function updateLkrPriorVisibility() {
+  document.getElementById('lkrPriorWrap').hidden = algorithmSetting().algorithm !== 'lkr';
+}
+
 loadSettings();
+updateLkrPriorVisibility(); // in case a saved LK-Reloaded algorithm was restored
 for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm']) {
   document.getElementById(id).addEventListener('change', () => {
-    settingsDirty = true;
     saveSettings();
-    updateProcessBtn();
+    updateLkrPriorVisibility();
+    updateActionButton(); // settings may no longer match the last merge
     // an open inspector's Robustness view mirrors the merge settings live
     if (inspector) {
       const algo = algorithmSetting();
@@ -892,8 +993,18 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
     }
   });
 }
+// The DCT prior changes the LK-Reloaded result: persist + refresh the button.
+document.getElementById('lkrPrior').addEventListener('change', () => {
+  saveSettings();
+  updateActionButton();
+});
+// Contribution/Weights/Σ Weights are debug views: gate them live on the inspector.
+document.getElementById('debugViews').addEventListener('change', (e) => {
+  saveSettings();
+  inspector?.setDebugViews(e.target.checked);
+});
 // "Inspect alignment first" and "Auto-download when done" only affect the flow,
-// not the result, so they persist without marking the current output stale.
+// not the result, so they persist without changing the action button state.
 const autoDownload = document.getElementById('autoDownload');
 for (const id of ['inspectFirst', 'autoDownload']) {
   document.getElementById(id).addEventListener('change', saveSettings);

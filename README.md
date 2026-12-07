@@ -252,13 +252,18 @@ direction, brightness = magnitude), warped/original/reference frames, signed
 difference images, per-algorithm robustness masks, and automatic
 per-frame scoring (mean brightness-matched difference and alignment-field
 variation inside a draggable subject area). Uncheck bad frames, then press
-*Merge* — the pipeline runs on the checked frames only (reusing the
-inspection alignment) and the result appears as a developed RGB **Merged**
-view plus a 16-bit uncompressed Bayer DNG to download. With **Auto-download
-when done** checked (the default) the merged DNG is saved to your downloads
-folder as soon as the merge finishes — the browser may ask permission for
-automatic downloads on repeat merges. Uncheck the box to merge automatically
-instead; *Process burst* re-runs with the current selection.
+the bottom-right *Merge* button — the pipeline runs on the checked frames
+only (reusing the inspection alignment) and the result appears as a
+developed RGB **Merged** view plus a 16-bit uncompressed Bayer DNG to
+download. With **Auto-download when done** checked (the default) the merged
+DNG is saved to your downloads folder as soon as the merge finishes — the
+browser may ask permission for automatic downloads on repeat merges. Uncheck
+the box to merge automatically instead. Afterwards the bottom-right button
+tracks the merge state: *Re-process burst* when settings have changed since
+the merge, *Merge M of N images* when the checked frames (or crop) differ
+from what was merged, and *Download DNG* when everything still matches. The
+settings panel on the left collapses by itself once a stack finishes
+processing (reopen it with the «/» toggle at its edge).
 
 The inspector's controls mirror the Swift app: click sets an **anchor point**
 (alignment/flow views show the field relative to it, difference fits
@@ -429,9 +434,10 @@ alignment grids. The session then renders, on demand and per selected frame:
   (the original optionally shifted through the anchor's tile so it stays
   registered).
 - **Merged** (appears after merging from the inspector) — the developed RGB
-  merged result as a burst-level view, with a *Download DNG* button in the
-  merge bar; the inspection stays alive so you can go back to scoring and
-  re-merge with a different frame selection.
+  merged result as a burst-level view; the bottom-right button offers
+  *Download DNG* while settings and selection still match it. The inspection
+  stays alive so you can go back to scoring and re-merge with a different
+  frame selection.
 
 **Manual refinement** ("Refine alignment" toolbar toggle): when the
 pyramid search misaligns a coherently moved object, clicking the preview —
@@ -469,16 +475,15 @@ alignment grids straight into the merge — the per-frame pyramid search is
 skipped entirely (verified bit-identical against a full align+merge) —
 and returns to the inspection view with the result as an extra "Merged"
 view. The session stays alive, so scoring and re-merging with a different
-frame selection costs no new alignment; the DNG downloads straight from
-the merge bar. *Make reference* (merge-bar button, or **r** on a selected
+frame selection costs no new alignment; the DNG downloads from the
+bottom-right button. *Make reference* (merge-bar button, or **r** on a selected
 frame) designates a different frame as the reference: the burst is
 re-aligned against it and the view is rebuilt with the frame selection and
 subject area carried over. Changing the tile size / search distance between
 inspection and merge, or excluding the inspection reference, falls back
-to a full re-alignment. A plain "Process burst" without an inspection
-view still aligns from scratch, picks the center of the frame list as its
-reference (Burst Photo default) and finishes on the intro panel, where the
-download button lives. A
+to a full re-alignment. Loading a burst always opens the inspection view
+first (merging automatically when *Inspect alignment first* is unchecked),
+so merging always happens from there. A
 background calibration pass (pooled values, per-frame brightness matches,
 thumbnail data) warms the caches and measures the shared difference scale.
 

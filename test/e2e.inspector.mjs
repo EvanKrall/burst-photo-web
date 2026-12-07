@@ -167,6 +167,13 @@ try {
     }, dngBase64, inspectFirstOn);
   };
 
+  // the settings panel auto-collapses once processing a stack finishes; reopen it
+  // before driving settings controls (selects/clicks on a display:none panel fail)
+  const expandPanel = async () => {
+    const collapsed = await page.evaluate(() => document.getElementById('app').classList.contains('panel-collapsed'));
+    if (collapsed) await page.click('#panelToggle');
+  };
+
   // ---- pass 1: default flow — "Inspect alignment first" unchecked → auto-merge ----
   // the burst is still aligned and the alignment view still comes up, but the merge
   // ("Merge 4 of 4 images") starts automatically the moment alignment is done
@@ -183,31 +190,42 @@ try {
       warpStages: (text.match(/warp\+merge \d+\//g) || []).length,
       alignStages: (text.match(/align\+merge \d+\//g) || []).length,
       rows: document.querySelectorAll('.insp-row').length,
-      downloadShown: !document.getElementById('inspDownloadDng').hidden,
+      actionLabel: document.getElementById('actionBtn').textContent,
+      action: document.getElementById('actionBtn').dataset.action,
     };
   });
   check('auto-merge: the merge starts automatically after alignment', auto.autoMergeLogged);
   check('auto-merge reuses the inspection alignment (warp stages, no align stages)',
     auto.reuse && auto.warpStages >= 1 && auto.alignStages === 0, JSON.stringify(auto));
   check('auto-merge returns to the inspector with the Merged view + Download DNG',
-    auto.downloadShown && auto.rows === 4, JSON.stringify(auto));
+    auto.actionLabel === 'Download DNG' && auto.action === 'download' && auto.rows === 4, JSON.stringify(auto));
 
-  // after the run, "Process burst" is greyed because nothing has changed — the wrapper
-  // span carries the why-and-what-next tooltip; touching a setting re-enables the button
-  // and clears it
-  const staleBtn = await page.evaluate(() => ({
-    disabled: document.getElementById('process').disabled,
-    hint: document.getElementById('processWrap').title,
-  }));
-  check('idle after a run: Process burst disabled with the no-changes tooltip',
-    staleBtn.disabled && staleBtn.hint.includes('No settings have changed.'), JSON.stringify(staleBtn));
+  // after the run the settings panel has auto-collapsed and the single bottom-right
+  // button offers the download (settings still match the merge); touching a setting
+  // flips it to "Re-process burst"
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('panel-collapsed'), { timeout: 30000 });
+  const idleAction = await page.evaluate(() => {
+    const b = document.getElementById('actionBtn');
+    return {
+      label: b.textContent, action: b.dataset.action, disabled: b.disabled,
+      collapsed: document.getElementById('app').classList.contains('panel-collapsed'),
+    };
+  });
+  check('idle after a run: panel auto-collapsed, action button offers Download DNG',
+    idleAction.collapsed && idleAction.label === 'Download DNG' && idleAction.action === 'download' && !idleAction.disabled,
+    JSON.stringify(idleAction));
+  await expandPanel();
+  const reopened = await page.evaluate(() =>
+    !document.getElementById('app').classList.contains('panel-collapsed'));
+  check('panel toggle reopens the collapsed panel', reopened);
   await page.select('#noiseReduction', '8');
-  const dirtyBtn = await page.evaluate(() => ({
-    disabled: document.getElementById('process').disabled,
-    hint: document.getElementById('processWrap').title,
-  }));
-  check('changed setting re-enables Process burst and clears the tooltip',
-    !dirtyBtn.disabled && dirtyBtn.hint === '', JSON.stringify(dirtyBtn));
+  const dirtyAction = await page.evaluate(() => {
+    const b = document.getElementById('actionBtn');
+    return { label: b.textContent, action: b.dataset.action, disabled: b.disabled };
+  });
+  check('changed setting flips the action button to Re-process burst',
+    dirtyAction.label === 'Re-process burst' && dirtyAction.action === 'merge' && !dirtyAction.disabled,
+    JSON.stringify(dirtyAction));
 
   // ---- pass 2: manual inspection — "Inspect alignment first" checked ----
   // persist the flag through the app's own settings storage and start from a clean page
@@ -223,13 +241,15 @@ try {
     refBadge: document.querySelectorAll('.insp-refbadge').length,
     activeMode: document.querySelector('#inspModes button.active')?.dataset.mode,
     mergeText: document.getElementById('inspMergeText').textContent,
-    mergeDisabled: document.getElementById('inspMerge').disabled,
+    actionLabel: document.getElementById('actionBtn').textContent,
+    actionDisabled: document.getElementById('actionBtn').disabled,
     stats: document.getElementById('inspStatsLine').textContent,
   }));
   check('inspector shown with one row per frame', insp.rows === 4, `${insp.rows} rows`);
   check('reference row marked', insp.refBadge === 1);
   check('default mode is Alignment', insp.activeMode === 'alignment', insp.activeMode);
-  check('merge enabled for all frames', !insp.mergeDisabled, insp.mergeText);
+  check('merge enabled for all frames', !insp.actionDisabled && insp.actionLabel === 'Merge 4 of 4 images',
+    `${insp.actionLabel} — ${insp.mergeText}`);
   check('stats line names the selected frame', /frame 0/.test(insp.stats), insp.stats.slice(0, 60));
 
   // AF-area detection (lazy WASM exiftool on the reference frame) must resolve and report
@@ -320,7 +340,7 @@ try {
       .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng');
     row.querySelector('.insp-check').click();
   });
-  const mergeAfterExclude = await page.evaluate(() => document.getElementById('inspMerge').textContent);
+  const mergeAfterExclude = await page.evaluate(() => document.getElementById('actionBtn').textContent);
   check('merge counts excluded frame', /Merge 3 of 4 images/.test(mergeAfterExclude), mergeAfterExclude);
 
   // ---- designate a different frame as the reference ----
@@ -358,7 +378,7 @@ try {
     excludedSubject: [...document.querySelectorAll('.insp-row')]
       .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng')
       ?.querySelector('.insp-check').classList.contains('included') === false,
-    mergeText: document.getElementById('inspMerge').textContent,
+    mergeText: document.getElementById('actionBtn').textContent,
     refBtnEnabled: !document.getElementById('inspMakeRef').disabled,
     refLog: document.getElementById('log').textContent.includes('as the reference…'),
   }));
@@ -403,6 +423,7 @@ try {
       info: document.getElementById('inspInfoLine').textContent,
       pixelated: document.getElementById('inspCanvasHolder').classList.contains('pixelated'),
     }));
+    await expandPanel();
     await page.select('#mergeAlgorithm', 'hq');
     await new Promise((r) => setTimeout(r, 1200));
     out.hq = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
@@ -762,7 +783,7 @@ try {
   await new Promise((r) => setTimeout(r, 200));
 
   // merge the remaining 3 frames → back into the inspector with a "Merged" view
-  await page.click('#inspMerge');
+  await page.click('#actionBtn');
   // the inspection session's alignment grids must actually be reused: the per-frame
   // merge stages must report 'warp+merge' (the intent log line alone once passed an
   // e2e run while a wiring bug still re-ran the full pyramid search per frame)
@@ -779,14 +800,14 @@ try {
       warpStages: (text.match(/warp\+merge \d+\//g) || []).length,
       alignStages: (text.match(/align\+merge \d+\//g) || []).length,
       mergedActive: document.querySelector('#inspModes button[data-mode="merged"]')?.classList.contains('active'),
-      downloadShown: !document.getElementById('inspDownloadDng').hidden,
+      actionLabel: document.getElementById('actionBtn').textContent,
     };
   });
   check('merge reuses the inspection alignment (warp stages, no align stages)',
     reuseLogged.intent && reuseLogged.warpStages >= 1 && reuseLogged.alignStages === 0,
     JSON.stringify(reuseLogged));
   check('after the merge, the inspector shows the Merged view + Download DNG button',
-    reuseLogged.mergedActive && reuseLogged.downloadShown, JSON.stringify(reuseLogged));
+    reuseLogged.mergedActive && reuseLogged.actionLabel === 'Download DNG', JSON.stringify(reuseLogged));
 
   // the merged render must be a developed RGB image (the fixture's as-shot WB is strongly
   // warm, so channel spread is a real signal that flashraw developed it — not a gray tonemap)
@@ -819,17 +840,19 @@ try {
   check('Merged view renders at (near) display resolution', mergedView.canvasW >= mergedView.cssW * 0.5,
     `backing ${mergedView.canvasW}x${mergedView.canvasH} vs css ${mergedView.cssW}px`);
 
-  // the merge bar's "Download DNG" fires the app download link (blob + name already set)
+  // the bottom-right button offers the download (settings/selection match the merge)
   const merged = await page.evaluate(() => ({
-    href: document.getElementById('download').href.startsWith('blob:'),
-    disabled: document.getElementById('download').classList.contains('disabled'),
-    name: document.getElementById('download').download,
+    label: document.getElementById('actionBtn').textContent,
+    action: document.getElementById('actionBtn').dataset.action,
+    name: window.__inspector.mergedResult?.downloadName,
   }));
-  check('download link carries the merged DNG', merged.href && !merged.disabled, JSON.stringify(merged));
-  // click the merge bar's "Download DNG" and wait for Chrome to finish writing the file
+  check('action button offers Download DNG with the merged file ready',
+    merged.label === 'Download DNG' && merged.action === 'download' && merged.name === 'a_ref_merged_web.dng',
+    JSON.stringify(merged));
+  // click it and wait for Chrome to finish writing the file
   // (a pending download at browser-quit pops the "quit anyway?" dialog)
   const dlPromise = waitForDownload();
-  await page.click('#inspDownloadDng');
+  await page.click('#actionBtn');
   const downloaded = await dlPromise;
   const size = statSync(join(downloadDir, downloaded[0])).size;
   // the merge ran after "Make reference" designated a_ref (frame 0), so the output name
@@ -839,9 +862,33 @@ try {
     downloaded.length === 1 && downloaded[0] === 'a_ref_merged_web.dng' && size > 100000,
     `${downloaded.join(', ')} — ${(size / 1000).toFixed(0)} kB`);
 
+  // unchecking a frame that was merged flips Download DNG → Merge; rechecking
+  // it (back to the merged selection, settings untouched) restores Download DNG
+  const toggleShifted = () => page.evaluate(() => {
+    const row = [...document.querySelectorAll('.insp-row')]
+      .find((r) => r.querySelector('.insp-file').textContent === 'b_shifted.dng');
+    row.dispatchEvent(new MouseEvent('click', { bubbles: true })); // single-select it first
+    row.querySelector('.insp-check').click();
+  });
+  await toggleShifted();
+  const selMismatch = await page.evaluate(() => {
+    const b = document.getElementById('actionBtn');
+    return { label: b.textContent, action: b.dataset.action };
+  });
+  check('unchecking a merged frame flips the button to Merge 2 of 4 images',
+    selMismatch.label === 'Merge 2 of 4 images' && selMismatch.action === 'merge', JSON.stringify(selMismatch));
+  await toggleShifted();
+  const selRestored = await page.evaluate(() => {
+    const b = document.getElementById('actionBtn');
+    return { label: b.textContent, action: b.dataset.action };
+  });
+  check('rechecking it restores Download DNG',
+    selRestored.label === 'Download DNG' && selRestored.action === 'download', JSON.stringify(selRestored));
+
   // ---- re-merge with the frequency-domain ("Higher quality") algorithm through the UI ----
+  await expandPanel();
   await page.select('#mergeAlgorithm', 'hq');
-  await page.click('#inspMerge');
+  await page.click('#actionBtn');
   await page.waitForFunction(() =>
     document.getElementById('log').textContent.includes('frequency domain (higher quality)'),
     { timeout: 180000 });
@@ -883,8 +930,9 @@ try {
   // ---- re-merge with the super-resolution algorithm (2× zoom) through the UI ----
   // produces a linear RGB DNG at double resolution; the inspection alignment seeds
   // the Lucas-Kanade subpixel refinement
+  await expandPanel();
   await page.select('#mergeAlgorithm', 'sr2');
-  await page.click('#inspMerge');
+  await page.click('#actionBtn');
   await page.waitForFunction(() =>
     document.getElementById('log').textContent.includes('SNR ≈'),
   { timeout: 300000 });
@@ -901,7 +949,7 @@ try {
       lkMedians: (text.match(/LK flow median \(([-\d.]+), ([-\d.]+)\)/g) || []).length,
       dims,
       summary,
-      downloadName: document.getElementById('download').download,
+      downloadName: window.__inspector.mergedResult?.downloadName,
     };
   });
   check('super-res merge runs through the UI with reused alignment and LK refinement',
@@ -921,10 +969,23 @@ try {
     `width ${fpHq.mergedWidth}->${fpSr.mergedWidth}, fingerprint ${fpHq.sum}->${fpSr.sum}`);
 
   // the super-res merge's per-frame diagnostics: Contribution / Weights / Σ Weights
-  // (the tabs only exist while a super-res algorithm is selected)
+  // are DEBUG views — gated behind the "Enable debug views" settings checkbox
+  // (Flow is not gated). They also only exist for a super-res algorithm.
+  const srTabsGated = await page.evaluate(() => ({
+    debugHidden: ['contribution', 'weights', 'sumweights'].map((m) => document.querySelector(`#inspModes button[data-mode="${m}"]`).hidden),
+    flowHidden: document.querySelector('#inspModes button[data-mode="srflow"]').hidden,
+  }));
+  check('Contribution/Weights/Σ Weights tabs are gated off by default (Flow is not)',
+    srTabsGated.debugHidden.every(Boolean) && !srTabsGated.flowHidden, JSON.stringify(srTabsGated));
+  await expandPanel();
+  await page.evaluate(() => {
+    const el = document.getElementById('debugViews');
+    el.checked = true;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
   const srTabsVisible = await page.evaluate(() =>
     ['contribution', 'weights', 'sumweights', 'srflow'].every((m) => !document.querySelector(`#inspModes button[data-mode="${m}"]`).hidden));
-  check('super-res merge adds the Contribution / Weights / Σ Weights / Flow tabs', srTabsVisible);
+  check('enabling debug views reveals the Contribution / Weights / Σ Weights tabs', srTabsVisible);
   // the per-frame views need a frame that participated in the merge (slot 0 = the
   // reference renders its own accumulators too) — mirror the LKR view block below
   await page.evaluate(() => {
@@ -1026,12 +1087,30 @@ try {
     && flowChecks.unit.c[0] < 8 && flowChecks.unit.c[1] > 90 && flowChecks.unit.c[1] < 107 && flowChecks.unit.c[2] > 247
     && JSON.stringify(flowChecks.unit.c) === JSON.stringify(flowChecks.unit.c2),
     `arrows=${flowChecks.unit.arrowsDrawn} rgb=${JSON.stringify(flowChecks.unit.c)} @ (8,16), rgb=${JSON.stringify(flowChecks.unit.c2)} @ (24,16)`);
+  // disabling debug views while on a gated tab moves off it (to Merged) and hides it
+  await page.click('#inspModes button[data-mode="contribution"]');
+  await new Promise((r) => setTimeout(r, 300));
+  await expandPanel();
+  await page.evaluate(() => {
+    const el = document.getElementById('debugViews');
+    el.checked = false;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const debugOff = await page.evaluate(() => ({
+    mode: window.__inspector.state.mode,
+    contributionHidden: document.querySelector('#inspModes button[data-mode="contribution"]').hidden,
+    flowHidden: document.querySelector('#inspModes button[data-mode="srflow"]').hidden,
+  }));
+  check('disabling debug views leaves gated tabs (mode falls back to Merged, Flow stays)',
+    debugOff.mode === 'merged' && debugOff.contributionHidden && !debugOff.flowHidden,
+    JSON.stringify(debugOff));
   await page.click('#inspModes button[data-mode="merged"]');
 
   // ---- re-merge with the LK-Reloaded algorithm (2×) through the UI ----
   // The approach computes its own affine alignment + robust weights inside the
   // solver, so the grid-dependent inspector views (Alignment, Robustness) are
   // removed and manual refinement is hidden while it is selected.
+  await expandPanel();
   await page.select('#mergeAlgorithm', 'lk2');
   const lkrUi = await page.evaluate(() => {
     const btn = (m) => document.querySelector(`#inspModes button[data-mode="${m}"]`);
@@ -1039,13 +1118,14 @@ try {
       alignmentHidden: btn('alignment').hidden,
       maskHidden: btn('mask').hidden,
       refineHidden: document.getElementById('inspRefine').hidden,
+      dctPriorHidden: document.getElementById('lkrPriorWrap').hidden,
       activeMode: window.__inspector.state.mode,
     };
   });
-  check('LK-Reloaded removes the grid-dependent inspector views (Alignment, Robustness) + manual refinement',
-    lkrUi.alignmentHidden && lkrUi.maskHidden && lkrUi.refineHidden
+  check('LK-Reloaded removes the grid-dependent inspector views (Alignment, Robustness) + manual refinement, shows DCT prior',
+    lkrUi.alignmentHidden && lkrUi.maskHidden && lkrUi.refineHidden && !lkrUi.dctPriorHidden
     && !['alignment', 'mask'].includes(lkrUi.activeMode), JSON.stringify(lkrUi));
-  await page.click('#inspMerge');
+  await page.click('#actionBtn');
   await page.waitForFunction(() =>
     document.getElementById('log').textContent.includes('operator bound L='),
   { timeout: 300000 });
@@ -1061,7 +1141,7 @@ try {
       reuse: text.includes('reusing the inspection alignment'),
       summary,
       noise,
-      downloadName: document.getElementById('download').download,
+      downloadName: window.__inspector.mergedResult?.downloadName,
     };
   });
   check('LK-Reloaded merge runs through the UI with reused alignment (solver refines it)',
@@ -1108,14 +1188,17 @@ try {
   // switching back to the merged tab keeps everything consistent
   await page.click('#inspModes button[data-mode="merged"]');
   // switching back to a grid-based algorithm brings the removed tabs back
+  await expandPanel();
   await page.select('#mergeAlgorithm', 'fast');
   const restored = await page.evaluate(() => ({
     alignmentHidden: document.querySelector('#inspModes button[data-mode="alignment"]').hidden,
     maskHidden: document.querySelector('#inspModes button[data-mode="mask"]').hidden,
     refineHidden: document.getElementById('inspRefine').hidden,
+    dctPriorHidden: document.getElementById('lkrPriorWrap').hidden,
   }));
-  check('restoring a grid-based merge algorithm brings the removed tabs back',
-    !restored.alignmentHidden && !restored.maskHidden && !restored.refineHidden, JSON.stringify(restored));
+  check('restoring a grid-based merge algorithm brings the removed tabs back (and hides DCT prior)',
+    !restored.alignmentHidden && !restored.maskHidden && !restored.refineHidden && restored.dctPriorHidden,
+    JSON.stringify(restored));
 
   // ---- pass 2: refinement + deferred Merged-view region update ----
   // A fresh burst with "Inspect alignment first" on: merge all 4 frames with the
@@ -1133,7 +1216,7 @@ try {
     return rows.every((r) => r.children[3].textContent !== '–');
   }, { timeout: 60000 });
 
-  await page.click('#inspMerge'); // all 4 frames, subject block still misaligned
+  await page.click('#actionBtn'); // all 4 frames, subject block still misaligned
   await page.waitForFunction(() => {
     const b = document.getElementById('inspMergedMode');
     return b && !b.hidden && !document.getElementById('inspectorPane').hidden;
@@ -1211,7 +1294,7 @@ try {
   // propagate to the merged payload, the DNG log line + filename, and the Merged
   // view's info label.
   await page.click('#inspCrop');
-  await page.click('#inspMerge');
+  await page.click('#actionBtn');
   await page.waitForFunction(() =>
     document.getElementById('log').textContent.includes('Crop: merging'), { timeout: 180000 });
   await page.waitForFunction(() => {
@@ -1224,7 +1307,7 @@ try {
     const line = document.getElementById('log').textContent.split('\n').findLast((l) => l.includes('DNG written'));
     return {
       crop: m.crop, width: m.width, height: m.height,
-      downloadName: document.getElementById('download').download,
+      downloadName: window.__inspector.mergedResult?.downloadName,
       dngLog: line,
       info: document.getElementById('inspInfoLine').textContent,
     };

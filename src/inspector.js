@@ -144,6 +144,7 @@ export class InspectorUI {
       refineAllWrap: $('inspRefineAllWrap'),
       refineAll: $('inspRefineAll'),
       maskSubject: $('inspMaskSubject'),
+      maskOverlay: $('inspMaskOverlay'),
     };
     // fresh view: no merged result yet (the Merged tab is revealed by setMerged; the DOM
     // elements persist across inspections, so re-hide it here)
@@ -184,6 +185,7 @@ export class InspectorUI {
       refineInfo: null, // manual refinement progress/result (survives re-renders)
       refineMode: false, // "Refine alignment" toggle: clicks re-align instead of anchoring
       maskMode: false,   // "Mask subject" toggle: clicks segment the object at the point (SlimSAM)
+      showMaskOverlay: (() => { try { return localStorage.getItem('bpw.maskOverlay') !== '0'; } catch { return true; } })(), // tint visibility only; scoring unaffected
       cropMerge: false, // "Crop to subject": merge only the subject area (needs a box)
     };
     this.refining = false; // a refinement flood fill is running (button disabled meanwhile)
@@ -509,6 +511,13 @@ export class InspectorUI {
       el.refine.classList.toggle('active', this.state.refineMode);
       this.refreshToolbar();
       this.refreshStatsBar();
+    }, { signal });
+    // show/hide the mask tint (scoring keeps using the mask while hidden)
+    el.maskOverlay?.addEventListener('click', () => {
+      this.state.showMaskOverlay = !this.state.showMaskOverlay;
+      try { localStorage.setItem('bpw.maskOverlay', this.state.showMaskOverlay ? '1' : '0'); } catch { /* ignore */ }
+      el.maskOverlay.classList.toggle('active', this.state.showMaskOverlay);
+      this.drawOverlay();
     }, { signal });
     el.colHead.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-sort]');
@@ -1528,6 +1537,7 @@ export class InspectorUI {
     // the all-frames scope only means something while refinement mode is on
     el.refineAllWrap.hidden = !this.state.refineMode;
     el.maskSubject?.classList.toggle('active', this.state.maskMode);
+    el.maskOverlay?.classList.toggle('active', this.state.showMaskOverlay);
   }
 
   // ---------------------------------------------------------------- rendering
@@ -1720,7 +1730,7 @@ export class InspectorUI {
 
     // subject mask fill (when the mask is the effective subject): translucent
     // red tint over the segmented subject, under the bbox stroke below
-    if (this.subjectIsMask() && !liveRect) {
+    if (this.subjectIsMask() && this.state.showMaskOverlay && !liveRect) {
       const tint = this._maskTintCanvas();
       if (tint) {
         ctx.save();

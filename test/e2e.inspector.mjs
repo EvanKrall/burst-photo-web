@@ -419,7 +419,15 @@ try {
     };
     insp.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 });
     const afterBox = { source: insp.state.subjectSource, diffTitle: firstRow?.diffScore.title };
-    return { afterMask, afterBox };
+    // mask tint menu: 'hide' is a color-menu choice (scoring unaffected); a real color re-shows the tint
+    const maskColorEl = document.getElementById('inspMaskColor');
+    maskColorEl.value = 'hide';
+    maskColorEl.dispatchEvent(new Event('change', { bubbles: true }));
+    const afterHide = insp.state.maskColor;
+    maskColorEl.value = 'blue';
+    maskColorEl.dispatchEvent(new Event('change', { bubbles: true }));
+    const afterBlue = insp.state.maskColor;
+    return { afterMask, afterBox, afterHide, afterBlue };
   });
   check('subject mask: applySubjectMask switches scores to the mask',
     maskCheck.afterMask.source === 'mask' && /subject mask/.test(maskCheck.afterMask.diffTitle ?? '')
@@ -429,6 +437,9 @@ try {
   check('subject mask: a drawn box overrides the mask (most-recent-wins)',
     maskCheck.afterBox.source === 'box' && /subject area/.test(maskCheck.afterBox.diffTitle ?? ''),
     JSON.stringify(maskCheck.afterBox));
+  check('subject mask: tint menu offers hide + colors (state follows the select)',
+    maskCheck.afterHide === 'hide' && maskCheck.afterBlue === 'blue',
+    JSON.stringify({ hide: maskCheck.afterHide, blue: maskCheck.afterBlue }));
 
   // ---- designate a different frame as the reference ----
   // the "Make reference" button must be disabled while the reference itself is selected

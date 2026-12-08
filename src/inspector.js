@@ -62,6 +62,12 @@ const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === '
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 
+// Subject-mask tint colors (toolbar "mask" menu; 'hide' is a state value, not a color)
+const MASK_TINTS = {
+  white: [255, 255, 255], black: [0, 0, 0], red: [255, 64, 54], green: [46, 214, 100],
+  blue: [64, 144, 255], cyan: [0, 204, 255], magenta: [255, 64, 214], yellow: [255, 214, 40],
+};
+
 /** Union of two sensor-px rects (either may be null/absent). */
 function unionSensorRect(a, b) {
   if (!a) return b;
@@ -144,7 +150,7 @@ export class InspectorUI {
       refineAllWrap: $('inspRefineAllWrap'),
       refineAll: $('inspRefineAll'),
       maskSubject: $('inspMaskSubject'),
-      maskOverlay: $('inspMaskOverlay'),
+      maskColor: $('inspMaskColor'),
     };
     // fresh view: no merged result yet (the Merged tab is revealed by setMerged; the DOM
     // elements persist across inspections, so re-hide it here)
@@ -185,7 +191,15 @@ export class InspectorUI {
       refineInfo: null, // manual refinement progress/result (survives re-renders)
       refineMode: false, // "Refine alignment" toggle: clicks re-align instead of anchoring
       maskMode: false,   // "Mask subject" toggle: clicks segment the object at the point (SlimSAM)
-      showMaskOverlay: (() => { try { return localStorage.getItem('bpw.maskOverlay') !== '0'; } catch { return true; } })(), // tint visibility only; scoring unaffected
+      // mask tint color (or 'hide'); visibility only — mask scoring unaffected.
+      // Migrates the old bpw.maskOverlay toggle ('0' → 'hide')
+      maskColor: (() => {
+        try {
+          const saved = localStorage.getItem('bpw.maskColor');
+          if (saved && (saved === 'hide' || MASK_TINTS[saved])) return saved;
+          return localStorage.getItem('bpw.maskOverlay') === '0' ? 'hide' : 'red';
+        } catch { return 'red'; }
+      })(),
       cropMerge: false, // "Crop to subject": merge only the subject area (needs a box)
     };
     this.refining = false; // a refinement flood fill is running (button disabled meanwhile)
@@ -512,11 +526,12 @@ export class InspectorUI {
       this.refreshToolbar();
       this.refreshStatsBar();
     }, { signal });
-    // show/hide the mask tint (scoring keeps using the mask while hidden)
-    el.maskOverlay?.addEventListener('click', () => {
-      this.state.showMaskOverlay = !this.state.showMaskOverlay;
-      try { localStorage.setItem('bpw.maskOverlay', this.state.showMaskOverlay ? '1' : '0'); } catch { /* ignore */ }
-      el.maskOverlay.classList.toggle('active', this.state.showMaskOverlay);
+    // mask tint color ('hide' hides only the tint; scoring keeps using the mask)
+    if (el.maskColor) el.maskColor.value = this.state.maskColor;
+    el.maskColor?.addEventListener('change', () => {
+      const c = el.maskColor.value;
+      this.state.maskColor = (MASK_TINTS[c] || c === 'hide') ? c : 'red';
+      try { localStorage.setItem('bpw.maskColor', this.state.maskColor); } catch { /* ignore */ }
       this.drawOverlay();
     }, { signal });
     el.colHead.addEventListener('click', (e) => {
@@ -1537,7 +1552,7 @@ export class InspectorUI {
     // the all-frames scope only means something while refinement mode is on
     el.refineAllWrap.hidden = !this.state.refineMode;
     el.maskSubject?.classList.toggle('active', this.state.maskMode);
-    el.maskOverlay?.classList.toggle('active', this.state.showMaskOverlay);
+    if (el.maskColor && el.maskColor.value !== this.state.maskColor) el.maskColor.value = this.state.maskColor;
   }
 
   // ---------------------------------------------------------------- rendering
@@ -1690,12 +1705,14 @@ export class InspectorUI {
     if (this.el.zoomBadge.style.bottom !== badgeBottom) this.el.zoomBadge.style.bottom = badgeBottom;
   }
 
-  /** Pre-rendered red-tint canvas of the current subject mask (cached per mask object). */
+  /** Pre-rendered tint canvas of the current subject mask (cached per mask object + color). */
   _maskTintCanvas() {
     const seg = this.session.subjectMask;
     const data = seg?.mask ?? seg?.data;
     if (!seg || !data || !seg.width || !seg.height) return null;
-    if (this._maskTintSource === seg && this._maskTintEl) return this._maskTintEl;
+    const color = this.state.maskColor;
+    if (this._maskTintSource === seg && this._maskTintColor === color && this._maskTintEl) return this._maskTintEl;
+    const [tr, tg, tb] = MASK_TINTS[color] ?? MASK_TINTS.red;
     const cv = document.createElement('canvas');
     cv.width = seg.width;
     cv.height = seg.height;
@@ -1704,11 +1721,12 @@ export class InspectorUI {
     for (let i = 0; i < seg.width * seg.height; i++) {
       if (data[i]) {
         const o = i * 4;
-        img.data[o] = 255; img.data[o + 1] = 60; img.data[o + 2] = 50; img.data[o + 3] = 255;
+        img.data[o] = tr; img.data[o + 1] = tg; img.data[o + 2] = tb; img.data[o + 3] = 255;
       }
     }
     cctx.putImageData(img, 0, 0);
     this._maskTintSource = seg;
+    this._maskTintColor = color;
     this._maskTintEl = cv;
     return cv;
   }
@@ -1729,8 +1747,8 @@ export class InspectorUI {
     const rect = rectOverride || { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
 
     // subject mask fill (when the mask is the effective subject): translucent
-    // red tint over the segmented subject, under the bbox stroke below
-    if (this.subjectIsMask() && this.state.showMaskOverlay && !liveRect) {
+    // tint over the segmented subject, under the bbox stroke below
+    if (this.subjectIsMask() && this.state.maskColor !== 'hide' && !liveRect) {
       const tint = this._maskTintCanvas();
       if (tint) {
         ctx.save();

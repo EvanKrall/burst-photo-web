@@ -12,7 +12,9 @@ import { WGSL } from './kernels.js';
 import { planForAlgorithm, makePlan, mergeBurst } from './burst/orchestrator.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
-import { decodeRaw, cropBayerFrame } from './raw.js';
+import { decodeRaw, cropBayerFrame, developBayer } from './raw.js';
+import { downsampleRGBA } from './viz.js';
+import { segmentSubject } from './segment.js';
 import { detectAfAreaRoi, fixedAfBox } from './af_area.js';
 import {
   sampleFrameSharpness, analyzeReferenceSharpness, CENTRALITY_PENALTY,
@@ -460,18 +462,70 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     // size is a camera setting, not subject information
     if (afRoi && afRoi.x1 > afRoi.x0 && afRoi.y1 > afRoi.y0) roiForPick = fixedAfBox(afRoi);
   }
+  // Subject segmentation (SlimSAM, src/segment.js): segment the object at the
+  // AF point on the center frame (developed half-size, downscaled to 1024px)
+  // and rank sharpness over patches inside the MASK instead of a rect — the
+  // mask tracks the subject wherever it sits in the frame. Any failure (model
+  // download, runtime, degenerate mask) falls back to the AF-box ranking below.
+  let subjectMask = null;
+  if (explicitRef == null && autoSharp && roiForPick && document.getElementById('segmentSubject')?.checked) {
+    try {
+      setProgress(0, 'segmenting subject…');
+      const dev = await developBayer(loadedFrames[centerIdx], { demosaic: 'half-size' });
+      const segW = 1024;
+      const segH = Math.max(1, Math.round(segW * dev.height / dev.width));
+      const small = downsampleRGBA(dev.rgba, dev.width, dev.height, segW, segH);
+      const promptCx = (roiForPick.x0 + roiForPick.x1) / 2;
+      const promptCy = (roiForPick.y0 + roiForPick.y1) / 2;
+      subjectMask = await segmentSubject(
+        { rgba: small.rgba, width: segW, height: segH },
+        { cx: promptCx, cy: promptCy, box: roiForPick },
+        {
+          onProgress: (e) => {
+            if (e?.status === 'progress' && e.progress != null) setProgress(0, `downloading SlimSAM model… ${Math.round(e.progress)}%`);
+          },
+        });
+      if (subjectMask) {
+        const pct = (v) => Math.round(v * 100);
+        const b = subjectMask.bbox;
+        log(`Subject mask (SlimSAM ${subjectMask.device}${subjectMask.score != null ? `, score ${subjectMask.score.toFixed(2)}` : ''}): coverage ${(subjectMask.coverage * 100).toFixed(1)}%, bbox x ${pct(b.x0)}–${pct(b.x1)}%, y ${pct(b.y0)}–${pct(b.y1)}%.`);
+      }
+    } catch (err) {
+      console.warn('subject segmentation failed — AF-box ranking only', err);
+      subjectMask = null;
+    }
+  }
   if (explicitRef == null && autoSharp && roiForPick) {
     try {
-      const roiAnalysis = analyzeReferenceSharpness(loadedFrames, { roi: roiForPick });
-      if (roiAnalysis.roiUsed) {
+      const maskAnalysis = subjectMask
+        ? analyzeReferenceSharpness(loadedFrames, { mask: subjectMask })
+        : null;
+      const analysis = maskAnalysis?.maskUsed
+        ? maskAnalysis
+        : analyzeReferenceSharpness(loadedFrames, { roi: roiForPick });
+      if (analysis.roiUsed) {
         roiUsed = true;
-        roiPick = roiAnalysis.bestIdx;
+        roiPick = analysis.bestIdx;
         loadedFrames.forEach((fr, i) => {
-          fr.sharpness = roiAnalysis.scores[i];
-          fr.sharpnessRoi = roiAnalysis.scores[i];
+          fr.sharpness = analysis.scores[i];
+          fr.sharpnessRoi = analysis.scores[i];
         });
+        if (analysis.maskUsed) {
+          // trial rect: mask bbox grown to at least 12% per dimension
+          const b = analysis.maskBbox;
+          const grow = (lo, hi) => {
+            const c = (lo + hi) / 2;
+            let a = c - Math.max((hi - lo) / 2, 0.06), bb = c + Math.max((hi - lo) / 2, 0.06);
+            if (a < 0) { bb -= a; a = 0; }
+            if (bb > 1) { a -= bb - 1; bb = 1; }
+            return [Math.max(0, a), Math.min(1, bb)];
+          };
+          const [gx0, gx1] = grow(b.x0, b.x1);
+          const [gy0, gy1] = grow(b.y0, b.y1);
+          roiForPick = { x0: gx0, y0: gy0, x1: gx1, y1: gy1 };
+        }
         const pct = (v) => Math.round(v * 100);
-        log(`Subject-area sharpness (AF area x ${pct(roiForPick.x0)}–${pct(roiForPick.x1)}%, y ${pct(roiForPick.y0)}–${pct(roiForPick.y1)}%): ${roiAnalysis.scores.map((s) => `f${s.idx} ×${s.ratio.toFixed(2)}`).join(' ')} — subject pick f${roiPick} (${loadedFrames[roiPick].name}); the trial scores the subject area.`);
+        log(`Subject-area sharpness (${analysis.maskUsed ? 'subject mask' : `AF area x ${pct(roiForPick.x0)}–${pct(roiForPick.x1)}%, y ${pct(roiForPick.y0)}–${pct(roiForPick.y1)}%`}): ${analysis.scores.map((s) => `f${s.idx} ×${s.ratio.toFixed(2)}`).join(' ')} — subject pick f${roiPick} (${loadedFrames[roiPick].name}); the trial scores the subject area.`);
       }
     } catch (err) {
       console.warn('subject-area sharpness scoring failed — global pick only', err);
@@ -1113,7 +1167,7 @@ actionBtn.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'autoSharpRef'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'autoSharpRef', 'segmentSubject'];
 
 function loadSettings() {
   let saved;
@@ -1196,3 +1250,4 @@ for (const id of ['inspectFirst', 'autoDownload']) {
 // open inspection keeps the reference it was aligned against — change it there
 // with "Make reference"), so it just persists.
 document.getElementById('autoSharpRef')?.addEventListener('change', saveSettings);
+document.getElementById('segmentSubject')?.addEventListener('change', saveSettings);

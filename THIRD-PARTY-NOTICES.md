@@ -76,6 +76,21 @@ file.
   <https://github.com/6over3/zeroperl> — WebAssembly Perl interpreter;
   vendored as `vendor/exiftool/zeroperl.js` + `zeroperl.wasm`.
 
+## SlimSAM subject segmentation (runtime-downloaded)
+
+- **SlimSAM-77 model weights** — `Xenova/slimsam-77-uniform` (ONNX conversion of
+  `nielsr/slimsam-77-uniform`), Apache License 2.0:
+  <https://huggingface.co/Xenova/slimsam-77-uniform>. Downloaded from the
+  Hugging Face hub on first use (≈14 MB quantized / ≈21 MB fp16 encoder+decoder),
+  cached in the browser; not shipped in this repository. Used in
+  `src/segment.js` to segment the subject at the autofocus point for
+  reference-frame sharpness ranking.
+- **@huggingface/transformers** (Apache License 2.0): the JavaScript inference
+  library that loads and runs the model above; loaded at runtime from the
+  jsDelivr CDN (pinned at 3.3.3), never vendored.
+- **ONNX Runtime** (MIT License, © Microsoft Corporation): the WASM/WebGPU
+  execution backend fetched as part of transformers.js.
+
 ## Development-only dependencies
 
 - **puppeteer-core** (Apache-2.0, © the Puppeteer contributors) — used by
@@ -99,7 +114,9 @@ its supplemental parameters; no code from either repository is copied):
 ## Apache License 2.0
 
 Applies to: LK-Reloaded Super-Resolution, @uswriting/exiftool, zeroperl
-(@6over3/zeroperl-ts), puppeteer-core, and the Apache-2.0 option of flashraw.
+(@6over3/zeroperl-ts), puppeteer-core, @huggingface/transformers, the
+SlimSAM-77 model weights (`Xenova/slimsam-77-uniform`), and the Apache-2.0
+option of flashraw.
 
 
                                  Apache License
@@ -308,11 +325,13 @@ Applies to: LK-Reloaded Super-Resolution, @uswriting/exiftool, zeroperl
 
 ## MIT License
 
-Applies to: the MIT option of flashraw.
+Applies to: the MIT option of flashraw, and ONNX Runtime (© Microsoft
+Corporation; fetched at runtime as part of @huggingface/transformers).
 
 MIT License
 
 Copyright (c) 2026 Yassine Bouanane and FlashRaw contributors
+Copyright (c) Microsoft Corporation (ONNX Runtime)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

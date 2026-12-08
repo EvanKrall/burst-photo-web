@@ -40,6 +40,7 @@ const roi = args.roi ? Object.fromEntries(['x0', 'y0', 'x1', 'y1'].map((k, i) =>
 const extraIdxs = args.extra ? String(args.extra).split(',').map(Number).filter((v) => Number.isInteger(v)) : [];
 const afroi = !!args.afroi;
 const afExpand = Number(args.afexpand ?? 0.12); // fixed scoring-box fraction (app parity); 0 = raw AF box
+const maskFlag = !!args.mask; // also segment the subject (SlimSAM) and rank/trial by mask
 const names = Array.from({ length: count }, (_, i) => `${prefix}${String(first + i).padStart(2, '0')}.${ext}`);
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -88,11 +89,11 @@ try {
   page.on('pageerror', (e) => console.log('  [pageexception]', String(e).slice(0, 300)));
   await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
 
-  const out = await page.evaluate(async ({ names, tileSize, searchDistance, roi, extraIdxs, afroi, afExpand }) => {
+  const out = await page.evaluate(async ({ names, tileSize, searchDistance, roi, extraIdxs, afroi, afExpand, maskFlag }) => {
     const { initGPU, GPUContext } = await import('/src/gpu.js');
     const { WGSL } = await import('/src/kernels.js');
     const { performInspection } = await import('/src/inspect.js');
-    const { decodeRaw } = await import('/src/raw.js');
+    const { decodeRaw, developBayer } = await import('/src/raw.js');
     const { analyzeReferenceSharpness, sampleFrameSharpness } = await import('/src/reference_frame.js');
     const { alignmentRoughness } = await import('/src/viz.js');
 
@@ -155,7 +156,7 @@ try {
     }
 
     // 1b) AF-area ROI ranking + ROI trial (the app's auto path with --afroi)
-    let afRoi = null, afAnalysis = null, afTrial = null;
+    let afRoi = null, afAnalysis = null, afTrial = null, afMask = null, afMaskAnalysis = null, afMaskTrial = null;
     if (afroi) {
       const { detectAfAreaRoi } = await import('/src/af_area.js');
       const cBuf = await fetch(`/nef/${names[centerIdx]}`).then((r) => r.arrayBuffer());
@@ -183,6 +184,46 @@ try {
             const sess = await performInspection(gpu, frames, { ...optsBase, refCandidates: cands, roi: afRoi }, null);
             afTrial = { selection: sess.refSelection, refIdx: sess.refIdx, trialMs: sess.timings.trialMs };
             sess.destroy();
+          }
+        }
+        // SlimSAM subject mask (app parity): segment center frame at AF point,
+        // rank by mask patches, trial over the grown mask-bbox rect
+        if (maskFlag) {
+          const { downsampleRGBA } = await import('/src/viz.js');
+          const { segmentSubject } = await import('/src/segment.js');
+          const dev = await developBayer(frames[centerIdx], { demosaic: 'half-size' });
+          const segW = 1024, segH = Math.max(1, Math.round(segW * dev.height / dev.width));
+          const small = downsampleRGBA(dev.rgba, dev.width, dev.height, segW, segH);
+          const seg = await segmentSubject(
+            { rgba: small.rgba, width: segW, height: segH },
+            { cx: (afRoi.x0 + afRoi.x1) / 2, cy: (afRoi.y0 + afRoi.y1) / 2, box: afRoi });
+          if (seg) {
+            afMask = { score: seg.score, coverage: seg.coverage, bbox: seg.bbox, device: seg.device };
+            const ma = analyzeReferenceSharpness(frames, { mask: seg });
+            afMaskAnalysis = {
+              maskUsed: ma.maskUsed, bestIdx: ma.bestIdx, maskBbox: ma.maskBbox,
+              patches: ma.patchCount, informative: ma.informativePatchCount,
+              scores: ma.scores.map((s) => ({ idx: s.idx, logScore: +s.logScore.toFixed(3), ratio: +s.ratio.toFixed(3) })),
+            };
+            if (ma.maskUsed && frames.length > 2) {
+              const b = ma.maskBbox;
+              const grow = (lo, hi) => {
+                const c = (lo + hi) / 2;
+                let a = c - Math.max((hi - lo) / 2, 0.06), bb = c + Math.max((hi - lo) / 2, 0.06);
+                if (a < 0) { bb -= a; a = 0; }
+                if (bb > 1) { a -= bb - 1; bb = 1; }
+                return [Math.max(0, a), Math.min(1, bb)];
+              };
+              const [gx0, gx1] = grow(b.x0, b.x1);
+              const [gy0, gy1] = grow(b.y0, b.y1);
+              const trialRoi = { x0: gx0, y0: gy0, x1: gx1, y1: gy1 };
+              const cands = [...new Set([centerIdx, pickIdx, ma.bestIdx])];
+              if (cands.length > 1) {
+                const sess = await performInspection(gpu, frames, { ...optsBase, refCandidates: cands, roi: trialRoi }, null);
+                afMaskTrial = { selection: sess.refSelection, refIdx: sess.refIdx, trialMs: sess.timings.trialMs, trialRoi };
+                sess.destroy();
+              }
+            }
           }
         }
       }
@@ -218,12 +259,12 @@ try {
         scores: analysis.scores.map((s) => ({ idx: s.idx, logScore: +s.logScore.toFixed(3), ratio: +s.ratio.toFixed(3), combined: +s.combined.toFixed(3) })),
       },
       trial,
-      afRoi, afAnalysis, afTrial, afExpand,
+      afRoi, afAnalysis, afTrial, afExpand, afMask, afMaskAnalysis, afMaskTrial,
       center: centerSummary,
       pick: pickSummary,
       extras,
     };
-  }, { names, tileSize, searchDistance, roi, extraIdxs, afroi, afExpand });
+  }, { names, tileSize, searchDistance, roi, extraIdxs, afroi, afExpand, maskFlag });
 
   if (out.stage === 'wgsl-compile') {
     console.log('WGSL COMPILE ERRORS:');
@@ -248,6 +289,19 @@ try {
       if (out.afTrial?.selection) {
         const s = out.afTrial.selection;
         console.log(`ROI trial (${out.afTrial.trialMs.toFixed(0)} ms, probes ${s.probes.join(',')}, subject-area alignment variation):`);
+        for (const r of s.results) console.log(`  f${r.idx} (${namesOf(r.idx)}): ${r.score.toFixed(3)} (probes ${r.probeScores.map((v) => v.toFixed(3)).join(', ')})`);
+        console.log(`  -> ${s.switched ? `SWITCHED to f${s.refIdx} (${namesOf(s.refIdx)})` : `kept center f${s.baselineIdx}`}`);
+      }
+    }
+    if (out.afMask || out.afMaskAnalysis) {
+      console.log(`\nSubject mask (SlimSAM ${out.afMask?.device ?? '?'}${out.afMask?.score != null ? `, score ${out.afMask.score.toFixed(2)}` : ''}): ${out.afMask ? `coverage ${(out.afMask.coverage * 100).toFixed(1)}%, bbox ${JSON.stringify(out.afMask.bbox)}` : 'segmentation failed'}`);
+      if (out.afMaskAnalysis) {
+        console.log(`Mask sharpness: maskUsed=${out.afMaskAnalysis.maskUsed} pick=f${out.afMaskAnalysis.bestIdx} (${namesOf(out.afMaskAnalysis.bestIdx)}) patches=${out.afMaskAnalysis.patches} informative=${out.afMaskAnalysis.informative}`);
+        console.log('  ' + out.afMaskAnalysis.scores.map((s) => `f${s.idx} ×${s.ratio.toFixed(2)}`).join(' '));
+      }
+      if (out.afMaskTrial?.selection) {
+        const s = out.afMaskTrial.selection;
+        console.log(`Mask-bbox trial (${out.afMaskTrial.trialMs.toFixed(0)} ms, probes ${s.probes.join(',')}, subject-area variation, rect ${JSON.stringify(out.afMaskTrial.trialRoi)}):`);
         for (const r of s.results) console.log(`  f${r.idx} (${namesOf(r.idx)}): ${r.score.toFixed(3)} (probes ${r.probeScores.map((v) => v.toFixed(3)).join(', ')})`);
         console.log(`  -> ${s.switched ? `SWITCHED to f${s.refIdx} (${namesOf(s.refIdx)})` : `kept center f${s.baselineIdx}`}`);
       }

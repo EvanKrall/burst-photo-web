@@ -201,21 +201,53 @@ export function sampleFrameSharpnessRoi(frame, roi) {
  * on `sharpRoiSamples`). The result carries roiUsed — false when the rect
  * has too few informative patches, in which case scores are all 0 and the
  * caller should fall back to a global analysis.
+ *
+ * options.mask ({data|mask: Uint8Array, width, height} in frame fractions,
+ * from src/segment.js): rank by patches INSIDE the subject mask instead of a
+ * rect — dense patches over the mask bbox, restricted to patches whose
+ * mask coverage is ≥50% (integral-image coverage per patch). Takes
+ * precedence over roi; maskUsed is false (scores 0, caller falls back) for
+ * empty/degenerate masks (coverage >90% of frame, tiny bbox, <8 informative
+ * patches). maskBbox (fractions) rides along for the trial rect.
  */
-export function analyzeReferenceSharpness(frames, { roi = null } = {}) {
+export function analyzeReferenceSharpness(frames, { roi = null, mask = null } = {}) {
   const n = frames.length;
   const centerIdx = Math.floor(n / 2);
   const scores = frames.map((_, idx) => ({
     idx, logScore: 0, combined: 0, ratio: 1, medianLambda: 0,
   }));
-  const done = (patchCount, informativePatchCount, roiUsed = false) => ({
+  const done = (patchCount, informativePatchCount, extra = {}) => ({
     centerIdx, bestIdx: centerIdx, patchCount, informativePatchCount, scores,
-    roiUsed, roi: roiUsed ? roi : null,
+    roiUsed: false, roi: null, maskUsed: false, maskBbox: null, ...extra,
   });
   if (n < 2) return done(0, 0);
 
+  // Optional mask path: dense patches over the mask bbox, coverage-filtered.
+  let maskBbox = null;
+  let patchOk = null; // Uint8Array per patch index when the mask path is active
+  const maskData = mask ? (mask.data ?? mask.mask) : null;
+  if (maskData && mask.width > 0 && mask.height > 0 && !roi) {
+    const mw = mask.width, mh = mask.height, data = maskData;
+    let minX = mw, minY = mh, maxX = -1, maxY = -1, covered = 0;
+    for (let i = 0; i < data.length; i++) {
+      if (data[i]) {
+        covered++;
+        const x = i % mw, y = (i / mw) | 0;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    const coverage = covered / (mw * mh);
+    if (covered > 0 && coverage <= 0.9) {
+      maskBbox = { x0: minX / mw, y0: minY / mh, x1: (maxX + 1) / mw, y1: (maxY + 1) / mh };
+    }
+  }
+
   const roiKey = roi ? [roi.x0, roi.y0, roi.x1, roi.y1].map((v) => v.toFixed(3)).join(',') : null;
   const samples = frames.map((f) => {
+    if (maskBbox) return sampleFrameSharpnessRoi(f, maskBbox);
     if (roi) {
       if (!f.sharpRoiSamples || f.sharpRoiSamplesKey !== roiKey) {
         f.sharpRoiSamples = sampleFrameSharpnessRoi(f, roi);
@@ -226,6 +258,39 @@ export function analyzeReferenceSharpness(frames, { roi = null } = {}) {
     if (!f.sharpSamples) f.sharpSamples = sampleFrameSharpness(f);
     return f.sharpSamples;
   });
+  if (maskBbox) {
+    // Per-patch mask coverage via an integral image over the mask.
+    const mw = mask.width, mh = mask.height, data = maskData;
+    const integral = new Float64Array((mw + 1) * (mh + 1));
+    for (let y = 0; y < mh; y++) {
+      let rowSum = 0;
+      for (let x = 0; x < mw; x++) {
+        rowSum += data[y * mw + x] ? 1 : 0;
+        integral[(y + 1) * (mw + 1) + x + 1] = integral[y * (mw + 1) + x + 1] + rowSum;
+      }
+    }
+    const rectSum = (x0, y0, x1, y1) => {
+      const xa = Math.max(0, Math.min(mw, Math.round(x0))), xb = Math.max(xa, Math.min(mw, Math.round(x1)));
+      const ya = Math.max(0, Math.min(mh, Math.round(y0))), yb = Math.max(ya, Math.min(mh, Math.round(y1)));
+      const W = mw + 1;
+      return integral[yb * W + xb] - integral[ya * W + xb] - integral[yb * W + xa] + integral[ya * W + xa];
+    };
+    const mosaic0 = frames[0].mosaic ?? 2;
+    const lw = Math.floor(frames[0].width / mosaic0), lh = Math.floor(frames[0].height / mosaic0);
+    const ax = roiPatchOrigins(lw, Math.floor(maskBbox.x0 * lw), Math.ceil(maskBbox.x1 * lw));
+    const ay = roiPatchOrigins(lh, Math.floor(maskBbox.y0 * lh), Math.ceil(maskBbox.y1 * lh));
+    patchOk = new Uint8Array(samples[0].count);
+    let p = 0;
+    for (const oy of ay.origins) {
+      for (const ox of ax.origins) {
+        const mx0 = (ox / lw) * mw, mx1 = ((ox + ax.size) / lw) * mw;
+        const my0 = (oy / lh) * mh, my1 = ((oy + ay.size) / lh) * mh;
+        const area = Math.max(1, (mx1 - mx0) * (my1 - my0));
+        if (p < patchOk.length && rectSum(mx0, my0, mx1, my1) / area >= 0.5) patchOk[p] = 1;
+        p++;
+      }
+    }
+  }
   const count = samples[0].count;
   if (!count || samples.some((s) => s.count !== count)) return done(0, 0);
 
@@ -240,14 +305,18 @@ export function analyzeReferenceSharpness(frames, { roi = null } = {}) {
 
   // Per-patch burst median and the informative (textured) patch subset:
   // the top half by median λmin — flat patches carry no alignment signal
-  // and would only dilute the ranking toward zero.
+  // and would only dilute the ranking toward zero. On the mask path the
+  // candidate pool is first restricted to ≥50%-coverage patches and the
+  // threshold is taken within that pool.
   const medLam = new Float32Array(count);
   for (let t = 0; t < count; t++) {
     medLam[t] = medianOf(normLam.map((l) => l[t]));
   }
-  const threshold = medianOf(medLam);
+  const pool = patchOk ? Array.from({ length: count }, (_, t) => t).filter((t) => patchOk[t]) : null;
+  const threshold = medianOf(pool ? pool.map((t) => medLam[t]) : medLam);
   const informative = [];
   for (let t = 0; t < count; t++) {
+    if (patchOk && !patchOk[t]) continue;
     if (medLam[t] > 0 && medLam[t] >= threshold) informative.push(t);
   }
   if (threshold <= 0 || informative.length < MIN_INFORMATIVE_PATCHES) {
@@ -272,6 +341,7 @@ export function analyzeReferenceSharpness(frames, { roi = null } = {}) {
   }
   return {
     centerIdx, bestIdx, patchCount: count, informativePatchCount: informative.length, scores,
-    roiUsed: !!roi, roi: roi ?? null,
+    roiUsed: !!roi || !!maskBbox, roi: maskBbox ?? roi ?? null,
+    maskUsed: !!maskBbox, maskBbox,
   };
 }

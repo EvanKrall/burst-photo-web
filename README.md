@@ -334,7 +334,13 @@ down to keep enough paired patches), the subject pick joins the trial as a third
 candidate, and the trial scores alignment-field *variation* inside the
 subject rect (in a small rect the matcher usually locks for every
 candidate; variation is the discriminating signal). The inspector's
-per-frame sharpness then shows the subject-area values.
+per-frame sharpness then shows the subject-area values. With *Segment
+subject (SlimSAM)* on (default), the subject is instead segmented at the AF
+point on the center frame (SlimSAM-77 in-browser via transformers.js,
+~14 MB of weights downloaded once from Hugging Face and cached) and the
+ranking runs over patches inside the mask (≥50% coverage), with the trial
+rect = mask bbox grown to ≥12% — the mask tracks the subject wherever it
+sits in the frame; any failure falls back to the AF-box ranking.
 `test/tools/reference_bench.mjs --afroi` reproduces this on a real burst
 (global trial, AF trial, and full center/pick/extra inspections).
 
@@ -428,6 +434,9 @@ src/reference_frame.js automatic reference-frame ranking: sampled-patch
                       log-ratios vs the burst median, brightness-normalized)
                       plus a burst-center prior; the trial-alignment
                       confirmation lives in src/inspect.js
+src/segment.js        SlimSAM-77 subject segmentation at the AF point (transformers.js
+                      from CDN, weights fetched from HF hub on first use) → subject
+                      mask for reference sharpness ranking
 src/af_area.js        reference-frame autofocus-area detection via WASM exiftool
                       (@uswriting/exiftool under zeroperl — lazy-loaded, ~25 MB, run on
                       the reference frame only) → default inspector subject area
@@ -989,6 +998,10 @@ Third-party components (each with its own license, reproduced in
 - [ExifTool](https://exiftool.org) (© 2003–2026 Phil Harvey, Perl terms) run
   via [zeroperl](https://github.com/6over3/zeroperl) and wrapped by
   [@uswriting/exiftool](https://github.com/6over3/exiftool) — Apache-2.0
+- [SlimSAM-77](https://huggingface.co/Xenova/slimsam-77-uniform) subject
+  segmentation (weights fetched on first use) via
+  [@huggingface/transformers](https://github.com/huggingface/transformers.js)
+  + ONNX Runtime — Apache-2.0 / MIT
 - **Lucas-Kanade Reloaded: End-to-End Super-Resolution from Raw Image
   Bursts** (Lecouat, Ponce & Mairal, ICCV 2021) — the algorithm behind the
   LK-Reloaded merge

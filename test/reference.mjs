@@ -162,6 +162,41 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
     tiny.roiUsed === false, `patches=${tiny.patchCount} informative=${tiny.informativePatchCount}`);
 }
 
+// --- subject mask: ranking restricted to patches inside the mask (left ellipse
+// over the sharp half) beats the rect/global rankings that average it away
+{
+  const comp = (leftTex, rightTex) => {
+    const out = new Float32Array(LW * LH);
+    for (let y = 0; y < LH; y++) for (let x = 0; x < LW; x++) {
+      out[y * LW + x] = x < LW / 2 ? leftTex[y * LW + x] : rightTex[y * LW + x];
+    }
+    return out;
+  };
+  const texA = comp(sharpTex, blurTex2); // sharp left (inside mask), blurred right
+  const texB = comp(blurTex2, sharpTex);
+  const frames = [texA, texB, texA, texB, texA].map((t, i) => makeFrame(t, LW, LH, 2, 1, `f${i}`));
+  const MW = 512, MH = 512;
+  const mask = new Uint8Array(MW * MH);
+  for (let y = 0; y < MH; y++) {
+    for (let x = 0; x < MW; x++) {
+      const dx = (x / MW - 0.25) / 0.20, dy = (y / MH - 0.5) / 0.30;
+      if (dx * dx + dy * dy <= 1) mask[y * MW + x] = 1;
+    }
+  }
+  const r = analyzeReferenceSharpness(frames, { mask: { data: mask, width: MW, height: MH } });
+  check('mask ranking: maskUsed and sharp-inside frames win',
+    r.maskUsed && r.roiUsed && r.bestIdx === 2 && r.scores[0].logScore > r.scores[1].logScore + 0.3,
+    `best=${r.bestIdx} f0=${r.scores[0].logScore.toFixed(2)} f1=${r.scores[1].logScore.toFixed(2)} patches=${r.patchCount} informative=${r.informativePatchCount}`);
+  check('mask ranking: bbox hugs the ellipse',
+    r.maskBbox && Math.abs(r.maskBbox.x0 - 0.05) < 0.01 && Math.abs(r.maskBbox.x1 - 0.45) < 0.01
+    && Math.abs(r.maskBbox.y0 - 0.20) < 0.01 && Math.abs(r.maskBbox.y1 - 0.80) < 0.01,
+    JSON.stringify(r.maskBbox));
+  const empty = analyzeReferenceSharpness(frames, { mask: { data: new Uint8Array(MW * MH), width: MW, height: MH } });
+  check('mask ranking: empty mask falls back (maskUsed=false)', empty.maskUsed === false);
+  const full = analyzeReferenceSharpness(frames, { mask: { data: new Uint8Array(MW * MH).fill(1), width: MW, height: MH } });
+  check('mask ranking: full-frame mask is degenerate → fallback', full.maskUsed === false);
+}
+
 // --- tiny frames: too few patches to rank — center fallback, unit scores
 {
   const small = (tex) => makeFrame(tex.slice(0, 32 * 32), 32, 32, 2, 1, 's');

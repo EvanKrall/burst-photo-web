@@ -327,6 +327,9 @@
         <label style="flex-direction:row; align-items:center;" title="Save the merged DNG to your Downloads folder as soon as the merge finishes. Your browser may ask permission for automatic downloads.">Auto-download when done
           <input type="checkbox" id="autoDownload" checked style="accent-color:#4a9eff;">
         </label>
+        <label style="flex-direction:row; align-items:center;" title="Segment the subject at the autofocus point with SlimSAM (in-browser, ~14 MB model downloaded once from Hugging Face and cached) and rank reference sharpness over patches inside the subject mask instead of a fixed AF box. Falls back to the AF box if segmentation is unavailable. Only runs when “Sharp reference” is on and the frame carries an AF area/point.">Segment subject (SlimSAM)
+          <input type="checkbox" id="segmentSubject" checked style="accent-color:#4a9eff;">
+        </label>
         <label style="flex-direction:row; align-items:center;" title="Mouse wheel over the image zooms it. Uncheck to let the wheel scroll instead (pan the zoomed image / scroll the page); trackpad pinch-to-zoom always zooms either way.">Scroll wheel zooms
           <input type="checkbox" id="scrollToZoom" checked style="accent-color:#4a9eff;">
         </label>
@@ -396,7 +399,9 @@
           <a href="https://github.com/matthew777777/LK-Reloaded-Super-Resolution" target="_blank" rel="noopener">LK-Reloaded Super-Resolution</a>
           (Apache-2.0); RAW decoding by
           <a href="https://github.com/ybouane/flashraw" target="_blank" rel="noopener">flashraw</a>,
-          metadata by <a href="https://exiftool.org" target="_blank" rel="noopener">ExifTool</a>.
+          metadata by <a href="https://exiftool.org" target="_blank" rel="noopener">ExifTool</a>;
+          subject segmentation by <a href="https://huggingface.co/Xenova/slimsam-77-uniform" target="_blank" rel="noopener">SlimSAM-77</a>
+          via <a href="https://github.com/huggingface/transformers.js" target="_blank" rel="noopener">@huggingface/transformers</a>.
           <a href="THIRD-PARTY-NOTICES.md" target="_blank" rel="noopener">Third-party notices</a> ·
           <a id="sourceLink" href="https://github.com/EvanKrall/burst-photo-web" target="_blank" rel="noopener">Source</a>
         </p>

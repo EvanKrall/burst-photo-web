@@ -185,6 +185,10 @@
       font-size: 0.55rem; font-weight: 700; background: #1c4e80; color: #fff;
       border-radius: 3px; padding: 0 3px; vertical-align: 1px;
     }
+    .insp-sharpbadge {
+      font-size: 0.55rem; font-weight: 700; background: transparent; color: #7fb3e8;
+      border: 1px solid #2b4a6b; border-radius: 3px; padding: 0 3px; vertical-align: 1px;
+    }
     .insp-file { font-size: 0.62rem; color: #8a929c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .insp-score {
       flex: none; width: 40px; text-align: right; font-size: 0.7rem;
@@ -316,6 +320,9 @@
         </label>
         <label style="flex-direction:row; align-items:center;">Inspect alignment first
           <input type="checkbox" id="inspectFirst" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Pick the default reference frame by sharpness instead of always using the burst center: frames are ranked by structure-tensor gradient energy (λmin) on sampled patches at the alignment pyramid's base resolution, paired patch-by-patch across the burst, with a small burst-center prior; when the camera's AF area is in the maker notes the ranking is also done inside the subject area (focus is depth-dependent) and the trial then scores alignment variation there. A non-center pick must beat the center in a trial alignment on shared probe frames before it is used. A sharp reference gives the tile matcher firm minima — a blurry one causes 1–2 px tile flips. Uncheck to always use the center frame. Applies to the next loaded burst; “Make reference” in the inspector overrides any time.">Sharp reference
+          <input type="checkbox" id="autoSharpRef" checked style="accent-color:#4a9eff;">
         </label>
         <label style="flex-direction:row; align-items:center;" title="Save the merged DNG to your Downloads folder as soon as the merge finishes. Your browser may ask permission for automatic downloads.">Auto-download when done
           <input type="checkbox" id="autoDownload" checked style="accent-color:#4a9eff;">

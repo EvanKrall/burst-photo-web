@@ -14,6 +14,9 @@ import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
 import { decodeRaw, cropBayerFrame } from './raw.js';
 import { detectAfAreaRoi } from './af_area.js';
+import {
+  sampleFrameSharpness, analyzeReferenceSharpness, CENTRALITY_PENALTY,
+} from './reference_frame.js';
 import { writeDNG } from './dng_writer.js';
 
 const logEl = document.getElementById('log');
@@ -163,7 +166,8 @@ function logAlgorithmForPlan(plan, algorithm) {
   return { 'spatial-pairwise': 'fast', 'freq-wiener': 'hq', 'sr-gather': 'sr', 'lkr-hqs': 'lkr', 'weighted-average': 'fast' }[plan?.merge] ?? 'fast';
 }
 
-let loadedFrames = []; // [{ name, width, height, data, blackLevel, whiteLevel, cfa, colorMatrix, make, model }]
+let loadedFrames = []; // [{ name, width, height, data, blackLevel, whiteLevel, cfa, colorMatrix, make, model, sharpSamples?, sharpness? }]
+let loadedRefAnalysis = null; // analyzeReferenceSharpness(loadedFrames) for the current burst (null until scored)
 let decoding = false; // a dropped burst is currently being decoded
 let processing = false; // the GPU pipeline is currently running
 let inspector = null; // active InspectorUI (alignment inspection session)
@@ -256,6 +260,7 @@ async function loadFiles(fileList) {
   decoding = true;
   logEl.textContent = '';
   loadedFrames = [];
+  loadedRefAnalysis = null;
   panelAutoCollapseDone = false; // a new stack: the panel may auto-collapse again when done
   disposeInspector();
   updateActionButton(); // clears the previous burst's Download state
@@ -277,6 +282,11 @@ async function loadFiles(fileList) {
       const ms = Math.round(performance.now() - t);
       decodeMsTotal += ms;
       setProgress(stageProgress('decode', ++done / files.length), `decoding ${done}/${files.length}: ${f.name}`);
+      // Sharpness sampling for reference selection (src/reference_frame.js) runs
+      // here, on this frame's decode completion, while the other frames are
+      // still decoding in their workers — ~a few 10 ms of CPU, hidden under the
+      // parallel decode. Failures just leave the frame unscored (center default).
+      try { frame.sharpSamples = sampleFrameSharpness(frame); } catch { /* unscored */ }
       return { f, frame, ms };
     }));
     for (const { f, frame, ms } of decoded) {
@@ -303,7 +313,41 @@ async function loadFiles(fileList) {
     // merge gather and grid lookups are all driven by frames[0].mosaic/cfa).
     const wallMs = Math.max(1, performance.now() - decodeT0);
     const parallelism = (decodeMsTotal / wallMs).toFixed(1);
-    log(`Loaded ${loadedFrames.length} frames in ${(wallMs / 1000).toFixed(2)} s (${(decodeMsTotal / files.length).toFixed(0)} ms/frame average, ${parallelism}× parallel). Default reference frame: ${loadedFrames[Math.floor(loadedFrames.length / 2)].name} (burst center — pick another with "Make reference" in the inspector)`);
+    log(`Loaded ${loadedFrames.length} frames in ${(wallMs / 1000).toFixed(2)} s (${(decodeMsTotal / files.length).toFixed(0)} ms/frame average, ${parallelism}× parallel).`);
+    // Reference-frame sharpness ranking (structure-tensor λmin on sampled
+    // patches, paired across frames — src/reference_frame.js). The pick is the
+    // default reference unless "Sharp reference" is unchecked (then: center);
+    // runInspection confirms a non-center pick by trial alignment. "Make
+    // reference" in the inspector always overrides.
+    try {
+      loadedRefAnalysis = analyzeReferenceSharpness(loadedFrames);
+    } catch (err) {
+      console.warn('reference sharpness scoring failed — using the burst center', err);
+      loadedRefAnalysis = null;
+    }
+    if (loadedRefAnalysis) {
+      loadedFrames.forEach((fr, i) => { fr.sharpness = loadedRefAnalysis.scores[i]; });
+    }
+    if (!loadedRefAnalysis) {
+      log(`Default reference: ${loadedFrames[Math.floor(loadedFrames.length / 2)].name} (burst center — sharpness scoring unavailable).`);
+    } else {
+      const a = loadedRefAnalysis;
+      const ratios = a.scores.map((s) => `f${s.idx} ×${s.ratio.toFixed(2)}`).join(' ');
+      const auto = document.getElementById('autoSharpRef')?.checked;
+      const pickName = loadedFrames[a.bestIdx].name;
+      if (a.informativePatchCount >= 8) {
+        log(`Reference sharpness (gradient amplitude vs burst median = 1.00): ${ratios}`);
+        if (!auto) {
+          log(`Default reference: ${loadedFrames[a.centerIdx].name} (burst center — "Sharp reference" is off; sharp-pick would be ${pickName}).`);
+        } else if (a.bestIdx !== a.centerIdx) {
+          log(`Default reference: ${pickName} — sharp-pick (center is ${loadedFrames[a.centerIdx].name}); a trial alignment must confirm it. Override with "Make reference" in the inspector.`);
+        } else {
+          log(`Default reference: ${pickName} (burst center, also the sharp-pick) — override with "Make reference" in the inspector.`);
+        }
+      } else {
+        log(`Default reference: ${loadedFrames[a.centerIdx].name} (burst center — too few textured patches (${a.informativePatchCount}) to rank sharpness).`);
+      }
+    }
     recordTiming('decodePerShot', decodeMsTotal / files.length);
     setProgress(stageProgress('decode', 1), 'decoding complete');
   } catch (err) {
@@ -370,28 +414,82 @@ let lastMergeContext = null;
 let remergePending = null;
 
 // ---- alignment inspection (pre-merge review) ----
-// refIdxOverride: designate a specific frame as the reference ("Make reference" action);
-// defaults to the burst center. carried: user decisions from a previous inspection view
-// (exclusions, subject area, anchor, controls) to restore in the rebuilt view.
-// autoMerge: start merging all frames as soon as alignment finishes ("Inspect alignment
-// first" unchecked) — the view still comes up; the merged result is added to it.
+// refIdxOverride: designate a specific frame as the reference ("Make reference" action).
+// Otherwise the reference is auto-selected: the burst center is the baseline and
+// the sharpness pick (loadedRefAnalysis, src/reference_frame.js) challenges it in
+// a trial alignment inside performInspection — unless "Sharp reference" is off,
+// which keeps the Burst Photo center default. carried: user decisions from a
+// previous inspection view (exclusions, subject area, anchor, controls) to restore
+// in the rebuilt view. autoMerge: start merging all frames as soon as alignment
+// finishes ("Inspect alignment first" unchecked) — the view still comes up; the
+// merged result is added to it.
 async function runInspection(refIdxOverride = null, carried = null, autoMerge = false) {
   if (decoding || processing || loadedFrames.length < 2) return;
   setProgress(0, 'aligning…');
-  const refIdx = Number.isInteger(refIdxOverride)
-    ? refIdxOverride
-    : Math.floor(loadedFrames.length / 2);
-  // AF-area detection runs in parallel with the alignment: WASM exiftool on the
-  // reference frame's maker notes (lazy-loaded — the ~25 MB interpreter downloads on
-  // the first inspection only). The result becomes the default subject area unless the
-  // user has already drawn one by the time it arrives. Skipped on re-inspection with a
-  // carried-over subject area — the existing box was chosen against the same scene.
-  const refFile = loadedFrames[refIdx].file;
+  const centerIdx = Math.floor(loadedFrames.length / 2);
+  const explicitRef = Number.isInteger(refIdxOverride) ? refIdxOverride : null;
+  const autoSharp = explicitRef == null && document.getElementById('autoSharpRef')?.checked;
+  const sharpPick = loadedRefAnalysis?.bestIdx ?? centerIdx;
+  // AF-area detection: WASM exiftool on a frame's maker notes (lazy-loaded —
+  // the ~25 MB interpreter downloads on the first inspection only). On the
+  // auto path it is awaited BEFORE the pick, on the center frame (the AF
+  // point is a burst-level choice): focus is depth-dependent, so the frame
+  // sharpest on the subject (in the AF area) can differ from the globally
+  // sharpest — the ROI ranking joins the trial as a third candidate and the
+  // trial then scores roughness inside the subject area. The result also
+  // becomes the default subject area unless the user has already drawn one.
+  // Skipped on re-inspection with a carried-over subject area.
+  const afCache = new Map();
+  const afFor = (idx) => {
+    if (!afCache.has(idx)) {
+      const f = loadedFrames[idx].file;
+      afCache.set(idx, detectAfAreaRoi(f.name, f)
+        .then((roi) => ({ roi, error: null }))
+        .catch((err) => ({ roi: null, error: err?.message || String(err) })));
+    }
+    return afCache.get(idx);
+  };
+  let roiForPick = carried?.roi ?? null;
+  let roiUsed = false;
+  let roiPick = null;
+  if (explicitRef == null && autoSharp && !roiForPick) {
+    setProgress(0, 'detecting AF area…');
+    const { roi: afRoi } = await afFor(centerIdx);
+    // Grow tiny AF boxes to a scorable size for ranking/trial only (the
+    // inspector's subject box stays the maker-note box)
+    if (afRoi && afRoi.x1 > afRoi.x0 && afRoi.y1 > afRoi.y0) roiForPick = ensureMinRoiSize(afRoi);
+  }
+  if (explicitRef == null && autoSharp && roiForPick) {
+    try {
+      const roiAnalysis = analyzeReferenceSharpness(loadedFrames, { roi: roiForPick });
+      if (roiAnalysis.roiUsed) {
+        roiUsed = true;
+        roiPick = roiAnalysis.bestIdx;
+        loadedFrames.forEach((fr, i) => {
+          fr.sharpness = roiAnalysis.scores[i];
+          fr.sharpnessRoi = roiAnalysis.scores[i];
+        });
+        const pct = (v) => Math.round(v * 100);
+        log(`Subject-area sharpness (AF area x ${pct(roiForPick.x0)}–${pct(roiForPick.x1)}%, y ${pct(roiForPick.y0)}–${pct(roiForPick.y1)}%): ${roiAnalysis.scores.map((s) => `f${s.idx} ×${s.ratio.toFixed(2)}`).join(' ')} — subject pick f${roiPick} (${loadedFrames[roiPick].name}); the trial scores the subject area.`);
+      }
+    } catch (err) {
+      console.warn('subject-area sharpness scoring failed — global pick only', err);
+    }
+  }
+  // Provisional reference (the expected winner): AF-area detection for the
+  // subject-area default starts on it in parallel with trial+alignment; if
+  // the trial flips the decision, applyAfArea re-detects on the actual
+  // reference (the exiftool module is cached by then, ~0.5 s parse only).
+  const refIdx = explicitRef ?? (autoSharp ? (roiUsed ? roiPick : sharpPick) : centerIdx);
+  // a trial needs non-candidate probe frames; with 2 frames the sharpness
+  // pick is trusted directly (single candidate = baseline, no trial)
+  const refCandidates = explicitRef != null ? null
+    : autoSharp && loadedFrames.length > 2
+      ? [...new Set([centerIdx, sharpPick, ...(roiUsed ? [roiPick] : [])])]
+      : [refIdx];
   const afRoiPromise = carried?.roi
     ? Promise.resolve({ roi: null, error: null })
-    : detectAfAreaRoi(refFile.name, refFile)
-        .then((roi) => ({ roi, error: null }))
-        .catch((err) => ({ roi: null, error: err?.message || String(err) }));
+    : afFor(refIdx);
   try {
     log('Initializing WebGPU…');
     const { adapter, device } = await initGPU();
@@ -401,13 +499,34 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     const options = {
       tileSize: Number(document.getElementById('tileSize').value),
       searchDistance: Number(document.getElementById('searchDistance').value),
-      refIdx,
+      // an explicit designation skips the trial entirely; otherwise the
+      // [center, global sharp-pick, subject sharp-pick?] candidates go through
+      // it (single-entry = no trial). With a subject rect the trial scores
+      // roughness inside it.
+      ...(explicitRef != null ? { refIdx: explicitRef } : { refCandidates }),
+      ...(roiUsed ? { roi: roiForPick } : {}),
     };
     log(`Aligning ${loadedFrames.length} frames for inspection (tile=${options.tileSize}, search=${options.searchDistance})…`);
     const session = await performInspection(gpu, loadedFrames, options, (p) => {
+      if (p.stage === 'ref-trial') {
+        setProgress(0, `trial reference frame ${p.candidateIdx}…`);
+        return;
+      }
+      if (p.stage === 'ref-trial-done') {
+        log(`Reference trial: frame ${p.candidateIdx} ${p.roiUsed ? 'subject-area alignment variation' : 'alignment roughness'} ${p.score.toFixed(3)} l0-px (probes ${p.probeScores.map((v) => v.toFixed(3)).join(', ')})`);
+        return;
+      }
       setProgress(p.total > 1 ? p.frame / p.total : 1, `aligning ${p.frame}/${p.total}`);
       if (p.ms !== undefined) log(`aligned ${p.frame}/${p.total} — ${p.ms.toFixed(0)} ms`);
     });
+    if (session.refSelection) {
+      const s = session.refSelection;
+      const scoreOf = (idx) => s.results.find((r) => r.idx === idx)?.score;
+      const trialMetric = s.roiUsed ? 'subject-area alignment variation' : 'alignment roughness';
+      log(s.switched
+        ? `Reference: frame ${s.refIdx} confirmed by trial alignment (${trialMetric} ${scoreOf(s.refIdx).toFixed(3)} vs center frame ${s.baselineIdx} ${scoreOf(s.baselineIdx).toFixed(3)} l0-px) — the merge output is anchored on it.`
+        : `Reference: kept center frame ${s.baselineIdx} — best challenger f${s.winnerIdx} did not beat its ${trialMetric} (${scoreOf(s.baselineIdx).toFixed(3)} vs ${scoreOf(s.winnerIdx).toFixed(3)} l0-px) by the required margin.`);
+    }
     setProgress(1, 'inspection ready');
     const at = session.timings;
     const avg = at.frames > 0 ? at.totalMs / at.frames : 0;
@@ -425,7 +544,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       }
       const grids = new Map(session.frameList.map((f) =>
         [f.idx, f.isRef ? null : { texels: f.texels, w: session.tileInfo.w, h: session.tileInfo.h }]));
-      return { refCaptureIdx: options.refIdx, grids };
+      return { refCaptureIdx: session.refIdx, grids };
     };
     inspectionReuse = alignmentReuse; // also used by the bottom-right action button
     // The auto-merge shares the action button's path: reuse the inspection
@@ -462,13 +581,19 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     // the subject area was carried over, so there is nothing to apply or report.
     const applyAfArea = async () => {
       if (carried?.roi) return;
-      const { roi: afRoi, error: afError } = await afRoiPromise;
+      let { roi: afRoi, error: afError } = await afRoiPromise;
+      // the trial may have flipped the reference vs. the provisional pick the
+      // parallel detection ran on — re-detect on the actual reference frame
+      const actualRefIdx = session.refIdx;
+      if (actualRefIdx !== refIdx) {
+        ({ roi: afRoi, error: afError } = await afFor(actualRefIdx));
+      }
       const view = inspector; // may have been disposed/rebuilt while detection ran
       if (!view) return;
       if (afRoi) {
         const pct = (v) => Math.round(v * 100);
         if (view.applyAfAreaRoi(afRoi)) {
-          log(`AF area from ${refFile.name} maker notes: x ${pct(afRoi.x0)}-${pct(afRoi.x1)}%, y ${pct(afRoi.y0)}-${pct(afRoi.y1)}% — using it as the subject area.`);
+          log(`AF area from ${loadedFrames[actualRefIdx].name} maker notes: x ${pct(afRoi.x0)}-${pct(afRoi.x1)}%, y ${pct(afRoi.y0)}-${pct(afRoi.y1)}% — using it as the subject area.`);
         } else {
           log(`AF area found, but you already set a subject area — keeping yours.`);
         }
@@ -521,9 +646,22 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
 
   // reference frame: when merging from the inspection view, keep the inspection's
   // reference (the alignment grids are relative to it, and it's the frame the user
-  // reviewed). Otherwise the center frame of the merged list (Burst Photo default).
+  // reviewed — including the trial-confirmed sharp pick). Otherwise (fresh
+  // alignment, e.g. reuse invalidated by a tile-size change) use the sharpness
+  // pick over the included frames with the same centrality prior — no trial
+  // here, the scores were computed at load — or the list center when "Sharp
+  // reference" is off / unscored (Burst Photo default).
   const pinnedRef = reuse && indices.includes(reuse.refCaptureIdx) ? reuse.refCaptureIdx : -1;
-  const refPos = pinnedRef >= 0 ? indices.indexOf(pinnedRef) : Math.floor(indices.length / 2);
+  let refPos = pinnedRef >= 0 ? indices.indexOf(pinnedRef) : Math.floor(indices.length / 2);
+  if (pinnedRef < 0 && document.getElementById('autoSharpRef')?.checked) {
+    const centerCapture = indices[refPos];
+    let bestCombined = -Infinity;
+    indices.forEach((idx, pos) => {
+      const s = loadedFrames[idx]?.sharpness;
+      const combined = (s?.logScore ?? 0) - CENTRALITY_PENALTY * Math.abs(idx - centerCapture);
+      if (combined > bestCombined + 1e-12) { bestCombined = combined; refPos = pos; }
+    });
+  }
   const refIdxCapture = indices[refPos];
   const ordered = [indices[refPos], ...indices.slice(0, refPos), ...indices.slice(refPos + 1)];
   let frames = ordered.map((i) => loadedFrames[i]);
@@ -723,6 +861,25 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // views translate capture idx → merge slot with indexOf on this list.
     mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, cropRoi: crop ? { ...cropRoi } : null },
   };
+}
+
+// Grow a rect around its center until each dimension reaches minFraction of
+// the frame (shifted inward at the edges, clamped to the frame): a camera AF
+// box can cover only the focus point (~2% of the frame), too small to rank
+// sharpness/trial-align over. The Fuji path in af_area.js already returns a
+// 12% box, so this is a no-op there; Nikon-sized boxes grow to the same floor.
+function ensureMinRoiSize(roi, minFraction = 0.12) {
+  const grow = (lo, hi) => {
+    const c = (lo + hi) / 2;
+    let a = c - Math.max((hi - lo) / 2, minFraction / 2);
+    let b = c + Math.max((hi - lo) / 2, minFraction / 2);
+    if (a < 0) { b -= a; a = 0; }
+    if (b > 1) { a -= b - 1; b = 1; }
+    return [Math.max(0, a), Math.min(1, b)];
+  };
+  const [x0, x1] = grow(roi.x0, roi.x1);
+  const [y0, y1] = grow(roi.y0, roi.y1);
+  return { x0, y0, x1, y1 };
 }
 
 // normalized [0,1] subject-area rect → ordered, finite, non-degenerate rect or null
@@ -971,7 +1128,7 @@ actionBtn.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'autoSharpRef'];
 
 function loadSettings() {
   let saved;
@@ -1050,3 +1207,7 @@ const autoDownload = document.getElementById('autoDownload');
 for (const id of ['inspectFirst', 'autoDownload']) {
   document.getElementById(id).addEventListener('change', saveSettings);
 }
+// "Sharp reference" only affects the NEXT burst load's default reference (an
+// open inspection keeps the reference it was aligned against — change it there
+// with "Make reference"), so it just persists.
+document.getElementById('autoSharpRef')?.addEventListener('change', saveSettings);

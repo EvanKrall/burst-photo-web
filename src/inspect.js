@@ -29,7 +29,7 @@ import {
   computeFrequencyMismatch, frequencyMismatchWeight, buildSrMaskRefState, computeSrTrust,
 } from './burst/trust.js';
 import {
-  alignmentStats, alignmentVariationInRoi, normalizeRoi,
+  alignmentStats, alignmentRoughness, alignmentVariationInRoi, normalizeRoi,
   brightnessMatchValues, robustBrightnessMatchValues, medianOfSorted,
   downsampleValues, grayBitmapFromValues, rgbaFromPackedU32, downsampleU16, downsampleRGBA, downsampleRGBAWindow,
   renderLkrMotionField, renderLkrWeights, lkrMotionAt as lkrMotionAtWrap,
@@ -56,24 +56,165 @@ export const REFINE_NEIGHBOR_RADIUS = 2;
 
 const blackLevelMean = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
 
+// Reference trial: a challenger must beat the baseline (center) candidate's
+// field roughness by BOTH margins to displace it — 10% relative AND 0.02
+// level-0 px absolute. The absolute floor keeps near-perfect fields (both
+// candidates ≈ 0, e.g. synthetic/sharp bursts) on the center frame instead
+// of switching on rounding noise; the baseline is Burst Photo's default and
+// minimizes max pose drift, so ties go to it.
+export const REF_TRIAL_REL_MARGIN = 0.10;
+export const REF_TRIAL_ABS_MARGIN = 0.02;
+export const REF_TRIAL_MIN_BASELINE = 0.02;
+
+/**
+ * Probe frames for a reference trial: up to `count` non-candidate frames
+ * spread over the burst (first / center / last, then quarter points, then
+ * sequentially) — the candidate pyramids are judged on the SAME probes, so
+ * the comparison is paired. Deterministic.
+ */
+export function pickTrialProbes(nFrames, candidateIdxs, count = 3) {
+  const cand = new Set(candidateIdxs);
+  const probes = [];
+  const wish = [0, Math.floor(nFrames / 2), nFrames - 1,
+    Math.floor(nFrames / 4), Math.ceil((3 * nFrames) / 4), 1, nFrames - 2];
+  for (const i of wish) {
+    if (probes.length >= count) break;
+    if (i >= 0 && i < nFrames && !cand.has(i) && !probes.includes(i)) probes.push(i);
+  }
+  for (let i = 0; i < nFrames && probes.length < count; i++) {
+    if (!cand.has(i) && !probes.includes(i)) probes.push(i);
+  }
+  return probes;
+}
+
 /**
  * Align every frame of the burst against the reference frame (identical setup to
  * alignMergeSpatial, so the visualization shows exactly the alignment the merge would use)
  * and return an InspectionSession. No merging is performed.
  *
  * frames: [{ name, width, height, data: Uint16Array, blackLevel: number[4], ... }] in capture order.
- * options: { tileSize, searchDistance, refIdx? } — refIdx defaults to the burst center.
- * onProgress: ({ stage, frame, total }) => void
+ * options: { tileSize, searchDistance, refIdx?, refCandidates?, roi? } — an
+ * explicit refIdx wins (user designation / tests). Otherwise refCandidates
+ * (baseline first, typically [center, sharpest...]) are confirmed by a trial
+ * alignment: each candidate aligns the same few probe frames, scored by
+ * alignment-field roughness (median + p90 per-tile deviation from the
+ * neighbor median — the ±1 texel flips a blurry target induces), and a
+ * challenger must beat the baseline by both margins (REF_TRIAL_*) to displace
+ * it; the winner's probe grids are reused in the full pass below. With roi
+ * ({x0,y0,x1,y1} fractions — the subject/AF area) the trial instead scores
+ * alignment-field variation inside that rect (focus is depth-dependent: the
+ * frame sharpest on the subject need not be sharpest globally, and in a
+ * small rect the matcher usually locks — the discriminating signal there is
+ * field variation from subject motion, not ±1 texel flips). No candidates →
+ * burst center.
+ * onProgress: ({ stage, frame, total }) => void; trial events use stages
+ * 'ref-trial' (per probe) and 'ref-trial-done' (per candidate, with score).
+ * The returned session carries `refSelection` describing the trial (or null).
  */
 export async function performInspection(gpu, frames, options, onProgress) {
   const { width: W, height: H } = frames[0];
   const { tileSize, searchDistance } = options;
-  const refIdx = Number.isInteger(options.refIdx) ? options.refIdx : Math.floor(frames.length / 2);
+  const explicitRef = Number.isInteger(options.refIdx) ? options.refIdx : null;
+  const candidates = explicitRef == null && Array.isArray(options.refCandidates)
+    ? [...new Set(options.refCandidates)].filter((i) => Number.isInteger(i) && i >= 0 && i < frames.length)
+    : null;
+  let refIdx = explicitRef ?? candidates?.[0] ?? Math.floor(frames.length / 2);
   const mosaic = frames[0].mosaic ?? 2; // 2 Bayer / 6 X-Trans — the pyramid base
   const { downscaleFactorArray, tileSizeArray, padX, padY } = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
   const nLevels = downscaleFactorArray.length;
 
   const blackMean = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
+
+  // ---- reference trial: confirm a sharpness challenger actually aligns better
+  // Subject-rect tile window for the trial score (when options.roi is given):
+  // tile (tx,ty) centers sit at padded level-0 ((tx+1)·half, (ty+1)·half), so
+  // in unpadded level-0 px they sit at center − pad/downscale. Tiles whose
+  // centers fall inside the rect form the window (end-exclusive bounds for
+  // alignmentRoughness); null when the rect holds too few tiles to score.
+  let roiTileRect = null;
+  if (options.roi) {
+    const ds = downscaleFactorArray[0];
+    const half = tileSizeArray[0] / 2;
+    const padL0x = padX / ds, padL0y = padY / ds;
+    const nTx = Math.floor((W + 2 * padX) / ds / half) - 1;
+    const nTy = Math.floor((H + 2 * padY) / ds / half) - 1;
+    const tx0 = Math.max(0, Math.ceil((options.roi.x0 * W / ds + padL0x) / half - 1));
+    const ty0 = Math.max(0, Math.ceil((options.roi.y0 * H / ds + padL0y) / half - 1));
+    const tx1 = Math.min(nTx, Math.floor((options.roi.x1 * W / ds + padL0x) / half - 1) + 1);
+    const ty1 = Math.min(nTy, Math.floor((options.roi.y1 * H / ds + padL0y) / half - 1) + 1);
+    if (tx1 - tx0 >= 3 && ty1 - ty0 >= 3) roiTileRect = { tx0, ty0, tx1, ty1 };
+  }
+  const trialStart = performance.now();
+  let refSelection = null;
+  let precomputedGrids = new Map(); // probe idx -> {texels, w, h, ms} for the winner
+  if (candidates && candidates.length > 1) {
+    const probes = pickTrialProbes(frames.length, candidates);
+    if (probes.length) {
+      const results = [];
+      for (const cand of candidates) {
+        const candPadded = await prepareFrame(gpu, frames[cand], padX, padY);
+        const candPyramid = buildPyramid(gpu, candPadded, downscaleFactorArray, blackMean(frames[cand]));
+        candPadded.buf.destroy(); // the pyramid holds its own pooled copies
+        const grids = new Map();
+        const probeScores = [];
+        for (const pi of probes) {
+          onProgress?.({ stage: 'ref-trial', candidateIdx: cand, probeIdx: pi, frame: pi, total: frames.length });
+          const t0 = performance.now();
+          const compPadded = await prepareFrame(gpu, frames[pi], padX, padY);
+          const { alignment } = alignTextureEx(gpu, candPyramid, compPadded, {
+            nLevels, downscaleFactorArray, tileSizeArray,
+            compBlackMean: blackMean(frames[pi]),
+            skipWarp: true,
+          });
+          const texels = new Int32Array(await gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
+          const gw = alignment.w, gh = alignment.h;
+          alignment.buf.destroy();
+          compPadded.buf.destroy();
+          const ms = performance.now() - t0;
+          grids.set(pi, { texels, w: gw, h: gh, ms });
+          // Global score = median + p90 of the per-tile neighbor deviation:
+          // the median catches pervasive flips, the p90 catches the localized
+          // 1-2 px tile errors a blurry target causes in small areas (which
+          // a pure median can miss when <50% of tiles flip). With a subject
+          // rect the score is instead the alignment-field VARIATION inside
+          // the rect (mean deviation from the rect's median shift): in a
+          // small rect the matcher typically locks for every candidate, so
+          // roughness reads ~0 across the board, while field variation still
+          // separates them (subject pose/motion vs the candidate).
+          let probeScore;
+          if (roiTileRect) {
+            probeScore = alignmentVariationInRoi(texels, gw, gh, tileSizeArray[0],
+              downscaleFactorArray[0], options.roi, W, H, padX, padY);
+          }
+          if (probeScore == null) {
+            const rough = alignmentRoughness(texels, gw, gh);
+            probeScore = 0.5 * (rough.median + rough.p90);
+          }
+          probeScores.push(probeScore);
+          await gpu.device.queue.onSubmittedWorkDone();
+        }
+        for (const p of candPyramid) p.buf.destroy();
+        const score = medianOfSorted([...probeScores].sort((a, b) => a - b));
+        results.push({ idx: cand, score, probeScores, grids });
+        onProgress?.({ stage: 'ref-trial-done', candidateIdx: cand, score, probeScores, roiUsed: !!roiTileRect });
+      }
+      const baseline = results[0];
+      let winner = baseline;
+      for (const r of results.slice(1)) if (r.score < winner.score) winner = r;
+      const improvement = baseline.score - winner.score;
+      const switched = winner.idx !== baseline.idx
+        && baseline.score > REF_TRIAL_MIN_BASELINE
+        && improvement >= Math.max(REF_TRIAL_ABS_MARGIN, baseline.score * REF_TRIAL_REL_MARGIN);
+      refIdx = switched ? winner.idx : baseline.idx;
+      if (switched) precomputedGrids = winner.grids;
+      refSelection = {
+        baselineIdx: baseline.idx, winnerIdx: winner.idx, refIdx, switched, probes,
+        roiUsed: !!roiTileRect, roi: roiTileRect ? options.roi : null,
+        results: results.map(({ idx, score, probeScores }) => ({ idx, score, probeScores })),
+      };
+    }
+  }
+  const trialMs = performance.now() - trialStart;
 
   // ---- reference frame: prepared + cropped plane (retained for on-demand rendering) + pyramid
   const refPadded = await prepareFrame(gpu, frames[refIdx], padX, padY);
@@ -95,6 +236,18 @@ export async function performInspection(gpu, frames, options, onProgress) {
   for (let i = 0; i < frames.length; i++) {
     if (i === refIdx) {
       session.addFrame({ idx: i, name: frames[i].name, isRef: true, texels: null, stats: null });
+      continue;
+    }
+    const pre = precomputedGrids.get(i);
+    if (pre) {
+      // trial probe of the winning candidate: the grid is bit-identical to what
+      // the search below would compute (same setup, same inputs) — reuse it.
+      session.tileInfo.w = pre.w;
+      session.tileInfo.h = pre.h;
+      session.addFrame({ idx: i, name: frames[i].name, isRef: false, texels: pre.texels, stats: alignmentStats(pre.texels) });
+      perFrameMs.push(pre.ms);
+      alignedCount += 1;
+      onProgress?.({ stage: 'align', frame: alignedCount, total: frames.length - 1, ms: pre.ms });
       continue;
     }
     onProgress?.({ stage: 'align', frame: i, total: frames.length });
@@ -123,9 +276,11 @@ export async function performInspection(gpu, frames, options, onProgress) {
     totalMs: performance.now() - alignStart,
     perFrameMs,
     frames: frames.length - 1,
+    trialMs,
   };
   for (const p of refPyramid) p.buf.destroy();
   session.timings = alignTimings; // exposed for the UI log
+  session.refSelection = refSelection; // trial outcome (null for an explicit/center reference)
   return session;
 }
 

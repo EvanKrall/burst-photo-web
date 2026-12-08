@@ -1,0 +1,383 @@
+// Reference-frame selection checks (src/reference_frame.js) + the alignment
+// roughness signal the trial ranks by (src/viz.js) + probe choice
+// (src/inspect.js). Synthetic level-0 textures expanded to mosaic cells:
+// a sharp texture, box-blurred variants (motion blur), and a brightness-
+// scaled twin. No GPU needed.
+import { sampleFrameSharpness, sampleFrameSharpnessRoi, analyzeReferenceSharpness } from '../src/reference_frame.js';
+import { afRoiFromTags, FUJI_AF_BOX_FRACTION } from '../src/af_area.js';
+import { alignmentRoughness } from '../src/viz.js';
+import { pickTrialProbes } from '../src/inspect.js';
+
+let failures = 0;
+const check = (label, ok, detail = '') => {
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? ` — ${detail}` : ''}`);
+  if (!ok) failures++;
+};
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function boxBlur(tex, w, h, { horizontal = false, vertical = false } = {}) {
+  const out = new Float32Array(tex.length);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let s = 0, n = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        if (horizontal && dy !== 0) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (vertical && dx !== 0) continue;
+          const xx = Math.min(w - 1, Math.max(0, x + dx));
+          const yy = Math.min(h - 1, Math.max(0, y + dy));
+          s += tex[yy * w + xx]; n++;
+        }
+      }
+      out[y * w + x] = s / n;
+    }
+  }
+  return out;
+}
+
+// Frame record with a constant-per-mosaic-cell texture (so the level-0 plane
+// the metric reads is exactly `tex`), black pedestal 100.
+function makeFrame(tex, lw, lh, mosaic = 2, gain = 1, name = 'f') {
+  const W = lw * mosaic, H = lh * mosaic;
+  const data = new Uint16Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const ty = Math.floor(y / mosaic);
+    for (let x = 0; x < W; x++) {
+      const tx = Math.floor(x / mosaic);
+      const v = 2000 + (tex[ty * lw + tx] - 2000) * gain;
+      data[y * W + x] = Math.round(Math.min(19000, Math.max(150, 100 + v)));
+    }
+  }
+  return {
+    name, width: W, height: H, mosaic, data,
+    blackLevel: new Array(mosaic * mosaic).fill(100), whiteLevel: 20000,
+  };
+}
+
+const LW = 512, LH = 512;
+const rnd = mulberry32(12345);
+const sharpTex = new Float32Array(LW * LH);
+for (let i = 0; i < sharpTex.length; i++) sharpTex[i] = 2000 + (rnd() - 0.5) * 2400;
+const blurTex = boxBlur(sharpTex, LW, LH);
+const blurTex2 = boxBlur(blurTex, LW, LH);
+const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
+
+// --- raw sampling: sharp > blurred λmin
+{
+  const sSharp = sampleFrameSharpness(makeFrame(sharpTex, LW, LH));
+  const sBlur = sampleFrameSharpness(makeFrame(blurTex2, LW, LH));
+  const med = (a) => [...a].sort((x, y) => x - y)[a.length >> 1];
+  check('sampling: sharp patch λmin exceeds twice-blurred',
+    med(sSharp.lam) > med(sBlur.lam) * 2, `sharp=${med(sSharp.lam).toFixed(0)} blur=${med(sBlur.lam).toFixed(0)} patches=${sSharp.count}`);
+  check('sampling: patch grid covers the frame', sSharp.count >= 25, `count=${sSharp.count}`);
+}
+
+// --- ranking: a sharp neighbor beats a blurred center
+{
+  const frames = [0, 1, 2, 3, 4].map((i) => makeFrame(i === 1 ? sharpTex : blurTex2, LW, LH, 2, 1, `f${i}`));
+  const a = analyzeReferenceSharpness(frames);
+  check('ranking: sharp frame wins over blurred center',
+    a.bestIdx === 1 && a.centerIdx === 2, `best=${a.bestIdx} center=${a.centerIdx}`);
+  // scores are vs. the burst-median patch: with 4 of 5 frames blurred the
+  // median frame scores 0 by construction and the sharp one stands out alone
+  check('ranking: sharp logScore strongly positive, median (blurred) ≈ 0',
+    a.scores[1].logScore > 0.3 && Math.abs(a.scores[2].logScore) < 0.05 &&
+    a.scores[1].logScore - a.scores[2].logScore > 0.3,
+    `sharp=${a.scores[1].logScore.toFixed(2)} center=${a.scores[2].logScore.toFixed(2)}`);
+  check('ranking: ratio is the gradient-amplitude (√λ) ratio',
+    Math.abs(a.scores[1].ratio - Math.exp(a.scores[1].logScore / 2)) < 1e-9);
+}
+
+// --- identical frames: scores vanish and the center wins (centrality prior)
+{
+  const frames = [0, 1, 2, 3, 4].map((i) => makeFrame(sharpTex, LW, LH, 2, 1, `f${i}`));
+  const a = analyzeReferenceSharpness(frames);
+  check('identical frames: center kept, all ratios ≈ 1.00',
+    a.bestIdx === a.centerIdx && a.scores.every((s) => Math.abs(s.logScore) < 1e-9),
+    `best=${a.bestIdx} center=${a.centerIdx}`);
+}
+
+// --- directional (horizontal) motion blur on the center only: λmin drops
+{
+  const frames = [0, 1, 2, 3, 4].map((i) => makeFrame(i === 2 ? hBlurTex : sharpTex, LW, LH, 2, 1, `f${i}`));
+  const a = analyzeReferenceSharpness(frames);
+  check('directional blur: blurred center ranks last-ish and is displaced',
+    a.scores[2].logScore < -0.15 && a.bestIdx !== 2,
+    `center=${a.scores[2].logScore.toFixed(2)} best=${a.bestIdx}`);
+}
+
+// --- exposure flicker is not sharpness (brightness-normalized λ)
+{
+  const plain = makeFrame(sharpTex, LW, LH, 2, 1, 'plain');
+  // flicker model: the whole signal above black scales (mean AND deviations),
+  // unlike a contrast change — λ grows ×1.6² but so does level², cancelling
+  const bright = { ...plain, name: 'bright', data: Uint16Array.from(plain.data, (v) => Math.round(100 + (v - 100) * 1.6)) };
+  const blur = makeFrame(blurTex2, LW, LH, 2, 1, 'blur');
+  const a = analyzeReferenceSharpness([plain, bright, blur, plain, blur]);
+  const d = Math.abs(a.scores[0].logScore - a.scores[1].logScore);
+  check('flicker twin scores like its unscaled twin (normalization)',
+    d < 0.08, `plain=${a.scores[0].logScore.toFixed(3)} bright=${a.scores[1].logScore.toFixed(3)}`);
+}
+
+// --- subject ROI: focus is depth-dependent — global ranking can tie while
+// the ROI ranking (right half here) clearly favors the other frame
+{
+  const comp = (leftTex, rightTex) => {
+    const out = new Float32Array(LW * LH);
+    for (let y = 0; y < LH; y++) for (let x = 0; x < LW; x++) {
+      out[y * LW + x] = x < LW / 2 ? leftTex[y * LW + x] : rightTex[y * LW + x];
+    }
+    return out;
+  };
+  const texA = comp(sharpTex, blurTex2); // sharp left, blurred right
+  const texB = comp(blurTex2, sharpTex); // blurred left, sharp right
+  const frames = [texA, texB, texA, texB, texA].map((t, i) => makeFrame(t, LW, LH, 2, 1, `f${i}`));
+  const g = analyzeReferenceSharpness(frames);
+  check('focus split: global ranking keeps the center (halves tie)',
+    g.bestIdx === g.centerIdx && !g.roiUsed, `best=${g.bestIdx} center=${g.centerIdx}`);
+  const roi = { x0: 0.5, y0: 0, x1: 1, y1: 1 };
+  const r = analyzeReferenceSharpness(frames, { roi });
+  check('focus split: ROI ranking picks a right-sharp frame',
+    r.roiUsed && (r.bestIdx === 1 || r.bestIdx === 3),
+    `best=${r.bestIdx} f1=${r.scores[1].logScore.toFixed(2)} f0=${r.scores[0].logScore.toFixed(2)}`);
+  // scores are vs the burst-median patch: the 3 majority frames score ≈0 in
+  // the ROI and the sharp-right frames stand out alone
+  check('focus split: ROI scores separate the halves',
+    r.scores[1].logScore > 0.2 && Math.abs(r.scores[0].logScore) < 0.05 &&
+    r.scores[1].logScore - r.scores[0].logScore > 0.3,
+    `f1=${r.scores[1].logScore.toFixed(2)} f0=${r.scores[0].logScore.toFixed(2)}`);
+  const roiSamples = sampleFrameSharpnessRoi(frames[0], roi);
+  check('ROI sampling tiles the rect densely', roiSamples.count >= 100, `count=${roiSamples.count}`);
+  const tiny = analyzeReferenceSharpness(frames.slice(0, 2), { roi: { x0: 0.49, y0: 0.49, x1: 0.51, y1: 0.51 } });
+  check('ROI ranking with too few patches reports roiUsed=false',
+    tiny.roiUsed === false, `patches=${tiny.patchCount} informative=${tiny.informativePatchCount}`);
+}
+
+// --- tiny frames: too few patches to rank — center fallback, unit scores
+{
+  const small = (tex) => makeFrame(tex.slice(0, 32 * 32), 32, 32, 2, 1, 's');
+  const a = analyzeReferenceSharpness([small(sharpTex), small(blurTex2), small(sharpTex)]);
+  check('tiny burst: falls back to center with neutral scores',
+    a.bestIdx === 1 && a.scores.every((s) => s.ratio === 1),
+    `best=${a.bestIdx} patches=${a.patchCount} informative=${a.informativePatchCount}`);
+}
+
+// --- alignment roughness: smooth field ≈ 0, ±1 tile flips stand out
+{
+  const w = 9, h = 9;
+  const smooth = new Int32Array(w * h * 2);
+  const flipped = new Int32Array(w * h * 2);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 2;
+      smooth[i] = 2; smooth[i + 1] = -1;
+      const s = ((x + y) % 2 === 0) ? 1 : -1;
+      flipped[i] = 2 + s; flipped[i + 1] = -1;
+    }
+  }
+  const rSmooth = alignmentRoughness(smooth, w, h);
+  const rFlipped = alignmentRoughness(flipped, w, h);
+  check('roughness: constant field is perfectly smooth', rSmooth.median === 0 && rSmooth.p90 === 0);
+  check('roughness: checkerboard ±1 flips raise the median',
+    rFlipped.median > 1.5 && rFlipped.p90 >= rFlipped.median && rFlipped.count === 49,
+    `median=${rFlipped.median.toFixed(2)} p90=${rFlipped.p90.toFixed(2)}`);
+  const rSmall = alignmentRoughness(new Int32Array(4), 2, 2);
+  check('roughness: degenerate grids report zeros', rSmall.median === 0 && rSmall.count === 0);
+  // rect restriction: flips confined to the right strip read in the rect
+  // statistic while the global median stays clean
+  const partial = new Int32Array(smooth);
+  for (let y = 0; y < h; y++) {
+    for (let x = 5; x < w; x++) {
+      const i = (y * w + x) * 2;
+      partial[i] = 2 + ((x + y) % 2 === 0 ? 1 : -1);
+    }
+  }
+  const rGlobal = alignmentRoughness(partial, w, h);
+  const rRect = alignmentRoughness(partial, w, h, { rect: { tx0: 5, ty0: 1, tx1: 8, ty1: 8 } });
+  check('roughness rect: localized flips visible in rect, hidden globally',
+    rRect.median > 1.5 && rGlobal.median < rRect.median,
+    `rect=${rRect.median.toFixed(2)} global=${rGlobal.median.toFixed(2)} count=${rRect.count}`);
+}
+
+// --- AF roi parsing: Nikon box passthrough, Fuji point → 12% box
+{
+  const close = (a, b) => Math.abs(a - b) < 1e-9;
+  const nikon = afRoiFromTags({
+    'Nikon:AFImageWidth': 6000, 'Nikon:AFImageHeight': 4000,
+    'Nikon:AFAreaXPosition': 3000, 'Nikon:AFAreaYPosition': 2000,
+    'Nikon:AFAreaWidth': 600, 'Nikon:AFAreaHeight': 400,
+  });
+  check('AF tags: Nikon box verbatim',
+    nikon && close(nikon.x0, 0.5) && close(nikon.y0, 0.5) && close(nikon.x1, 0.6) && close(nikon.y1, 0.6),
+    JSON.stringify(nikon));
+
+  const fujiStr = afRoiFromTags({
+    'FujiFilm:FocusPixel': '2262 1495',
+    'EXIF:ExifImageWidth': 4416, 'EXIF:ExifImageHeight': 2944,
+  });
+  const cx = 2262 / 4416, cy = 1495 / 2944, s = FUJI_AF_BOX_FRACTION;
+  check('AF tags: Fuji point (string form) → 12% box in EXIF-image fractions',
+    fujiStr && close((fujiStr.x0 + fujiStr.x1) / 2, cx) && close((fujiStr.y0 + fujiStr.y1) / 2, cy)
+    && close(fujiStr.x1 - fujiStr.x0, s) && close(fujiStr.y1 - fujiStr.y0, s),
+    JSON.stringify(fujiStr));
+
+  const fujiArr = afRoiFromTags({
+    'FujiFilm:FocusPixel': [2262, 1495],
+    'EXIF:ExifImageWidth': 4416, 'EXIF:ExifImageHeight': 2944,
+  });
+  check('AF tags: Fuji point (array form) parses identically',
+    fujiArr && JSON.stringify(fujiArr) === JSON.stringify(fujiStr));
+
+  const edge = afRoiFromTags({
+    'FujiFilm:FocusPixel': '100 2900',
+    'EXIF:ExifImageWidth': 4416, 'EXIF:ExifImageHeight': 2944,
+  });
+  check('AF tags: Fuji box shifts inward at the frame edge (size preserved)',
+    edge && edge.x0 === 0 && close(edge.y1, 1) && close(edge.x1 - edge.x0, s),
+    JSON.stringify(edge));
+
+  check('AF tags: Fuji point without image dims → null',
+    afRoiFromTags({ 'FujiFilm:FocusPixel': '2262 1495' }) === null);
+  check('AF tags: out-of-frame Fuji point → null',
+    afRoiFromTags({ 'FujiFilm:FocusPixel': '9999 1495', 'EXIF:ExifImageWidth': 4416, 'EXIF:ExifImageHeight': 2944 }) === null);
+  check('AF tags: no AF tags → null',
+    afRoiFromTags({ 'EXIF:ExifImageWidth': 4416 }) === null && afRoiFromTags({}) === null && afRoiFromTags(null) === null);
+
+  // Sony FocusLocation [W H x y] → synthesized point box (sample: 6000x4000 center)
+  const sony = afRoiFromTags({ 'Sony:FocusLocation': '6000 4000 3000 2000' });
+  check('AF tags: Sony FocusLocation [W H x y] → centered 12% box',
+    sony && close(sony.x0, 0.44) && close(sony.y0, 0.44) && close(sony.x1, 0.56) && close(sony.y1, 0.56),
+    JSON.stringify(sony));
+  const sonyArr = afRoiFromTags({ 'Sony:FocusLocation': [6000, 4000, 600, 800] });
+  check('AF tags: Sony FocusLocation array form',
+    sonyArr && close(sonyArr.x0, 0.04) && close(sonyArr.y0, 0.14), JSON.stringify(sonyArr));
+
+  // Panasonic AFPointPosition fractions (+ AFAreaSize when recorded)
+  const pana = afRoiFromTags({ 'Panasonic:AFPointPosition': '0.45 0.67' });
+  check('AF tags: Panasonic AFPointPosition fractions → point box',
+    pana && close((pana.x0 + pana.x1) / 2, 0.45) && close((pana.y0 + pana.y1) / 2, 0.67) && close(pana.x1 - pana.x0, s),
+    JSON.stringify(pana));
+  const panaSized = afRoiFromTags({ 'Panasonic:AFPointPosition': '0.45 0.67', 'Panasonic:AFAreaSize': '0.1 0.2' });
+  check('AF tags: Panasonic AFAreaSize gives the real box size',
+    panaSized && close(panaSized.x0, 0.40) && close(panaSized.x1, 0.50) && close(panaSized.y0, 0.57) && close(panaSized.y1, 0.77),
+    JSON.stringify(panaSized));
+
+  // Olympus AFSelectedArea [x y w h] in AFFrameSize coordinates (OM-1 sample values)
+  const oly = afRoiFromTags({
+    'Olympus:AFFrameSize': '640 480', 'Olympus:AFSelectedArea': '312 231 16 18', 'Olympus:AFFocusArea': '0 0 0 0',
+  });
+  check('AF tags: Olympus AFSelectedArea box in AFFrameSize fractions',
+    oly && close(oly.x0, 312 / 640) && close(oly.y0, 231 / 480) && close(oly.x1, 328 / 640) && close(oly.y1, 249 / 480),
+    JSON.stringify(oly));
+  const olyFocus = afRoiFromTags({
+    'Olympus:AFFrameSize': '640 480', 'Olympus:AFSelectedArea': '0 0 0 0', 'Olympus:AFFocusArea': '100 100 80 60',
+  });
+  check('AF tags: Olympus falls back to AFFocusArea when selected area is empty',
+    olyFocus && close(olyFocus.x0, 100 / 640) && close(olyFocus.y1, 160 / 480), JSON.stringify(olyFocus));
+
+  // Canon AFInfo3 (real EOS R5 sample values): center-origin, Y up on EOS;
+  // AFPointsSelected word0 bit0 = point 0
+  const canonR5 = afRoiFromTags({
+    'EXIF:Model': 'Canon EOS R5',
+    'Canon:AFImageWidth': 8192, 'Canon:AFImageHeight': 5464,
+    'Canon:AFAreaXPositions': '466 0 0', 'Canon:AFAreaYPositions': '500 0 0',
+    'Canon:AFAreaWidths': '288 0 0', 'Canon:AFAreaHeights': '288 0 0',
+    'Canon:AFPointsSelected': '1 0 0', 'Canon:AFPointsInFocus': '1 0 0',
+    'Canon:ValidAFPoints': 1, 'Canon:NumAFPoints': 1053,
+  });
+  const r5cx = 0.5 + 466 / 8192, r5cy = 0.5 - 500 / 5464;
+  check('AF tags: Canon EOS R5 spot box (Y-up, selected bitmask)',
+    canonR5 && close(canonR5.x0, r5cx - 288 / 8192 / 2) && close(canonR5.y0, r5cy - 288 / 5464 / 2)
+    && close(canonR5.x1, r5cx + 288 / 8192 / 2) && close(canonR5.y1, r5cy + 288 / 5464 / 2),
+    JSON.stringify(canonR5));
+
+  // Canon EOS RP sample: Selected=point0, InFocus empty (falls to Selected)
+  const canonRP = afRoiFromTags({
+    'EXIF:Model': 'Canon EOS RP',
+    'Canon:AFImageWidth': 3888, 'Canon:AFImageHeight': 2592,
+    'Canon:AFAreaXPositions': '1302 0', 'Canon:AFAreaYPositions': '-174 0',
+    'Canon:AFAreaWidths': '480 0', 'Canon:AFAreaHeights': '480 0',
+    'Canon:AFPointsSelected': '1 0', 'Canon:AFPointsInFocus': '0 0',
+    'Canon:ValidAFPoints': 1, 'Canon:NumAFPoints': 143,
+  });
+  check('AF tags: Canon EOS RP box (negative Y → below center under Y-up)',
+    canonRP && close((canonRP.x0 + canonRP.x1) / 2, 0.5 + 1302 / 3888)
+    && close((canonRP.y0 + canonRP.y1) / 2, 0.5 + 174 / 2592)
+    && close(canonRP.x1 - canonRP.x0, 480 / 3888),
+    JSON.stringify(canonRP));
+
+  // PowerShot flips Y (exiftool convention)
+  const shot = afRoiFromTags({
+    'EXIF:Model': 'Canon PowerShot G7 X',
+    'Canon:AFImageWidth': 8192, 'Canon:AFImageHeight': 5464,
+    'Canon:AFAreaXPositions': '466', 'Canon:AFAreaYPositions': '500',
+    'Canon:AFAreaWidth': 288, 'Canon:AFAreaHeight': 288,
+    'Canon:AFPointsSelected': '1', 'Canon:ValidAFPoints': 1,
+  });
+  check('AF tags: Canon PowerShot Y is down (scalar AFInfo2 size)',
+    shot && close((shot.y0 + shot.y1) / 2, 0.5 + 500 / 5464), JSON.stringify(shot));
+
+  // Multi-point union + InFocus fallback + ValidAFPoints=1 fallback + MF null
+  const multi = afRoiFromTags({
+    'EXIF:Model': 'Canon EOS R5',
+    'Canon:AFImageWidth': 1000, 'Canon:AFImageHeight': 1000,
+    'Canon:AFAreaXPositions': '0 0 400', 'Canon:AFAreaYPositions': '0 0 0',
+    'Canon:AFAreaWidths': '100 100 100', 'Canon:AFAreaHeights': '100 100 100',
+    'Canon:AFPointsSelected': '5', // bits 0 and 2
+  });
+  check('AF tags: Canon selected bitmask unions points 0+2',
+    multi && close(multi.x0, 0.45) && close(multi.x1, 0.95) && close(multi.y0, 0.45) && close(multi.y1, 0.55),
+    JSON.stringify(multi));
+  const inFocusOnly = afRoiFromTags({
+    'EXIF:Model': 'Canon EOS R5',
+    'Canon:AFImageWidth': 1000, 'Canon:AFImageHeight': 1000,
+    'Canon:AFAreaXPositions': '0 400', 'Canon:AFAreaYPositions': '0 0',
+    'Canon:AFAreaWidths': '100 100', 'Canon:AFAreaHeights': '100 100',
+    'Canon:AFPointsSelected': '0', 'Canon:AFPointsInFocus': '2', // bit1 = point 1
+  });
+  check('AF tags: Canon falls back to InFocus bitmask',
+    inFocusOnly && close((inFocusOnly.x0 + inFocusOnly.x1) / 2, 0.9), JSON.stringify(inFocusOnly));
+  const singleValid = afRoiFromTags({
+    'EXIF:Model': 'Canon EOS R5',
+    'Canon:AFImageWidth': 1000, 'Canon:AFImageHeight': 1000,
+    'Canon:AFAreaXPositions': '200 0', 'Canon:AFAreaYPositions': '100 0',
+    'Canon:AFAreaWidths': '100 0', 'Canon:AFAreaHeights': '100 0',
+    'Canon:AFPointsSelected': '0 0', 'Canon:AFPointsInFocus': '0 0',
+    'Canon:ValidAFPoints': 1,
+  });
+  check('AF tags: Canon ValidAFPoints=1 fallback uses point 0',
+    singleValid && close((singleValid.x0 + singleValid.x1) / 2, 0.7) && close((singleValid.y0 + singleValid.y1) / 2, 0.4),
+    JSON.stringify(singleValid));
+  const manual = afRoiFromTags({
+    'EXIF:Model': 'Canon EOS R6',
+    'Canon:AFImageWidth': 1000, 'Canon:AFImageHeight': 1000,
+    'Canon:AFAreaXPositions': '0 0', 'Canon:AFAreaYPositions': '0 0',
+    'Canon:AFPointsSelected': '0 0', 'Canon:AFPointsInFocus': '0 0',
+    'Canon:ValidAFPoints': 0,
+  });
+  check('AF tags: Canon manual focus (no valid point) → null', manual === null);
+}
+
+// --- trial probes: spread, candidate-free, deterministic
+{
+  const p = pickTrialProbes(12, [6, 4]);
+  check('probes: first/center/last spread skipping candidates',
+    JSON.stringify(p) === JSON.stringify([0, 11, 3]), JSON.stringify(p));
+  const p3 = pickTrialProbes(3, [0, 1]);
+  check('probes: only non-candidates remain in a tiny burst',
+    JSON.stringify(p3) === JSON.stringify([2]), JSON.stringify(p3));
+  const p2 = pickTrialProbes(2, [0, 1]);
+  check('probes: empty when candidates cover the burst', p2.length === 0);
+}
+
+console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
+process.exit(failures === 0 ? 0 : 1);

@@ -247,6 +247,16 @@ export class InspectorUI {
     const list = this.el.frameList;
     list.textContent = '';
     this.rows.clear();
+    // sharpest frame by the reference-selection metric (√λmin vs burst median,
+    // attached to the frame records at load; absent for synthetic/test frames).
+    // framesIn is in capture order: its position IS the capture idx. The badge
+    // requires a meaningful margin over the median (the ranking fallback for
+    // tiny/flat bursts leaves every ratio at exactly 1.00 — no badge then).
+    let sharpestIdx = -1, sharpestRatio = 1.005;
+    (this.session.framesIn ?? []).forEach((f, i) => {
+      const r = f?.sharpness?.ratio;
+      if (Number.isFinite(r) && r > sharpestRatio) { sharpestRatio = r; sharpestIdx = i; }
+    });
     for (const f of this.session.frameList) {
       const row = document.createElement('div');
       row.className = 'insp-row';
@@ -272,11 +282,28 @@ export class InspectorUI {
         badge.textContent = 'REF';
         name.appendChild(document.createTextNode(' '));
         name.appendChild(badge);
+      } else if (f.idx === sharpestIdx) {
+        const badge = document.createElement('span');
+        badge.className = 'insp-sharpbadge';
+        badge.textContent = 'sharpest';
+        badge.title = 'Sharpest frame by the structure-tensor metric (√λmin vs burst median) — the automatic reference pick challenges the center with it; “Make reference” adopts it';
+        name.appendChild(document.createTextNode(' '));
+        name.appendChild(badge);
       }
       const file = document.createElement('div');
       file.className = 'insp-file';
-      file.textContent = f.name;
-      file.title = f.name;
+      // sharpness suffix only when the ranking actually scored this burst
+      // (logScore exactly 0 = fallback/identical frames — nothing to report).
+      // When the subject-area (AF rect) ranking ran, `sharpness` holds THOSE
+      // scores (sharpnessRoi marks them) — focus is depth-dependent, so they
+      // can disagree with the global ranking in the log.
+      const sharpRec = this.session.framesIn?.[f.idx];
+      const sharp = sharpRec?.sharpness;
+      const showSharp = sharp && Number.isFinite(sharp.ratio) && sharp.logScore !== 0;
+      file.textContent = showSharp ? `${f.name} · sharp ×${sharp.ratio.toFixed(2)}` : f.name;
+      file.title = showSharp
+        ? `${f.name} — sharpness ×${sharp.ratio.toFixed(2)} (√λmin gradient amplitude vs ${sharpRec.sharpnessRoi ? 'burst median in the subject area' : 'burst median'} = 1.00)`
+        : f.name;
       meta.append(name, file);
 
       const diffScore = document.createElement('div');

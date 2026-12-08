@@ -34,8 +34,9 @@ no demosaic step — at 1×, 2× or 3× the input resolution, and downloads as a
 **linear DNG** (PhotometricInterpretation 34892, pre-demosaicked RGB raw,
 lossless-JPEG compressed raw data) instead of a Bayer DNG. The reference frame
 can be designated freely from the alignment inspector (its integer alignment
-grids seed the super-res pipeline's Lucas-Kanade subpixel refinement). See
-"PoC scope" below.
+grids seed the super-res pipeline's Lucas-Kanade subpixel refinement), and by
+default it is auto-selected for sharpness (see "Automatic reference selection"
+below). See "PoC scope" below.
 
 ### X-Trans support
 
@@ -298,6 +299,44 @@ refinement): the solver performs its own affine alignment and robustness
 inside the reconstruction and only uses the block-matching grids as a coarse
 starting point.
 
+**Automatic reference selection** (*Sharp reference* checkbox, on by default):
+every aligner measures comparison tiles against the reference, so a
+motion-blurred reference — weak, shallow cost minima — makes the per-tile
+argmin flip ±1 level-0 texel on textured tiles (1–2 px alignment errors over
+small areas), while a sharp one locks cleanly. Instead of Burst Photo's
+always-center default, the burst is first ranked intrinsically: on sampled
+patches of the pyramid level-0 plane, each frame's structure-tensor λmin
+(the tile Hessian's worst-direction information — it drops under directional
+blur) is compared patch-by-patch against the burst median, normalized for
+brightness flicker, with a small burst-center prior (the center minimizes
+pose drift). A sharpness winner that isn't the center must still *prove* it:
+a trial alignment aligns the same probe frames against both candidates and
+scores alignment-field roughness (median + p90 tile deviation from the
+neighbor median) — the challenger displaces the center only on a clear win,
+and its probe grids are reused in the full inspection pass. The per-frame
+scores are logged at load and shown in the inspector's frame list (with a
+*sharpest* badge); *Make reference* always overrides, and unchecking *Sharp
+reference* restores the center default. Verified headlessly
+(`test/reference.mjs`: ranking, directional blur, flicker normalization,
+roughness, probes) and on GPU (`npm run smoke` T21: a blurred center is
+displaced by a sharp challenger, an all-sharp burst keeps the center).
+
+Focus is depth-dependent, so a global ranking can crown the frame that is
+sharpest on a large textured background while another frame is sharpest on
+the subject (measured on a real owl burst: the globally-worst frame was
+subject-sharpest, and aligning to it cut subject-area field variation by
+~23%). When the maker notes carry an AF area/point (Nikon box, or a
+Fujifilm focus point turned into a 12% box), the pick therefore also ranks
+patches inside that area (grown to at least 12% of the frame for scoring —
+a raw AF box is a few tiles across, with patch size adapted down to keep
+enough paired patches), the subject pick joins the trial as a third
+candidate, and the trial scores alignment-field *variation* inside the
+subject rect (in a small rect the matcher usually locks for every
+candidate; variation is the discriminating signal). The inspector's
+per-frame sharpness then shows the subject-area values.
+`test/tools/reference_bench.mjs --afroi` reproduces this on a real burst
+(global trial, AF trial, and full center/pick/extra inspections).
+
 **Input formats**: everything flashraw decodes — DNG, NEF/NRW, ARW/SR2/SRF/ARQ,
 CR2/CR3/CRW, RAF, RW2/RWL, ORF, PEF, SRW, MRW, IIQ, 3FR/FFF, KDC/DCR/DCS, ERF,
 MEF, X3F, ARI (no Adobe DNG Converter needed; one uniform format per burst).
@@ -383,6 +422,11 @@ src/inspect.js        alignment inspection session (port of inspect/inspect.swif
                       difference rendering, background calibration, ROI scoring
 src/viz.js            CPU visualization + scoring math (port of viz/visualize.swift):
                       alignment-field renderer, robust brightness matching, ROI metrics
+src/reference_frame.js automatic reference-frame ranking: sampled-patch
+                      structure-tensor λmin sharpness per frame (paired
+                      log-ratios vs the burst median, brightness-normalized)
+                      plus a burst-center prior; the trial-alignment
+                      confirmation lives in src/inspect.js
 src/af_area.js        reference-frame autofocus-area detection via WASM exiftool
                       (@uswriting/exiftool under zeroperl — lazy-loaded, ~25 MB, run on
                       the reference frame only) → default inspector subject area
@@ -496,10 +540,19 @@ by `npm install`/`npm run vendor`) reads `AFAreaXPosition/YPosition/Width/
 Height` from the reference frame while the burst is still aligning, and the
 result becomes the subject area unless you have already drawn one. The
 interpreter (~25 MB) downloads lazily on the first inspection and is run on
-the reference frame only (~0.5 s). Verified for Nikon Z bodies; other makes
-fall back to the centered half of the frame. The toolbar's *Set subject from
-autofocus point* button (next to *Clear subject*) re-applies the detected
-area at any time and re-places the anchor at the area's center.
+the reference frame only (~0.5 s). Verified for Nikon Z bodies (full AF box);
+Fujifilm bodies record only a focus point (`FocusPixel`, in EXIF-image
+coordinates — verified on a real X-Trans burst), so a 12%-of-frame box is
+synthesized around it. Sony (`FocusLocation` [W H x y]), Panasonic
+(`AFPointPosition` fractions, plus `AFAreaSize` where recorded) and
+Olympus/OM (`AFSelectedArea` in `AFFrameSize` coordinates) and Canon
+(AFInfo2/3 center-origin point lists + selection bitmasks, Y-up on EOS —
+verified on EOS RP/R5 samples) are likewise handled and verified against
+sample files (`test/tools/af_check.mjs`); Pentax AF geometry (binary AFInfo
+tables) is not yet decoded.
+Other makes fall back to the centered half of the frame. The toolbar's *Set subject from autofocus point* button (next to
+*Clear subject*) re-applies the detected area at any time and re-places the
+anchor at the area's center.
 
 Not ported from the Swift branch: stack record files (a browser can't write
 next to the download; re-open the original RAWs instead). The Swift branch's

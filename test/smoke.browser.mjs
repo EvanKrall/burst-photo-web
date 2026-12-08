@@ -1550,6 +1550,107 @@ try {
       t20.subject = { waErr: waErr / n, naiveErr: naiveErr / n };
     }
 
+    // ---- T21: reference trial (sharp challenger vs center baseline) ----
+    const t21 = {};
+    {
+      // High-frequency-dominated texture (per-pixel white-noise detail ≫ the
+      // smooth gradient): the regime where a blurred target's cost minima go
+      // shallow and tile argmins flip. (The smooth T3 texture above locks
+      // perfectly even blurred — real foliage/hair-like detail is the case
+      // that matters.) 384px so the tile grid has enough tiles for stable
+      // median/p90 roughness statistics.
+      const W2 = 384, H2 = 384;
+      const hash2 = (x, y) => {
+        let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263)) >>> 0;
+        h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
+        return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+      };
+      const texN = (x, y) => 150 + 0.5 * x + 0.35 * y + 900 * hash2(x, y);
+      const mkFrameN = (dx = 0, dy = 0) => {
+        const data = new Uint16Array(W2 * H2);
+        for (let y = 0; y < H2; y++) {
+          for (let x = 0; x < W2; x++) {
+            const xs = Math.min(Math.max(x - dx, 0), W2 - 1);
+            const ys = Math.min(Math.max(y - dy, 0), H2 - 1);
+            data[y * W2 + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[(y % 2) * 2 + (x % 2)] + texN(xs, ys))));
+          }
+        }
+        return { width: W2, height: H2, data, blackLevel: BLACK, whiteLevel: WHITE, cfa: [0, 1, 1, 2], colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622], whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'TestCam', model: 'PoC-1', name: `synthN(${dx},${dy})` };
+      };
+      // a motion-blurred frame: the texture averaged over a (2r+1)² window
+      const mkBlurFrame = (r = 2) => {
+        const data = new Uint16Array(W2 * H2);
+        for (let y = 0; y < H2; y++) {
+          for (let x = 0; x < W2; x++) {
+            let s = 0, n = 0;
+            for (let dy = -r; dy <= r; dy++) {
+              for (let dx = -r; dx <= r; dx++) {
+                const xx = Math.min(W2 - 1, Math.max(0, x + dx));
+                const yy = Math.min(H2 - 1, Math.max(0, y + dy));
+                s += texN(xx, yy); n++;
+              }
+            }
+            data[y * W2 + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[(y % 2) * 2 + (x % 2)] + s / n)));
+          }
+        }
+        return { width: W2, height: H2, data, blackLevel: BLACK, whiteLevel: WHITE, cfa: [0, 1, 1, 2], colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622], whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'TestCam', model: 'PoC-1', name: 'blurred' };
+      };
+      const trialOpts = { tileSize: 16, searchDistance: 32 };
+      // center (2) blurred, challenger (1) sharp: the trial must displace the center
+      const burstA = [mkFrameN(), mkFrameN(4, 2), mkBlurFrame(2), mkFrameN(-2, 2), mkFrameN()];
+      const sessA = await performInspection(gpu, burstA, { ...trialOpts, refCandidates: [2, 1] }, null);
+      t21.blurredCenter = { refIdx: sessA.refIdx, selection: sessA.refSelection, trialMs: sessA.timings.trialMs };
+      // the winner's probe grids are reused: bit-identical to a fresh explicit run
+      const sessFresh = await performInspection(gpu, burstA, { ...trialOpts, refIdx: 1 }, null);
+      const ta = sessA.refIdx === 1 ? sessA.frame(0)?.texels : null;
+      const tb = sessFresh.frame(0)?.texels;
+      let maxDelta = null;
+      if (ta && tb && ta.length === tb.length) {
+        maxDelta = 0;
+        for (let i = 0; i < ta.length; i++) maxDelta = Math.max(maxDelta, Math.abs(ta[i] - tb[i]));
+      }
+      t21.blurredCenter.probeReuseMaxDelta = maxDelta;
+      t21.explicitSkipsTrial = sessFresh.refSelection === null;
+      sessA.destroy(); sessFresh.destroy();
+      // all-sharp burst: both candidates align cleanly, the center baseline stays
+      const burstB = [mkFrameN(), mkFrameN(4, 2), mkFrameN(), mkFrameN(-2, 2), mkFrameN()];
+      const sessB = await performInspection(gpu, burstB, { ...trialOpts, refCandidates: [2, 1] }, null);
+      t21.calm = { refIdx: sessB.refIdx, selection: sessB.refSelection };
+      sessB.destroy();
+      // subject-rect trial: center blurred ONLY inside the rect (focus-plane
+      // miss on the subject), sharp everywhere else; challenger sharp. The
+      // global trial must keep the center (the blur is ~4% of tiles, under
+      // the p90/margin radar); the ROI trial must switch to the challenger.
+      const mkRoiBlurFrame = () => {
+        const f = mkFrameN();
+        const data = new Uint16Array(f.data);
+        const rx0 = Math.floor(0.4 * W2), rx1 = Math.ceil(0.6 * W2);
+        const ry0 = Math.floor(0.3 * H2), ry1 = Math.ceil(0.5 * H2);
+        for (let y = ry0; y < ry1; y++) {
+          for (let x = rx0; x < rx1; x++) {
+            let s = 0, n = 0;
+            for (let dy = -2; dy <= 2; dy++) {
+              for (let dx = -2; dx <= 2; dx++) {
+                const xx = Math.min(W2 - 1, Math.max(0, x + dx));
+                const yy = Math.min(H2 - 1, Math.max(0, y + dy));
+                s += texN(xx, yy); n++;
+              }
+            }
+            data[y * W2 + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[(y % 2) * 2 + (x % 2)] + s / n)));
+          }
+        }
+        return { ...f, data, name: 'roiBlurred' };
+      };
+      const burstC = [mkFrameN(), mkFrameN(4, 2), mkRoiBlurFrame(), mkFrameN(-2, 2), mkFrameN()];
+      const roiRect = { x0: 0.4, y0: 0.3, x1: 0.6, y1: 0.5 };
+      const sessC = await performInspection(gpu, burstC, { ...trialOpts, refCandidates: [2, 1], roi: roiRect }, null);
+      t21.roiTrial = { refIdx: sessC.refIdx, selection: sessC.refSelection };
+      sessC.destroy();
+      const sessD = await performInspection(gpu, burstC, { ...trialOpts, refCandidates: [2, 1] }, null);
+      t21.roiTrialGlobal = { refIdx: sessD.refIdx, selection: sessD.refSelection };
+      sessD.destroy();
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -1573,6 +1674,7 @@ try {
       t18,
       t19,
       t20,
+      t21,
     };
   });
 
@@ -1872,6 +1974,35 @@ try {
       out.t20.subject.waErr < out.t20.subject.naiveErr * 0.6,
       `waErr=${out.t20.subject.waErr?.toFixed(2)} naive=${out.t20.subject.naiveErr?.toFixed(2)}`);
     console.log('T20 details:', JSON.stringify(out.t20));
+    // ---- reference trial (T21) ----
+    {
+      const selA = out.t21.blurredCenter.selection;
+      const scoreA = (idx) => selA?.results?.find((r) => r.idx === idx)?.score;
+      check('T21 trial: sharp challenger displaces a blurred center reference',
+        out.t21.blurredCenter.refIdx === 1 && selA?.switched === true
+        && scoreA(1) < scoreA(2),
+        `ref=${out.t21.blurredCenter.refIdx} centerRough=${scoreA(2)?.toFixed(3)} sharpRough=${scoreA(1)?.toFixed(3)}`);
+      check('T21 trial: winner probe grids reused bit-identically in the full pass',
+        out.t21.blurredCenter.probeReuseMaxDelta === 0,
+        `maxDelta=${out.t21.blurredCenter.probeReuseMaxDelta}`);
+      check('T21 trial: all-sharp burst keeps the center baseline (no switch on clean fields)',
+        out.t21.calm.refIdx === 2 && out.t21.calm.selection?.switched === false,
+        `ref=${out.t21.calm.refIdx} scores=${JSON.stringify(out.t21.calm.selection?.results?.map((r) => +r.score.toFixed(3)))}`);
+      check('T21 trial: explicit refIdx skips the trial (refSelection null)',
+        out.t21.explicitSkipsTrial === true);
+      {
+        const selR = out.t21.roiTrial?.selection;
+        const scoreR = (idx) => selR?.results?.find((r) => r.idx === idx)?.score;
+        check('T21 ROI trial: subject-blurred center displaced by sharp challenger',
+          out.t21.roiTrial?.refIdx === 1 && selR?.switched === true && selR?.roiUsed === true
+          && scoreR(1) < scoreR(2),
+          `ref=${out.t21.roiTrial?.refIdx} centerRoiRough=${scoreR(2)?.toFixed(3)} sharpRoiRough=${scoreR(1)?.toFixed(3)}`);
+        check('T21 ROI trial: same burst under a global trial keeps the center',
+          out.t21.roiTrialGlobal?.refIdx === 2 && out.t21.roiTrialGlobal?.selection?.switched === false,
+          `ref=${out.t21.roiTrialGlobal?.refIdx}`);
+      }
+      console.log('T21 details:', JSON.stringify(out.t21));
+    }
   }
 } catch (err) {
   console.log('FAIL  smoke test crashed —', String(err?.stack || err).slice(0, 1200));

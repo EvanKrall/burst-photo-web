@@ -43,6 +43,56 @@ export function alignmentStats(texels) {
 }
 
 /**
+ * Roughness of an alignment grid: per interior tile, the magnitude of its
+ * shift's deviation from the component-wise median of its 4-neighbors
+ * (level-0 px). A clean mapping of a rigid/parallax scene is locally
+ * smooth, so this stays near 0; a weak (e.g. blurry) alignment target makes
+ * the per-tile argmin flip ±1 texel on textured tiles and the median
+ * deviation rises measurably — the signal the reference trial in
+ * src/inspect.js ranks candidates by. (4-neighbor, not 8: an 8-neighbor
+ * median is blind to checkerboard flip patterns, where diagonal neighbors
+ * always agree with the center.) Returns {median, p90, mean, count};
+ * small grids (< 3x3) report zeros.
+ *
+ * opts.rect ({tx0, ty0, tx1, ty1} tile indices, end-exclusive) restricts the
+ * statistic to tiles inside that window (neighbors may sit outside it) —
+ * the reference trial's subject-area mode, where focus/motion is local.
+ */
+export function alignmentRoughness(texels, width, height, opts = {}) {
+  const zero = { median: 0, p90: 0, mean: 0, count: 0 };
+  if (!texels || width < 3 || height < 3 || texels.length < width * height * 2) return zero;
+  const txLo = Math.max(1, opts.rect?.tx0 ?? 1), txHi = Math.min(width - 1, opts.rect?.tx1 ?? width - 1);
+  const tyLo = Math.max(1, opts.rect?.ty0 ?? 1), tyHi = Math.min(height - 1, opts.rect?.ty1 ?? height - 1);
+  if (txHi <= txLo || tyHi <= tyLo) return zero;
+  const devs = [];
+  // component-wise median of the 4 orthogonal neighbors (mean of the middle two)
+  const med4 = (a, b, c, d) => {
+    const s = [a, b, c, d].sort((x, y) => x - y);
+    return (s[1] + s[2]) / 2;
+  };
+  for (let ty = tyLo; ty < tyHi; ty++) {
+    for (let tx = txLo; tx < txHi; tx++) {
+      const ci = (ty * width + tx) * 2;
+      const up = ((ty - 1) * width + tx) * 2, down = ((ty + 1) * width + tx) * 2;
+      const left = (ty * width + tx - 1) * 2, right = (ty * width + tx + 1) * 2;
+      const mx = med4(texels[left], texels[right], texels[up], texels[down]);
+      const my = med4(texels[left + 1], texels[right + 1], texels[up + 1], texels[down + 1]);
+      devs.push(Math.hypot(texels[ci] - mx, texels[ci + 1] - my));
+    }
+  }
+  if (!devs.length) return zero;
+  devs.sort((a, b) => a - b);
+  let sum = 0;
+  for (const d of devs) sum += d;
+  return {
+    median: medianOfSorted(devs),
+    p90: devs[Math.min(devs.length - 1, Math.ceil(devs.length * 0.9) - 1)],
+    mean: sum / devs.length,
+    count: devs.length,
+  };
+}
+
+/**
  * Render an alignment grid to RGBA (one pixel per tile — the blocky per-tile look),
  * used for the inspector's frame-list thumbnails (the main alignment view renders the
  * warp's bilinear field on the GPU instead — kernels.js align_field_rgba8).

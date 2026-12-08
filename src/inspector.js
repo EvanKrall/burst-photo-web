@@ -238,6 +238,8 @@ export class InspectorUI {
     this._segHandle = null; // cached SlimSAM encode of the reference frame (click-to-segment)
     this._segHandleKey = null;
     this._alphaCache = null; // cached subject-α grid for the band overlay
+    this._segAutoTimer = null; // debounce timer for automatic refinement re-runs
+    this._segAutoPending = false; // a settings change arrived mid-run: re-run when it settles
     this._refineRun = 0;   // run token: in-flight refinements see themselves superseded
     this.pendingRemerge = null; // refined sensor-px rect awaiting a Merged-tab region update
     const first = this.state.selectedIdx;
@@ -550,6 +552,8 @@ export class InspectorUI {
       el.maskSubject?.classList.toggle('active', this.state.maskMode);
       this.refreshToolbar(); // shows/hides the all-frames scope checkbox with the mode
       this.refreshStatsBar();
+      if (this.state.refineMode) this.scheduleAutoRefine(50); // entering the tool refines immediately
+      else if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
     }, { signal });
     // segment-refinement sliders (persisted; band changes redraw the overlay)
     const segInput = (elm, apply) => elm?.addEventListener('input', () => {
@@ -562,7 +566,7 @@ export class InspectorUI {
     segInput(el.segSigma, (v) => { this.state.segRefine.sigma = v; });
     el.segShowBand?.addEventListener('change', () => {
       this.state.segRefine.showBand = el.segShowBand.checked;
-      this._segRefineChanged();
+      this._segRefineChanged(false); // display only — no re-solve
       this.drawOverlay();
     }, { signal });
     el.segUndo?.addEventListener('click', () => { this.undoRefine(); }, { signal });
@@ -1313,6 +1317,7 @@ export class InspectorUI {
     this.state.roiTouched = true; // user edit: block late AF-area results
     this._maskTintEl = null;  // rebuild the overlay tint lazily
     this._alphaCache = null;  // subject changed: rebuild the band α grid lazily
+    if (this.state.refineMode) this.scheduleAutoRefine(); // subject changed under the tool: re-run
     if (seg.bbox) this.state.roi = { ...seg.bbox };
     this.el.clearRoi.hidden = !this.state.roi;
     if (!this.state.anchorManual && this.state.roi) {
@@ -1327,12 +1332,33 @@ export class InspectorUI {
     return true;
   }
 
-  /** Persist seg-refine params + refresh labels/cache after a slider change. */
-  _segRefineChanged() {
+  /**
+   * Persist seg-refine params + refresh labels/cache after a slider change.
+   * Settings changes re-run the refinement automatically (debounced) while
+   * the tool is active; pass rerun=false for display-only changes (the band
+   * highlight toggle).
+   */
+  _segRefineChanged(rerun = true) {
     try { localStorage.setItem('bpw.segRefine', JSON.stringify(this.state.segRefine)); } catch { /* ignore */ }
     this._syncSegRefineControls();
     this._alphaCache = null; // band/α depends on these params
     this.drawOverlay();
+    if (rerun && this.state.refineMode) this.scheduleAutoRefine();
+  }
+
+  /**
+   * Schedule an automatic (click-free, multi-hypothesis-seeded) refinement
+   * run, debounced so slider drags settle first. If a run is in flight, the
+   * request is remembered and re-scheduled when it finishes.
+   */
+  scheduleAutoRefine(delay = 350) {
+    if (this._segAutoTimer) clearTimeout(this._segAutoTimer);
+    this._segAutoTimer = setTimeout(() => {
+      this._segAutoTimer = null;
+      if (!this.state.refineMode || this.aborted) return;
+      if (this.refining) { this._segAutoPending = true; return; }
+      this._runRefinement(null);
+    }, delay);
   }
 
   /** Push state.segRefine into the slider elements + value labels. */
@@ -1493,6 +1519,7 @@ export class InspectorUI {
     this.drawOverlay();
     this.scheduleRender();
     this.updateMergeBar();
+    if (this.state.refineMode) this.scheduleAutoRefine(); // subject changed under the tool: re-run
   }
 
   setAnchor(u, v) {
@@ -1532,6 +1559,8 @@ export class InspectorUI {
     this.state.lastClicked = idx;
     this.refreshSelection();
     this.scheduleRender();
+    // single-frame scope: a newly selected frame gets its automatic refinement
+    if (this.state.refineMode && !this.el.refineAll.checked) this.scheduleAutoRefine();
   }
 
   toggleIncluded(idx) {
@@ -1571,6 +1600,7 @@ export class InspectorUI {
     this.state.lastClicked = next;
     this.refreshSelection();
     this.scheduleRender();
+    if (this.state.refineMode && !this.el.refineAll.checked) this.scheduleAutoRefine();
     return true;
   }
 
@@ -1588,7 +1618,21 @@ export class InspectorUI {
    * Afterwards a background region update of the Merged view is requested
    * (immediately when that tab is up, deferred until it is opened otherwise).
    */
-  async refineAt(u, v) {
+  /** Refinement-mode click: seed tile for the shared refinement run. */
+  refineAt(u, v) {
+    if (this.refining) return; // one refinement at a time
+    const scene = this.sceneAnchor(clamp(u, 0, 1), clamp(v, 0, 1));
+    this._runRefinement({ tileX: scene.tileX, tileY: scene.tileY });
+  }
+
+  /**
+   * Shared refinement run. clickTile = {tileX,tileY} for a manual click (its
+   * seed becomes a preferred hypothesis) or null for an automatic run
+   * (multi-hypothesis auto-seed; triggered on entering the tool and on any
+   * settings/subject change). The selected frame is refined first so the
+   * preview updates before the remaining frames follow.
+   */
+  async _runRefinement(clickTile) {
     if (this.refining) return; // one refinement at a time
     const idx = this.state.selectedIdx;
     const allFrames = this.el.refineAll.checked;
@@ -1596,17 +1640,21 @@ export class InspectorUI {
     if (!comparisonIdx.length) return;
     const selectedIsComparison = comparisonIdx.includes(idx);
     if (!allFrames && !selectedIsComparison) {
-      this.state.refineInfo = `frame ${String(idx).padStart(2, '0')} is the reference — its alignment is zero by definition; select a comparison frame.`;
-      this.refreshStatsBar();
+      if (clickTile) {
+        this.state.refineInfo = `frame ${String(idx).padStart(2, '0')} is the reference — its alignment is zero by definition; select a comparison frame.`;
+        this.refreshStatsBar();
+      }
       return;
     }
     const subject = this.currentSubject();
     if (!subject) {
-      this.state.refineInfo = 'no subject set — draw a box or use “Mask subject” first (refinement re-aligns the current subject).';
-      this.refreshStatsBar();
+      if (clickTile) {
+        this.state.refineInfo = 'no subject set — draw a box or use “Mask subject” first (refinement re-aligns the current subject).';
+        this.refreshStatsBar();
+      }
       return;
     }
-    const scene = this.sceneAnchor(clamp(u, 0, 1), clamp(v, 0, 1));
+    const scene = clickTile;
     // comparison frames only (the reference is unwarped by definition); the selected
     // frame goes first for immediate feedback, the rest follow in capture order
     const targets = !allFrames
@@ -1623,9 +1671,11 @@ export class InspectorUI {
     // refinement progress/result lives in its own info slot: the render pump owns
     // renderedInfo and would overwrite it as soon as the post-refine re-render lands
     const setInfo = (s) => { this.state.refineInfo = s; this.refreshStatsBar(); };
-    setInfo(allFrames
-      ? `refining ${subject.label} in all ${targets.length} comparison frames from tile (${scene.tileX}, ${scene.tileY})…`
-      : `refining ${subject.label} in frame ${String(idx).padStart(2, '0')} from tile (${scene.tileX}, ${scene.tileY})…`);
+    setInfo(clickTile
+      ? (allFrames
+        ? `refining ${subject.label} in all ${targets.length} comparison frames from tile (${scene.tileX}, ${scene.tileY})…`
+        : `refining ${subject.label} in frame ${String(idx).padStart(2, '0')} from tile (${scene.tileX}, ${scene.tileY})…`)
+      : `auto-refining ${subject.label} (${allFrames ? `all ${targets.length} comparison frames` : `frame ${String(idx).padStart(2, '0')}`})…`);
     try {
       let totProcessed = 0, totUpdated = 0, totFailed = 0, frameErrors = 0;
       let union = null;
@@ -1635,7 +1685,7 @@ export class InspectorUI {
         const t = targets[n];
         if (this.aborted || run !== this._refineRun) break;
         try {
-          const r = await this.session.refineSegmented(t, scene.tileX, scene.tileY, subject,
+          const r = await this.session.refineSegmented(t, clickTile?.tileX ?? null, clickTile?.tileY ?? null, subject,
             { ...this.state.segRefine }, {
               onProgress: (p) => setInfo(`${allFrames ? `all frames ${n + 1}/${targets.length} — ` : ''}frame ${String(t).padStart(2, '0')}: ${p.phase ?? 'refining'}…`),
               isCancelled: () => this.aborted || run !== this._refineRun,
@@ -1647,6 +1697,14 @@ export class InspectorUI {
           totFailed += r.failed;
           if (r.updated > 0) updatedFrames.set(t, snapshots.get(t));
           if (r.rect) union = unionSensorRect(union, r.rect);
+          // selected frame first: refresh the preview as soon as it lands,
+          // before the remaining frames finish
+          if (r.updated > 0 || n === 0) {
+            this.lastThumbKey = null;
+            this.refreshScores();
+            this.lastQueuedKey = null;
+            this.scheduleRender();
+          }
         } catch (err) {
           frameErrors += 1;
           console.error(`alignment refinement failed for frame ${t}:`, err);
@@ -1658,12 +1716,20 @@ export class InspectorUI {
       } else if (this.aborted || run !== this._refineRun) {
         setInfo(`refinement cancelled — ${totUpdated} tiles realigned before the cancel (kept).`);
       } else {
-        setInfo(`refine done (${scope} · ${subject.label}) from tile (${scene.tileX}, ${scene.tileY}): ${totProcessed} tiles visited, ${totUpdated} realigned, ${totFailed} rejected${sawRejected ? ', solve rejected by the data-cost guard' : ''}${frameErrors ? `, ${frameErrors} frame(s) failed` : ''}`
+        setInfo(`refine done (${scope} · ${subject.label})${clickTile ? ` from tile (${scene.tileX}, ${scene.tileY})` : ' (auto-seed)'}: ${totProcessed} tiles visited, ${totUpdated} realigned, ${totFailed} rejected${sawRejected ? ', solve rejected by the data-cost guard' : ''}${frameErrors ? `, ${frameErrors} frame(s) failed` : ''}`
           + (union ? ' — re-merge to apply the fixes (Undo restores)' : ''));
       }
       if (updatedFrames.size) {
-        this._refineUndo.push({ frames: updatedFrames, rect: union });
-        if (this._refineUndo.length > 8) this._refineUndo.shift();
+        // Automatic re-runs (slider drags etc.) coalesce into the previous
+        // auto entry, keeping its pre-sequence snapshot: one Undo steps all
+        // the way back to before the drag started. Manual clicks push their own.
+        const top = this._refineUndo[this._refineUndo.length - 1];
+        if (!clickTile && top?.auto) {
+          top.rect = union;
+        } else {
+          this._refineUndo.push({ frames: updatedFrames, rect: union, auto: !clickTile });
+          if (this._refineUndo.length > 8) this._refineUndo.shift();
+        }
         this._refreshUndoButton();
       }
       this.lastThumbKey = null;
@@ -1678,6 +1744,10 @@ export class InspectorUI {
     } finally {
       this.refining = false;
       this.el.refine.disabled = false;
+      if (this._segAutoPending) {
+        this._segAutoPending = false;
+        if (this.state.refineMode) this.scheduleAutoRefine(100); // settings changed mid-run: settle with a fresh run
+      }
     }
   }
 
@@ -2465,7 +2535,7 @@ export class InspectorUI {
     const actions = s.maskMode
       ? 'MASK MODE: click = segment the object there as the subject'
       : s.refineMode
-        ? 'REFINE MODE: click inside the current subject (mask/box) = segment-aware re-align'
+        ? 'REFINE MODE: auto-refines the current subject (mask/box) on entry + any change; click inside to bias the seed'
         : 'click = anchor, drag = subject area';
     const refineText = s.refineInfo ? ` · ${s.refineInfo}` : '';
     this.el.infoLine.textContent = [s.renderedInfo, anchorText].filter(Boolean).join('')

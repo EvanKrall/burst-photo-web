@@ -1083,6 +1083,19 @@ try {
   }));
   check('Refine alignment toggle activates refinement mode', refineToggled.active && refineToggled.hint);
 
+  // entering the tool auto-refines (all frames default; multi-hypothesis seed —
+  // the voted mode must beat the median hypothesis on this locked-to-wrong block)
+  await page.waitForFunction(() =>
+    document.getElementById('inspInfoLine').textContent.includes('refine done'), { timeout: 60000 });
+  const autoCenter = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
+    const w = insp.session.tileInfo.w;
+    return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]];
+  });
+  check('entering the tool auto-refines without a click (voted seed wins)',
+    autoCenter.join(',') === '8,6', JSON.stringify(autoCenter));
+
   await page.mouse.move(cx, cy); // overlay center = subject-block center = tile (3, 3)
   await page.mouse.down();
   await page.mouse.up();
@@ -1110,7 +1123,10 @@ try {
     && refineResult.staticTiles.corner[0] === texelsBefore.corner[0],
     JSON.stringify(refineResult.staticTiles));
 
-  // the reference frame cannot be refined (its alignment is zero by definition)
+  // the reference frame cannot be refined (its alignment is zero by definition);
+  // scope to the selected frame first (all-frames is the default now, and with
+  // it a click from the reference row legitimately refines every comparison frame)
+  await page.evaluate(() => { document.getElementById('inspRefineAll').checked = false; });
   await page.evaluate(() => {
     const row = [...document.querySelectorAll('.insp-row')].find((r) => r.querySelector('.insp-refbadge'));
     row.dispatchEvent(new MouseEvent('click', { bubbles: true }));

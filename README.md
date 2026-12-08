@@ -512,8 +512,14 @@ alignment grids. The session then renders, on demand and per selected frame:
 re-alignment of the *current subject* — segmentation and refinement are
 separate steps, so the subject is whatever is currently set (the SlimSAM
 mask from *Mask subject*, or a dragged/AF box), and refinement never
-changes it. Clicking the preview inside the subject — in any view mode,
-at any zoom — seeds a data-driven flow on the clicked tile, then re-solves
+changes it. The refinement runs **automatically** — on entering the mode
+and again (debounced) whenever the settings or the subject change — with
+the selected frame solved first so the preview updates immediately, and
+*all frames* on by default. The subject's motion mode is chosen by
+multi-hypothesis scoring (the core-median fit, texture-confident
+seed-search votes from strong core tiles, and — if you click inside the
+subject — that tile's seed as a preferred hypothesis; each hypothesis is
+scored by its summed best data cost over core tiles). It then re-solves
 the subject's tiles (+ edge band) coherently: per-tile level-0 cost
 surfaces around the current flow and both segment-mode predictions are
 scored host-side with a bimodal motion prior (`src/segment_prior.js`) —
@@ -533,8 +539,9 @@ hint. Changes feed straight into the session's grids (the next merge
 reuses them), refresh all scores, and are reported in the info line. The
 reference frame needs no refinement (its alignment is zero by
 definition). With the **all frames** checkbox (shown while the mode is
-on), every comparison frame refines independently from the same clicked
-tile. On the owl burst this cuts the in-mask alignment variation of
+on), every comparison frame refines independently (each with its own
+auto-seeded hypothesis scoring). On the owl burst this cuts the in-mask
+alignment variation of
 DSC_4557 (vs DSC_4555) from 0.065 to 0.036 level-0 px, changing only
 in-region tiles.
 

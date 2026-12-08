@@ -59,6 +59,12 @@ const SR_DIAG_HIRES_MAX_PX = 4_000_000;
 // segmentation prior (src/segment_prior.js) in ICM relaxation sweeps. Defaults
 // mirror the inspector sliders; radii are in pyramid level-0 px, like the grids.
 export const SEG_REFINE_DEFAULTS = { strength: 1, radius: 3, band: 1, sigma: 1 };
+// Auto-seed (multi-hypothesis) parameters: strong core tiles are seed-searched
+// over ±AUTO_SEED_RADIUS level-0 px and their winning flows voted into motion
+// modes; hypotheses are scored by summed best data cost over core tiles.
+export const AUTO_SEED_RADIUS = 8;
+export const AUTO_SEED_SAMPLES = 64;
+export const AUTO_SEED_SCORE_TILES = 256;
 
 const blackLevelMean = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
 
@@ -554,7 +560,10 @@ export class InspectionSession {
    * pairwise terms; (5) a guard rejects the whole solve if the summed data
    * cost rises beyond ~the capped prior allowance. Ties keep the prior flow.
    *
-   * (tileX, tileY): seed tile (already clamped to the grid). params:
+   * (tileX, tileY): optional clicked seed tile (clamped to the grid); null
+   * selects the subject mode automatically by multi-hypothesis scoring
+   * (clicked-seed / core-median / texture-voted modes scored by data cost),
+   * in which case a click becomes merely a preferred hypothesis. params:
    * {strength, radius, band, sigma} (inspector sliders; SEG_REFINE_DEFAULTS).
    * Returns { processed, updated, failed: 0, cancelled, rect, seedFlow,
    * outside?, rejected? } — region tiles, tiles realigned, whether the run
@@ -583,8 +592,12 @@ export class InspectionSession {
 
     const ti = this.tileInfo;
     const w = ti.w, h = ti.h;
-    const seedX = Math.min(Math.max(tileX, 0), w - 1);
-    const seedY = Math.min(Math.max(tileY, 0), h - 1);
+    // A null tile means "no click": the subject mode is chosen automatically
+    // by multi-hypothesis scoring below (the clicked seed becomes one
+    // hypothesis among several, with a small scoring bonus).
+    const clicked = Number.isInteger(tileX) && Number.isInteger(tileY);
+    let seedX = clicked ? Math.min(Math.max(tileX, 0), w - 1) : 0;
+    let seedY = clicked ? Math.min(Math.max(tileY, 0), h - 1) : 0;
     const texels = f.texels;
     const si = seedY * w + seedX;
     const cancelled = () => this.destroyed || isCancelled?.();
@@ -600,7 +613,7 @@ export class InspectionSession {
     for (let i = 0; i < w * h; i++) {
       if (blurred[i] > 0.02) { region[i] = 1; regionList.push(i); }
     }
-    if (!region[si]) {
+    if (clicked && !region[si]) {
       return { processed: 0, updated: 0, failed: 0, cancelled: false, rect: null, outside: true };
     }
     // subject core for the affine fit: first coverage threshold with enough tiles
@@ -614,8 +627,28 @@ export class InspectionSession {
     if (!coreIn) {
       coreIn = new Uint8Array(w * h);
       for (let i = 0; i < w * h; i++) if (blurred[i] > 0.5) coreIn[i] = 1;
-      coreIn[si] = 1;
+      coreIn[clicked ? si : regionList[0]] = 1;
     }
+    // reference tile for auto-seed normalization/reporting: core tile nearest
+    // the core centroid (the clicked tile when the user clicked)
+    const coreList = [];
+    let cenX = 0, cenY = 0;
+    for (let ty = 0; ty < h; ty++) {
+      for (let tx = 0; tx < w; tx++) {
+        if (coreIn[ty * w + tx]) { coreList.push(ty * w + tx); cenX += tx; cenY += ty; }
+      }
+    }
+    if (coreList.length) { cenX /= coreList.length; cenY /= coreList.length; }
+    let refTile = coreList[0] ?? regionList[0];
+    {
+      let bestD = Infinity;
+      for (const t of coreList) {
+        const d = (t % w - cenX) ** 2 + (((t / w) | 0) - cenY) ** 2;
+        if (d < bestD) { bestD = d; refTile = t; }
+      }
+    }
+    const refX = refTile % w, refY = (refTile / w) | 0;
+    if (!clicked) { seedX = refX; seedY = refY; }
     const coreOut = new Uint8Array(w * h);
     for (let i = 0; i < w * h; i++) if (coverage[i] <= 0.05) coreOut[i] = 1;
     const candIndex = new Int32Array(w * h).fill(-1);
@@ -625,22 +658,127 @@ export class InspectionSession {
     const refL0 = await this._refLevel0();
     const compL0 = await this._compLevel0(idx);
     try {
-      // (1) seed search on the clicked tile (pure data term, wider window)
-      const seedRadius = Math.min(8, P.radius + 2);
-      const seedCur = [texels[si * 2], texels[si * 2 + 1]];
-      const seedRes = await this._refineSurfaces(
-        [{ x: seedX, y: seedY, center: seedCur, prior: seedCur }], seedRadius, refL0, compL0);
-      const seedFlow = [seedRes.best[0], seedRes.best[1]];
-      if (cancelled()) return { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null, seedFlow };
-      onProgress?.({ phase: 'seed', processed: regionList.length, updated: 0 });
-
-      // (2) mode predictions: subject = seed flow + background gradient;
-      // background = local median of core-background tiles
+      // (1) subject-mode hypotheses + scoring (multi-hypothesis auto-seed).
+      // Background model first: its gradient normalizes seed flows across tiles.
       const allOnes = new Uint8Array(w * h).fill(1);
       const bgModel = fitMotionModel(initFlows, w, h, allOnes);
-      const seedModel = bgModel?.kind === 'affine'
-        ? { kind: 'affine', cx: seedX, cy: seedY, m: [bgModel.m[0], bgModel.m[1], seedFlow[0], bgModel.m[3], bgModel.m[4], seedFlow[1]] }
-        : { kind: 'translation', dx: seedFlow[0], dy: seedFlow[1] };
+      const bgGradModel = (cx, cy, flow) => (bgModel?.kind === 'affine'
+        ? { kind: 'affine', cx, cy, m: [bgModel.m[0], bgModel.m[1], flow[0], bgModel.m[3], bgModel.m[4], flow[1]] }
+        : { kind: 'translation', dx: flow[0], dy: flow[1] });
+      const hypotheses = [];
+      if (clicked) {
+        // (1a) the clicked tile's own seed search (pure data term, wider window)
+        const seedRadius = Math.min(8, P.radius + 2);
+        const seedCur = [texels[si * 2], texels[si * 2 + 1]];
+        const seedRes = await this._refineSurfaces(
+          [{ x: seedX, y: seedY, center: seedCur, prior: seedCur }], seedRadius, refL0, compL0);
+        const clickFlow = [seedRes.best[0], seedRes.best[1]];
+        hypotheses.push({ model: bgGradModel(seedX, seedY, clickFlow), label: 'click', bonus: 0.98 });
+        if (cancelled()) return { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null, seedFlow: clickFlow };
+      }
+      // (1b) core-median hypothesis: robust affine fit over the subject core
+      const medianModel = fitMotionModel(initFlows, w, h, coreIn);
+      if (medianModel) hypotheses.push({ model: medianModel, label: 'median', bonus: 1 });
+      // (1c) voted modes: seed-search a spread of core tiles over a wide
+      // window, normalize each winner by the background gradient, and
+      // cluster the confident votes into motion modes
+      if (!cancelled() && coreList.length) {
+        const strideS = Math.max(1, Math.ceil(coreList.length / AUTO_SEED_SAMPLES));
+        const samples = coreList.filter((_, i) => i % strideS === 0).slice(0, AUTO_SEED_SAMPLES);
+        const entriesS = samples.map((t) => ({
+          x: t % w, y: (t / w) | 0,
+          center: [texels[2 * t], texels[2 * t + 1]],
+          prior: [texels[2 * t], texels[2 * t + 1]],
+        }));
+        const resS = await this._refineSurfaces(entriesS, AUTO_SEED_RADIUS, refL0, compL0);
+        const bgRef = evalMotionModel(bgModel, refX, refY);
+        const votes = [];
+        const n1 = 2 * AUTO_SEED_RADIUS + 1;
+        for (let k = 0; k < samples.length; k++) {
+          const t = samples[k];
+          const bx = resS.best[2 * k] - entriesS[k].center[0] + AUTO_SEED_RADIUS;
+          const by = resS.best[2 * k + 1] - entriesS[k].center[1] + AUTO_SEED_RADIUS;
+          const bestC = resS.bestDiff[k];
+          let second = Infinity;
+          const base = k * resS.nPos;
+          for (let oy = 0; oy < n1; oy++) {
+            for (let ox = 0; ox < n1; ox++) {
+              if (Math.max(Math.abs(ox - bx), Math.abs(oy - by)) < 2) continue;
+              const c = resS.surfaces[base + oy * n1 + ox];
+              if (c < second) second = c;
+            }
+          }
+          const margin = bestC > 0 && Number.isFinite(second)
+            ? Math.min(1, Math.max(0, (second - bestC) / bestC)) : 0;
+          const bgT = evalMotionModel(bgModel, t % w, (t / w) | 0);
+          votes.push({
+            fx: resS.best[2 * k] - (bgT[0] - bgRef[0]),
+            fy: resS.best[2 * k + 1] - (bgT[1] - bgRef[1]),
+            weight: 0.05 + margin,
+          });
+        }
+        votes.sort((a, b) => b.weight - a.weight);
+        const clusters = [];
+        for (const v of votes) {
+          let hit = null;
+          for (const c of clusters) {
+            if (Math.hypot(v.fx - c.x, v.fy - c.y) <= 1.25) { hit = c; break; }
+          }
+          if (!hit) { clusters.push({ x: v.fx, y: v.fy, w: v.weight }); continue; }
+          const tot = hit.w + v.weight;
+          hit.x = (hit.x * hit.w + v.fx * v.weight) / tot;
+          hit.y = (hit.y * hit.w + v.fy * v.weight) / tot;
+          hit.w = tot;
+        }
+        clusters.sort((a, b) => b.w - a.w);
+        for (const c of clusters.slice(0, 3)) {
+          hypotheses.push({ model: bgGradModel(refX, refY, [c.x, c.y]), label: 'vote', bonus: 1 });
+        }
+      }
+      if (cancelled()) return { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null };
+      // dedupe near-identical models (probed at the reference tile ±8)
+      const sameMode = (a, b) => {
+        for (const [px, py] of [[refX, refY], [refX + 8, refY], [refX, refY + 8], [refX - 8, refY], [refX, refY - 8]]) {
+          const [ax, ay] = evalMotionModel(a, px, py);
+          const [bx, by] = evalMotionModel(b, px, py);
+          if (Math.hypot(ax - bx, ay - by) >= 0.75) return false;
+        }
+        return true;
+      };
+      const uniq = [];
+      for (const hyp of hypotheses) {
+        if (!uniq.some((u) => sameMode(u.model, hyp.model))) uniq.push(hyp);
+      }
+      // (1d) score each hypothesis by summed best data cost over core tiles
+      let seedModel = uniq[0]?.model ?? null;
+      let chosenLabel = uniq[0]?.label ?? 'none';
+      if (uniq.length > 1 && coreList.length) {
+        const strideS = Math.max(1, Math.ceil(coreList.length / AUTO_SEED_SCORE_TILES));
+        const scoreTiles = coreList.filter((_, i) => i % strideS === 0);
+        let bestScore = Infinity;
+        for (const hyp of uniq) {
+          if (cancelled()) return { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null };
+          const entriesH = scoreTiles.map((t) => {
+            const [px, py] = evalMotionModel(hyp.model, t % w, (t / w) | 0);
+            return {
+              x: t % w, y: (t / w) | 0,
+              center: [Math.round(px), Math.round(py)],
+              prior: [texels[2 * t], texels[2 * t + 1]],
+            };
+          });
+          const resH = await this._refineSurfaces(entriesH, P.radius, refL0, compL0);
+          let score = 0;
+          for (let k = 0; k < entriesH.length; k++) score += resH.bestDiff[k];
+          score *= hyp.bonus;
+          if (score < bestScore) { bestScore = score; seedModel = hyp.model; chosenLabel = hyp.label; }
+        }
+      }
+      if (!seedModel) seedModel = { kind: 'translation', dx: 0, dy: 0 };
+      const seedFlow = evalMotionModel(seedModel, seedX, seedY);
+      onProgress?.({ phase: 'seed', processed: regionList.length, updated: 0, hypotheses: uniq.length, chosen: chosenLabel });
+
+      // (2) mode predictions: subject = chosen hypothesis model;
+      // background = local median of core-background tiles
       const evalAll = (model) => {
         const arr = new Float32Array(w * h * 2);
         for (let ty = 0; ty < h; ty++) {

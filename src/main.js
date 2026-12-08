@@ -13,7 +13,7 @@ import { planForAlgorithm, makePlan, mergeBurst } from './burst/orchestrator.js'
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
 import { decodeRaw, cropBayerFrame } from './raw.js';
-import { detectAfAreaRoi } from './af_area.js';
+import { detectAfAreaRoi, fixedAfBox } from './af_area.js';
 import {
   sampleFrameSharpness, analyzeReferenceSharpness, CENTRALITY_PENALTY,
 } from './reference_frame.js';
@@ -455,9 +455,10 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
   if (explicitRef == null && autoSharp && !roiForPick) {
     setProgress(0, 'detecting AF area…');
     const { roi: afRoi } = await afFor(centerIdx);
-    // Grow tiny AF boxes to a scorable size for ranking/trial only (the
-    // inspector's subject box stays the maker-note box)
-    if (afRoi && afRoi.x1 > afRoi.x0 && afRoi.y1 > afRoi.y0) roiForPick = ensureMinRoiSize(afRoi);
+    // Fixed 12% box centered on the AF point for ranking/trial only (the
+    // inspector's subject box stays the maker-note box); the recorded AF box
+    // size is a camera setting, not subject information
+    if (afRoi && afRoi.x1 > afRoi.x0 && afRoi.y1 > afRoi.y0) roiForPick = fixedAfBox(afRoi);
   }
   if (explicitRef == null && autoSharp && roiForPick) {
     try {
@@ -863,24 +864,8 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   };
 }
 
-// Grow a rect around its center until each dimension reaches minFraction of
-// the frame (shifted inward at the edges, clamped to the frame): a camera AF
-// box can cover only the focus point (~2% of the frame), too small to rank
-// sharpness/trial-align over. The Fuji path in af_area.js already returns a
-// 12% box, so this is a no-op there; Nikon-sized boxes grow to the same floor.
-function ensureMinRoiSize(roi, minFraction = 0.12) {
-  const grow = (lo, hi) => {
-    const c = (lo + hi) / 2;
-    let a = c - Math.max((hi - lo) / 2, minFraction / 2);
-    let b = c + Math.max((hi - lo) / 2, minFraction / 2);
-    if (a < 0) { b -= a; a = 0; }
-    if (b > 1) { a -= b - 1; b = 1; }
-    return [Math.max(0, a), Math.min(1, b)];
-  };
-  const [x0, x1] = grow(roi.x0, roi.x1);
-  const [y0, y1] = grow(roi.y0, roi.y1);
-  return { x0, y0, x1, y1 };
-}
+// (Fixed 12% scoring box around the AF point: fixedAfBox in af_area.js —
+// the recorded AF box size is a camera setting, not subject information.)
 
 // normalized [0,1] subject-area rect → ordered, finite, non-degenerate rect or null
 function normalizeRoiForCrop(roi) {

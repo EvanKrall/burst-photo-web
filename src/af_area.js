@@ -89,6 +89,23 @@ function pointBox(cx, cy, size = FUJI_AF_BOX_FRACTION) {
   return { x0, y0, x1: x0 + size, y1: y0 + size };
 }
 
+/**
+ * Fixed-size box (fraction of frame per dimension) centered on a roi's
+ * center (shifted inward at edges). For SCORING (ROI sharpness ranking +
+ * trial), the recorded AF box size is a camera setting (point size), not
+ * subject information — and it is often only a few tiles across — so callers
+ * use this fixed 12% box around the AF point instead of the recorded size.
+ * (The inspector's displayed subject box keeps the recorded AF box.)
+ */
+export function fixedAfBox(roi, fraction = FUJI_AF_BOX_FRACTION) {
+  if (!roi || !(fraction > 0)) return null;
+  const s = Math.min(fraction, 1);
+  const cx = (roi.x0 + roi.x1) / 2, cy = (roi.y0 + roi.y1) / 2;
+  const x0 = Math.min(Math.max(cx - s / 2, 0), 1 - s);
+  const y0 = Math.min(Math.max(cy - s / 2, 0), 1 - s);
+  return { x0, y0, x1: x0 + s, y1: y0 + s };
+}
+
 const validBox = (roi) => roi
   && Object.values(roi).every((v) => Number.isFinite(v))
   && roi.x1 > roi.x0 && roi.y1 > roi.y0 && roi.x0 >= 0 && roi.y0 >= 0 && roi.x1 <= 1.001 && roi.y1 <= 1.001

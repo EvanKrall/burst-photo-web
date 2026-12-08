@@ -39,7 +39,7 @@ const searchDistance = Number(args.search ?? 64);
 const roi = args.roi ? Object.fromEntries(['x0', 'y0', 'x1', 'y1'].map((k, i) => [k, Number(String(args.roi).split(',')[i])])) : null;
 const extraIdxs = args.extra ? String(args.extra).split(',').map(Number).filter((v) => Number.isInteger(v)) : [];
 const afroi = !!args.afroi;
-const afExpand = Number(args.afexpand ?? 0.12); // min scoring-box fraction (app parity); 0 = raw AF box
+const afExpand = Number(args.afexpand ?? 0.12); // fixed scoring-box fraction (app parity); 0 = raw AF box
 const names = Array.from({ length: count }, (_, i) => `${prefix}${String(first + i).padStart(2, '0')}.${ext}`);
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -161,18 +161,14 @@ try {
       const cBuf = await fetch(`/nef/${names[centerIdx]}`).then((r) => r.arrayBuffer());
       afRoi = await detectAfAreaRoi(names[centerIdx], new Blob([cBuf]));
       if (afRoi && afExpand > 0) {
-        // grow each dimension to at least afExpand of the frame (app parity)
-        const grow = (lo, hi) => {
-          const c = (lo + hi) / 2;
-          let a = c - Math.max((hi - lo) / 2, afExpand / 2);
-          let b = c + Math.max((hi - lo) / 2, afExpand / 2);
-          if (a < 0) { b -= a; a = 0; }
-          if (b > 1) { a -= b - 1; b = 1; }
-          return [Math.max(0, a), Math.min(1, b)];
-        };
-        const [gx0, gx1] = grow(afRoi.x0, afRoi.x1);
-        const [gy0, gy1] = grow(afRoi.y0, afRoi.y1);
-        afRoi = { x0: gx0, y0: gy0, x1: gx1, y1: gy1 };
+        // fixed-size box (afExpand of frame per dimension) centered on the AF
+        // point — app parity (fixedAfBox in af_area.js); recorded AF box size
+        // is a camera setting, not subject information. 0 = raw AF box.
+        const s = Math.min(afExpand, 1);
+        const cx = (afRoi.x0 + afRoi.x1) / 2, cy = (afRoi.y0 + afRoi.y1) / 2;
+        const x0 = Math.min(Math.max(cx - s / 2, 0), 1 - s);
+        const y0 = Math.min(Math.max(cy - s / 2, 0), 1 - s);
+        afRoi = { x0, y0, x1: x0 + s, y1: y0 + s };
       }
       if (afRoi) {
         const ra = analyzeReferenceSharpness(frames, { roi: afRoi });
@@ -244,7 +240,7 @@ try {
       console.log(`  -> ${s.switched ? `SWITCHED to f${s.refIdx}` : `kept center f${s.baselineIdx}`}`);
     }
     if (afroi) {
-      console.log(`\nAF area (from center frame ${namesOf(out.analysis.centerIdx)}, min-size ${out.afExpand} for scoring): ${out.afRoi ? JSON.stringify(out.afRoi) : 'none detected'}`);
+      console.log(`\nAF area (from center frame ${namesOf(out.analysis.centerIdx)}, fixed ${out.afExpand} box for scoring): ${out.afRoi ? JSON.stringify(out.afRoi) : 'none detected'}`);
       if (out.afAnalysis) {
         console.log(`ROI sharpness: roiUsed=${out.afAnalysis.roiUsed} pick=f${out.afAnalysis.bestIdx} (${namesOf(out.afAnalysis.bestIdx)}) patches=${out.afAnalysis.patches} informative=${out.afAnalysis.informative}`);
         console.log('  ' + out.afAnalysis.scores.map((s) => `f${s.idx} ×${s.ratio.toFixed(2)}`).join(' '));

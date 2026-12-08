@@ -327,9 +327,10 @@ the subject (measured on a real owl burst: the globally-worst frame was
 subject-sharpest, and aligning to it cut subject-area field variation by
 ~23%). When the maker notes carry an AF area/point (Nikon box, or a
 Fujifilm focus point turned into a 12% box), the pick therefore also ranks
-patches inside that area (grown to at least 12% of the frame for scoring —
-a raw AF box is a few tiles across, with patch size adapted down to keep
-enough paired patches), the subject pick joins the trial as a third
+patches inside a fixed 12%-of-frame box centered on the AF point for
+scoring (the recorded AF box size is a camera setting, not subject
+information — and is often a few tiles across — with patch size adapted
+down to keep enough paired patches), the subject pick joins the trial as a third
 candidate, and the trial scores alignment-field *variation* inside the
 subject rect (in a small rect the matcher usually locks for every
 candidate; variation is the discriminating signal). The inspector's

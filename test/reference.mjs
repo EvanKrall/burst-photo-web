@@ -4,7 +4,7 @@
 // a sharp texture, box-blurred variants (motion blur), and a brightness-
 // scaled twin. No GPU needed.
 import { sampleFrameSharpness, sampleFrameSharpnessRoi, analyzeReferenceSharpness } from '../src/reference_frame.js';
-import { afRoiFromTags, FUJI_AF_BOX_FRACTION } from '../src/af_area.js';
+import { afRoiFromTags, fixedAfBox, FUJI_AF_BOX_FRACTION } from '../src/af_area.js';
 import { alignmentRoughness } from '../src/viz.js';
 import { pickTrialProbes } from '../src/inspect.js';
 
@@ -365,6 +365,22 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
     'Canon:ValidAFPoints': 0,
   });
   check('AF tags: Canon manual focus (no valid point) → null', manual === null);
+
+  // fixedAfBox: recorded AF box size is a camera setting, not subject info —
+  // scoring always uses a fixed 12% box centered on the AF center
+  const tiny = fixedAfBox({ x0: 0.543, y0: 0.400, x1: 0.566, y1: 0.435 }); // Nikon owl AF box
+  check('fixedAfBox: tiny AF box → 12% box at its center',
+    tiny && close((tiny.x0 + tiny.x1) / 2, (0.543 + 0.566) / 2) && close(tiny.x1 - tiny.x0, 0.12)
+    && close(tiny.y1 - tiny.y0, 0.12), JSON.stringify(tiny));
+  const large = fixedAfBox({ x0: 0.2, y0: 0.2, x1: 0.8, y1: 0.9 });
+  check('fixedAfBox: oversized recorded box shrinks to 12% at its center',
+    large && close((large.x0 + large.x1) / 2, 0.5) && close((large.y0 + large.y1) / 2, 0.55)
+    && close(large.x1 - large.x0, 0.12), JSON.stringify(large));
+  const edgeBox = fixedAfBox({ x0: 0.97, y0: 0.01, x1: 0.99, y1: 0.03 });
+  check('fixedAfBox: shifts inward at edges, size preserved',
+    edgeBox && close(edgeBox.x1, 1) && close(edgeBox.y0, 0) && close(edgeBox.x1 - edgeBox.x0, 0.12),
+    JSON.stringify(edgeBox));
+  check('fixedAfBox: null roi → null', fixedAfBox(null) === null && fixedAfBox(undefined) === null);
 }
 
 // --- trial probes: spread, candidate-free, deterministic

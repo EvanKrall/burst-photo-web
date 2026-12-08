@@ -31,6 +31,9 @@
 //   repeated steps coalesce into one pending move that is applied when the render finishes.
 
 import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, lkrMotionAt as lkrMotionAtWrap, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap } from './viz.js';
+import { developBayer } from './raw.js';
+import { segmentSubject } from './segment.js';
+import { fixedAfBox } from './af_area.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
 // View modes that visualize the block-matching alignment grids (the alignment
@@ -140,6 +143,7 @@ export class InspectorUI {
       refine: $('inspRefine'),
       refineAllWrap: $('inspRefineAllWrap'),
       refineAll: $('inspRefineAll'),
+      maskSubject: $('inspMaskSubject'),
     };
     // fresh view: no merged result yet (the Merged tab is revealed by setMerged; the DOM
     // elements persist across inspections, so re-hide it here)
@@ -165,13 +169,21 @@ export class InspectorUI {
       matchExposure: true,
       anchor: null, // {u, v, tileX, tileY} | null
       anchorManual: false,
-      roi: initialRoi || { x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }, // default subject area: centered half
+      // Subject source, most-recent-wins: 'mask' (SlimSAM subject mask — the
+      // auto-segmentation at load, or the user's click-to-segment) scores
+      // inside the mask; 'box' (dragged rect, AF box, or the centered-half
+      // default) scores inside state.roi; 'none' after clearing. state.roi
+      // always mirrors the effective box (mask bbox in mask mode) so crop
+      // merge and the AF button keep working unchanged.
+      subjectSource: session.subjectMask ? 'mask' : 'box',
+      roi: (session.subjectMask?.bbox ? { ...session.subjectMask.bbox } : null) || initialRoi || { x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }, // default subject area: centered half
       roiTouched: false, // set once the user edits the area themselves (blocks late AF-area results)
       sortMode: 0,
       zoom: 1,
       renderedInfo: '',
       refineInfo: null, // manual refinement progress/result (survives re-renders)
       refineMode: false, // "Refine alignment" toggle: clicks re-align instead of anchoring
+      maskMode: false,   // "Mask subject" toggle: clicks segment the object at the point (SlimSAM)
       cropMerge: false, // "Crop to subject": merge only the subject area (needs a box)
     };
     this.refining = false; // a refinement flood fill is running (button disabled meanwhile)
@@ -336,14 +348,21 @@ export class InspectorUI {
     this.updateMergeBar();
   }
 
+  /** True when scores should be computed inside the subject mask (most-recent source wins). */
+  subjectIsMask() {
+    return this.state.subjectSource === 'mask' && !!this.session.subjectMask;
+  }
+
   refreshScores() {
     this.diffScores = new Map();
     this.alignScores = new Map();
+    const useMask = this.subjectIsMask();
+    const hasSubject = useMask || this.state.roi;
     for (const f of this.session.comparisonFrames()) {
-      if (this.state.roi) {
-        const d = this.session.roiDiffScore(f.idx, this.state.roi);
+      if (hasSubject) {
+        const d = useMask ? this.session.roiDiffScoreMask(f.idx) : this.session.roiDiffScore(f.idx, this.state.roi);
         if (d != null) this.diffScores.set(f.idx, d);
-        const a = this.session.alignmentVariation(f.idx, this.state.roi);
+        const a = useMask ? this.session.alignmentVariationMask(f.idx) : this.session.alignmentVariation(f.idx, this.state.roi);
         if (a != null) this.alignScores.set(f.idx, a);
       }
     }
@@ -352,8 +371,14 @@ export class InspectorUI {
       const a = this.alignScores.get(idx);
       row.diffScore.textContent = d != null ? d.toFixed(1) : '–';
       row.diffScore.classList.toggle('none', d == null);
+      row.diffScore.title = useMask
+        ? 'Mean difference to the reference inside the subject mask (lower = more similar)'
+        : 'Mean difference to the reference inside the subject area (lower = more similar)';
       row.alignScore.textContent = a != null ? a.toFixed(2) : '–';
       row.alignScore.classList.toggle('none', a == null);
+      row.alignScore.title = useMask
+        ? 'Variation of the alignment field inside the subject mask, in level-0 pixels (lower = cleaner mapping)'
+        : 'Variation of the alignment field inside the subject area, in level-0 pixels (lower = cleaner mapping)';
     }
     this.rebuildOrder();
   }
@@ -468,8 +493,21 @@ export class InspectorUI {
     // selected frame's alignment starting at the clicked tile, instead of setting the anchor
     el.refine.addEventListener('click', () => {
       this.state.refineMode = !this.state.refineMode;
+      if (this.state.refineMode) this.state.maskMode = false; // click modes are exclusive
       el.refine.classList.toggle('active', this.state.refineMode);
+      el.maskSubject?.classList.toggle('active', this.state.maskMode);
       this.refreshToolbar(); // shows/hides the all-frames scope checkbox with the mode
+      this.refreshStatsBar();
+    }, { signal });
+    // click-to-segment mode: clicks segment the object at the point (SlimSAM)
+    // and make it the subject (scores/overlay follow the mask until a box is
+    // drawn or re-applied). The prompt point is in reference-frame fractions.
+    el.maskSubject?.addEventListener('click', () => {
+      this.state.maskMode = !this.state.maskMode;
+      if (this.state.maskMode) this.state.refineMode = false; // click modes are exclusive
+      el.maskSubject.classList.toggle('active', this.state.maskMode);
+      el.refine.classList.toggle('active', this.state.refineMode);
+      this.refreshToolbar();
       this.refreshStatsBar();
     }, { signal });
     el.colHead.addEventListener('click', (e) => {
@@ -553,6 +591,10 @@ export class InspectorUI {
       const rect = this.fittedRect();
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
+      if (this.state.maskMode) {
+        this.segmentAt(u, v);
+        return;
+      }
       if (this.state.refineMode) {
         this.refineAt(u, v);
         return;
@@ -929,6 +971,10 @@ export class InspectorUI {
     if (carried.roi !== undefined) {
       s.roi = carried.roi;
       s.roiTouched = !!carried.roiTouched;
+      // the new session has no mask of its own (explicit re-reference skips
+      // auto-segmentation), so a carried 'mask' source falls back to scoring
+      // the carried bbox as a box (subjectIsMask guards on the mask existing)
+      s.subjectSource = carried.subjectSource ?? (s.roi ? 'box' : 'none');
       this.el.clearRoi.hidden = !s.roi;
     }
     if (carried.anchor !== undefined) {
@@ -1148,7 +1194,22 @@ export class InspectorUI {
     this.el.setAfRoi.hidden = !roi;
     if (!roi || this.aborted) return false;
     if (this.state.roiTouched) return false;
+    if (this.subjectIsMask()) {
+      // The auto-segmented subject mask (derived from this same AF area) is
+      // the most recent subject — keep it (and its bbox as state.roi); scores
+      // stay mask-based. The anchor still follows the subject center.
+      if (!this.state.anchorManual && this.state.roi) {
+        this.state.anchor = this.sceneAnchor((this.state.roi.x0 + this.state.roi.x1) / 2, (this.state.roi.y0 + this.state.roi.y1) / 2);
+        this.refreshToolbar();
+      }
+      this.refreshScores();
+      this.drawOverlay();
+      this.scheduleRender();
+      this.updateMergeBar();
+      return true;
+    }
     this.state.roi = roi;
+    this.state.subjectSource = 'box';
     // programmatic update: the user still has not touched the area (and the anchor
     // follows it until taken manually)
     this.el.clearRoi.hidden = false;
@@ -1163,8 +1224,75 @@ export class InspectorUI {
     return true;
   }
 
+  /**
+   * Make a subject mask the effective subject (most-recent-wins): scores and
+   * the overlay switch to the mask; state.roi becomes its bbox (crop merge
+   * and the box outline follow the bbox). Counts as a user edit unless
+   * `fromUser` is false (the auto-segmentation at load goes through the
+   * constructor instead, so this is only called for click-to-segment).
+   */
+  applySubjectMask(seg) {
+    if (!seg || this.aborted) return false;
+    this.session.subjectMask = seg;
+    this.state.subjectSource = 'mask';
+    this.state.roiTouched = true; // user edit: block late AF-area results
+    this._maskTintEl = null;  // rebuild the overlay tint lazily
+    if (seg.bbox) this.state.roi = { ...seg.bbox };
+    this.el.clearRoi.hidden = !this.state.roi;
+    if (!this.state.anchorManual && this.state.roi) {
+      this.state.anchor = this.sceneAnchor((this.state.roi.x0 + this.state.roi.x1) / 2, (this.state.roi.y0 + this.state.roi.y1) / 2);
+      this.refreshToolbar();
+    }
+    this.refreshScores();
+    this.drawOverlay();
+    this.scheduleRender();
+    this.updateMergeBar();
+    this.refreshStatsBar();
+    return true;
+  }
+
+  /** Click-to-segment ("Mask subject" mode): segment the object at (u, v) on the reference frame. */
+  async segmentAt(u, v) {
+    if (this._segmenting || this.aborted) return;
+    this._segmenting = true;
+    const runId = (this._segmentRun = (this._segmentRun ?? 0) + 1);
+    this.el.spinner.textContent = 'segmenting subject…';
+    this.el.spinner.hidden = false;
+    try {
+      const refFrame = this.session.framesIn[this.session.refIdx];
+      const dev = await developBayer(refFrame, { demosaic: 'half-size' });
+      const segW = 1024;
+      const segH = Math.max(1, Math.round(segW * dev.height / dev.width));
+      const small = downsampleRGBA(dev.rgba, dev.width, dev.height, segW, segH);
+      const box = fixedAfBox({ x0: u, y0: v, x1: u, y1: v });
+      const seg = await segmentSubject({ rgba: small.rgba, width: segW, height: segH }, { cx: u, cy: v, box });
+      if (this.aborted || runId !== this._segmentRun) return;
+      if (!seg) {
+        this.state.refineInfo = 'segmentation failed — keeping the current subject';
+        this.refreshStatsBar();
+        return;
+      }
+      this.applySubjectMask(seg);
+      this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
+      this.refreshStatsBar();
+    } catch (err) {
+      console.warn('click-to-segment failed:', err);
+      if (!this.aborted && runId === this._segmentRun) {
+        this.state.refineInfo = 'segmentation failed — keeping the current subject';
+        this.refreshStatsBar();
+      }
+    } finally {
+      if (runId === this._segmentRun) {
+        this._segmenting = false;
+        this.el.spinner.hidden = true;
+        this.el.spinner.textContent = 'rendering…';
+      }
+    }
+  }
+
   setRoi(roi) {
     this.state.roi = roi;
+    this.state.subjectSource = roi ? 'box' : 'none'; // a user box (or clearing) is the most recent subject
     this.state.roiTouched = true; // user edit: block late AF-area results
     this.el.clearRoi.hidden = !roi;
     // while the user has not taken manual control of the anchor, it follows the subject area
@@ -1399,6 +1527,7 @@ export class InspectorUI {
     el.alignScaleLabel.textContent = `±${Math.round(this.state.alignManualScale)} px`;
     // the all-frames scope only means something while refinement mode is on
     el.refineAllWrap.hidden = !this.state.refineMode;
+    el.maskSubject?.classList.toggle('active', this.state.maskMode);
   }
 
   // ---------------------------------------------------------------- rendering
@@ -1551,6 +1680,29 @@ export class InspectorUI {
     if (this.el.zoomBadge.style.bottom !== badgeBottom) this.el.zoomBadge.style.bottom = badgeBottom;
   }
 
+  /** Pre-rendered red-tint canvas of the current subject mask (cached per mask object). */
+  _maskTintCanvas() {
+    const seg = this.session.subjectMask;
+    const data = seg?.mask ?? seg?.data;
+    if (!seg || !data || !seg.width || !seg.height) return null;
+    if (this._maskTintSource === seg && this._maskTintEl) return this._maskTintEl;
+    const cv = document.createElement('canvas');
+    cv.width = seg.width;
+    cv.height = seg.height;
+    const cctx = cv.getContext('2d');
+    const img = cctx.createImageData(seg.width, seg.height);
+    for (let i = 0; i < seg.width * seg.height; i++) {
+      if (data[i]) {
+        const o = i * 4;
+        img.data[o] = 255; img.data[o + 1] = 60; img.data[o + 2] = 50; img.data[o + 3] = 255;
+      }
+    }
+    cctx.putImageData(img, 0, 0);
+    this._maskTintSource = seg;
+    this._maskTintEl = cv;
+    return cv;
+  }
+
   drawOverlay(liveRect = null, rectOverride = null) {
     const wrap = this.el.imageWrap;
     this.positionOverlay();
@@ -1565,6 +1717,18 @@ export class InspectorUI {
     // full-image-extent geometry shifts by the wrap's scroll offset;
     // rectOverride is the prospective-zoom rect during gesture/wheel previews
     const rect = rectOverride || { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
+
+    // subject mask fill (when the mask is the effective subject): translucent
+    // red tint over the segmented subject, under the bbox stroke below
+    if (this.subjectIsMask() && !liveRect) {
+      const tint = this._maskTintCanvas();
+      if (tint) {
+        ctx.save();
+        ctx.globalAlpha = 0.45;
+        ctx.drawImage(tint, rect.x, rect.y, rect.w, rect.h);
+        ctx.restore();
+      }
+    }
 
     // committed subject area: box boundary only (color from the toolbar setting), no
     // darkened surround — the photo views must stay readable inside and outside the box
@@ -2066,9 +2230,11 @@ export class InspectorUI {
     const calibrating = s.mode === 'difference' && s.diffShared && s.matchExposure && !this.session.calibrated;
     const calibText = calibrating ? ` · measuring shared scale… ${this.session.calibrationProgress}/${this.session.comparisonFrames().length}` : '';
     this.el.statsLine.textContent = stats + calibText;
-    const actions = s.refineMode
-      ? 'REFINE MODE: click = re-align from the clicked tile (flood fill)'
-      : 'click = anchor, drag = subject area';
+    const actions = s.maskMode
+      ? 'MASK MODE: click = segment the object there as the subject'
+      : s.refineMode
+        ? 'REFINE MODE: click = re-align from the clicked tile (flood fill)'
+        : 'click = anchor, drag = subject area';
     const refineText = s.refineInfo ? ` · ${s.refineInfo}` : '';
     this.el.infoLine.textContent = [s.renderedInfo, anchorText].filter(Boolean).join('')
       + refineText

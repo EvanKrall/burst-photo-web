@@ -395,6 +395,41 @@ try {
   const mergeAfterExclude = await page.evaluate(() => document.getElementById('actionBtn').textContent);
   check('merge counts excluded frame', /Merge 3 of 4 images/.test(mergeAfterExclude), mergeAfterExclude);
 
+  // ---- subject mask: applying a mask switches scores to mask mode; drawing a
+  // box afterwards (setRoi) overrides it again (most-recent-wins) ----
+  const maskCheck = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const MW = 256, MH = 256;
+    const data = new Uint8Array(MW * MH);
+    for (let y = 0; y < MH; y++) {
+      for (let x = 0; x < MW; x++) {
+        const dx = (x / MW - 0.5) / 0.22, dy = (y / MH - 0.5) / 0.22;
+        if (dx * dx + dy * dy <= 1) data[y * MW + x] = 1;
+      }
+    }
+    const firstRow = insp.rows.get(insp.session.comparisonFrames()[0].idx);
+    const seg = { mask: data, width: MW, height: MH, bbox: { x0: 0.28, y0: 0.28, x1: 0.72, y1: 0.72 }, coverage: 0.15, score: 1 };
+    insp.applySubjectMask(seg);
+    const afterMask = {
+      source: insp.state.subjectSource,
+      roi: insp.state.roi,
+      diffTitle: firstRow?.diffScore.title,
+      diffScores: [...insp.diffScores.values()].length,
+      alignScores: [...insp.alignScores.values()].length,
+    };
+    insp.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 });
+    const afterBox = { source: insp.state.subjectSource, diffTitle: firstRow?.diffScore.title };
+    return { afterMask, afterBox };
+  });
+  check('subject mask: applySubjectMask switches scores to the mask',
+    maskCheck.afterMask.source === 'mask' && /subject mask/.test(maskCheck.afterMask.diffTitle ?? '')
+    && maskCheck.afterMask.diffScores > 0 && maskCheck.afterMask.alignScores > 0
+    && Math.abs(maskCheck.afterMask.roi.x0 - 0.28) < 1e-9,
+    JSON.stringify(maskCheck.afterMask));
+  check('subject mask: a drawn box overrides the mask (most-recent-wins)',
+    maskCheck.afterBox.source === 'box' && /subject area/.test(maskCheck.afterBox.diffTitle ?? ''),
+    JSON.stringify(maskCheck.afterBox));
+
   // ---- designate a different frame as the reference ----
   // the "Make reference" button must be disabled while the reference itself is selected
   await page.evaluate(() => {

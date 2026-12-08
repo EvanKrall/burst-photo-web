@@ -376,7 +376,8 @@ function carriedInspectionState() {
   const s = inspector.state;
   return {
     excluded: new Set(s.excluded),
-    roi: s.roi,
+    roi: s.roi, // in mask mode this is the mask bbox (see InspectorUI.applySubjectMask)
+    subjectSource: s.subjectSource,
     roiTouched: s.roiTouched,
     anchor: s.anchor ? { u: s.anchor.u, v: s.anchor.v } : null,
     anchorManual: s.anchorManual,
@@ -574,6 +575,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       setProgress(p.total > 1 ? p.frame / p.total : 1, `aligning ${p.frame}/${p.total}`);
       if (p.ms !== undefined) log(`aligned ${p.frame}/${p.total} — ${p.ms.toFixed(0)} ms`);
     });
+    if (subjectMask) session.subjectMask = subjectMask; // inspector scores/overlay use it (most-recent subject)
     if (session.refSelection) {
       const s = session.refSelection;
       const scoreOf = (idx) => s.results.find((r) => r.idx === idx)?.score;

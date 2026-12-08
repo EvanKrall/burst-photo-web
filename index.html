@@ -131,8 +131,8 @@
     .insp-ctl { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: #8a929c; }
     .insp-ctl input[type="range"] { width: 110px; }
     .insp-ctl input[type="checkbox"] { accent-color: #4a9eff; }
-    #inspClearAnchor, #inspSetAfRoi, #inspClearRoi, #inspRefine { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
-    #inspRefine.active { background: #1c4e80; color: #fff; font-weight: 600; }
+    #inspClearAnchor, #inspSetAfRoi, #inspClearRoi, #inspRefine, #inspMaskSubject { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
+    #inspRefine.active, #inspMaskSubject.active { background: #1c4e80; color: #fff; font-weight: 600; }
     #inspRefine:disabled { opacity: 0.4; cursor: default; }
     #inspRoiColor { font-size: 0.75rem; }
     #inspMain { flex: 1; display: flex; min-height: 0; position: relative; }
@@ -447,6 +447,7 @@
           <label class="insp-ctl" id="inspSrControls" hidden title="Super-res diagnostic planes (Contribution / Weights / Σ Weights): linear brightness renders the weight magnitudes honestly (default). Gamma 1/2.2 lifts near-zero weights so keep/discard holes stay visible, but it flattens the Jacobian dimming you're trying to read.">
             <input type="checkbox" id="inspSrGamma"> γ 1/2.2</label>
           <button id="inspRefine" title="Manual refinement mode: click the image in ANY view to re-align the area around the clicked tile. The clicked tile searches near its current alignment for a better match, then the fix spreads outward over neighboring tiles (each searching close to its neighbor's new alignment). The fill stops at tiles whose existing alignment is already better — typically just one moved object gets fixed.">Refine alignment</button>
+          <button id="inspMaskSubject" title="Mask subject mode: click a point on the image to segment the object there with SlimSAM and make it the subject — the diff/align scores then run inside the mask (shown tinted) until you draw a box or clear the subject, which overrides it. The point is taken on the reference frame (warped/reference-aligned views are exact; the Original view is approximate).">Mask subject</button>
           <label class="insp-ctl" id="inspRefineAllWrap" hidden title="Refine every comparison frame from the clicked tile — each frame's fill runs independently and only keeps tiles that genuinely improve">
             <input type="checkbox" id="inspRefineAll">all frames</label>
           <button id="inspClearAnchor" hidden>Clear anchor</button>

@@ -335,6 +335,68 @@ export function alignmentVariationInRoi(texels, alignmentWidth, alignmentHeight,
   return sum / tiles.length;
 }
 
+/**
+ * Mask membership at frame fraction (fx, fy): nearest mask pixel > 0.
+ * mask: {data|mask: Uint8Array-like, width, height} in frame fractions.
+ */
+export function maskAt(mask, fx, fy) {
+  if (!mask || !(fx >= 0 && fx < 1) || !(fy >= 0 && fy < 1)) return false;
+  const data = mask.data ?? mask.mask;
+  if (!data || !mask.width || !mask.height) return false;
+  const x = Math.min(mask.width - 1, Math.floor(fx * mask.width));
+  const y = Math.min(mask.height - 1, Math.floor(fy * mask.height));
+  return data[y * mask.width + x] > 0;
+}
+
+/**
+ * Alignment-field variation inside a subject MASK (the mask analogue of
+ * alignmentVariationInRoi): tiles whose centers fall inside the mask,
+ * per-axis median shift, mean per-tile deviation magnitude (level-0 px).
+ * Returns null when fewer than 4 tiles fall inside the mask.
+ */
+export function alignmentVariationInMask(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                                          mask, frameWidth, frameHeight, padX, padY) {
+  if (!texels || texels.length < alignmentWidth * alignmentHeight * 2) return null;
+  const halfTile = tileSize / 2;
+  const tiles = [];
+  for (let ty = 0; ty < alignmentHeight; ty++) {
+    for (let tx = 0; tx < alignmentWidth; tx++) {
+      // tile center in unpadded level-0 px → frame fraction (same geometry as the ROI helper)
+      const cxL0 = (tx + 1) * halfTile - padX / downscaleFactor;
+      const cyL0 = (ty + 1) * halfTile - padY / downscaleFactor;
+      const fx = (cxL0 * downscaleFactor) / frameWidth;
+      const fy = (cyL0 * downscaleFactor) / frameHeight;
+      if (!maskAt(mask, fx, fy)) continue;
+      const i = (ty * alignmentWidth + tx) * 2;
+      tiles.push([texels[i], texels[i + 1]]);
+    }
+  }
+  if (tiles.length < 4) return null;
+  const medX = medianOfSorted(tiles.map((t) => t[0]).sort((a, b) => a - b));
+  const medY = medianOfSorted(tiles.map((t) => t[1]).sort((a, b) => a - b));
+  let sum = 0;
+  for (const [dx, dy] of tiles) sum += Math.hypot(dx - medX, dy - medY);
+  return sum / tiles.length;
+}
+
+/**
+ * Mean of a flat values grid (e.g. the inspector's diff192 downsample) over
+ * cells whose centers fall inside the mask; null when no cell qualifies.
+ */
+export function diffScoreInMask(values, width, height, mask) {
+  if (!values || !width || !height) return null;
+  let sum = 0, count = 0;
+  for (let y = 0; y < height; y++) {
+    const fy = (y + 0.5) / height;
+    for (let x = 0; x < width; x++) {
+      if (!maskAt(mask, (x + 0.5) / width, fy)) continue;
+      sum += values[y * width + x];
+      count++;
+    }
+  }
+  return count ? sum / count : null;
+}
+
 /** Normalize + validate a ROI rect given as fractions; null when too small to score. */
 export function normalizeRoi(roi) {
   const x0 = Math.min(roi.x0, roi.x1), x1 = Math.max(roi.x0, roi.x1);

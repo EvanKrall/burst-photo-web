@@ -340,8 +340,16 @@ point on the center frame (SlimSAM-77 in-browser via transformers.js,
 ~14 MB of weights downloaded once from Hugging Face and cached) and the
 ranking runs over patches inside the mask (≥50% coverage), with the trial
 rect = mask bbox grown to ≥12% — the mask tracks the subject wherever it
-sits in the frame; any failure falls back to the AF-box ranking.
-`test/tools/reference_bench.mjs --afroi` reproduces this on a real burst
+sits in the frame; any failure falls back to the AF-box ranking. In the
+inspector the mask is drawn tinted over the image, and the diff/align
+scores run inside it (instead of the subject box) whenever the mask is the
+most recently set subject: the auto-segmentation at load sets it first;
+dragging a box overrides it (box wins, crop-to-subject follows the box);
+the toolbar's *Mask subject* toggle re-segments at a clicked point (on the
+reference frame, so warped/reference views are exact) and makes the new
+mask the subject again — most-recent-wins in both directions, with *Clear
+subject* (Esc) turning both off. `test/tools/reference_bench.mjs --afroi`
+reproduces this on a real burst
 (global trial, AF trial, and full center/pick/extra inspections).
 
 **Input formats**: everything flashraw decodes — DNG, NEF/NRW, ARW/SR2/SRF/ARQ,

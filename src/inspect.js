@@ -29,7 +29,7 @@ import {
   computeFrequencyMismatch, frequencyMismatchWeight, buildSrMaskRefState, computeSrTrust,
 } from './burst/trust.js';
 import {
-  alignmentStats, alignmentRoughness, alignmentVariationInRoi, normalizeRoi,
+  alignmentStats, alignmentRoughness, alignmentVariationInRoi, alignmentVariationInMask, diffScoreInMask, normalizeRoi,
   brightnessMatchValues, robustBrightnessMatchValues, medianOfSorted,
   downsampleValues, grayBitmapFromValues, rgbaFromPackedU32, downsampleU16, downsampleRGBA, downsampleRGBAWindow,
   renderLkrMotionField, renderLkrWeights, lkrMotionAt as lkrMotionAtWrap,
@@ -331,6 +331,10 @@ export class InspectionSession {
     this.refMax = 0;
     this.refPooledMean = 0;
 
+    this.subjectMask = null;      // SlimSAM subject mask {mask|data, width, height, bbox} in reference-frame
+                                  // fractions (set by main.js after the auto segmentation, or by the
+                                  // inspector's click-to-segment UI); null when unavailable
+
     this.gridBuffers = new Map(); // idx -> GPUBuffer with the alignment grid (array<vec2<i32>>)
     this.zeroGrid = null;
     this._refL0 = null;           // retained pyramid level-0 plane of the reference (manual refinement)
@@ -410,6 +414,22 @@ export class InspectionSession {
    * Mean brightness-matched absolute difference inside the ROI, from the calibration pass's
    * 192-px difference downsample (lower = more similar to the reference); null until calibrated.
    */
+  /** Mask alignment-variation score (subject mask instead of a rect); null without a mask/too few tiles. */
+  alignmentVariationMask(idx) {
+    const f = this.frame(idx);
+    if (!f || f.isRef || !this.subjectMask) return null;
+    return alignmentVariationInMask(f.texels, this.tileInfo.w, this.tileInfo.h, this.tileInfo.tileSize,
+      this.tileInfo.downscale, this.subjectMask, this.width, this.height, this.padX, this.padY);
+  }
+
+  /** Mean brightness-matched difference inside the subject mask; null until calibrated/without a mask. */
+  roiDiffScoreMask(idx) {
+    const data = this.frameData.get(idx);
+    if (!data || !this.subjectMask) return null;
+    const d = data.diff192;
+    return diffScoreInMask(d.values, d.width, d.height, this.subjectMask);
+  }
+
   roiDiffScore(idx, roi) {
     const data = this.frameData.get(idx);
     if (!data) return null;

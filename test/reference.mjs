@@ -5,7 +5,7 @@
 // scaled twin. No GPU needed.
 import { sampleFrameSharpness, sampleFrameSharpnessRoi, analyzeReferenceSharpness } from '../src/reference_frame.js';
 import { afRoiFromTags, fixedAfBox, FUJI_AF_BOX_FRACTION } from '../src/af_area.js';
-import { alignmentRoughness } from '../src/viz.js';
+import { alignmentRoughness, alignmentVariationInMask, diffScoreInMask } from '../src/viz.js';
 import { pickTrialProbes } from '../src/inspect.js';
 
 let failures = 0;
@@ -416,6 +416,47 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
     edgeBox && close(edgeBox.x1, 1) && close(edgeBox.y0, 0) && close(edgeBox.x1 - edgeBox.x0, 0.12),
     JSON.stringify(edgeBox));
   check('fixedAfBox: null roi → null', fixedAfBox(null) === null && fixedAfBox(undefined) === null);
+}
+
+// --- mask scoring helpers (viz): variation/diff inside a subject mask
+{
+  // 8x8 tile grid: left half constant shift (1,0), right half alternating —
+  // variation inside the left-half mask is 0, in the right half is large.
+  const gw = 8, gh = 8;
+  const tex = new Int32Array(gw * gh * 2);
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+    const i = (y * gw + x) * 2;
+    if (x < 4) { tex[i] = 1; tex[i + 1] = 0; }
+    else { tex[i] = (x + y) % 2 ? 3 : -1; tex[i + 1] = (x * y) % 3; }
+  }
+  const MW = 200, MH = 200;
+  const leftMask = { width: MW, height: MH, data: new Uint8Array(MW * MH) };
+  for (let y = 0; y < MH; y++) for (let x = 0; x < MW / 2; x++) leftMask.data[y * MW + x] = 1;
+  const rightMask = { width: MW, height: MH, data: new Uint8Array(MW * MH) };
+  for (let y = 0; y < MH; y++) for (let x = MW / 2; x < MW; x++) rightMask.data[y * MW + x] = 1;
+  // tileSize 16 l0-px, downscale 2, frame 128x128, no padding: tile centers
+  // at fractions (tx+1)/8 — left mask (x<0.5) holds tx 0..2 (constant region)
+  const vLeft = alignmentVariationInMask(tex, gw, gh, 16, 2, leftMask, 128, 128, 0, 0);
+  const vRight = alignmentVariationInMask(tex, gw, gh, 16, 2, rightMask, 128, 128, 0, 0);
+  check('mask variation: constant-shift mask region scores 0',
+    vLeft === 0, `left=${vLeft} right=${vRight}`);
+  check('mask variation: alternating region scores high',
+    vRight != null && vRight > 0.5, `right=${vRight}`);
+  const tinyMask = { width: 16, height: 16, data: new Uint8Array(16 * 16) };
+  tinyMask.data[0] = 1;
+  check('mask variation: <4 tiles in mask → null',
+    alignmentVariationInMask(tex, gw, gh, 16, 2, tinyMask, 128, 128, 0, 0) === null);
+
+  const vals = new Float32Array(100);
+  for (let i = 0; i < 100; i++) vals[i] = i; // 10x10 ramp: left-half mean 47, right-half 52
+  const dLeft = diffScoreInMask(vals, 10, 10, leftMask);
+  const dRight = diffScoreInMask(vals, 10, 10, rightMask);
+  check('mask diff: left-half mean of ramp',
+    dLeft != null && Math.abs(dLeft - 47) < 1e-9, `left=${dLeft}`);
+  check('mask diff: right-half mean of ramp',
+    dRight != null && Math.abs(dRight - 52) < 1e-9, `right=${dRight}`);
+  check('mask diff: empty mask → null',
+    diffScoreInMask(vals, 10, 10, { width: 4, height: 4, data: new Uint8Array(16) }) === null);
 }
 
 // --- trial probes: spread, candidate-free, deterministic

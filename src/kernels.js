@@ -429,25 +429,28 @@ fn find_best_tile_alignment(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 // ============================================ refine_tile_alignment
 // Manual alignment refinement (alignment inspector): one invocation per batch entry
-// finds the best level-0 L1 alignment within ±search_dist of a per-entry search
-// center — the clicked tile's current alignment (seed, larger radius) or a flood-fill
-// neighbor's freshly found alignment (flood, small radius). Also reports the L1
-// difference at the tile's prior alignment, so the caller can reject moves that would
-// make the tile worse (the flood-fill stop condition). Tile geometry matches
-// compute_tile_differences: tile (ix, iy) at level-0 origin (ix·tile/2, iy·tile/2),
-// L1 on level 0 (the pyramid uses SSD only on coarser levels), out-of-frame
-// comparison pixels contribute the same 2·FLOAT16_MIN_VAL penalty.
-// Params: level_w, level_h, tile_size, search_dist, count
+// searches the level-0 L1 differences within ±search_dist of a per-entry search
+// center and returns the FULL cost surface (row-major over the (2r+1)² candidates)
+// plus the best alignment and the difference at the tile's prior alignment. The
+// caller scores candidates host-side (data cost + segmentation prior), so the
+// surface — not just the argmin — crosses the bus. Per-entry output layout
+// (stride = 4 + (2·search_dist+1)² floats):
+//   [best_x, best_y, best_diff, prior_diff, surface...]
+// Tile geometry matches compute_tile_differences: tile (ix, iy) at level-0 origin
+// (ix·tile/2, iy·tile/2), L1 on level 0 (the pyramid uses SSD only on coarser
+// levels), out-of-frame comparison pixels contribute the same
+// 2·FLOAT16_MIN_VAL penalty.
+// Params: level_w, level_h, tile_size, search_dist, count, out_stride
 struct RefineParams {
     level_w: i32, level_h: i32, tile_size: i32,
-    search_dist: i32, count: i32,
+    search_dist: i32, count: i32, out_stride: i32,
 };
 @group(0) @binding(0) var<storage, read>       rf_ref:    array<f32>;
 @group(0) @binding(1) var<storage, read>       rf_comp:   array<f32>;
 @group(0) @binding(2) var<storage, read>       rf_tile:   array<vec2<i32>>;  // grid position (ix, iy) per entry
 @group(0) @binding(3) var<storage, read>       rf_center: array<vec2<i32>>;  // search center per entry (level-0 px)
 @group(0) @binding(4) var<storage, read>       rf_prior:  array<vec2<i32>>;  // current alignment per entry (level-0 px)
-@group(0) @binding(5) var<storage, read_write> rf_out:    array<vec4<i32>>;  // [best_x, best_y, bitcast(best_diff), bitcast(prior_diff)]
+@group(0) @binding(5) var<storage, read_write> rf_out:    array<f32>;  // per entry: [best_x, best_y, best_diff, prior_diff, surface...]
 @group(0) @binding(6) var<uniform>             rf_p:      RefineParams;
 
 fn rf_tile_l1(x0: i32, y0: i32, dx: i32, dy: i32) -> f32 {
@@ -483,24 +486,30 @@ fn refine_tile_alignment(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let center = rf_center[k];
     let prior = rf_prior[k];
 
-    // baseline: the difference at the tile's current alignment — a refined result must
-    // match or beat this, or the tile is rejected (and the flood stops here)
+    // baseline: the difference at the tile's current alignment — the caller
+    // rejects moves whose total (data + prior) energy does not improve on it
     let prior_diff = rf_tile_l1(x0, y0, prior.x, prior.y);
 
+    let base = k * rf_p.out_stride;
+    rf_out[base + 3] = prior_diff;
     var best_diff = 1e30;
     var best = prior;
+    let n1 = 2 * rf_p.search_dist + 1;
     for (var oy: i32 = -rf_p.search_dist; oy <= rf_p.search_dist; oy++) {
         for (var ox: i32 = -rf_p.search_dist; ox <= rf_p.search_dist; ox++) {
             let cx = center.x + ox;
             let cy = center.y + oy;
             let d = rf_tile_l1(x0, y0, cx, cy);
+            rf_out[base + 4 + (oy + rf_p.search_dist) * n1 + (ox + rf_p.search_dist)] = d;
             if (d < best_diff) {  // strict: ties keep the earlier candidate (row-major), and
                 best_diff = d;    // a window containing the prior keeps the prior exactly
                 best = vec2<i32>(cx, cy);
             }
         }
     }
-    rf_out[k] = vec4<i32>(best.x, best.y, bitcast<i32>(best_diff), bitcast<i32>(prior_diff));
+    rf_out[base] = f32(best.x);
+    rf_out[base + 1] = f32(best.y);
+    rf_out[base + 2] = best_diff;
 }
 
 // ================================================== lk_grid_refine

@@ -8,6 +8,10 @@ import { afRoiFromTags, fixedAfBox, FUJI_AF_BOX_FRACTION } from '../src/af_area.
 import { alignmentRoughness, alignmentVariationInMask, diffScoreInMask } from '../src/viz.js';
 import { pickMaskIndex, maskSizePenalty } from '../src/segment.js';
 import { pickTrialProbes } from '../src/inspect.js';
+import {
+  SEG_PRIOR_CAP_FRAC, subjectCoverageGrid, priorAlphaGrid,
+  fitMotionModel, evalMotionModel, priorFactor, relaxRegion,
+} from '../src/segment_prior.js';
 
 let failures = 0;
 const check = (label, ok, detail = '') => {
@@ -491,6 +495,102 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
     JSON.stringify(p3) === JSON.stringify([2]), JSON.stringify(p3));
   const p2 = pickTrialProbes(2, [0, 1]);
   check('probes: empty when candidates cover the burst', p2.length === 0);
+}
+
+// --- segment prior: coverage/alpha grids, motion fits, bimodal penalty, ICM
+{
+  const geom = { gridW: 6, gridH: 2, tileSize: 16, downscale: 2, frameW: 200, frameH: 200, padX: 0, padY: 0 };
+  const mask = { width: 20, height: 20, data: new Uint8Array(400) };
+  for (let y = 0; y < 20; y++) for (let x = 0; x < 10; x++) mask.data[y * 20 + x] = 1; // left half
+  const covMask = subjectCoverageGrid({ kind: 'mask', mask }, geom);
+  check('seg coverage: mask tile fully inside', covMask[0] === 1, `cov=${covMask[0]}`);
+  check('seg coverage: tile straddling the mask edge', Math.abs(covMask[5] - 0.5) < 0.01, `cov=${covMask[5]}`);
+  const covBox = subjectCoverageGrid({ kind: 'box', roi: { x0: 0.25, y0: 0, x1: 0.75, y1: 1 } }, geom);
+  check('seg coverage: box overlap fraction',
+    Math.abs(covBox[2] - 0.4375) < 1e-6 && covBox[4] === 1, `cov2=${covBox[2]} cov4=${covBox[4]}`);
+
+  const { alpha } = priorAlphaGrid(Float32Array.from([1, 1, 0.5, 0, 0]), 5, 1, 0);
+  check('seg alpha: saturated ends + 0.5 at the boundary',
+    Math.abs(alpha[0] - 0.95) < 1e-6 && alpha[2] === 0.5 && Math.abs(alpha[4] - 0.05) < 1e-6, JSON.stringify([...alpha]));
+  const { alpha: alphaB } = priorAlphaGrid(Float32Array.from([1, 1, 0.5, 0, 0]), 5, 1, 1);
+  check('seg alpha: band blur softens the transition', Math.abs(alphaB[2] - 0.5) < 1e-9 && alphaB[1] > 0.8, JSON.stringify([...alphaB]));
+
+  // robust affine recovery with 30% flipped tiles (the ±1px noise being removed)
+  const GW = 12, GH = 12;
+  const trueModel = { kind: 'affine', cx: 6, cy: 6, m: [0.02, -0.01, 3, 0.015, 0.03, -2] };
+  const flows = new Float32Array(GW * GH * 2);
+  const core = new Uint8Array(GW * GH).fill(1);
+  for (let ty = 0; ty < GH; ty++) {
+    for (let tx = 0; tx < GW; tx++) {
+      const [px, py] = evalMotionModel(trueModel, tx, ty);
+      const flip = (tx * 7 + ty * 13) % 10 < 3 ? [2, -2] : [0, 0];
+      const i = (ty * GW + tx) * 2;
+      flows[i] = px + flip[0]; flows[i + 1] = py + flip[1];
+    }
+  }
+  const fit = fitMotionModel(flows, GW, GH, core);
+  const predErr = (tx, ty) => {
+    const [ax, ay] = evalMotionModel(fit, tx, ty);
+    const [bx, by] = evalMotionModel(trueModel, tx, ty);
+    return Math.hypot(ax - bx, ay - by);
+  };
+  check('seg fit: IRLS affine recovers subject motion despite flips',
+    fit?.kind === 'affine' && predErr(0, 0) < 0.35 && predErr(11, 11) < 0.35 && predErr(6, 0) < 0.35,
+    JSON.stringify(fit));
+  const small = fitMotionModel(Float32Array.from([1, 2, 1, 2, 5, 5, 1, 2]), 2, 2, new Uint8Array(4).fill(1));
+  check('seg fit: small core falls back to translation median',
+    small?.kind === 'translation' && small.dx === 1 && small.dy === 2, JSON.stringify(small));
+
+  const pin = [3, 0], pout = [0, 0];
+  const fIn = priorFactor(pin[0], pin[1], pin, pout, 0.95, 1);
+  const fOut = priorFactor(pout[0], pout[1], pin, pout, 0.95, 1);
+  check('seg prior: interior strongly prefers the subject well', fIn < 0.08 && fOut > 0.9, `${fIn}/${fOut}`);
+  const fHalfIn = priorFactor(pin[0], pin[1], pin, pout, 0.5, 1);
+  const fHalfOut = priorFactor(pout[0], pout[1], pin, pout, 0.5, 1);
+  check('seg prior: boundary has two equal wells',
+    Math.abs(fHalfIn - fHalfOut) < 1e-9 && fHalfIn > 0.4 && fHalfIn < 0.55, `${fHalfIn}/${fHalfOut}`);
+  check('seg prior: bounded saturation', priorFactor(10, 0, pin, pout, 0.95, 1) <= 1);
+
+  // ICM relaxation over explicit candidate sets
+  const relaxCase = ({ w, h, alphaV, pinV, poutV, costs, init, scale }) => {
+    const n = w * h;
+    const candDx = new Int16Array(n * 2), candDy = new Int16Array(n * 2), candCost = new Float32Array(n * 2);
+    const candIndex = new Int32Array(n);
+    for (let t = 0; t < n; t++) {
+      candIndex[t] = t;
+      candDx[2 * t] = 0; candDy[2 * t] = 0; candCost[2 * t] = costs[t][0];
+      candDx[2 * t + 1] = 2; candDy[2 * t + 1] = 1; candCost[2 * t + 1] = costs[t][1];
+    }
+    return relaxRegion({
+      w, h, regionList: [...Array(n).keys()], candIndex, candDx, candDy, candCost, candStride: 2,
+      initFlows: Float32Array.from(init),
+      alpha: new Float32Array(n).fill(alphaV),
+      predIn: (() => { const a = new Float32Array(n * 2); for (let t = 0; t < n; t++) { a[2 * t] = pinV[0]; a[2 * t + 1] = pinV[1]; } return a; })(),
+      predOut: (() => { const a = new Float32Array(n * 2); for (let t = 0; t < n; t++) { a[2 * t] = poutV[0]; a[2 * t + 1] = poutV[1]; } return a; })(),
+      priorScale: new Float32Array(n).fill(scale), sigma: 1, pairStrength: 0.5, sweeps: 3,
+    });
+  };
+  // 3x3: data firmly prefers the subject mode everywhere except the ambiguous
+  // center (slightly prefers the wrong mode) — the prior must flip the center
+  {
+    const costs = Array.from({ length: 9 }, () => [10, 8]);
+    costs[4] = [10, 10.4];
+    const init = new Float32Array(18);
+    const r = relaxCase({ w: 3, h: 3, alphaV: 0.95, pinV: [2, 1], poutV: [0, 0], costs, init, scale: SEG_PRIOR_CAP_FRAC * 10 });
+    check('seg relax: prior flips the ambiguous center tile to the segment mode',
+      r.flows[8] === 2 && r.flows[9] === 1, `center=(${r.flows[8]},${r.flows[9]}) changed=${r.changedTiles}`);
+  }
+  // strong data beats the capped prior: a bumpy-but-true flow survives
+  {
+    const r = relaxCase({ w: 1, h: 1, alphaV: 0.95, pinV: [2, 1], poutV: [0, 0], costs: [[10, 13]], init: Float32Array.from([0, 0]), scale: SEG_PRIOR_CAP_FRAC * 10 });
+    check('seg relax: data margin beyond the cap keeps the discontinuous flow',
+      r.flows[0] === 0 && r.flows[1] === 0, `flow=(${r.flows[0]},${r.flows[1]})`);
+  }
+  // tie at the boundary (equal wells, equal data) keeps the current flow
+  {
+    const r = relaxCase({ w: 1, h: 1, alphaV: 0.5, pinV: [2, 1], poutV: [0, 0], costs: [[10, 10]], init: Float32Array.from([0, 0]), scale: SEG_PRIOR_CAP_FRAC * 10 });
+    check('seg relax: exact tie keeps the current flow', r.flows[0] === 0 && r.changedTiles === 0);
+  }
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

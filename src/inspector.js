@@ -32,7 +32,8 @@
 
 import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, lkrMotionAt as lkrMotionAtWrap, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap } from './viz.js';
 import { developBayer } from './raw.js';
-import { segmentSubject } from './segment.js';
+import { prepareSegmentation, decodeSegmentation } from './segment.js';
+import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions } from './segment_prior.js';
 import { fixedAfBox } from './af_area.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
@@ -149,6 +150,17 @@ export class InspectorUI {
       refine: $('inspRefine'),
       refineAllWrap: $('inspRefineAllWrap'),
       refineAll: $('inspRefineAll'),
+      segRefineWrap: $('inspSegRefineWrap'),
+      segStrength: $('inspSegStrength'),
+      segStrengthLabel: $('inspSegStrengthLabel'),
+      segRadius: $('inspSegRadius'),
+      segRadiusLabel: $('inspSegRadiusLabel'),
+      segBand: $('inspSegBand'),
+      segBandLabel: $('inspSegBandLabel'),
+      segSigma: $('inspSegSigma'),
+      segSigmaLabel: $('inspSegSigmaLabel'),
+      segShowBand: $('inspSegShowBand'),
+      segUndo: $('inspSegUndo'),
       maskSubject: $('inspMaskSubject'),
       maskColor: $('inspMaskColor'),
     };
@@ -200,9 +212,32 @@ export class InspectorUI {
           return localStorage.getItem('bpw.maskOverlay') === '0' ? 'hide' : 'red';
         } catch { return 'red'; }
       })(),
+      // Segment-aware refinement parameters (inspector sliders, persisted):
+      // strength = prior scale (0 = data-only), radius = candidate search
+      // radius in l0 px, band = edge-band half-width in tiles, sigma =
+      // gradient allowance in l0 px, showBand = highlight bimodal tiles
+      segRefine: (() => {
+        const dflt = { strength: 1, radius: 3, band: 1, sigma: 1, showBand: false };
+        try {
+          const saved = JSON.parse(localStorage.getItem('bpw.segRefine') ?? 'null');
+          if (!saved || typeof saved !== 'object') return dflt;
+          const num = (v, lo, hi, d) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
+          return {
+            strength: num(saved.strength, 0, 2, dflt.strength),
+            radius: num(saved.radius, 2, 6, dflt.radius),
+            band: num(saved.band, 0, 2, dflt.band),
+            sigma: num(saved.sigma, 0.5, 3, dflt.sigma),
+            showBand: !!saved.showBand,
+          };
+        } catch { return dflt; }
+      })(),
       cropMerge: false, // "Crop to subject": merge only the subject area (needs a box)
     };
-    this.refining = false; // a refinement flood fill is running (button disabled meanwhile)
+    this.refining = false; // a segment refinement is running (button disabled meanwhile)
+    this._refineUndo = []; // stack of {frames: Map<idx, Int32Array snapshot>, rect} for Undo
+    this._segHandle = null; // cached SlimSAM encode of the reference frame (click-to-segment)
+    this._segHandleKey = null;
+    this._alphaCache = null; // cached subject-α grid for the band overlay
     this._refineRun = 0;   // run token: in-flight refinements see themselves superseded
     this.pendingRemerge = null; // refined sensor-px rect awaiting a Merged-tab region update
     const first = this.state.selectedIdx;
@@ -505,8 +540,9 @@ export class InspectorUI {
       this.refreshToolbar();
       this.scheduleRender();
     }, { signal });
-    // manual refinement mode: clicks on the preview (in ANY view mode) flood-refine the
-    // selected frame's alignment starting at the clicked tile, instead of setting the anchor
+    // manual refinement mode: clicks on the preview (in ANY view mode) segment-refine
+    // the CURRENT SUBJECT (mask or box, set independently — segmentation is a separate
+    // step), seeded at the clicked tile, instead of setting the anchor
     el.refine.addEventListener('click', () => {
       this.state.refineMode = !this.state.refineMode;
       if (this.state.refineMode) this.state.maskMode = false; // click modes are exclusive
@@ -515,6 +551,21 @@ export class InspectorUI {
       this.refreshToolbar(); // shows/hides the all-frames scope checkbox with the mode
       this.refreshStatsBar();
     }, { signal });
+    // segment-refinement sliders (persisted; band changes redraw the overlay)
+    const segInput = (elm, apply) => elm?.addEventListener('input', () => {
+      apply(Number(elm.value));
+      this._segRefineChanged();
+    }, { signal });
+    segInput(el.segStrength, (v) => { this.state.segRefine.strength = v; });
+    segInput(el.segRadius, (v) => { this.state.segRefine.radius = Math.round(v); });
+    segInput(el.segBand, (v) => { this.state.segRefine.band = Math.round(v); });
+    segInput(el.segSigma, (v) => { this.state.segRefine.sigma = v; });
+    el.segShowBand?.addEventListener('change', () => {
+      this.state.segRefine.showBand = el.segShowBand.checked;
+      this._segRefineChanged();
+      this.drawOverlay();
+    }, { signal });
+    el.segUndo?.addEventListener('click', () => { this.undoRefine(); }, { signal });
     // click-to-segment mode: clicks segment the object at the point (SlimSAM)
     // and make it the subject (scores/overlay follow the mask until a box is
     // drawn or re-applied). The prompt point is in reference-frame fractions.
@@ -1261,6 +1312,7 @@ export class InspectorUI {
     this.state.subjectSource = 'mask';
     this.state.roiTouched = true; // user edit: block late AF-area results
     this._maskTintEl = null;  // rebuild the overlay tint lazily
+    this._alphaCache = null;  // subject changed: rebuild the band α grid lazily
     if (seg.bbox) this.state.roi = { ...seg.bbox };
     this.el.clearRoi.hidden = !this.state.roi;
     if (!this.state.anchorManual && this.state.roi) {
@@ -1275,6 +1327,123 @@ export class InspectorUI {
     return true;
   }
 
+  /** Persist seg-refine params + refresh labels/cache after a slider change. */
+  _segRefineChanged() {
+    try { localStorage.setItem('bpw.segRefine', JSON.stringify(this.state.segRefine)); } catch { /* ignore */ }
+    this._syncSegRefineControls();
+    this._alphaCache = null; // band/α depends on these params
+    this.drawOverlay();
+  }
+
+  /** Push state.segRefine into the slider elements + value labels. */
+  _syncSegRefineControls() {
+    const el = this.el, s = this.state.segRefine;
+    if (el.segStrength && Number(el.segStrength.value) !== s.strength) el.segStrength.value = s.strength;
+    if (el.segRadius && Number(el.segRadius.value) !== s.radius) el.segRadius.value = s.radius;
+    if (el.segBand && Number(el.segBand.value) !== s.band) el.segBand.value = s.band;
+    if (el.segSigma && Number(el.segSigma.value) !== s.sigma) el.segSigma.value = s.sigma;
+    if (el.segShowBand) el.segShowBand.checked = s.showBand;
+    if (el.segStrengthLabel) el.segStrengthLabel.textContent = `×${s.strength.toFixed(1)}`;
+    if (el.segRadiusLabel) el.segRadiusLabel.textContent = `${s.radius}px`;
+    if (el.segBandLabel) el.segBandLabel.textContent = `±${s.band}`;
+    if (el.segSigmaLabel) el.segSigmaLabel.textContent = `σ${s.sigma}`;
+  }
+
+  _refreshUndoButton() {
+    if (this.el.segUndo) this.el.segUndo.disabled = !this._refineUndo.length;
+  }
+
+  /**
+   * The current subject selection for refinement (most-recent-wins, same
+   * precedence as scoring): the SlimSAM mask when it is the effective
+   * subject, else the box. Segmentation itself is a separate step (Mask
+   * subject mode / dragging a box) — refinement never changes the subject.
+   */
+  currentSubject() {
+    if (this.subjectIsMask()) {
+      return { kind: 'mask', mask: this.session.subjectMask, label: 'subject mask' };
+    }
+    if (this.state.roi && this.state.subjectSource === 'box') {
+      return { kind: 'box', roi: { ...this.state.roi }, label: 'subject box' };
+    }
+    return null;
+  }
+
+  /** Cached SlimSAM image encode of the reference frame (one per session/ref). */
+  async _segmentationHandle() {
+    const key = `${this.session.refIdx}:${this.session.width}x${this.session.height}`;
+    if (this._segHandle && this._segHandleKey === key) return this._segHandle;
+    const refFrame = this.session.framesIn[this.session.refIdx];
+    const dev = await developBayer(refFrame, { demosaic: 'half-size' });
+    const segW = 1024;
+    const segH = Math.max(1, Math.round(segW * dev.height / dev.width));
+    const small = downsampleRGBA(dev.rgba, dev.width, dev.height, segW, segH);
+    const handle = await prepareSegmentation({ rgba: small.rgba, width: segW, height: segH });
+    this._segHandle = handle;
+    this._segHandleKey = key;
+    return handle;
+  }
+
+  /**
+   * Subject-α grid for the band overlay (coverage blurred by the band
+   * parameter), cached per subject/params/grid geometry.
+   */
+  _subjectAlphaGrid() {
+    const subject = this.currentSubject();
+    if (!subject) return null;
+    const ti = this.session.tileInfo;
+    const subjKey = subject.kind === 'mask'
+      ? `m${subject.mask.width}x${subject.mask.height}:${JSON.stringify(subject.mask.bbox)}:${subject.mask.coverage}`
+      : `b${JSON.stringify(subject.roi)}`;
+    const key = [subjKey, this.state.segRefine.band, ti.w, ti.h, ti.tileSize, ti.downscale,
+      this.session.width, this.session.height, this.session.padX, this.session.padY].join('|');
+    if (this._alphaCache?.key === key) return this._alphaCache;
+    const geom = gridGeomFrom({
+      gridW: ti.w, gridH: ti.h, tileSize: ti.tileSize, downscale: ti.downscale,
+      frameW: this.session.width, frameH: this.session.height,
+      padX: this.session.padX, padY: this.session.padY,
+    });
+    const coverage = subjectCoverageGrid(subject, geom);
+    const { alpha } = priorAlphaGrid(coverage, ti.w, ti.h, this.state.segRefine.band);
+    this._alphaCache = { key, alpha, w: ti.w, h: ti.h, geom };
+    return this._alphaCache;
+  }
+
+  /** Queue (or immediately run) the background Merged-view region update. */
+  queueMergedRegionUpdate(rect) {
+    if (!rect || !this.mergedResult || !this.onRemerge) return;
+    if (this.state.mode === 'merged') {
+      this.state.refineInfo = 'updating the Merged view in the refined region…';
+      this.refreshStatsBar();
+      this.onRemerge(rect);
+    } else {
+      this.pendingRemerge = unionSensorRect(this.pendingRemerge, rect);
+      if (this.state.refineInfo) this.state.refineInfo += ' · the Merged view will update when you open it';
+    }
+  }
+
+  /** Undo the most recent refinement: restore the snapshotted grids. */
+  async undoRefine() {
+    if (this.refining) return;
+    const entry = this._refineUndo.pop();
+    if (!entry) return;
+    this._refreshUndoButton();
+    for (const [idx, texels] of entry.frames) {
+      const f = this.session.frame(idx);
+      if (!f || f.isRef) continue;
+      f.texels.set(texels);
+      this.session._afterRefinement(idx);
+      await this.session.recalibrateFrame(idx);
+    }
+    this.state.refineInfo = 'refinement undone — previous alignment restored';
+    this.lastThumbKey = null;
+    this.refreshScores();
+    this.lastQueuedKey = null;
+    this.scheduleRender();
+    this.refreshStatsBar();
+    if (entry.rect) this.queueMergedRegionUpdate(entry.rect);
+  }
+
   /** Click-to-segment ("Mask subject" mode): segment the object at (u, v) on the reference frame. */
   async segmentAt(u, v) {
     if (this._segmenting || this.aborted) return;
@@ -1283,13 +1452,9 @@ export class InspectorUI {
     this.el.spinner.textContent = 'segmenting subject…';
     this.el.spinner.hidden = false;
     try {
-      const refFrame = this.session.framesIn[this.session.refIdx];
-      const dev = await developBayer(refFrame, { demosaic: 'half-size' });
-      const segW = 1024;
-      const segH = Math.max(1, Math.round(segW * dev.height / dev.width));
-      const small = downsampleRGBA(dev.rgba, dev.width, dev.height, segW, segH);
+      const handle = await this._segmentationHandle(); // encode once per reference frame
       const box = fixedAfBox({ x0: u, y0: v, x1: u, y1: v });
-      const seg = await segmentSubject({ rgba: small.rgba, width: segW, height: segH }, { cx: u, cy: v, box });
+      const seg = handle ? await decodeSegmentation(handle, { cx: u, cy: v, box }) : null;
       if (this.aborted || runId !== this._segmentRun) return;
       if (!seg) {
         this.state.refineInfo = 'segmentation failed — keeping the current subject';
@@ -1412,16 +1577,19 @@ export class InspectorUI {
   // ------------------------------------------------- manual alignment refinement
 
   /**
-   * Refinement-mode click on the preview (any view mode): flood-refine the comparison
-   * frame(s)' alignment starting at the clicked tile. The click maps through the image
-   * (not the rendered view), so it lands on the same tile in every mode and at any
-   * zoom. With the "all frames" checkbox set, every comparison frame refines
-   * independently from that tile (the reference frame is skipped — its alignment is
-   * zero by definition). Afterwards a background region update of the Merged view is
-   * requested (immediately when that tab is up, deferred until it is opened otherwise).
+   * Refinement-mode click on the preview (any view mode): segment-refine the
+   * CURRENT SUBJECT (mask or box — segmentation is a separate step; the click
+   * only seeds the solve inside the subject). The click maps through the image
+   * (not the rendered view), so it lands on the same tile in every mode and at
+   * any zoom. With the "all frames" checkbox set, every comparison frame
+   * refines independently (the reference frame is skipped — its alignment is
+   * zero by definition). A click outside the subject (beyond the edge band)
+   * is a no-op with a hint. The pre-refine grids are snapshotted for Undo.
+   * Afterwards a background region update of the Merged view is requested
+   * (immediately when that tab is up, deferred until it is opened otherwise).
    */
   async refineAt(u, v) {
-    if (this.refining) return; // one flood fill at a time
+    if (this.refining) return; // one refinement at a time
     const idx = this.state.selectedIdx;
     const allFrames = this.el.refineAll.checked;
     const comparisonIdx = this.session.comparisonFrames().map((f) => f.idx);
@@ -1429,6 +1597,12 @@ export class InspectorUI {
     const selectedIsComparison = comparisonIdx.includes(idx);
     if (!allFrames && !selectedIsComparison) {
       this.state.refineInfo = `frame ${String(idx).padStart(2, '0')} is the reference — its alignment is zero by definition; select a comparison frame.`;
+      this.refreshStatsBar();
+      return;
+    }
+    const subject = this.currentSubject();
+    if (!subject) {
+      this.state.refineInfo = 'no subject set — draw a box or use “Mask subject” first (refinement re-aligns the current subject).';
       this.refreshStatsBar();
       return;
     }
@@ -1440,6 +1614,9 @@ export class InspectorUI {
       : selectedIsComparison
         ? [idx, ...comparisonIdx.filter((i) => i !== idx)]
         : comparisonIdx;
+    // snapshot the target grids for Undo (only frames that actually change are kept)
+    const snapshots = new Map();
+    for (const t of targets) snapshots.set(t, Int32Array.from(this.session.frame(t).texels));
     this.refining = true;
     this.el.refine.disabled = true;
     const run = ++this._refineRun;
@@ -1447,22 +1624,28 @@ export class InspectorUI {
     // renderedInfo and would overwrite it as soon as the post-refine re-render lands
     const setInfo = (s) => { this.state.refineInfo = s; this.refreshStatsBar(); };
     setInfo(allFrames
-      ? `refining all ${targets.length} comparison frames from tile (${scene.tileX}, ${scene.tileY})…`
-      : `refining frame ${String(idx).padStart(2, '0')} from tile (${scene.tileX}, ${scene.tileY})…`);
+      ? `refining ${subject.label} in all ${targets.length} comparison frames from tile (${scene.tileX}, ${scene.tileY})…`
+      : `refining ${subject.label} in frame ${String(idx).padStart(2, '0')} from tile (${scene.tileX}, ${scene.tileY})…`);
     try {
       let totProcessed = 0, totUpdated = 0, totFailed = 0, frameErrors = 0;
       let union = null;
+      let sawOutside = false, sawRejected = false;
+      const updatedFrames = new Map();
       for (let n = 0; n < targets.length; n++) {
         const t = targets[n];
         if (this.aborted || run !== this._refineRun) break;
         try {
-          const r = await this.session.refineAlignment(t, scene.tileX, scene.tileY, {
-            onProgress: (p) => setInfo(`${allFrames ? `all frames ${n + 1}/${targets.length} — ` : ''}frame ${String(t).padStart(2, '0')}: ${p.processed} tiles processed, ${p.updated} realigned, ${p.failed} rejected`),
-            isCancelled: () => this.aborted || run !== this._refineRun,
-          });
+          const r = await this.session.refineSegmented(t, scene.tileX, scene.tileY, subject,
+            { ...this.state.segRefine }, {
+              onProgress: (p) => setInfo(`${allFrames ? `all frames ${n + 1}/${targets.length} — ` : ''}frame ${String(t).padStart(2, '0')}: ${p.phase ?? 'refining'}…`),
+              isCancelled: () => this.aborted || run !== this._refineRun,
+            });
+          if (r.outside) { sawOutside = true; break; }
+          if (r.rejected) sawRejected = true;
           totProcessed += r.processed;
           totUpdated += r.updated;
           totFailed += r.failed;
+          if (r.updated > 0) updatedFrames.set(t, snapshots.get(t));
           if (r.rect) union = unionSensorRect(union, r.rect);
         } catch (err) {
           frameErrors += 1;
@@ -1470,27 +1653,24 @@ export class InspectorUI {
         }
       }
       const scope = allFrames ? `all ${targets.length} comparison frames` : `frame ${String(idx).padStart(2, '0')}`;
-      if (this.aborted || run !== this._refineRun) {
+      if (sawOutside) {
+        setInfo(`clicked tile is outside the current ${subject.label} — refine skipped (adjust the subject first; segmentation is a separate step).`);
+      } else if (this.aborted || run !== this._refineRun) {
         setInfo(`refinement cancelled — ${totUpdated} tiles realigned before the cancel (kept).`);
       } else {
-        setInfo(`refine done (${scope}) from tile (${scene.tileX}, ${scene.tileY}): ${totProcessed} tiles visited, ${totUpdated} realigned, ${totFailed} rejected by their prior alignment${frameErrors ? `, ${frameErrors} frame(s) failed` : ''}`
-          + (union ? ' — re-merge to apply the fixes' : ''));
+        setInfo(`refine done (${scope} · ${subject.label}) from tile (${scene.tileX}, ${scene.tileY}): ${totProcessed} tiles visited, ${totUpdated} realigned, ${totFailed} rejected${sawRejected ? ', solve rejected by the data-cost guard' : ''}${frameErrors ? `, ${frameErrors} frame(s) failed` : ''}`
+          + (union ? ' — re-merge to apply the fixes (Undo restores)' : ''));
+      }
+      if (updatedFrames.size) {
+        this._refineUndo.push({ frames: updatedFrames, rect: union });
+        if (this._refineUndo.length > 8) this._refineUndo.shift();
+        this._refreshUndoButton();
       }
       this.lastThumbKey = null;
       this.refreshScores();
       this.lastQueuedKey = null; // the data changed although the render params did not — force the re-render
       this.scheduleRender();
-      // background region update of the Merged view: immediate when that tab is up,
-      // otherwise deferred until it is opened (a fresh manual merge supersedes it)
-      if (union && this.mergedResult && this.onRemerge) {
-        if (this.state.mode === 'merged') {
-          setInfo('updating the Merged view in the refined region…');
-          this.onRemerge(union);
-        } else {
-          this.pendingRemerge = unionSensorRect(this.pendingRemerge, union);
-          setInfo(`${this.state.refineInfo} · the Merged view will update when you open it`);
-        }
-      }
+      if (!sawOutside) this.queueMergedRegionUpdate(union);
     } catch (err) {
       console.error('alignment refinement failed:', err);
       this.state.refineInfo = `refine failed: ${err.message}`;
@@ -1551,6 +1731,9 @@ export class InspectorUI {
     el.alignScaleLabel.textContent = `±${Math.round(this.state.alignManualScale)} px`;
     // the all-frames scope only means something while refinement mode is on
     el.refineAllWrap.hidden = !this.state.refineMode;
+    if (el.segRefineWrap) el.segRefineWrap.hidden = !this.state.refineMode;
+    this._syncSegRefineControls();
+    this._refreshUndoButton();
     el.maskSubject?.classList.toggle('active', this.state.maskMode);
     if (el.maskColor && el.maskColor.value !== this.state.maskColor) el.maskColor.value = this.state.maskColor;
   }
@@ -1755,6 +1938,27 @@ export class InspectorUI {
         ctx.globalAlpha = 0.45;
         ctx.drawImage(tint, rect.x, rect.y, rect.w, rect.h);
         ctx.restore();
+      }
+    }
+
+    // segment-refinement band overlay: tiles where the prior is bimodal
+    // (α strictly between the saturation limits), when the band toggle is on
+    if (this.state.segRefine.showBand && !liveRect) {
+      const bandGrid = this._subjectAlphaGrid();
+      if (bandGrid) {
+        const { alpha, w: gw, h: gh, geom } = bandGrid;
+        ctx.fillStyle = 'rgba(255, 190, 40, 0.22)';
+        for (let ty = 0; ty < gh; ty++) {
+          for (let tx = 0; tx < gw; tx++) {
+            const a = alpha[ty * gw + tx];
+            if (a <= 0.06 || a >= 0.94) continue;
+            const r = tileWindowFractions(tx, ty, geom);
+            const fx0 = clamp(r.x0, 0, 1), fy0 = clamp(r.y0, 0, 1);
+            const fx1 = clamp(r.x1, 0, 1), fy1 = clamp(r.y1, 0, 1);
+            ctx.fillRect(rect.x + fx0 * rect.w, rect.y + fy0 * rect.h,
+              Math.max(0, (fx1 - fx0) * rect.w), Math.max(0, (fy1 - fy0) * rect.h));
+          }
+        }
       }
     }
 
@@ -2261,7 +2465,7 @@ export class InspectorUI {
     const actions = s.maskMode
       ? 'MASK MODE: click = segment the object there as the subject'
       : s.refineMode
-        ? 'REFINE MODE: click = re-align from the clicked tile (flood fill)'
+        ? 'REFINE MODE: click inside the current subject (mask/box) = segment-aware re-align'
         : 'click = anchor, drag = subject area';
     const refineText = s.refineInfo ? ` · ${s.refineInfo}` : '';
     this.el.infoLine.textContent = [s.renderedInfo, anchorText].filter(Boolean).join('')

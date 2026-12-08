@@ -5,10 +5,19 @@
 // hub on first use — quantized encoder+decoder ≈ 14 MB, cached by transformers.js
 // in Cache Storage — and nothing is downloaded in the default no-AF flow.
 //
-// segmentSubject() takes a downscaled developed image plus an AF point/box prompt
-// (frame fractions) and returns the chosen mask for the object containing the
-// point (IoU argmax, with a subject-size preference breaking near-ties — see
-// pickMaskIndex): { mask: Uint8Array, width, height, score, coverage, bbox, device }.
+// Two entry points:
+// - prepareSegmentation(image) runs the (expensive) image encoder ONCE and
+//   returns a handle carrying the image embeddings;
+// - decodeSegmentation(handle, prompt) runs only the mask decoder for one
+//   point/box prompt (~17 ms measured after a ~0.7 s encode on WebGPU), so
+//   segmenting many objects in the same frame is nearly free after the first.
+// segmentSubject(image, prompt) is the original one-shot convenience wrapper
+// (prepare + decode), kept for existing callers: it takes a downscaled developed
+// image plus an AF point/box prompt (frame fractions) and returns the chosen
+// mask for the object containing the point (IoU argmax, with a subject-size
+// preference breaking near-ties — see pickMaskIndex):
+// { mask: Uint8Array, width, height, score, coverage, bbox, device,
+//   candidates: [{mask,width,height,score,coverage,bbox}], chosenIndex }.
 // Any failure (no network, no WebGPU/WASM support, degenerate mask) returns null
 // so callers fall back to the AF box.
 
@@ -90,24 +99,25 @@ export function pickMaskIndex(scores, coverages) {
   return best >= 0 ? best : 0;
 }
 
+async function loadSam(onProgress) {
+  if (!modelPromise) {
+    modelPromise = loadModel(onProgress).catch((err) => { modelPromise = null; throw err; });
+  }
+  return modelPromise;
+}
+
 /**
- * Segment the object at a prompt point/box (frame fractions) in an RGBA image.
+ * Encode one image once for many prompt decodes. Returns a handle (opaque to
+ * callers; pass it to decodeSegmentation) or null on any failure.
  * @param {{rgba: Uint8ClampedArray|Uint8Array, width: number, height: number}} image
- *   developed RGB (sRGB is fine — SAM preprocessing normalizes from 0-255)
- * @param {{cx: number, cy: number, box?: {x0,y0,x1,y1}}} prompt point (+optional box)
  * @param {{onProgress?: (event:any)=>void}} opts download-progress callback
- * @returns {Promise<{mask: Uint8Array, width, height, score, coverage, bbox, device}|null>}
  */
-export async function segmentSubject(image, prompt, { onProgress = null } = {}) {
-  const { rgba, width, height } = image;
-  const { cx, cy, box = null } = prompt ?? {};
-  if (!rgba || !width || !height || !(cx >= 0 && cx <= 1) || !(cy >= 0 && cy <= 1)) return null;
+export async function prepareSegmentation(image, { onProgress = null } = {}) {
+  const { rgba, width, height } = image ?? {};
+  if (!rgba || !width || !height) return null;
   try {
-    if (!modelPromise) {
-      modelPromise = loadModel(onProgress).catch((err) => { modelPromise = null; throw err; });
-    }
-    const { model, processor, device } = await modelPromise;
-    const { RawImage, Tensor } = await loadLib();
+    const { model, processor, device } = await loadSam(onProgress);
+    const { RawImage } = await loadLib();
 
     // transformers.js RawImage input via canvas blob (the demo's upload path)
     const canvas = new OffscreenCanvas(width, height);
@@ -118,7 +128,33 @@ export async function segmentSubject(image, prompt, { onProgress = null } = {}) 
 
     const processed = await processor(raw);
     const embeddings = await model.get_image_embeddings(processed);
-    const reshaped = processed.reshaped_input_sizes[0]; // [height, width] at 1024px space
+    return {
+      model, processor, device, embeddings,
+      reshaped: processed.reshaped_input_sizes[0], // [height, width] at 1024px space
+      originalSizes: processed.original_sizes,
+      reshapedInputSizes: processed.reshaped_input_sizes,
+      width, height,
+    };
+  } catch (err) {
+    console.warn('subject segmentation prepare failed (falling back to AF box):', err?.stack ?? err);
+    return null;
+  }
+}
+
+/**
+ * Decode all candidate masks for one prompt against a prepared image handle.
+ * Returns the chosen candidate (see the module header for the shape, including
+ * every candidate) or null on failure / degenerate output.
+ * @param {object} handle from prepareSegmentation()
+ * @param {{cx: number, cy: number, box?: {x0,y0,x1,y1}}} prompt (frame fractions)
+ */
+export async function decodeSegmentation(handle, prompt) {
+  const { cx, cy, box = null } = prompt ?? {};
+  if (!handle || !(cx >= 0 && cx <= 1) || !(cy >= 0 && cy <= 1)) return null;
+  try {
+    const { model, processor, device, embeddings } = handle;
+    const { Tensor } = await loadLib();
+    const reshaped = handle.reshaped;
     const toResized = (fx, fy) => [fx * reshaped[1], fy * reshaped[0]];
 
     const [px, py] = toResized(cx, cy);
@@ -143,7 +179,7 @@ export async function segmentSubject(image, prompt, { onProgress = null } = {}) 
     }
 
     const masksOut = await processor.post_process_masks(
-      out.pred_masks, processed.original_sizes, processed.reshaped_input_sizes);
+      out.pred_masks, handle.originalSizes, handle.reshapedInputSizes);
     // post_process_masks returns one binarized (0/1) bool Tensor per batch item,
     // dims [nMasks, H, W], planes contiguous — take item 0 (defensively unwrap
     // a possible leading batch dim if the shape ever differs).
@@ -153,42 +189,58 @@ export async function segmentSubject(image, prompt, { onProgress = null } = {}) 
     const [nMasks, mh, mw] = dims.length === 4 ? [dims[1], dims[2], dims[3]] : [dims[0], dims[1], dims[2]];
     if (!mw || !mh || !nMasks || mt.data.length < nMasks * mw * mh) return null;
 
-    // Per-candidate coverage, then IoU argmax with the size tie-break above
+    // Materialize every candidate (the decoder's whole/part/subpart triplet —
+    // multi-object callers want the runners-up too, not just the winner)
     const src = mt.data;
     const planeSize = mw * mh;
+    const candidates = [];
     const coverages = new Float32Array(nMasks);
     for (let m = 0; m < nMasks; m++) {
-      let c = 0;
+      const mask = new Uint8Array(planeSize);
       const base = m * planeSize;
-      for (let i = 0; i < planeSize; i++) if (src[base + i] > 0) c++;
-      coverages[m] = c / planeSize;
+      let covered = 0, minX = mw, minY = mh, maxX = -1, maxY = -1;
+      for (let i = 0; i < planeSize; i++) {
+        if (src[base + i] > 0) {
+          mask[i] = 1;
+          covered++;
+          const x = i % mw, y = (i / mw) | 0;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+      coverages[m] = covered / planeSize;
+      candidates.push({
+        mask, width: mw, height: mh,
+        score: scores ? (scores[m] ?? null) : null,
+        coverage: coverages[m],
+        bbox: covered
+          ? { x0: minX / mw, y0: minY / mh, x1: (maxX + 1) / mw, y1: (maxY + 1) / mh }
+          : { x0: 0, y0: 0, x1: 0, y1: 0 },
+      });
     }
     const effScores = scores && Math.min(scores.length, nMasks) ? scores : new Float32Array(nMasks);
     const best = pickMaskIndex(effScores, coverages);
-    const mask = new Uint8Array(mw * mh);
-    const plane = best * planeSize;
-    let covered = 0, minX = mw, minY = mh, maxX = -1, maxY = -1;
-    for (let i = 0; i < mw * mh; i++) {
-      if (src[plane + i] > 0) {
-        mask[i] = 1;
-        covered++;
-        const x = i % mw, y = (i / mw) | 0;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-    if (!covered) return null;
-    return {
-      mask, width: mw, height: mh,
-      score: scores ? scores[best] : null,
-      coverage: covered / (mw * mh),
-      bbox: { x0: minX / mw, y0: minY / mh, x1: (maxX + 1) / mw, y1: (maxY + 1) / mh },
-      device,
-    };
+    if (!coverages[best]) return null;
+    return { ...candidates[best], device, candidates, chosenIndex: best };
   } catch (err) {
     console.warn('subject segmentation failed (falling back to AF box):', err?.stack ?? err);
     return null;
   }
+}
+
+/**
+ * One-shot segment the object at a prompt point/box (frame fractions) in an
+ * RGBA image: prepare + decode. Prefer prepareSegmentation/decodeSegmentation
+ * when segmenting more than one prompt in the same image.
+ * @param {{rgba: Uint8ClampedArray|Uint8Array, width: number, height: number}} image
+ * @param {{cx: number, cy: number, box?: {x0,y0,x1,y1}}} prompt point (+optional box)
+ * @param {{onProgress?: (event:any)=>void}} opts download-progress callback
+ * @returns {Promise<object|null>} the chosen mask (see module header) or null
+ */
+export async function segmentSubject(image, prompt, { onProgress = null } = {}) {
+  const handle = await prepareSegmentation(image, { onProgress });
+  if (!handle) return null;
+  return decodeSegmentation(handle, prompt);
 }

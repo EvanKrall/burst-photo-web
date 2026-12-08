@@ -1056,9 +1056,10 @@ try {
   // ---- manual alignment refinement ("Refine alignment" mode) ----
   // The subject frame's moved block is misaligned after the pyramid search (its (8,6)
   // l0-px displacement exceeds the per-level search reach), which is exactly what the
-  // manual refinement fixes: clicking the block's center floods outward over the
-  // neighbors, re-aligning the moved tiles, and stops at the static background tiles
-  // (whose existing alignment beats anything within 2 px of the flood source).
+  // manual refinement fixes: clicking the block's center (inside the default
+  // centered-half subject box, which exactly covers the block) segment-refines
+  // the subject region — the moved tiles take the true displacement while the
+  // static background keeps its own (the data-cost cap protects it).
   await page.evaluate(() => {
     const row = [...document.querySelectorAll('.insp-row')]
       .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng');
@@ -1104,7 +1105,7 @@ try {
   check('refinement re-aligns the moved block\'s tiles to the true displacement (8, 6) l0-px',
     Object.values(refineResult.interior).every(([dx, dy]) => dx === 8 && dy === 6),
     JSON.stringify(refineResult.interior));
-  check('refinement flood stops at the static background (alignment there untouched)',
+  check('segment refinement leaves the static background untouched',
     Object.values(refineResult.staticTiles).every(([dx, dy]) => dx === 0 && dy === 0)
     && refineResult.staticTiles.corner[0] === texelsBefore.corner[0],
     JSON.stringify(refineResult.staticTiles));
@@ -1148,9 +1149,9 @@ try {
   await page.evaluate(() => { document.getElementById('inspRefineAll').checked = true; });
 
   // select the subject frame again and refine ALL frames from the same clicked tile:
-  // b_shifted (globally shifted) and c_identical flood their whole grid with nothing to
-  // change (each tile's prior is within 2 px of its neighbor's result and still optimal),
-  // d_subject floods its moved block — together ~120+ tiles visited across 3 frames
+  // b_shifted (globally shifted) and c_identical have nothing to change inside the
+  // subject box (their seeded solve lands on their existing alignment),
+  // d_subject re-solves its moved block — 32 region tiles visited per frame
   await page.evaluate(() => {
     const row = [...document.querySelectorAll('.insp-row')]
       .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng');

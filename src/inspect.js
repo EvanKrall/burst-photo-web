@@ -36,6 +36,10 @@ import {
   srDiagRGBBitmap, srFlowBitmap, srFlowWhite,
 } from './viz.js';
 import { developBayer } from './raw.js';
+import {
+  SEG_PRIOR_CAP_FRAC, gridGeomFrom, subjectCoverageGrid, priorAlphaGrid,
+  fitMotionModel, evalMotionModel, localMedianPrediction, relaxRegion,
+} from './segment_prior.js';
 
 const WORKGROUP = 8;
 
@@ -47,12 +51,14 @@ const WORKGROUP = 8;
 // which the overview planes average away).
 const SR_DIAG_HIRES_MAX_PX = 4_000_000;
 
-// Manual flood-fill alignment refinement (inspector "Refine alignment" mode): radii for
-// the seed tile's local search (around its current alignment) and for flood tiles
-// (around the neighbor's freshly found alignment — the smoothness prior that confines
-// the fill to one coherently moving object). All in pyramid level-0 px, like the grids.
-export const REFINE_SEED_RADIUS = 5;
-export const REFINE_NEIGHBOR_RADIUS = 2;
+// Segment-aware manual alignment refinement (inspector "Refine alignment" mode):
+// the click seeds a data-driven flow on the clicked tile, then the CURRENT
+// SUBJECT (mask or box — set independently via Mask subject / dragging a box)
+// is re-solved coherently: per-tile level-0 cost surfaces around the current
+// flow and both segment-mode predictions, scored host-side with the bimodal
+// segmentation prior (src/segment_prior.js) in ICM relaxation sweeps. Defaults
+// mirror the inspector sliders; radii are in pyramid level-0 px, like the grids.
+export const SEG_REFINE_DEFAULTS = { strength: 1, radius: 3, band: 1, sigma: 1 };
 
 const blackLevelMean = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
 
@@ -448,15 +454,13 @@ export class InspectionSession {
   }
 
   // ------------------------------------------------- manual alignment refinement
-  // Flood-fill refinement of one frame's alignment grid, driven from the inspector's
-  // "Refine alignment" mode: the user clicks a tile; that tile searches near its current
-  // alignment for a better one, then the fill walks outwards over 4-neighbors. Each
-  // neighbor searches within REFINE_NEIGHBOR_RADIUS of its discoverer's freshly found
-  // alignment — a smoothness prior that confines the fill to one coherently moved
-  // object: a tile whose existing alignment is strictly better than anything near the
-  // flood source keeps it and stops the fill (a refined move must match or beat the
-  // tile's prior L1 difference, computed with the same kernel conventions as the
-  // level-0 pyramid search). All radii are in level-0 px, like the grids.
+  // Segment-aware refinement of one frame's alignment grid, driven from the
+  // inspector's "Refine alignment" mode. Segmentation and refinement are
+  // separate steps: the caller passes the CURRENT subject (mask or box); the
+  // click only seeds a data-driven flow on the clicked tile. The subject's
+  // tiles (+ edge band) are then re-solved coherently with the bimodal
+  // segmentation prior (src/segment_prior.js), so ambiguous tiles follow the
+  // segment's motion instead of flipping independently. See refineSegmented.
 
   /** Wait for the background calibration pass (it reads the grids via alignedPlane). */
   async whenCalibrationIdle() {
@@ -487,14 +491,13 @@ export class InspectionSession {
   }
 
   /**
-   * Run refine_tile_alignment for one BFS frontier: every entry searches
-   * ±radius (level-0 px) around its center and reports the best alignment plus the
-   * differences (best, prior). Returns interleaved Int32/Float32 views of one readback:
-   * aligns[4k..4k+1] = best (dx, dy), diffs[4k+2] = best diff, diffs[4k+3] = prior diff.
+   * Run refine_tile_alignment for a batch of entries ({x, y, center, prior}):
+   * every entry searches ±radius (level-0 px) around its center. Returns the
+   * per-entry best alignment, best/prior differences, and the full cost
+   * surfaces ((2·radius+1)² floats per entry, row-major) for host-side scoring.
    */
-  async _refineBatch(texels, entries, radius, refL0, compL0) {
+  async _refineSurfaces(entries, radius, refL0, compL0) {
     const count = entries.length;
-    const w = this.tileInfo.w;
     const tileCoords = new Int32Array(count * 2);
     const centers = new Int32Array(count * 2);
     const priors = new Int32Array(count * 2);
@@ -504,43 +507,63 @@ export class InspectionSession {
       tileCoords[2 * k + 1] = e.y;
       centers[2 * k] = e.center[0];
       centers[2 * k + 1] = e.center[1];
-      priors[2 * k] = texels[(e.y * w + e.x) * 2];
-      priors[2 * k + 1] = texels[(e.y * w + e.x) * 2 + 1];
+      priors[2 * k] = e.prior[0];
+      priors[2 * k + 1] = e.prior[1];
     }
+    const nPos = (2 * radius + 1) * (2 * radius + 1);
+    const stride = 4 + nPos;
     const tileBuf = this.gpu.storageFromData('refine-tiles', tileCoords);
     const centerBuf = this.gpu.storageFromData('refine-centers', centers);
     const priorBuf = this.gpu.storageFromData('refine-priors', priors);
-    const outBuf = this.gpu.zeros('refine-out', count * 16);
+    const outBuf = this.gpu.zeros('refine-out', count * stride * 4);
     this.gpu.dispatch('refine_tile_alignment',
       [{ buffer: refL0.buf }, { buffer: compL0.buf }, { buffer: tileBuf }, { buffer: centerBuf },
        { buffer: priorBuf }, { buffer: outBuf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
-         [refL0.w, refL0.h, this.tileInfo.tileSize, radius, count]) }],
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+         [refL0.w, refL0.h, this.tileInfo.tileSize, radius, count, stride]) }],
       [Math.ceil(count / 64), 1, 1]);
-    const raw = await this.gpu.readBack(outBuf, count * 16);
+    const raw = new Float32Array(await this.gpu.readBack(outBuf, count * stride * 4));
     for (const b of [tileBuf, centerBuf, priorBuf, outBuf]) b.destroy();
-    return { aligns: new Int32Array(raw), diffs: new Float32Array(raw) };
+    const best = new Int32Array(count * 2);
+    const bestDiff = new Float32Array(count);
+    const priorDiff = new Float32Array(count);
+    const surfaces = new Float32Array(count * nPos);
+    for (let k = 0; k < count; k++) {
+      const base = k * stride;
+      best[2 * k] = Math.round(raw[base]);
+      best[2 * k + 1] = Math.round(raw[base + 1]);
+      bestDiff[k] = raw[base + 2];
+      priorDiff[k] = raw[base + 3];
+      surfaces.set(raw.subarray(base + 4, base + stride), k * nPos);
+    }
+    return { best, bestDiff, priorDiff, surfaces, nPos };
   }
 
   /**
-   * Manual flood-fill alignment refinement for one comparison frame: start at the seed
-   * tile (searching REFINE_SEED_RADIUS around its current alignment), then expand over
-   * 4-neighbors, each searching REFINE_NEIGHBOR_RADIUS around its discoverer's freshly
-   * found alignment. A tile succeeds when the best search result matches or beats the
-   * difference at its prior alignment — on success its grid entry is updated (a no-op
-   * when the best result IS the prior) and the fill continues from it; otherwise the
-   * prior alignment is kept and the fill stops at this tile. Ties go to the prior
-   * (the search window containing the prior keeps it exactly).
+   * Segment-aware manual alignment refinement for one comparison frame.
+   * Segmentation is a separate step owned by the caller: `subject` is the
+   * current subject selection ({kind:'mask',mask} | {kind:'box',roi}).
+   * Steps: (1) the clicked tile searches a wider window around its current
+   * flow — a purely data-driven seed flow; (2) mode predictions are built:
+   * subject = seed flow carried by the background affine's gradient (then
+   * IRLS-refit to the subject core after the first relaxation pass),
+   * background = local median of core-background tiles; (3) per-tile level-0
+   * cost surfaces are gathered around the current flow and both mode
+   * predictions; (4) ICM relaxation (src/segment_prior.js relaxRegion)
+   * picks each region tile's flow minimizing data + bimodal prior +
+   * pairwise terms; (5) a guard rejects the whole solve if the summed data
+   * cost rises beyond ~the capped prior allowance. Ties keep the prior flow.
    *
-   * (tileX, tileY): seed tile (already clamped to the grid). Returns
-   * { processed, updated, failed, cancelled, rect } — tiles visited, tiles realigned,
-   * tiles rejected by their prior, whether the run was cancelled (session destroyed /
-   * isCancelled; partial updates stay applied and consistent), and the bounding box of
-   * the rewritten area in sensor px (null when nothing changed — e.g. every visited
-   * tile already sat at its optimum).
-   * onProgress: ({ processed, updated, failed, pending }) => void
+   * (tileX, tileY): seed tile (already clamped to the grid). params:
+   * {strength, radius, band, sigma} (inspector sliders; SEG_REFINE_DEFAULTS).
+   * Returns { processed, updated, failed: 0, cancelled, rect, seedFlow,
+   * outside?, rejected? } — region tiles, tiles realigned, whether the run
+   * was cancelled (nothing is applied on cancel), the rewritten area's
+   * sensor-px bbox (null when nothing changed), the seed flow, whether the
+   * clicked tile lies outside the subject region, and whether the guard
+   * rejected the solve. onProgress: ({phase, processed, updated}) => void
    */
-  async refineAlignment(idx, tileX, tileY, { onProgress = null, isCancelled = null } = {}) {
+  async refineSegmented(idx, tileX, tileY, subject, params = {}, { onProgress = null, isCancelled = null } = {}) {
     const f = this.frame(idx);
     if (!f || f.isRef) {
       throw new Error('alignment refinement needs a comparison frame (the reference is unwarped by definition)');
@@ -548,72 +571,214 @@ export class InspectionSession {
     if (!this.alignmentSetup) {
       throw new Error('refinement needs the alignment setup (session created by performInspection)');
     }
+    if (!subject) return { processed: 0, updated: 0, failed: 0, cancelled: false, rect: null, noSubject: true };
+    const P = {
+      strength: Math.max(0, params.strength ?? SEG_REFINE_DEFAULTS.strength),
+      radius: Math.min(6, Math.max(1, Math.round(params.radius ?? SEG_REFINE_DEFAULTS.radius))),
+      band: Math.min(3, Math.max(0, Math.round(params.band ?? SEG_REFINE_DEFAULTS.band))),
+      sigma: Math.max(0.25, params.sigma ?? SEG_REFINE_DEFAULTS.sigma),
+    };
     await this.whenCalibrationIdle(); // the calibration pass reads the grids — don't race it
-    if (this.destroyed || isCancelled?.()) return { processed: 0, updated: 0, failed: 0, cancelled: true };
+    if (this.destroyed || isCancelled?.()) return { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null };
 
     const ti = this.tileInfo;
     const w = ti.w, h = ti.h;
     const seedX = Math.min(Math.max(tileX, 0), w - 1);
     const seedY = Math.min(Math.max(tileY, 0), h - 1);
     const texels = f.texels;
+    const si = seedY * w + seedX;
+    const cancelled = () => this.destroyed || isCancelled?.();
+
+    const geom = gridGeomFrom({
+      gridW: w, gridH: h, tileSize: ti.tileSize, downscale: ti.downscale,
+      frameW: this.width, frameH: this.height, padX: this.padX, padY: this.padY,
+    });
+    const coverage = subjectCoverageGrid(subject, geom);
+    const { alpha, blurred } = priorAlphaGrid(coverage, w, h, P.band);
+    const region = new Uint8Array(w * h);
+    const regionList = [];
+    for (let i = 0; i < w * h; i++) {
+      if (blurred[i] > 0.02) { region[i] = 1; regionList.push(i); }
+    }
+    if (!region[si]) {
+      return { processed: 0, updated: 0, failed: 0, cancelled: false, rect: null, outside: true };
+    }
+    // subject core for the affine fit: first coverage threshold with enough tiles
+    let coreIn = null;
+    for (const th of [0.75, 0.5, 0.25]) {
+      const m = new Uint8Array(w * h);
+      let c = 0;
+      for (let i = 0; i < w * h; i++) if (coverage[i] >= th) { m[i] = 1; c++; }
+      if (c >= 6) { coreIn = m; break; }
+    }
+    if (!coreIn) {
+      coreIn = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i++) if (blurred[i] > 0.5) coreIn[i] = 1;
+      coreIn[si] = 1;
+    }
+    const coreOut = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) if (coverage[i] <= 0.05) coreOut[i] = 1;
+    const candIndex = new Int32Array(w * h).fill(-1);
+    regionList.forEach((t, ord) => { candIndex[t] = ord; });
+    const initFlows = Float32Array.from(texels);
 
     const refL0 = await this._refLevel0();
     const compL0 = await this._compLevel0(idx);
     try {
-      const visited = new Uint8Array(w * h);
-      const queued = new Uint8Array(w * h);
-      const si = seedY * w + seedX;
-      let frontier = [{ x: seedX, y: seedY, radius: REFINE_SEED_RADIUS,
-                        center: [texels[si * 2], texels[si * 2 + 1]] }];
-      queued[si] = 1;
-      let processed = 0, updated = 0, failed = 0;
-      const changedTiles = []; // flat [x0, y0, x1, y1, …] — tiles whose alignment was rewritten
-      // a refined result must match or beat the prior difference (tiny slack for the
-      // GPU's float summation; the prior-inside-window tie is exact either way)
-      const epsilon = (priorDiff) => Math.max(1e-3, priorDiff * 1e-5);
-      while (frontier.length) {
-        if (this.destroyed || isCancelled?.()) {
-          if (updated > 0) this._afterRefinement(idx); // keep texels ↔ GPU grid consistent
-          return { processed, updated, failed, cancelled: true, rect: this._tilesToSensorRect(changedTiles) };
-        }
-        const { aligns, diffs } = await this._refineBatch(texels, frontier, frontier[0].radius, refL0, compL0);
-        const next = [];
-        for (let k = 0; k < frontier.length; k++) {
-          const e = frontier[k];
-          const gi = e.y * w + e.x;
-          visited[gi] = 1;
-          const bestX = aligns[4 * k], bestY = aligns[4 * k + 1];
-          const bestDiff = diffs[4 * k + 2], priorDiff = diffs[4 * k + 3];
-          if (bestDiff <= priorDiff + epsilon(priorDiff)) {
-            // success: adopt the best alignment (unchanged when it is the prior) and flood on
-            const o = gi * 2;
-            if (texels[o] !== bestX || texels[o + 1] !== bestY) {
-              texels[o] = bestX;
-              texels[o + 1] = bestY;
-              updated += 1;
-              changedTiles.push(e.x, e.y);
-            }
-            processed += 1;
-            const found = [texels[o], texels[o + 1]]; // this tile's freshly found alignment
-            for (const [nx, ny] of [[e.x - 1, e.y], [e.x + 1, e.y], [e.x, e.y - 1], [e.x, e.y + 1]]) {
-              if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-              const ni = ny * w + nx;
-              if (visited[ni] || queued[ni]) continue;
-              queued[ni] = 1;
-              next.push({ x: nx, y: ny, radius: REFINE_NEIGHBOR_RADIUS, center: found });
-            }
-          } else {
-            failed += 1; // the prior alignment is strictly better — keep it, stop here
+      // (1) seed search on the clicked tile (pure data term, wider window)
+      const seedRadius = Math.min(8, P.radius + 2);
+      const seedCur = [texels[si * 2], texels[si * 2 + 1]];
+      const seedRes = await this._refineSurfaces(
+        [{ x: seedX, y: seedY, center: seedCur, prior: seedCur }], seedRadius, refL0, compL0);
+      const seedFlow = [seedRes.best[0], seedRes.best[1]];
+      if (cancelled()) return { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null, seedFlow };
+      onProgress?.({ phase: 'seed', processed: regionList.length, updated: 0 });
+
+      // (2) mode predictions: subject = seed flow + background gradient;
+      // background = local median of core-background tiles
+      const allOnes = new Uint8Array(w * h).fill(1);
+      const bgModel = fitMotionModel(initFlows, w, h, allOnes);
+      const seedModel = bgModel?.kind === 'affine'
+        ? { kind: 'affine', cx: seedX, cy: seedY, m: [bgModel.m[0], bgModel.m[1], seedFlow[0], bgModel.m[3], bgModel.m[4], seedFlow[1]] }
+        : { kind: 'translation', dx: seedFlow[0], dy: seedFlow[1] };
+      const evalAll = (model) => {
+        const arr = new Float32Array(w * h * 2);
+        for (let ty = 0; ty < h; ty++) {
+          for (let tx = 0; tx < w; tx++) {
+            const [px, py] = evalMotionModel(model, tx, ty);
+            const o = (ty * w + tx) * 2;
+            arr[o] = px; arr[o + 1] = py;
           }
         }
-        onProgress?.({ processed, updated, failed, pending: next.length });
-        frontier = next;
+        return arr;
+      };
+      let predIn = evalAll(seedModel);
+      const predOut = localMedianPrediction(initFlows, w, h, coreOut, bgModel);
+
+      // (3) cost-surface entries: windows around current flow + both modes
+      const entries = [];
+      for (const t of regionList) {
+        const tx = t % w, ty = (t / w) | 0;
+        const centers = new Map();
+        const addC = (cx, cy) => centers.set(`${cx},${cy}`, [cx, cy]);
+        addC(texels[2 * t], texels[2 * t + 1]);
+        addC(Math.round(predIn[2 * t]), Math.round(predIn[2 * t + 1]));
+        addC(Math.round(predOut[2 * t]), Math.round(predOut[2 * t + 1]));
+        for (const center of centers.values()) {
+          entries.push({ x: tx, y: ty, center, prior: [texels[2 * t], texels[2 * t + 1]] });
+        }
+      }
+      const candMaps = new Array(regionList.length).fill(null);
+      const nPos1d = 2 * P.radius + 1;
+      const CHUNK = 4096;
+      for (let start = 0; start < entries.length; start += CHUNK) {
+        if (cancelled()) return { processed: regionList.length, updated: 0, failed: 0, cancelled: true, rect: null, seedFlow };
+        const chunk = entries.slice(start, start + CHUNK);
+        const res = await this._refineSurfaces(chunk, P.radius, refL0, compL0);
+        for (let k = 0; k < chunk.length; k++) {
+          const e = chunk[k];
+          const t = e.y * w + e.x;
+          const ord = candIndex[t];
+          let map = candMaps[ord];
+          if (!map) { map = new Map(); candMaps[ord] = map; }
+          const base = k * res.nPos;
+          for (let oy = 0; oy < nPos1d; oy++) {
+            for (let ox = 0; ox < nPos1d; ox++) {
+              const dx = e.center[0] + ox - P.radius;
+              const dy = e.center[1] + oy - P.radius;
+              const key = (dx + 32768) * 65536 + (dy + 32768);
+              if (!map.has(key)) map.set(key, res.surfaces[base + oy * nPos1d + ox]);
+            }
+          }
+        }
+        onProgress?.({ phase: 'surfaces', processed: regionList.length, updated: 0 });
+      }
+      let stride = 1;
+      for (const m of candMaps) stride = Math.max(stride, m?.size ?? 0);
+      const R = regionList.length;
+      const candDx = new Int16Array(R * stride);
+      const candDy = new Int16Array(R * stride);
+      const candCost = new Float32Array(R * stride).fill(Infinity);
+      const dmin = new Float32Array(R);
+      const costAt = (ord, dx, dy) => {
+        const base = ord * stride;
+        for (let c = 0; c < stride; c++) {
+          if (candCost[base + c] === Infinity) continue;
+          if (candDx[base + c] === dx && candDy[base + c] === dy) return candCost[base + c];
+        }
+        return Infinity;
+      };
+      for (let ord = 0; ord < R; ord++) {
+        const map = candMaps[ord];
+        let i = 0, mn = Infinity;
+        if (map) {
+          for (const [key, cost] of map) {
+            candDx[ord * stride + i] = Math.floor(key / 65536) - 32768;
+            candDy[ord * stride + i] = (key % 65536) - 32768;
+            candCost[ord * stride + i] = cost;
+            if (cost < mn) mn = cost;
+            i++;
+          }
+        }
+        dmin[ord] = mn;
+      }
+      const medianD = (() => {
+        const s = Float32Array.from(dmin).sort();
+        return s.length ? s[s.length >> 1] : 0;
+      })();
+      const priorScale = new Float32Array(w * h);
+      for (let ord = 0; ord < R; ord++) {
+        priorScale[regionList[ord]]
+          = P.strength * SEG_PRIOR_CAP_FRAC * Math.max(dmin[ord], 0.02 * medianD);
+      }
+      const relaxOpts = {
+        w, h, regionList, candIndex, candDx, candDy, candCost, candStride: stride,
+        alpha, predOut, priorScale, sigma: P.sigma, pairStrength: 0.5,
+      };
+      // (4) ICM pass 1, affine refit on the relaxed field, pass 2
+      const pass1 = relaxRegion({ ...relaxOpts, initFlows, predIn, sweeps: 1 });
+      if (!cancelled()) {
+        const model2 = fitMotionModel(pass1.flows, w, h, coreIn, { seedModel });
+        if (model2) predIn = evalAll(model2);
+      }
+      const pass2 = relaxRegion({
+        ...relaxOpts, initFlows: pass1.flows, predIn, sweeps: 2,
+        onSweep: (sweep, changed) => onProgress?.({ phase: 'relax', processed: regionList.length, updated: changed }),
+      });
+      const flows = pass2.flows;
+      if (cancelled()) return { processed: regionList.length, updated: 0, failed: 0, cancelled: true, rect: null, seedFlow };
+
+      // (5) data-cost guard: the summed data cost may rise by at most ~the
+      // capped prior allowance (pairwise terms justify the 2.5x slack)
+      let sumBefore = 0, sumAfter = 0, sumBest = 0;
+      for (let ord = 0; ord < R; ord++) {
+        const t = regionList[ord];
+        sumBefore += costAt(ord, texels[2 * t], texels[2 * t + 1]);
+        sumAfter += costAt(ord, Math.round(flows[2 * t]), Math.round(flows[2 * t + 1]));
+        sumBest += dmin[ord];
+      }
+      if (sumAfter > sumBefore + 2.5 * P.strength * SEG_PRIOR_CAP_FRAC * sumBest + 1e-3) {
+        return { processed: R, updated: 0, failed: 0, cancelled: false, rect: null, seedFlow, rejected: true };
+      }
+
+      const changedTiles = [];
+      let updated = 0;
+      for (const t of regionList) {
+        const fx = Math.round(flows[2 * t]), fy = Math.round(flows[2 * t + 1]);
+        if (texels[2 * t] !== fx || texels[2 * t + 1] !== fy) {
+          texels[2 * t] = fx; texels[2 * t + 1] = fy;
+          updated++;
+          changedTiles.push(t % w, (t / w) | 0);
+        }
       }
       if (updated > 0) {
         this._afterRefinement(idx);
         await this.recalibrateFrame(idx);
       }
-      return { processed, updated, failed, cancelled: false, rect: this._tilesToSensorRect(changedTiles) };
+      return {
+        processed: R, updated, failed: 0, cancelled: false,
+        rect: this._tilesToSensorRect(changedTiles), seedFlow,
+      };
     } finally {
       compL0.buf.destroy();
     }

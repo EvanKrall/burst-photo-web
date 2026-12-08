@@ -131,7 +131,8 @@
     .insp-ctl { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: #8a929c; }
     .insp-ctl input[type="range"] { width: 110px; }
     .insp-ctl input[type="checkbox"] { accent-color: #4a9eff; }
-    #inspClearAnchor, #inspSetAfRoi, #inspClearRoi, #inspRefine, #inspMaskSubject { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
+    #inspClearAnchor, #inspSetAfRoi, #inspClearRoi, #inspRefine, #inspMaskSubject, #inspSegUndo { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
+    #inspSegUndo:disabled { opacity: 0.4; cursor: default; }
     #inspRefine.active, #inspMaskSubject.active { background: #1c4e80; color: #fff; font-weight: 600; }
     #inspRefine:disabled { opacity: 0.4; cursor: default; }
     #inspRoiColor, #inspMaskColor { font-size: 0.75rem; }
@@ -446,10 +447,26 @@
           </span>
           <label class="insp-ctl" id="inspSrControls" hidden title="Super-res diagnostic planes (Contribution / Weights / Σ Weights): linear brightness renders the weight magnitudes honestly (default). Gamma 1/2.2 lifts near-zero weights so keep/discard holes stay visible, but it flattens the Jacobian dimming you're trying to read.">
             <input type="checkbox" id="inspSrGamma"> γ 1/2.2</label>
-          <button id="inspRefine" title="Manual refinement mode: click the image in ANY view to re-align the area around the clicked tile. The clicked tile searches near its current alignment for a better match, then the fix spreads outward over neighboring tiles (each searching close to its neighbor's new alignment). The fill stops at tiles whose existing alignment is already better — typically just one moved object gets fixed.">Refine alignment</button>
+          <button id="inspRefine" title="Segment-aware refinement mode: click INSIDE the current subject (mask or box — set it first with Mask subject or by dragging a box) in ANY view to re-align the whole subject coherently. The clicked tile seeds a data-driven flow; the subject's tiles are then re-solved together with a motion-smoothness prior (one affine mode per segment, both modes near the edges), capped so clearly-supported data always wins. Segmentation and refinement are separate steps — this never changes the subject.">Refine alignment</button>
           <button id="inspMaskSubject" title="Mask subject mode: click a point on the image to segment the object there with SlimSAM and make it the subject — the diff/align scores then run inside the mask (shown tinted) until you draw a box or clear the subject, which overrides it. The point is taken on the reference frame (warped/reference-aligned views are exact; the Original view is approximate).">Mask subject</button>
-          <label class="insp-ctl" id="inspRefineAllWrap" hidden title="Refine every comparison frame from the clicked tile — each frame's fill runs independently and only keeps tiles that genuinely improve">
+          <label class="insp-ctl" id="inspRefineAllWrap" hidden title="Refine every comparison frame from the clicked tile — each frame's solve runs independently against its own seed flow">
             <input type="checkbox" id="inspRefineAll">all frames</label>
+          <span class="insp-ctl" id="inspSegRefineWrap" hidden>
+            <label title="Segment-prior strength: scales the capped motion-smoothness penalty (0 = data-only re-search, 1 = prior may override data margins up to ~15% of a tile's best cost)">prior
+              <input type="range" id="inspSegStrength" min="0" max="2" step="0.1" value="1"></label>
+            <span id="inspSegStrengthLabel"></span>
+            <label title="Search radius in level-0 px around each mode prediction and the current flow (the clicked seed tile searches radius+2)">radius
+              <input type="range" id="inspSegRadius" min="2" max="6" step="1" value="3"></label>
+            <span id="inspSegRadiusLabel"></span>
+            <label title="Edge band half-width in tiles: how far outside the subject edge the two-mode (bimodal) prior extends — SAM edges are conservative, so feathers and feet near the boundary keep both modes available">band
+              <input type="range" id="inspSegBand" min="0" max="2" step="1" value="1"></label>
+            <span id="inspSegBandLabel"></span>
+            <label title="Gradient allowance σ in level-0 px: how far a tile may deviate from its segment's affine motion before the prior pushes back in earnest">σ
+              <input type="range" id="inspSegSigma" min="0.5" max="3" step="0.25" value="1"></label>
+            <span id="inspSegSigmaLabel"></span>
+            <label title="Highlight the tiles where the prior is bimodal (near the subject boundary)"><input type="checkbox" id="inspSegShowBand">band</label>
+            <button id="inspSegUndo" disabled title="Undo the last refinement (restores the previous alignment grids)">Undo</button>
+          </span>
           <button id="inspClearAnchor" hidden>Clear anchor</button>
           <button id="inspSetAfRoi" hidden title="Use the autofocus area read from the reference frame's maker notes as the subject area">Set subject from autofocus point</button>
           <button id="inspClearRoi" hidden>Clear subject</button>

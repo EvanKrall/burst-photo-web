@@ -444,7 +444,12 @@ src/reference_frame.js automatic reference-frame ranking: sampled-patch
                       confirmation lives in src/inspect.js
 src/segment.js        SlimSAM-77 subject segmentation at the AF point (transformers.js
                       from CDN, weights fetched from HF hub on first use) → subject
-                      mask for reference sharpness ranking
+                      mask for reference sharpness ranking; encode-once/decode-many
+                      (prepareSegmentation + decodeSegmentation) for multi-prompt use
+src/segment_prior.js  segmentation-aware alignment prior (pure JS): per-tile subject
+                      coverage/α grids, robust per-segment affine motion fits, the
+                      bimodal (subject/background) edge prior, and the ICM relaxation
+                      behind the inspector's segment-aware refinement
 src/af_area.js        reference-frame autofocus-area detection via WASM exiftool
                       (@uswriting/exiftool under zeroperl — lazy-loaded, ~25 MB, run on
                       the reference frame only) → default inspector subject area
@@ -503,21 +508,35 @@ alignment grids. The session then renders, on demand and per selected frame:
   stays alive so you can go back to scoring and re-merge with a different
   frame selection.
 
-**Manual refinement** ("Refine alignment" toolbar toggle): when the
-pyramid search misaligns a coherently moved object, clicking the preview —
-in any view mode, at any zoom — re-aligns it. The clicked tile searches
-within ±5 level-0 px of its current alignment for a better match; the fix
-then spreads outward over the 4-neighbors, each searching within ±2
-level-0 px of its discoverer's freshly found alignment (a smoothness
-prior: the fill stays inside one moved object). A tile is adopted only if
-its best search result matches or beats the difference at its existing
-alignment — tiles outside the object keep their (better) alignment and
-stop the fill there. Changes feed straight into the session's grids (the
-next merge reuses them), refresh all scores, and are reported in the info
-line. The reference frame needs no refinement (its alignment is zero by
+**Manual refinement** ("Refine alignment" toolbar toggle): segment-aware
+re-alignment of the *current subject* — segmentation and refinement are
+separate steps, so the subject is whatever is currently set (the SlimSAM
+mask from *Mask subject*, or a dragged/AF box), and refinement never
+changes it. Clicking the preview inside the subject — in any view mode,
+at any zoom — seeds a data-driven flow on the clicked tile, then re-solves
+the subject's tiles (+ edge band) coherently: per-tile level-0 cost
+surfaces around the current flow and both segment-mode predictions are
+scored host-side with a bimodal motion prior (`src/segment_prior.js`) —
+inside the segment, tiles follow a robustly fit per-segment affine motion
+(rotation/pose gradients are free); near the boundary both the subject
+and background modes are available (SAM's edges are conservative — they
+miss feathers and feet — so the band is where a missed part can still
+claim its own motion). The prior is capped at ~15% of a tile's best data
+cost (× the *prior* slider), so it only breaks near-tie ambiguities from
+noise/blur; a tile whose data clearly demands a discontinuous flow keeps
+it, and a data-cost guard rejects the whole solve if the summed data cost
+rises too far. Sliders (shown in refine mode, persisted): prior strength,
+search radius, edge band (tiles), gradient allowance σ, and a *band*
+highlight showing the bimodal tiles; **Undo** restores the pre-refine
+grids. A click outside the subject (beyond the band) is a no-op with a
+hint. Changes feed straight into the session's grids (the next merge
+reuses them), refresh all scores, and are reported in the info line. The
+reference frame needs no refinement (its alignment is zero by
 definition). With the **all frames** checkbox (shown while the mode is
 on), every comparison frame refines independently from the same clicked
-tile — each keeps only the tiles that genuinely improve for it.
+tile. On the owl burst this cuts the in-mask alignment variation of
+DSC_4557 (vs DSC_4555) from 0.065 to 0.036 level-0 px, changing only
+in-region tiles.
 
 After a refinement that changed something, the inspector asks the app for
 a background **region update of the Merged view** (immediately when that

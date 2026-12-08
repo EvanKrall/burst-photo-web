@@ -6,6 +6,7 @@
 import { sampleFrameSharpness, sampleFrameSharpnessRoi, analyzeReferenceSharpness } from '../src/reference_frame.js';
 import { afRoiFromTags, fixedAfBox, FUJI_AF_BOX_FRACTION } from '../src/af_area.js';
 import { alignmentRoughness, alignmentVariationInMask, diffScoreInMask } from '../src/viz.js';
+import { pickMaskIndex, maskSizePenalty } from '../src/segment.js';
 import { pickTrialProbes } from '../src/inspect.js';
 
 let failures = 0;
@@ -416,6 +417,27 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
     edgeBox && close(edgeBox.x1, 1) && close(edgeBox.y0, 0) && close(edgeBox.x1 - edgeBox.x0, 0.12),
     JSON.stringify(edgeBox));
   check('fixedAfBox: null roi → null', fixedAfBox(null) === null && fixedAfBox(undefined) === null);
+}
+
+// --- mask choice: IoU argmax with a subject-size preference on near-ties
+{
+  check('mask choice: clear IoU winner stands even if oversized',
+    pickMaskIndex([0.90, 0.80], [0.85, 0.04]) === 0);
+  check('mask choice: near-tie prefers subject-sized over eye-only',
+    pickMaskIndex([0.90, 0.88], [0.0005, 0.04]) === 1);
+  check('mask choice: near-tie prefers subject-sized over whole-frame',
+    pickMaskIndex([0.90, 0.87], [0.85, 0.05]) === 1);
+  check('mask choice: both in band → higher IoU wins',
+    pickMaskIndex([0.88, 0.90], [0.02, 0.10]) === 1);
+  check('mask choice: both oversized → smaller penalty wins',
+    pickMaskIndex([0.90, 0.89], [0.90, 0.50]) === 1);
+  check('mask choice: empty candidate loses a near-tie',
+    pickMaskIndex([0.90, 0.90], [0.0, 0.04]) === 1);
+  check('mask size penalty: zero inside the band',
+    maskSizePenalty(0.005) === 0 && maskSizePenalty(0.04) === 0 && maskSizePenalty(0.30) === 0);
+  check('mask size penalty: grows logarithmically outside',
+    Math.abs(maskSizePenalty(0.00125) - 2) < 1e-9 && Math.abs(maskSizePenalty(0.60) - 1) < 1e-9
+    && maskSizePenalty(0) >= 4);
 }
 
 // --- mask scoring helpers (viz): variation/diff inside a subject mask

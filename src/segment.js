@@ -6,8 +6,9 @@
 // in Cache Storage — and nothing is downloaded in the default no-AF flow.
 //
 // segmentSubject() takes a downscaled developed image plus an AF point/box prompt
-// (frame fractions) and returns the best-scoring mask for the object containing
-// the point: { mask: Uint8Array, width, height, score, coverage, bbox, device }.
+// (frame fractions) and returns the chosen mask for the object containing the
+// point (IoU argmax, with a subject-size preference breaking near-ties — see
+// pickMaskIndex): { mask: Uint8Array, width, height, score, coverage, bbox, device }.
 // Any failure (no network, no WebGPU/WASM support, degenerate mask) returns null
 // so callers fall back to the AF box.
 
@@ -50,6 +51,43 @@ async function loadModel(onProgress) {
     }
   }
   throw lastErr;
+}
+
+// Mask-choice tie-breaking: SAM returns 3 candidate masks (whole / part /
+// subpart) with predicted IoUs. The IoU winner stands unless another candidate
+// is within MASK_NEAR_TIE_IOU of it — then prefer the candidate whose size is
+// subject-like: coverage within [MASK_COVERAGE_MIN, MASK_COVERAGE_MAX] of the
+// frame (penalty 0), growing logarithmically outside the band. This stops a
+// near-tie from selecting an eye-only mask (too few patches to rank over) or a
+// whole-background mask (dilutes the subject) over the actual subject.
+export const MASK_NEAR_TIE_IOU = 0.05;
+export const MASK_COVERAGE_MIN = 0.005;
+export const MASK_COVERAGE_MAX = 0.30;
+
+export function maskSizePenalty(coverage) {
+  if (!(coverage > 0)) return 4;
+  if (coverage < MASK_COVERAGE_MIN) return Math.log2(MASK_COVERAGE_MIN / coverage);
+  if (coverage > MASK_COVERAGE_MAX) return Math.log2(coverage / MASK_COVERAGE_MAX);
+  return 0;
+}
+
+/** Index of the chosen candidate: best IoU, with the size preference breaking near-ties. */
+export function pickMaskIndex(scores, coverages) {
+  const n = Math.min(scores?.length ?? 0, coverages?.length ?? 0);
+  if (!n) return 0;
+  let bestIou = -Infinity;
+  for (let i = 0; i < n; i++) if (Number.isFinite(scores[i]) && scores[i] > bestIou) bestIou = scores[i];
+  if (!Number.isFinite(bestIou)) bestIou = 0;
+  let best = -1, bestPenalty = Infinity, bestScore = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const s = Number.isFinite(scores[i]) ? scores[i] : -Infinity;
+    if (s < bestIou - MASK_NEAR_TIE_IOU) continue;
+    const penalty = maskSizePenalty(coverages[i]);
+    if (penalty < bestPenalty - 1e-9 || (Math.abs(penalty - bestPenalty) <= 1e-9 && s > bestScore)) {
+      best = i; bestPenalty = penalty; bestScore = s;
+    }
+  }
+  return best >= 0 ? best : 0;
 }
 
 /**
@@ -115,11 +153,20 @@ export async function segmentSubject(image, prompt, { onProgress = null } = {}) 
     const [nMasks, mh, mw] = dims.length === 4 ? [dims[1], dims[2], dims[3]] : [dims[0], dims[1], dims[2]];
     if (!mw || !mh || !nMasks || mt.data.length < nMasks * mw * mh) return null;
 
-    let best = 0;
-    if (scores) for (let i = 1; i < Math.min(scores.length, nMasks); i++) if (scores[i] > scores[best]) best = i;
-    const mask = new Uint8Array(mw * mh);
+    // Per-candidate coverage, then IoU argmax with the size tie-break above
     const src = mt.data;
-    const plane = best * mw * mh;
+    const planeSize = mw * mh;
+    const coverages = new Float32Array(nMasks);
+    for (let m = 0; m < nMasks; m++) {
+      let c = 0;
+      const base = m * planeSize;
+      for (let i = 0; i < planeSize; i++) if (src[base + i] > 0) c++;
+      coverages[m] = c / planeSize;
+    }
+    const effScores = scores && Math.min(scores.length, nMasks) ? scores : new Float32Array(nMasks);
+    const best = pickMaskIndex(effScores, coverages);
+    const mask = new Uint8Array(mw * mh);
+    const plane = best * planeSize;
     let covered = 0, minX = mw, minY = mh, maxX = -1, maxY = -1;
     for (let i = 0; i < mw * mh; i++) {
       if (src[plane + i] > 0) {

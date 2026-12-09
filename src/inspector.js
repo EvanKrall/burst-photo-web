@@ -559,7 +559,7 @@ export class InspectorUI {
       if (this.state.refineMode) this.scheduleAutoRefine(50); // entering the tool refines immediately
       else {
         if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
-        if (this._refineBefore) this._restoreRefinedState(); // leaving the tool: back to the refined grids
+        if (this._refineBefore) this._restoreRefinedState(true); // leaving the tool: back to the refined grids (+ Merged patch)
       }
     }, { signal });
     // segment-refinement sliders (persisted; band changes redraw the overlay)
@@ -1494,8 +1494,13 @@ export class InspectorUI {
     if (background.length) this._backgroundRecalibrate(background);
   }
 
-  /** Exit the before-preview: put the most recent refinement's grids back. */
-  async _restoreRefinedState() {
+  /**
+   * Exit the before-preview: put the most recent refinement's grids back.
+   * updateMerged queues a Merged-view region patch for the restored state
+   * (tool-exit path); the run-start path passes false because the ensuing
+   * refinement queues its own update when it completes.
+   */
+  async _restoreRefinedState(updateMerged = false) {
     if (!this._refineBefore || this._beforeBusy) return;
     const entry = this._refineUndo[this._refineUndo.length - 1];
     if (!entry?.after) { this._refineBefore = false; return; }
@@ -1503,6 +1508,7 @@ export class InspectorUI {
     try {
       await this._applyEntryState(entry, true);
       this._refineBefore = false;
+      if (updateMerged) this.queueMergedRegionUpdate(entry.rect);
     } finally {
       this._beforeBusy = false;
       this._refreshUndoButton();
@@ -1533,6 +1539,8 @@ export class InspectorUI {
         this.lastQueuedKey = null;
         this.scheduleRender();
         this.refreshStatsBar();
+        // the Merged view follows the swap too, patched in the changed region only
+        this.queueMergedRegionUpdate(entry.rect);
       } finally {
         this._beforeBusy = false;
         this._refreshUndoButton();
@@ -1898,7 +1906,7 @@ export class InspectorUI {
             if (!top.frames.has(idx)) top.frames.set(idx, snap);
           }
           top.after = captureAfter(top.frames);
-          top.rect = union;
+          top.rect = unionSensorRect(top.rect, union); // cumulative: toggle-before diffs against the pre-sequence baseline
         } else {
           // only the top entry's preserved photo caches are retained (bounded memory)
           if (top) { top.devBefore = top.devAfter = top.rgbBefore = top.rgbAfter = null; }

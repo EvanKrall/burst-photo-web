@@ -534,9 +534,10 @@ it, and a data-cost guard rejects the whole solve if the summed data cost
 rises too far. Sliders (shown in refine mode, persisted): prior strength,
 search radius, edge band (tiles), gradient allowance σ, and a *band*
 highlight showing the bimodal tiles; **Undo** restores the pre-refine
-grids, and the **Before** toggle flips the preview (and scores) between
-the grids before and after the most recent refinement without discarding
-either. A click outside the subject (beyond the band) is a no-op with a
+grids, and the **Before|After** toggle flips the preview (and scores)
+between the grids before and after the most recent refinement without
+discarding either — the Merged view patches in just the changed region
+to follow the toggle. A click outside the subject (beyond the band) is a no-op with a
 hint. Changes feed straight into the session's grids (the next merge
 reuses them), refresh all scores, and are reported in the info line. The
 reference frame needs no refinement (its alignment is zero by

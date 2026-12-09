@@ -1786,9 +1786,10 @@ export class InspectionSession {
     const fi = m.mergeContext?.frameIndices;
     if (!fi || !fi.length) { this._srDiagNote = 'merge context is missing its frame list'; return null; }
     if (this._srDiagState?.for === m) return this._srDiagState.st;
-    // (a region-updated result keeps its object identity but patched pixels only —
-    // its flows/accumulators are the original merge's, so a stale state stays exact
-    // for what the views describe)
+    // (a block-windowed region update keeps the result identity AND the original
+    // merge's flows/accumulators, so a cached state stays exact for what the views
+    // describe; a full re-merge adopts fresh diagnostics in place and clears this
+    // cache — see InspectorUI.applyMergedPatch)
     const refFrame = this.framesIn[fi[0]];   // the merge's reference (merge order)
     if (!refFrame) { this._srDiagNote = 'the merge\u2019s reference frame is not in the inspection'; return null; }
     if (!Number.isFinite(m.kernelParams?.k_detail)) { this._srDiagNote = 'merge kernel params are missing (merge predates the diagnostics recompute)'; return null; }

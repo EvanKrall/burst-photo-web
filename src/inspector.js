@@ -2377,8 +2377,16 @@ export class InspectorUI {
    * same frames, algorithm and unchanged alignments). Invalidates the merged-view
    * caches and re-renders ONCE — the canvas keeps the old image until the new one is
    * fully rendered, so the update never blanks the preview.
+   *
+   * adoptDiagnostics (full re-merge path — operators without block-windowed support,
+   * e.g. super-resolution): the fresh payload's diagnostics (SR accumulators/flows,
+   * kernel params) describe the refined merge everywhere (outside the rect they are
+   * recomputed identically), so adopt them wholesale and drop the SR diag caches —
+   * otherwise the Weights/Contributions/Flow tabs keep describing the PRE-refinement
+   * merge forever. Block-windowed payloads must NOT be adopted: their diagnostics
+   * outside the rect were never computed.
    */
-  applyMergedPatch(rect, fresh) {
+  applyMergedPatch(rect, fresh, adoptDiagnostics = false) {
     const m = this.mergedResult;
     if (!m || !fresh
       || fresh.width !== m.width || fresh.height !== m.height
@@ -2396,6 +2404,18 @@ export class InspectorUI {
     }
     this.session._mergedCache = null;       // display-size overview cache
     this.session._developCache.delete('merged'); // full-res developed RGB cache
+    if (adoptDiagnostics) {
+      if (fresh.srDiagnostics) m.srDiagnostics = fresh.srDiagnostics;
+      if (fresh.lkrDiagnostics) m.lkrDiagnostics = fresh.lkrDiagnostics;
+      if (fresh.lkrWarped) m.lkrWarped = fresh.lkrWarped;
+      if (fresh.kernelParams) m.kernelParams = fresh.kernelParams;
+      // the SR diag caches key on the (unchanged) result identity — drop them so the
+      // zoomed recompute re-runs against the fresh flows, and force thumbnail regen
+      // (their key only tracks the frame count, which a region update doesn't change)
+      this.session._srDiagState = null;
+      this.session._srBandCache = null;
+      this.lastThumbKey = null;
+    }
     if (this.state.refineInfo) {
       this.state.refineInfo += ' · Merged view updated in the refined region';
       this.refreshStatsBar();

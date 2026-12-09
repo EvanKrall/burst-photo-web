@@ -1742,6 +1742,36 @@ try {
     && flowChecks.unit.c[0] < 8 && flowChecks.unit.c[1] > 90 && flowChecks.unit.c[1] < 107 && flowChecks.unit.c[2] > 247
     && JSON.stringify(flowChecks.unit.c) === JSON.stringify(flowChecks.unit.c2),
     `arrows=${flowChecks.unit.arrowsDrawn} rgb=${JSON.stringify(flowChecks.unit.c)} @ (8,16), rgb=${JSON.stringify(flowChecks.unit.c2)} @ (24,16)`);
+  // region-update diagnostics adoption: a FULL re-merge patch (super-resolution has no
+  // block-windowed support) must carry the fresh SR diagnostics into the displayed
+  // result — otherwise Contribution/Weights/Flow keep describing the pre-refinement
+  // merge; a block-windowed patch (no adoption) must leave them untouched.
+  const diagAdopt = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const m = insp.mergedResult;
+    const freshDiag = { ...m.srDiagnostics, adoptedMarker: 'full' };
+    const fresh = { ...m, srDiagnostics: freshDiag };
+    insp.session._srBandCache = { for: m, key: 'stale-band', band: null };
+    insp.session._srDiagState = { for: m, st: { stale: true } };
+    insp.lastThumbKey = 'stale-thumb-key';
+    const patchedFull = insp.applyMergedPatch({ x0: 0, y0: 0, x1: 64, y1: 64 }, fresh, true);
+    const afterFull = {
+      patchedFull,
+      adopted: m.srDiagnostics.adoptedMarker === 'full',
+      bandCache: insp.session._srBandCache,
+      diagState: insp.session._srDiagState,
+      thumbKeyStale: insp.lastThumbKey === 'stale-thumb-key',
+    };
+    const fresh2 = { ...m, srDiagnostics: { ...freshDiag, adoptedMarker: 'block' } };
+    const patchedBlock = insp.applyMergedPatch({ x0: 0, y0: 0, x1: 64, y1: 64 }, fresh2, false);
+    return { ...afterFull, patchedBlock, stillFull: m.srDiagnostics.adoptedMarker === 'full' };
+  });
+  check('region update: full re-merge patch adopts fresh SR diagnostics + drops stale SR caches',
+    diagAdopt.patchedFull && diagAdopt.adopted && diagAdopt.bandCache === null
+    && diagAdopt.diagState === null && !diagAdopt.thumbKeyStale,
+    JSON.stringify(diagAdopt));
+  check('region update: block-windowed patch leaves SR diagnostics untouched',
+    diagAdopt.patchedBlock && diagAdopt.stillFull, JSON.stringify(diagAdopt));
   // disabling debug views while on a gated tab moves off it (to Merged) and hides it
   await page.click('#inspModes button[data-mode="contribution"]');
   await new Promise((r) => setTimeout(r, 300));

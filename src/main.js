@@ -937,8 +937,11 @@ function normalizeRoiForCrop(roi) {
 // The merge pipelines are whole-frame, so the update re-merges with the refined
 // alignment grids (the same merge context as the result being updated) and then patches
 // ONLY the refined region into the displayed payload — outside it the new merge is
-// pixel-identical (same frames, same algorithm, untouched alignments). The inspector
-// defers the request until the Merged tab is viewed; updates never blank the preview.
+// pixel-identical (same frames, same algorithm, untouched alignments). Operators
+// without block-windowed support (super-resolution, frequency) take the full
+// re-merge path and also adopt the fresh diagnostics (SR Weights/Contributions/
+// Flow follow the refinement). The inspector defers the request until the Merged
+// tab is viewed; updates never blank the preview.
 
 function unionSensorRects(a, b) {
   if (!a) return b;
@@ -992,7 +995,10 @@ async function runMergedRegionUpdate(rect) {
     const t0 = performance.now();
     const fresh = await computeMergedPayload({ frameIndices: ctx.frameIndices, reuse, overrides: ctx, quiet: true, blockRect });
     if (!inspector || !inspector.mergedResult) return; // view disposed while re-merging
-    const patched = inspector.applyMergedPatch(rect, fresh);
+    // full re-merge (no block support): fresh diagnostics are complete + consistent,
+    // adopt them with the patched pixels; block-windowed: diagnostics outside the
+    // rect were never computed, so the previous merge's stay
+    const patched = inspector.applyMergedPatch(rect, fresh, !blockRect);
     log(patched
       ? `Merged view updated in the refined region in ${(performance.now() - t0).toFixed(0)} ms — the DNG download still reflects the last full merge (re-merge to refresh it).`
       : 'Merged-view region update produced a mismatched result — keeping the previous merge.');

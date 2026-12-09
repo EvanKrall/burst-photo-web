@@ -163,7 +163,12 @@ export class InspectorUI {
       segUndo: $('inspSegUndo'),
       segBefore: $('inspSegBefore'),
       segAfter: $('inspSegAfter'),
-      maskSubject: $('inspMaskSubject'),
+      subjectTools: $('inspSubjectTools'),
+      brushWrap: $('inspBrushWrap'),
+      brushSize: $('inspBrushSize'),
+      brushSizeLabel: $('inspBrushSizeLabel'),
+      brushHard: $('inspBrushHard'),
+      brushHardLabel: $('inspBrushHardLabel'),
       maskColor: $('inspMaskColor'),
     };
     // fresh view: no merged result yet (the Merged tab is revealed by setMerged; the DOM
@@ -204,7 +209,25 @@ export class InspectorUI {
       renderedInfo: '',
       refineInfo: null, // manual refinement progress/result (survives re-renders)
       refineMode: false, // "Refine alignment" toggle: clicks re-align instead of anchoring
-      maskMode: false,   // "Mask subject" toggle: clicks segment the object at the point (SlimSAM)
+      // Subject selection tool (toolbar): 'box' (drag rect; plain click anchors),
+      // 'lasso' (freehand outline → mask), 'slimsam' (click-to-segment point),
+      // 'paint'/'erase' (brush-edit the subject mask). Non-box tools are
+      // exclusive with refineMode (except box, which coexists as before).
+      subjectTool: 'box',
+      // Brush parameters (persisted): size = diameter as a fraction of the
+      // frame width; hardness 0..1 (inner full-strength radius / outer radius)
+      brush: (() => {
+        const dflt = { size: 0.03, hardness: 0.8 };
+        try {
+          const saved = JSON.parse(localStorage.getItem('bpw.brush') ?? 'null');
+          if (!saved || typeof saved !== 'object') return dflt;
+          const num = (v, lo, hi, d) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
+          return {
+            size: num(saved.size, 0.004, 0.16, dflt.size),
+            hardness: num(saved.hardness, 0, 1, dflt.hardness),
+          };
+        } catch { return dflt; }
+      })(),
       // mask tint color (or 'hide'); visibility only — mask scoring unaffected.
       // Migrates the old bpw.maskOverlay toggle ('0' → 'hide')
       maskColor: (() => {
@@ -242,6 +265,9 @@ export class InspectorUI {
     this._segHandle = null; // cached SlimSAM encode of the reference frame (click-to-segment)
     this._segHandleKey = null;
     this._alphaCache = null; // cached subject-α grid for the band overlay
+    this._cursor = null; // last pointer position over the image {u,v} fractions (brush cursor)
+    this._brushStroke = null; // in-progress paint/erase stroke {erase, alpha, mw, mh, seg, points, lastU, lastV}
+    this._lassoPoints = null; // in-progress lasso outline [{u,v}...]
     this._segAutoTimer = null; // debounce timer for automatic refinement re-runs
     this._segAutoPending = false; // a settings change arrived mid-run: re-run when it settles
     this._refineRun = 0;   // run token: in-flight refinements see themselves superseded
@@ -551,9 +577,8 @@ export class InspectorUI {
     // step), seeded at the clicked tile, instead of setting the anchor
     el.refine.addEventListener('click', () => {
       this.state.refineMode = !this.state.refineMode;
-      if (this.state.refineMode) this.state.maskMode = false; // click modes are exclusive
+      if (this.state.refineMode && this.state.subjectTool !== 'box') this.state.subjectTool = 'box'; // editing tools are exclusive with refinement
       el.refine.classList.toggle('active', this.state.refineMode);
-      el.maskSubject?.classList.toggle('active', this.state.maskMode);
       this.refreshToolbar(); // shows/hides the all-frames scope checkbox with the mode
       this.refreshStatsBar();
       if (this.state.refineMode) this.scheduleAutoRefine(50); // entering the tool refines immediately
@@ -579,17 +604,20 @@ export class InspectorUI {
     el.segUndo?.addEventListener('click', () => { this.undoRefine(); }, { signal });
     el.segBefore?.addEventListener('click', () => { this.setRefineBeforeView(true); }, { signal });
     el.segAfter?.addEventListener('click', () => { this.setRefineBeforeView(false); }, { signal });
-    // click-to-segment mode: clicks segment the object at the point (SlimSAM)
-    // and make it the subject (scores/overlay follow the mask until a box is
-    // drawn or re-applied). The prompt point is in reference-frame fractions.
-    el.maskSubject?.addEventListener('click', () => {
-      this.state.maskMode = !this.state.maskMode;
-      if (this.state.maskMode) this.state.refineMode = false; // click modes are exclusive
-      el.maskSubject.classList.toggle('active', this.state.maskMode);
-      el.refine.classList.toggle('active', this.state.refineMode);
-      this.refreshToolbar();
-      this.refreshStatsBar();
+    // subject selection tools (segmented toolbar): Box / Lasso / SlimSAM /
+    // Paint / Erase. Non-box tools turn refinement mode off (editing the
+    // subject and refining it are separate steps, in either order).
+    el.subjectTools?.querySelectorAll('button[data-tool]').forEach((b) => {
+      b.addEventListener('click', () => this.setSubjectTool(b.dataset.tool), { signal });
+    });
+    // brush size/hardness sliders (persisted; cursor redraws live)
+    const brushInput = (elm, apply) => elm?.addEventListener('input', () => {
+      apply(Number(elm.value));
+      this._brushChanged();
     }, { signal });
+    brushInput(el.brushSize, (v) => { this.state.brush.size = v / 100; });
+    brushInput(el.brushHard, (v) => { this.state.brush.hardness = v / 100; });
+    this._syncBrushControls();
     // mask tint color ('hide' hides only the tint; scoring keeps using the mask)
     if (el.maskColor) el.maskColor.value = this.state.maskColor;
     el.maskColor?.addEventListener('change', () => {
@@ -638,14 +666,44 @@ export class InspectorUI {
       try { overlay.setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer */ }
       const rect = this.fittedRect();
       const pos = this.overlayPos(e);
-      drag = { startX: pos.x, startY: pos.y, isRoi: false, liveRect: null,
-               inside: pos.x >= rect.x && pos.x <= rect.x + rect.w && pos.y >= rect.y && pos.y <= rect.y + rect.h };
+      const inside = pos.x >= rect.x && pos.x <= rect.x + rect.w && pos.y >= rect.y && pos.y <= rect.y + rect.h;
+      const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
+      const tool = this.state.subjectTool;
+      if (inside && (tool === 'paint' || tool === 'erase')) {
+        const started = this._beginBrushStroke(u, v, tool === 'erase');
+        drag = { startX: pos.x, startY: pos.y, inside, brush: started };
+      } else if (inside && tool === 'lasso') {
+        drag = { startX: pos.x, startY: pos.y, inside: true, lasso: true };
+        this._lassoPoints = [{ u, v }];
+      } else {
+        drag = { startX: pos.x, startY: pos.y, isRoi: false, liveRect: null, inside };
+      }
       e.preventDefault();
     }, { signal });
     overlay.addEventListener('pointermove', (e) => {
-      if (!drag) return;
       const rect = this.fittedRect();
       const pos = this.overlayPos(e);
+      const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
+      this._cursor = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? { u, v } : null;
+      const tool = this.state.subjectTool;
+      if (drag?.brush) {
+        this._moveBrushStroke(u, v);
+        this.drawOverlay();
+        return;
+      }
+      if (drag?.lasso) {
+        const pts = this._lassoPoints;
+        if (pts && this._cursor) {
+          const last = pts[pts.length - 1];
+          if (Math.hypot(u - last.u, v - last.v) > 0.002) pts.push({ u, v });
+        }
+        this.drawOverlay();
+        return;
+      }
+      if (!drag) {
+        if (tool === 'paint' || tool === 'erase') this.drawOverlay(); // brush cursor follows
+        return;
+      }
       if (!drag.isRoi) {
         if (Math.hypot(pos.x - drag.startX, pos.y - drag.startY) < 4) return;
         drag.isRoi = true;
@@ -653,8 +711,29 @@ export class InspectorUI {
       drag.liveRect = this.clampToRect(rect, drag.startX, drag.startY, pos.x, pos.y);
       this.drawOverlay(drag.liveRect);
     }, { signal });
+    overlay.addEventListener('pointerleave', () => {
+      this._cursor = null;
+      if (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase') this.drawOverlay();
+    }, { signal });
     overlay.addEventListener('pointerup', (e) => {
       if (!drag) return;
+      if (drag.brush) {
+        drag = null;
+        this._endBrushStroke(true);
+        this.drawOverlay();
+        return;
+      }
+      if (drag.lasso) {
+        const pts = this._lassoPoints;
+        this._lassoPoints = null;
+        if (pts && pts.length > 2) {
+          drag = null;
+          this._finishLasso(pts);
+          this.drawOverlay();
+          return;
+        }
+        drag = { inside: drag.inside }; // plain click: fall through to click actions (anchor)
+      }
       const wasDrag = drag.isRoi;
       const live = drag.liveRect;
       const inside = drag.inside;
@@ -679,7 +758,7 @@ export class InspectorUI {
       const rect = this.fittedRect();
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
-      if (this.state.maskMode) {
+      if (this.state.subjectTool === 'slimsam') {
         this.segmentAt(u, v);
         return;
       }
@@ -689,7 +768,13 @@ export class InspectorUI {
       }
       this.setAnchor(u, v);
     }, { signal });
-    overlay.addEventListener('pointercancel', () => { drag = null; this.drawOverlay(); }, { signal });
+    overlay.addEventListener('pointercancel', () => {
+      drag = null;
+      this._endBrushStroke(false); // discard the in-progress stroke
+      this._lassoPoints = null;
+      this._cursor = null;
+      this.drawOverlay();
+    }, { signal });
 
     // Wheel-zoom over the image, centered on the cursor. Trackpad pinch arrives
     // as ctrl+wheel events in Chrome/Firefox (and as gesture* events in Safari,
@@ -1012,6 +1097,9 @@ export class InspectorUI {
           e.preventDefault();
           this.setMode(btn.dataset.mode);
         }
+      } else if (e.key === 'b' || e.key === 'l' || e.key === 's' || e.key === 'p' || e.key === 'e') {
+        // subject tools: Box / Lasso / SlimSAM / Paint / Erase
+        this.setSubjectTool({ b: 'box', l: 'lasso', s: 'slimsam', p: 'paint', e: 'erase' }[e.key]);
       } else if (e.key === ' ') {
         e.preventDefault();
         this.toggleIncluded(this.state.selectedIdx);
@@ -1564,6 +1652,185 @@ export class InspectorUI {
     return null;
   }
 
+  /**
+   * Select a subject tool ('box'|'lasso'|'slimsam'|'paint'|'erase'). Non-box
+   * tools are exclusive with refinement mode (entering one exits it, incl.
+   * restoring the after-grids if a before-preview was showing).
+   */
+  setSubjectTool(tool) {
+    if (!['box', 'lasso', 'slimsam', 'paint', 'erase'].includes(tool)) return;
+    this.state.subjectTool = tool;
+    if (tool !== 'box' && this.state.refineMode) {
+      this.state.refineMode = false;
+      this.el.refine?.classList.toggle('active', false);
+      if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
+      if (this._refineBefore) this._restoreRefinedState(true);
+    }
+    this.refreshToolbar();
+    this.refreshStatsBar();
+    this.drawOverlay();
+  }
+
+  /** Persist brush params + refresh labels/cursor after a slider change. */
+  _brushChanged() {
+    try { localStorage.setItem('bpw.brush', JSON.stringify(this.state.brush)); } catch { /* ignore */ }
+    this._syncBrushControls();
+    this.drawOverlay();
+  }
+
+  _syncBrushControls() {
+    const el = this.el, b = this.state.brush;
+    if (el.brushSize && Math.abs(Number(el.brushSize.value) - b.size * 100) > 1e-9) el.brushSize.value = b.size * 100;
+    if (el.brushHard && Math.round(Number(el.brushHard.value)) !== Math.round(b.hardness * 100)) el.brushHard.value = Math.round(b.hardness * 100);
+    if (el.brushSizeLabel) el.brushSizeLabel.textContent = `${(b.size * 100).toFixed(1)}%`;
+    if (el.brushHardLabel) el.brushHardLabel.textContent = `${Math.round(b.hardness * 100)}%`;
+  }
+
+  /** Blank manual mask at segmentation resolution (long side 1024). */
+  _blankMask() {
+    const W = this.session.width, H = this.session.height;
+    const wide = W >= H;
+    const mw = wide ? 1024 : Math.max(1, Math.round(1024 * W / H));
+    const mh = wide ? Math.max(1, Math.round(1024 * H / W)) : 1024;
+    return {
+      mask: new Uint8Array(mw * mh), width: mw, height: mh,
+      score: null, coverage: 0, bbox: { x0: 0, y0: 0, x1: 0, y1: 0 },
+      device: 'manual', candidates: null, chosenIndex: 0,
+    };
+  }
+
+  /** Recompute coverage/bbox of a mask object in place; returns covered count. */
+  _recomputeMaskStats(seg) {
+    const data = seg.mask ?? seg.data;
+    let covered = 0, minX = seg.width, minY = seg.height, maxX = -1, maxY = -1;
+    for (let y = 0; y < seg.height; y++) {
+      const row = y * seg.width;
+      for (let x = 0; x < seg.width; x++) {
+        if (!data[row + x]) continue;
+        covered++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    seg.coverage = covered / (seg.width * seg.height);
+    seg.bbox = covered
+      ? { x0: minX / seg.width, y0: minY / seg.height, x1: (maxX + 1) / seg.width, y1: (maxY + 1) / seg.height }
+      : { x0: 0, y0: 0, x1: 0, y1: 0 };
+    return covered;
+  }
+
+  /** One brush dab into a float alpha plane (mask px coords). */
+  _stampBrush(alpha, mw, mh, u, v, erase) {
+    const { size, hardness } = this.state.brush;
+    const rOut = Math.max(0.5, (size * mw) / 2);
+    const rIn = rOut * hardness;
+    const cx = u * mw, cy = v * mh;
+    const x0 = Math.max(0, Math.floor(cx - rOut)), x1 = Math.min(mw - 1, Math.ceil(cx + rOut));
+    const y0 = Math.max(0, Math.floor(cy - rOut)), y1 = Math.min(mh - 1, Math.ceil(cy + rOut));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const d = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+        if (d >= rOut) continue;
+        const a = d <= rIn ? 1 : 0.5 + 0.5 * Math.cos(Math.PI * (d - rIn) / Math.max(1e-9, rOut - rIn));
+        const i = y * mw + x;
+        alpha[i] = erase ? Math.min(alpha[i], 1 - a) : Math.max(alpha[i], a);
+      }
+    }
+  }
+
+  /** Begin a paint/erase stroke at frame fraction (u,v); false when not applicable. */
+  _beginBrushStroke(u, v, erase) {
+    let seg = this.session.subjectMask;
+    if (erase && !seg) {
+      this.state.refineInfo = 'eraser: no subject mask to erase — paint, lasso, or segment one first.';
+      this.refreshStatsBar();
+      return false;
+    }
+    if (!seg) seg = this._blankMask();
+    const mw = seg.width, mh = seg.height;
+    const src = seg.mask ?? seg.data;
+    const alpha = new Float32Array(mw * mh);
+    for (let i = 0; i < alpha.length; i++) alpha[i] = src[i] ? 1 : 0;
+    this._brushStroke = { erase, alpha, mw, mh, seg, points: [{ u, v }], lastU: u, lastV: v };
+    this._stampBrush(alpha, mw, mh, u, v, erase);
+    return true;
+  }
+
+  _moveBrushStroke(u, v) {
+    const st = this._brushStroke;
+    if (!st) return;
+    const rOut = Math.max(0.5, (this.state.brush.size * st.mw) / 2);
+    const dist = Math.hypot((u - st.lastU) * st.mw, (v - st.lastV) * st.mh);
+    const steps = Math.max(1, Math.ceil(dist / Math.max(1, rOut * 0.25)));
+    for (let i = 1; i <= steps; i++) {
+      const uu = st.lastU + (u - st.lastU) * (i / steps);
+      const vv = st.lastV + (v - st.lastV) * (i / steps);
+      this._stampBrush(st.alpha, st.mw, st.mh, uu, vv, st.erase);
+      st.points.push({ u: uu, v: vv });
+    }
+    st.lastU = u; st.lastV = v;
+  }
+
+  /** Finish (apply=true) or discard (cancel) the current brush stroke. */
+  _endBrushStroke(apply = true) {
+    const st = this._brushStroke;
+    if (!st) return;
+    this._brushStroke = null;
+    if (!apply) return;
+    const seg = st.seg;
+    const data = seg.mask ?? seg.data;
+    for (let i = 0; i < data.length; i++) data[i] = st.alpha[i] >= 0.5 ? 1 : 0;
+    seg.score = null; // hand-edited: any model score no longer describes it
+    const covered = this._recomputeMaskStats(seg);
+    if (!covered) {
+      this.session.subjectMask = null;
+      this._alphaCache = null;
+      this.setRoi(null);
+      this.state.refineInfo = 'mask erased completely — subject cleared.';
+      this.refreshStatsBar();
+      return;
+    }
+    this.applySubjectMask(seg);
+    this.state.refineInfo = `subject mask ${st.erase ? 'erased' : 'painted'}: coverage ${(seg.coverage * 100).toFixed(1)}%`;
+    this.refreshStatsBar();
+  }
+
+  /** Rasterize a lasso outline (frame fractions, auto-closed) into a new mask subject. */
+  _finishLasso(points) {
+    this._lassoPoints = null;
+    if (!points || points.length < 3) return false;
+    const seg = this._blankMask();
+    const { width: mw, height: mh } = seg;
+    const px = points.map((p) => [p.u * mw, p.v * mh]);
+    for (let y = 0; y < mh; y++) {
+      const py = y + 0.5;
+      const xs = [];
+      for (let i = 0; i < px.length; i++) {
+        const [x1, y1] = px[i];
+        const [x2, y2] = px[(i + 1) % px.length];
+        if ((y1 > py) !== (y2 > py)) xs.push(x1 + ((py - y1) * (x2 - x1)) / (y2 - y1));
+      }
+      xs.sort((a, b) => a - b);
+      for (let k = 0; k + 1 < xs.length; k += 2) {
+        const x0 = Math.max(0, Math.floor(xs[k])), x1 = Math.min(mw - 1, Math.ceil(xs[k + 1]) - 1);
+        for (let x = x0; x <= x1; x++) seg.mask[y * mw + x] = 1;
+      }
+    }
+    const covered = this._recomputeMaskStats(seg);
+    if (covered < 4) {
+      this.state.refineInfo = 'lasso too small — ignored.';
+      this.refreshStatsBar();
+      return false;
+    }
+    seg.device = 'lasso';
+    this.applySubjectMask(seg);
+    this.state.refineInfo = `lasso mask: coverage ${(seg.coverage * 100).toFixed(1)}%`;
+    this.refreshStatsBar();
+    return true;
+  }
+
   /** Cached SlimSAM image encode of the reference frame (one per session/ref). */
   async _segmentationHandle() {
     const key = `${this.session.refIdx}:${this.session.width}x${this.session.height}`;
@@ -1816,7 +2083,7 @@ export class InspectorUI {
     const subject = this.currentSubject();
     if (!subject) {
       if (clickTile) {
-        this.state.refineInfo = 'no subject set — draw a box or use “Mask subject” first (refinement re-aligns the current subject).';
+        this.state.refineInfo = 'no subject set — draw a box or use Lasso/SlimSAM/Paint first (refinement re-aligns the current subject).';
         this.refreshStatsBar();
       }
       return;
@@ -1987,7 +2254,14 @@ export class InspectorUI {
     if (el.segRefineWrap) el.segRefineWrap.hidden = !this.state.refineMode;
     this._syncSegRefineControls();
     this._refreshUndoButton();
-    el.maskSubject?.classList.toggle('active', this.state.maskMode);
+    // subject tools segmented control + brush sliders + native cursor visibility
+    el.subjectTools?.querySelectorAll('button[data-tool]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tool === this.state.subjectTool);
+    });
+    const brushTool = this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase';
+    if (el.brushWrap) el.brushWrap.hidden = !brushTool;
+    this._syncBrushControls();
+    if (el.overlay) el.overlay.style.cursor = brushTool ? 'none' : '';
     if (el.maskColor && el.maskColor.value !== this.state.maskColor) el.maskColor.value = this.state.maskColor;
   }
 
@@ -2233,6 +2507,62 @@ export class InspectorUI {
       ctx.strokeStyle = boxColor;
       ctx.lineWidth = 1.5;
       ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    // lasso outline in progress (filled preview + stroke)
+    if (this._lassoPoints?.length) {
+      ctx.beginPath();
+      this._lassoPoints.forEach((p, i) => {
+        const x = rect.x + p.u * rect.w, y = rect.y + p.v * rect.h;
+        if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      });
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+      ctx.fill();
+      ctx.strokeStyle = boxColor;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+
+    // brush stroke preview + two-circle brush cursor (outer = brush size,
+    // inner = full-strength radius from hardness)
+    if (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase') {
+      const rOutCss = (this.state.brush.size * rect.w) / 2;
+      const rInCss = rOutCss * this.state.brush.hardness;
+      const st = this._brushStroke;
+      if (st?.points?.length) {
+        if (st.erase) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 3]);
+        } else {
+          const [tr, tg, tb] = MASK_TINTS[this.state.maskColor] ?? MASK_TINTS.red;
+          ctx.fillStyle = `rgba(${tr}, ${tg}, ${tb}, 0.45)`;
+        }
+        for (const p of st.points) {
+          ctx.beginPath();
+          ctx.arc(rect.x + p.u * rect.w, rect.y + p.v * rect.h, Math.max(0.5, rOutCss), 0, 2 * Math.PI);
+          if (st.erase) ctx.stroke(); else ctx.fill();
+        }
+        ctx.setLineDash([]);
+      }
+      if (this._cursor && !liveRect) {
+        const cx = rect.x + this._cursor.u * rect.w;
+        const cy = rect.y + this._cursor.v * rect.h;
+        const circle = (r) => { ctx.beginPath(); ctx.arc(cx, cy, Math.max(0.5, r), 0, 2 * Math.PI); ctx.stroke(); };
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+        circle(rOutCss);
+        if (rInCss > 0.5) circle(rInCss);
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+        circle(rOutCss);
+        if (rInCss > 0.5) circle(rInCss);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 1.2, 0, 2 * Math.PI);
+        ctx.fill();
+      }
     }
 
     // circular anchor marker
@@ -2715,11 +3045,17 @@ export class InspectorUI {
     const calibrating = s.mode === 'difference' && s.diffShared && s.matchExposure && !this.session.calibrated;
     const calibText = calibrating ? ` · measuring shared scale… ${this.session.calibrationProgress}/${this.session.comparisonFrames().length}` : '';
     this.el.statsLine.textContent = stats + calibText;
-    const actions = s.maskMode
-      ? 'MASK MODE: click = segment the object there as the subject'
-      : s.refineMode
-        ? 'REFINE MODE: auto-refines the current subject (mask/box) on entry + any change; click inside to bias the seed'
-        : 'click = anchor, drag = subject area';
+    const actions = s.refineMode
+      ? 'REFINE MODE: auto-refines the current subject (mask/box) on entry + any change; click inside to bias the seed'
+      : s.subjectTool === 'slimsam'
+        ? 'SLIMSAM: click = segment the object there as the subject'
+        : s.subjectTool === 'lasso'
+          ? 'LASSO: drag an outline around the subject, release to fill it as the mask'
+          : s.subjectTool === 'paint'
+            ? 'PAINT: drag to add to the subject mask'
+            : s.subjectTool === 'erase'
+              ? 'ERASE: drag to remove from the subject mask'
+              : 'click = anchor, drag = subject area';
     const refineText = s.refineInfo ? ` · ${s.refineInfo}` : '';
     this.el.infoLine.textContent = [s.renderedInfo, anchorText].filter(Boolean).join('')
       + refineText

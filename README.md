@@ -345,10 +345,13 @@ inspector the mask is drawn tinted over the image, and the diff/align
 scores run inside it (instead of the subject box) whenever the mask is the
 most recently set subject: the auto-segmentation at load sets it first;
 dragging a box overrides it (box wins, crop-to-subject follows the box);
-the toolbar's *Mask subject* toggle re-segments at a clicked point (on the
-reference frame, so warped/reference views are exact) and makes the new
-mask the subject again — most-recent-wins in both directions, with *Clear
-subject* (Esc) turning both off. `test/tools/reference_bench.mjs --afroi`
+the subject toolbar (*Box / Lasso / SlimSAM / Paint / Erase*, keys
+B/L/S/P/E) picks the editing tool: SlimSAM re-segments at a clicked point
+(on the reference frame, so warped/reference views are exact), Lasso
+fills a dragged freehand outline into a mask, and Paint/Erase brush-edit
+the subject mask directly (size = diameter as % of frame width, hardness
+= inner full-strength radius; the cursor draws both circles) — most-
+recent-wins in all directions, with *Clear subject* (Esc) turning it off. `test/tools/reference_bench.mjs --afroi`
 reproduces this on a real burst
 (global trial, AF trial, and full center/pick/extra inspections).
 
@@ -511,7 +514,7 @@ alignment grids. The session then renders, on demand and per selected frame:
 **Manual refinement** ("Refine alignment" toolbar toggle): segment-aware
 re-alignment of the *current subject* — segmentation and refinement are
 separate steps, so the subject is whatever is currently set (the SlimSAM
-mask from *Mask subject*, or a dragged/AF box), and refinement never
+mask, a lasso/painted mask, or a dragged/AF box), and refinement never
 changes it. The refinement runs **automatically** — on entering the mode
 and again (debounced) whenever the settings or the subject change — with
 the selected frame solved first so the preview updates immediately, and

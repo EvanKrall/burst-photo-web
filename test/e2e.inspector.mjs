@@ -913,6 +913,70 @@ try {
   check('touch pointer pinch zooms by finger-distance ratio',
     gestureZoom.touchPinchZoom === 2, JSON.stringify(gestureZoom));
 
+  // ---- subject tools: lasso creates a mask; paint adds, eraser removes ----
+  await page.click('#inspToolLasso');
+  await page.mouse.move(cx - 50, cy - 40);
+  await page.mouse.down();
+  await page.mouse.move(cx + 50, cy - 40);
+  await page.mouse.move(cx + 50, cy + 40);
+  await page.mouse.move(cx - 50, cy + 40);
+  await page.mouse.up();
+  await new Promise((r) => setTimeout(r, 300));
+  const lassoState = await page.evaluate(() => {
+    const insp = window.__inspector;
+    return {
+      tool: insp.state.subjectTool,
+      source: insp.state.subjectSource,
+      coverage: insp.session.subjectMask?.coverage ?? null,
+      device: insp.session.subjectMask?.device ?? null,
+    };
+  });
+  check('lasso tool: dragged outline becomes the subject mask',
+    lassoState.tool === 'lasso' && lassoState.source === 'mask' && lassoState.coverage > 0.005
+    && lassoState.device === 'lasso', JSON.stringify(lassoState));
+
+  await page.click('#inspToolPaint');
+  const brushWrapShown = await page.evaluate(() => !document.getElementById('inspBrushWrap').hidden);
+  await page.evaluate(() => {
+    const el = document.getElementById('inspBrushSize');
+    el.value = '10';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const brush10 = await page.evaluate(() => window.__inspector.state.brush.size);
+  await page.mouse.move(cx - 80, cy);
+  await page.mouse.down();
+  await page.mouse.move(cx + 80, cy);
+  await page.mouse.up();
+  await new Promise((r) => setTimeout(r, 300));
+  const paintState = await page.evaluate(() => ({
+    wrapShown: !document.getElementById('inspBrushWrap').hidden,
+    coverage: window.__inspector.session.subjectMask?.coverage ?? null,
+  }));
+  check('paint tool: brush wrap shows, size slider applies, stroke adds coverage',
+    brushWrapShown && paintState.wrapShown && Math.abs(brush10 - 0.1) < 1e-9
+    && paintState.coverage > lassoState.coverage,
+    JSON.stringify({ brushWrapShown, brush10, ...paintState, lasso: lassoState.coverage }));
+
+  await page.click('#inspToolErase');
+  await page.mouse.move(cx - 80, cy);
+  await page.mouse.down();
+  await page.mouse.move(cx + 80, cy);
+  await page.mouse.up();
+  await new Promise((r) => setTimeout(r, 300));
+  const eraseCov = await page.evaluate(() => window.__inspector.session.subjectMask?.coverage ?? null);
+  check('eraser tool: stroke removes coverage again',
+    eraseCov != null && eraseCov < paintState.coverage,
+    JSON.stringify({ eraseCov, paintCov: paintState.coverage }));
+  await page.click('#inspToolBox');
+  const boxToolState = await page.evaluate(() => ({
+    tool: window.__inspector.state.subjectTool,
+    brushHidden: document.getElementById('inspBrushWrap').hidden,
+    boxActive: document.getElementById('inspToolBox').classList.contains('active'),
+  }));
+  check('box tool: re-selecting Box hides brush controls and highlights Box',
+    boxToolState.tool === 'box' && boxToolState.brushHidden && boxToolState.boxActive,
+    JSON.stringify(boxToolState));
+
   // gesture preview at CROPPED zoom: the crop canvas alone would reveal black
   // holder area when transform-scaled down, so a full-frame preview bitmap is
   // swapped in for the gesture (and removed again at gestureend)

@@ -671,14 +671,19 @@ export class InspectorUI {
       const inside = pos.x >= rect.x && pos.x <= rect.x + rect.w && pos.y >= rect.y && pos.y <= rect.y + rect.h;
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
       const tool = this.state.subjectTool;
+      // selection modifier (captured at drag start): Shift = add to the
+      // selection, Alt/Option = subtract; defaults per tool (Paint adds,
+      // Erase subtracts, Box/Lasso/SlimSAM replace)
+      const modOp = e.altKey ? 'subtract' : e.shiftKey ? 'add'
+        : tool === 'paint' ? 'add' : tool === 'erase' ? 'subtract' : 'replace';
       if (inside && (tool === 'paint' || tool === 'erase')) {
-        const started = this._beginBrushStroke(u, v, tool === 'erase');
-        drag = { startX: pos.x, startY: pos.y, inside, brush: started };
+        const started = this._beginBrushStroke(u, v, modOp === 'subtract');
+        drag = { startX: pos.x, startY: pos.y, inside, brush: started, modOp };
       } else if (inside && tool === 'lasso') {
-        drag = { startX: pos.x, startY: pos.y, inside: true, lasso: true };
+        drag = { startX: pos.x, startY: pos.y, inside: true, lasso: true, modOp };
         this._lassoPoints = [{ u, v }];
       } else {
-        drag = { startX: pos.x, startY: pos.y, isRoi: false, liveRect: null, inside };
+        drag = { startX: pos.x, startY: pos.y, isRoi: false, liveRect: null, inside, modOp };
       }
       e.preventDefault();
     }, { signal });
@@ -729,10 +734,11 @@ export class InspectorUI {
       }
       if (drag.lasso) {
         const pts = this._lassoPoints;
+        const lassoOp = drag.modOp ?? 'replace';
         this._lassoPoints = null;
         if (pts && pts.length > 2) {
           drag = null;
-          this._finishLasso(pts);
+          this._finishLasso(pts, lassoOp);
           this.drawOverlay();
           return;
         }
@@ -741,11 +747,16 @@ export class InspectorUI {
       const wasDrag = drag.isRoi;
       const live = drag.liveRect;
       const inside = drag.inside;
+      const modOp = drag.modOp ?? 'replace';
       drag = null;
       this.drawOverlay();
       if (wasDrag) {
-        // finished a subject-area drag; ignore degenerate rects (>4 px but still tiny)
-        if (live && !roiIsDegenerate(live)) this.setRoi(live);
+        // finished a subject-area drag; ignore degenerate rects (>4 px but still tiny).
+        // Shift/Alt at drag start made it an add/subtract edit instead of a new box.
+        if (live && !roiIsDegenerate(live)) {
+          if (modOp === 'add' || modOp === 'subtract') this._applyBoxOp(live, modOp);
+          else this.setRoi(live);
+        }
         return;
       }
       if (!inside) return;
@@ -763,8 +774,9 @@ export class InspectorUI {
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
       if (this.state.subjectTool === 'slimsam') {
-        // apply the fresh hover preview instantly when it matches the click
-        if (this._segPreviewSeg && this._segPreviewPos
+        // apply the fresh hover preview instantly when it matches the click (replace only;
+        // add/subtract go through segmentAt's combine path)
+        if (modOp === 'replace' && this._segPreviewSeg && this._segPreviewPos
           && Math.hypot(u - this._segPreviewPos.u, v - this._segPreviewPos.v) < 0.01) {
           const seg = this._segPreviewSeg;
           this._clearSegPreview();
@@ -773,7 +785,7 @@ export class InspectorUI {
           this.refreshStatsBar();
           return;
         }
-        this.segmentAt(u, v);
+        this.segmentAt(u, v, modOp);
         return;
       }
       if (this.state.refineMode) {
@@ -1749,6 +1761,104 @@ export class InspectorUI {
     }
   }
 
+  /** Fill a fraction rect into a mask object (values 0/1). */
+  _fillMaskRect(seg, roi, value = 1) {
+    const data = seg.mask ?? seg.data;
+    const mw = seg.width, mh = seg.height;
+    const x0 = Math.min(mw, Math.max(0, Math.floor(roi.x0 * mw)));
+    const x1 = Math.min(mw, Math.max(0, Math.ceil(roi.x1 * mw)));
+    const y0 = Math.min(mh, Math.max(0, Math.floor(roi.y0 * mh)));
+    const y1 = Math.min(mh, Math.max(0, Math.ceil(roi.y1 * mh)));
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) data[y * mw + x] = value;
+    }
+  }
+
+  /**
+   * The mask object an add/subtract edit should mutate: the current subject
+   * mask, or a mask rasterized from the current box subject, or (for adds)
+   * a blank mask. Null (with a hint) for subtracts with nothing to subtract from.
+   */
+  _editableMaskBase(op) {
+    if (this.session.subjectMask) return this.session.subjectMask;
+    const subj = this.currentSubject();
+    if (subj?.kind === 'box') {
+      const seg = this._blankMask();
+      this._fillMaskRect(seg, subj.roi, 1);
+      this._recomputeMaskStats(seg);
+      return seg;
+    }
+    if (op === 'subtract') {
+      this.state.refineInfo = 'nothing to subtract from — set a subject mask/box first.';
+      this.refreshStatsBar();
+      return null;
+    }
+    return this._blankMask();
+  }
+
+  /** Combine other into base in place (nearest-neighbor resample if sizes differ). */
+  _combineMaskInto(base, other, op) {
+    const bData = base.mask ?? base.data;
+    const oData = other.mask ?? other.data;
+    for (let y = 0; y < base.height; y++) {
+      const sy = Math.min(other.height - 1, Math.floor(((y + 0.5) / base.height) * other.height));
+      for (let x = 0; x < base.width; x++) {
+        const sx = Math.min(other.width - 1, Math.floor(((x + 0.5) / base.width) * other.width));
+        if (!oData[sy * other.width + sx]) continue;
+        const i = y * base.width + x;
+        bData[i] = op === 'subtract' ? 0 : 1;
+      }
+    }
+  }
+
+  /**
+   * Shared tail of manual mask edits: recompute stats, then either apply as
+   * the subject mask (with an info line) or clear the subject when empty.
+   */
+  _applyMaskEditResult(seg, label, emptyLabel = 'selection emptied — subject cleared.') {
+    const covered = this._recomputeMaskStats(seg);
+    if (!covered) {
+      this.session.subjectMask = null;
+      this._alphaCache = null;
+      this.setRoi(null);
+      this.state.refineInfo = emptyLabel;
+      this.refreshStatsBar();
+      return false;
+    }
+    this.applySubjectMask(seg);
+    this.state.refineInfo = `${label}: coverage ${(seg.coverage * 100).toFixed(1)}%`;
+    this.refreshStatsBar();
+    return true;
+  }
+
+  /** Apply a box-rectangle add/subtract edit to the subject selection. */
+  _applyBoxOp(rect, op) {
+    const base = this._editableMaskBase(op);
+    if (!base) return;
+    this._fillMaskRect(base, rect, op === 'subtract' ? 0 : 1);
+    base.score = null;
+    this._applyMaskEditResult(base, op === 'subtract' ? 'box subtracted from subject mask' : 'box added to subject mask');
+  }
+
+  /** Scanline-fill a lasso outline (frame fractions, auto-closed) into a 0/1 plane. */
+  _rasterizePolygon(data, mw, mh, points) {
+    const px = points.map((p) => [p.u * mw, p.v * mh]);
+    for (let y = 0; y < mh; y++) {
+      const py = y + 0.5;
+      const xs = [];
+      for (let i = 0; i < px.length; i++) {
+        const [x1, y1] = px[i];
+        const [x2, y2] = px[(i + 1) % px.length];
+        if ((y1 > py) !== (y2 > py)) xs.push(x1 + ((py - y1) * (x2 - x1)) / (y2 - y1));
+      }
+      xs.sort((a, b) => a - b);
+      for (let k = 0; k + 1 < xs.length; k += 2) {
+        const x0 = Math.max(0, Math.floor(xs[k])), x1 = Math.min(mw - 1, Math.ceil(xs[k + 1]) - 1);
+        for (let x = x0; x <= x1; x++) data[y * mw + x] = 1;
+      }
+    }
+  }
+
   /** Begin a paint/erase stroke at frame fraction (u,v); false when not applicable. */
   _beginBrushStroke(u, v, erase) {
     let seg = this.session.subjectMask;
@@ -1792,52 +1902,39 @@ export class InspectorUI {
     const data = seg.mask ?? seg.data;
     for (let i = 0; i < data.length; i++) data[i] = st.alpha[i] >= 0.5 ? 1 : 0;
     seg.score = null; // hand-edited: any model score no longer describes it
-    const covered = this._recomputeMaskStats(seg);
-    if (!covered) {
-      this.session.subjectMask = null;
-      this._alphaCache = null;
-      this.setRoi(null);
-      this.state.refineInfo = 'mask erased completely — subject cleared.';
-      this.refreshStatsBar();
-      return;
-    }
-    this.applySubjectMask(seg);
-    this.state.refineInfo = `subject mask ${st.erase ? 'erased' : 'painted'}: coverage ${(seg.coverage * 100).toFixed(1)}%`;
-    this.refreshStatsBar();
+    this._applyMaskEditResult(seg,
+      `subject mask ${st.erase ? 'erased' : 'painted'}`,
+      'mask erased completely — subject cleared.');
   }
 
-  /** Rasterize a lasso outline (frame fractions, auto-closed) into a new mask subject. */
-  _finishLasso(points) {
+  /**
+   * Finish a lasso outline (frame fractions, auto-closed). op: 'replace'
+   * makes a new mask subject; 'add' unions the outline into the current
+   * subject; 'subtract' cuts it out (Shift/Alt at drag start).
+   */
+  _finishLasso(points, op = 'replace') {
     this._lassoPoints = null;
     if (!points || points.length < 3) return false;
-    const seg = this._blankMask();
-    const { width: mw, height: mh } = seg;
-    const px = points.map((p) => [p.u * mw, p.v * mh]);
-    for (let y = 0; y < mh; y++) {
-      const py = y + 0.5;
-      const xs = [];
-      for (let i = 0; i < px.length; i++) {
-        const [x1, y1] = px[i];
-        const [x2, y2] = px[(i + 1) % px.length];
-        if ((y1 > py) !== (y2 > py)) xs.push(x1 + ((py - y1) * (x2 - x1)) / (y2 - y1));
+    if (op === 'replace') {
+      const seg = this._blankMask();
+      this._rasterizePolygon(seg.mask, seg.width, seg.height, points);
+      seg.device = 'lasso';
+      if (this._recomputeMaskStats(seg) < 4) {
+        this.state.refineInfo = 'lasso too small — ignored.';
+        this.refreshStatsBar();
+        return false;
       }
-      xs.sort((a, b) => a - b);
-      for (let k = 0; k + 1 < xs.length; k += 2) {
-        const x0 = Math.max(0, Math.floor(xs[k])), x1 = Math.min(mw - 1, Math.ceil(xs[k + 1]) - 1);
-        for (let x = x0; x <= x1; x++) seg.mask[y * mw + x] = 1;
-      }
+      seg.score = null;
+      return this._applyMaskEditResult(seg, 'lasso mask');
     }
-    const covered = this._recomputeMaskStats(seg);
-    if (covered < 4) {
-      this.state.refineInfo = 'lasso too small — ignored.';
-      this.refreshStatsBar();
-      return false;
-    }
-    seg.device = 'lasso';
-    this.applySubjectMask(seg);
-    this.state.refineInfo = `lasso mask: coverage ${(seg.coverage * 100).toFixed(1)}%`;
-    this.refreshStatsBar();
-    return true;
+    const base = this._editableMaskBase(op);
+    if (!base) return false;
+    const poly = { mask: new Uint8Array(base.width * base.height), width: base.width, height: base.height };
+    this._rasterizePolygon(poly.mask, poly.width, poly.height, points);
+    this._combineMaskInto(base, poly, op);
+    base.score = null;
+    return this._applyMaskEditResult(base,
+      op === 'subtract' ? 'lasso subtracted from subject mask' : 'lasso added to subject mask');
   }
 
   /** Cached SlimSAM image encode of the reference frame (one per session/ref). */
@@ -1986,8 +2083,12 @@ export class InspectorUI {
     if (entry.rect) this.queueMergedRegionUpdate(entry.rect);
   }
 
-  /** Click-to-segment (SlimSAM tool): segment the object at (u, v) on the reference frame. */
-  async segmentAt(u, v) {
+  /**
+   * Click-to-segment (SlimSAM tool): segment the object at (u, v) on the
+   * reference frame. op 'replace' (default) makes it the subject; 'add'
+   * unions it into the current subject; 'subtract' cuts it out (Shift/Alt).
+   */
+  async segmentAt(u, v, op = 'replace') {
     if (this._segmenting || this.aborted) return;
     this._clearSegPreview(); // the click supersedes any hover preview
     this._segmenting = true;
@@ -2004,9 +2105,18 @@ export class InspectorUI {
         this.refreshStatsBar();
         return;
       }
-      this.applySubjectMask(seg);
-      this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
-      this.refreshStatsBar();
+      if (op === 'replace') {
+        this.applySubjectMask(seg);
+        this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
+        this.refreshStatsBar();
+      } else {
+        const base = this._editableMaskBase(op);
+        if (!base) return;
+        this._combineMaskInto(base, seg, op);
+        base.score = null;
+        this._applyMaskEditResult(base,
+          op === 'subtract' ? 'segment subtracted from subject mask' : 'segment added to subject mask');
+      }
     } catch (err) {
       console.warn('click-to-segment failed:', err);
       if (!this.aborted && runId === this._segmentRun) {
@@ -3157,14 +3267,14 @@ export class InspectorUI {
     const actions = s.refineMode
       ? 'REFINE MODE: auto-refines the current subject (mask/box) on entry + any change; click inside to bias the seed'
       : s.subjectTool === 'slimsam'
-        ? 'SLIMSAM: click = segment the object there as the subject'
+        ? 'SLIMSAM: click = segment the object there as the subject (Shift adds · Alt subtracts)'
         : s.subjectTool === 'lasso'
-          ? 'LASSO: drag an outline around the subject, release to fill it as the mask'
+          ? 'LASSO: drag an outline around the subject, release to fill it as the mask (Shift adds · Alt subtracts)'
           : s.subjectTool === 'paint'
-            ? 'PAINT: drag to add to the subject mask'
+            ? 'PAINT: drag to add to the subject mask (Alt erases)'
             : s.subjectTool === 'erase'
-              ? 'ERASE: drag to remove from the subject mask'
-              : 'click = anchor, drag = subject area';
+              ? 'ERASE: drag to remove from the subject mask (Shift paints)'
+              : 'click = anchor, drag = subject area (Shift/Alt+drag add/subtract a box)';
     const refineText = s.refineInfo ? ` · ${s.refineInfo}` : '';
     this.el.infoLine.textContent = [s.renderedInfo, anchorText].filter(Boolean).join('')
       + refineText

@@ -1038,7 +1038,59 @@ try {
   check('SlimSAM hover: clicking applies the previewed mask',
     previewApplied.source === 'mask' && previewApplied.device === 'stub',
     JSON.stringify(previewApplied));
-  await page.click('#inspToolBox'); // restore the default tool for the anchor/drag tests below
+
+  // selection modifiers: Shift+click adds the segmented region, Alt+click subtracts it
+  const covOf = () => page.evaluate(() => window.__inspector.session.subjectMask?.coverage ?? null);
+  const covBeforeAdd = await covOf();
+  await new Promise((r) => setTimeout(r, 500)); // clear the double-click window from the preview click
+  await page.mouse.move(cx - 120, cy - 60);
+  await page.keyboard.down('Shift');
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.keyboard.up('Shift');
+  await page.waitForFunction((prev) => (window.__inspector.session.subjectMask?.coverage ?? 0) > prev + 0.01,
+    { timeout: 30000 }, covBeforeAdd);
+  check('SlimSAM modifiers: Shift+click adds the segment to the selection', true,
+    `coverage ${covBeforeAdd?.toFixed(4)} -> ${(await covOf())?.toFixed(4)}`);
+  const covAfterAdd = await covOf();
+  await new Promise((r) => setTimeout(r, 500));
+  await page.keyboard.down('Alt');
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.keyboard.up('Alt');
+  await page.waitForFunction((prev) => (window.__inspector.session.subjectMask?.coverage ?? 0) < prev - 0.01,
+    { timeout: 30000 }, covAfterAdd);
+  check('SlimSAM modifiers: Alt+click subtracts the segment from the selection', true,
+    `coverage ${covAfterAdd?.toFixed(4)} -> ${(await covOf())?.toFixed(4)}`);
+
+  // box modifiers: Shift+drag unions the rect into the mask, Alt+drag cuts it out
+  await page.click('#inspToolBox');
+  const covBeforeBoxAdd = await covOf();
+  await page.keyboard.down('Shift');
+  await page.mouse.move(cx - 160, cy - 100);
+  await page.mouse.down();
+  await page.mouse.move(cx - 20, cy - 10);
+  await page.mouse.up();
+  await page.keyboard.up('Shift');
+  await new Promise((r) => setTimeout(r, 300));
+  const boxAddState = await page.evaluate(() => ({
+    source: window.__inspector.state.subjectSource,
+    coverage: window.__inspector.session.subjectMask?.coverage ?? null,
+  }));
+  check('box modifiers: Shift+drag adds the rectangle to the mask selection',
+    boxAddState.source === 'mask' && boxAddState.coverage > covBeforeBoxAdd + 0.005,
+    JSON.stringify({ ...boxAddState, before: covBeforeBoxAdd }));
+  await page.keyboard.down('Alt');
+  await page.mouse.move(cx - 160, cy - 100);
+  await page.mouse.down();
+  await page.mouse.move(cx - 20, cy - 10);
+  await page.mouse.up();
+  await page.keyboard.up('Alt');
+  await new Promise((r) => setTimeout(r, 300));
+  const covAfterBoxSub = await covOf();
+  check('box modifiers: Alt+drag subtracts the rectangle from the mask selection',
+    covAfterBoxSub < boxAddState.coverage - 0.005,
+    JSON.stringify({ afterSub: covAfterBoxSub, afterAdd: boxAddState.coverage }));
 
   // gesture preview at CROPPED zoom: the crop canvas alone would reveal black
   // holder area when transform-scaled down, so a full-frame preview bitmap is

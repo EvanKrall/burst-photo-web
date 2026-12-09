@@ -461,17 +461,17 @@
           <label class="insp-ctl" id="inspRefineAllWrap" hidden title="Refine every comparison frame from the clicked tile — each frame's solve runs independently against its own seed flow">
             <input type="checkbox" id="inspRefineAll" checked>all frames</label>
           <span class="insp-ctl" id="inspSegRefineWrap" hidden>
-            <label title="Segment-prior strength: scales the capped motion-smoothness penalty (0 = data-only re-search, 1 = prior may override data margins up to ~15% of a tile's best cost)">prior
-              <input type="range" id="inspSegStrength" min="0" max="2" step="0.1" value="1"></label>
+            <label title="Segment-prior strength: scales the capped motion-smoothness penalty (0 = data-only re-search, 1 = prior may override data margins up to ~15% of a tile's best cost, 6 ≈ ~90% — for featureless areas where the data term is all noise)">prior
+              <input type="range" id="inspSegStrength" min="0" max="6" step="0.1" value="1"></label>
             <span id="inspSegStrengthLabel"></span>
             <label title="Search radius in level-0 px around each mode prediction and the current flow (the clicked seed tile searches radius+2)">radius
-              <input type="range" id="inspSegRadius" min="2" max="6" step="1" value="3"></label>
+              <input type="range" id="inspSegRadius" min="2" max="10" step="1" value="3"></label>
             <span id="inspSegRadiusLabel"></span>
             <label title="Edge band half-width in tiles: how far outside the subject edge the two-mode (bimodal) prior extends — SAM edges are conservative, so feathers and feet near the boundary keep both modes available">band
-              <input type="range" id="inspSegBand" min="0" max="2" step="1" value="1"></label>
+              <input type="range" id="inspSegBand" min="0" max="4" step="1" value="1"></label>
             <span id="inspSegBandLabel"></span>
             <label title="Gradient allowance σ in level-0 px: how far a tile may deviate from its segment's affine motion before the prior pushes back in earnest">σ
-              <input type="range" id="inspSegSigma" min="0.5" max="3" step="0.25" value="1"></label>
+              <input type="range" id="inspSegSigma" min="0.25" max="3" step="0.25" value="1"></label>
             <span id="inspSegSigmaLabel"></span>
             <label title="Highlight the tiles where the prior is bimodal (near the subject boundary)"><input type="checkbox" id="inspSegShowBand">band</label>
             <button id="inspSegUndo" disabled title="Undo the last refinement (restores the previous alignment grids)">Undo</button>

@@ -638,8 +638,8 @@ export class InspectionSession {
     if (!subject) return { processed: 0, updated: 0, failed: 0, cancelled: false, rect: null, noSubject: true };
     const P = {
       strength: Math.max(0, params.strength ?? SEG_REFINE_DEFAULTS.strength),
-      radius: Math.min(6, Math.max(1, Math.round(params.radius ?? SEG_REFINE_DEFAULTS.radius))),
-      band: Math.min(3, Math.max(0, Math.round(params.band ?? SEG_REFINE_DEFAULTS.band))),
+      radius: Math.min(10, Math.max(1, Math.round(params.radius ?? SEG_REFINE_DEFAULTS.radius))),
+      band: Math.min(4, Math.max(0, Math.round(params.band ?? SEG_REFINE_DEFAULTS.band))),
       sigma: Math.max(0.25, params.sigma ?? SEG_REFINE_DEFAULTS.sigma),
     };
     await this.whenCalibrationIdle(); // the calibration pass reads the grids — don't race it
@@ -723,7 +723,7 @@ export class InspectionSession {
       const hypotheses = [];
       if (clicked) {
         // (1a) the clicked tile's own seed search (pure data term, wider window)
-        const seedRadius = Math.min(8, P.radius + 2);
+        const seedRadius = Math.min(12, P.radius + 2);
         const seedCur = [texels[si * 2], texels[si * 2 + 1]];
         const seedRes = await this._refineSurfaces(
           [{ x: seedX, y: seedY, center: seedCur, prior: seedCur }], seedRadius, refL0, compL0);
@@ -935,7 +935,7 @@ export class InspectionSession {
         if (model2) predIn = evalAll(model2);
       }
       const pass2 = relaxRegion({
-        ...relaxOpts, initFlows: pass1.flows, predIn, sweeps: 2,
+        ...relaxOpts, initFlows: pass1.flows, predIn, sweeps: 4,
         onSweep: (sweep, changed) => onProgress?.({ phase: 'relax', processed: regionList.length, updated: changed }),
       });
       const flows = pass2.flows;

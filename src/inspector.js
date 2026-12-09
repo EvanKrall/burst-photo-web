@@ -167,8 +167,6 @@ export class InspectorUI {
       brushWrap: $('inspBrushWrap'),
       brushSize: $('inspBrushSize'),
       brushSizeLabel: $('inspBrushSizeLabel'),
-      brushHard: $('inspBrushHard'),
-      brushHardLabel: $('inspBrushHardLabel'),
       maskColor: $('inspMaskColor'),
     };
     // fresh view: no merged result yet (the Merged tab is revealed by setMerged; the DOM
@@ -214,18 +212,15 @@ export class InspectorUI {
       // 'paint'/'erase' (brush-edit the subject mask). Non-box tools are
       // exclusive with refineMode (except box, which coexists as before).
       subjectTool: 'box',
-      // Brush parameters (persisted): size = diameter as a fraction of the
-      // frame width; hardness 0..1 (inner full-strength radius / outer radius)
+      // Brush parameter (persisted): size = diameter as a fraction of the
+      // frame width (hard-edged dabs; the mask is binary)
       brush: (() => {
-        const dflt = { size: 0.03, hardness: 0.8 };
+        const dflt = { size: 0.03 };
         try {
           const saved = JSON.parse(localStorage.getItem('bpw.brush') ?? 'null');
           if (!saved || typeof saved !== 'object') return dflt;
           const num = (v, lo, hi, d) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
-          return {
-            size: num(saved.size, 0.004, 0.16, dflt.size),
-            hardness: num(saved.hardness, 0, 1, dflt.hardness),
-          };
+          return { size: num(saved.size, 0.004, 0.16, dflt.size) };
         } catch { return dflt; }
       })(),
       // mask tint color (or 'hide'); visibility only — mask scoring unaffected.
@@ -610,13 +605,12 @@ export class InspectorUI {
     el.subjectTools?.querySelectorAll('button[data-tool]').forEach((b) => {
       b.addEventListener('click', () => this.setSubjectTool(b.dataset.tool), { signal });
     });
-    // brush size/hardness sliders (persisted; cursor redraws live)
+    // brush size slider (persisted; cursor redraws live)
     const brushInput = (elm, apply) => elm?.addEventListener('input', () => {
       apply(Number(elm.value));
       this._brushChanged();
     }, { signal });
     brushInput(el.brushSize, (v) => { this.state.brush.size = v / 100; });
-    brushInput(el.brushHard, (v) => { this.state.brush.hardness = v / 100; });
     this._syncBrushControls();
     // mask tint color ('hide' hides only the tint; scoring keeps using the mask)
     if (el.maskColor) el.maskColor.value = this.state.maskColor;
@@ -1681,9 +1675,7 @@ export class InspectorUI {
   _syncBrushControls() {
     const el = this.el, b = this.state.brush;
     if (el.brushSize && Math.abs(Number(el.brushSize.value) - b.size * 100) > 1e-9) el.brushSize.value = b.size * 100;
-    if (el.brushHard && Math.round(Number(el.brushHard.value)) !== Math.round(b.hardness * 100)) el.brushHard.value = Math.round(b.hardness * 100);
     if (el.brushSizeLabel) el.brushSizeLabel.textContent = `${(b.size * 100).toFixed(1)}%`;
-    if (el.brushHardLabel) el.brushHardLabel.textContent = `${Math.round(b.hardness * 100)}%`;
   }
 
   /** Blank manual mask at segmentation resolution (long side 1024). */
@@ -1723,19 +1715,15 @@ export class InspectorUI {
 
   /** One brush dab into a float alpha plane (mask px coords). */
   _stampBrush(alpha, mw, mh, u, v, erase) {
-    const { size, hardness } = this.state.brush;
-    const rOut = Math.max(0.5, (size * mw) / 2);
-    const rIn = rOut * hardness;
+    const rOut = Math.max(0.5, (this.state.brush.size * mw) / 2);
     const cx = u * mw, cy = v * mh;
     const x0 = Math.max(0, Math.floor(cx - rOut)), x1 = Math.min(mw - 1, Math.ceil(cx + rOut));
     const y0 = Math.max(0, Math.floor(cy - rOut)), y1 = Math.min(mh - 1, Math.ceil(cy + rOut));
     for (let y = y0; y <= y1; y++) {
       for (let x = x0; x <= x1; x++) {
-        const d = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
-        if (d >= rOut) continue;
-        const a = d <= rIn ? 1 : 0.5 + 0.5 * Math.cos(Math.PI * (d - rIn) / Math.max(1e-9, rOut - rIn));
+        if (Math.hypot(x + 0.5 - cx, y + 0.5 - cy) >= rOut) continue;
         const i = y * mw + x;
-        alpha[i] = erase ? Math.min(alpha[i], 1 - a) : Math.max(alpha[i], a);
+        alpha[i] = erase ? 0 : 1;
       }
     }
   }
@@ -2524,11 +2512,9 @@ export class InspectorUI {
       ctx.stroke();
     }
 
-    // brush stroke preview + two-circle brush cursor (outer = brush size,
-    // inner = full-strength radius from hardness)
+    // brush stroke preview + circular brush cursor (radius = brush size)
     if (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase') {
       const rOutCss = (this.state.brush.size * rect.w) / 2;
-      const rInCss = rOutCss * this.state.brush.hardness;
       const st = this._brushStroke;
       if (st?.points?.length) {
         // one thick polyline for the swept area (per-dab circles would leave
@@ -2558,11 +2544,9 @@ export class InspectorUI {
         ctx.lineWidth = 2.5;
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
         circle(rOutCss);
-        if (rInCss > 0.5) circle(rInCss);
         ctx.lineWidth = 1.25;
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
         circle(rOutCss);
-        if (rInCss > 0.5) circle(rInCss);
         ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
         ctx.beginPath();
         ctx.arc(cx, cy, 1.2, 0, 2 * Math.PI);

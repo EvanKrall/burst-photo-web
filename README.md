@@ -349,8 +349,8 @@ the subject toolbar (*Box / Lasso / SlimSAM / Paint / Erase*, keys
 B/L/S/P/E) picks the editing tool: SlimSAM re-segments at a clicked point
 (on the reference frame, so warped/reference views are exact), Lasso
 fills a dragged freehand outline into a mask, and Paint/Erase brush-edit
-the subject mask directly (size = diameter as % of frame width, hardness
-= inner full-strength radius; the cursor draws both circles) — most-
+the subject mask directly (size = hard-edged brush diameter as % of
+frame width, shown as a circular cursor) — most-
 recent-wins in all directions, with *Clear subject* (Esc) turning it off. `test/tools/reference_bench.mjs --afroi`
 reproduces this on a real burst
 (global trial, AF trial, and full center/pick/extra inspections).

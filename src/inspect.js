@@ -40,6 +40,7 @@ import { developBayer } from './raw.js';
 import {
   SEG_PRIOR_CAP_FRAC, gridGeomFrom, subjectCoverageGrid, priorAlphaGrid,
   fitMotionModel, evalMotionModel, localMedianPrediction, relaxRegion,
+  tileEdgeWeights, tileCenterFractions,
 } from './segment_prior.js';
 
 const WORKGROUP = 8;
@@ -106,7 +107,8 @@ export function pickTrialProbes(nFrames, candidateIdxs, count = 3) {
  * and return an InspectionSession. No merging is performed.
  *
  * frames: [{ name, width, height, data: Uint16Array, blackLevel: number[4], ... }] in capture order.
- * options: { tileSize, searchDistance, refIdx?, refCandidates?, roi? } — an
+ * options: { tileSize, searchDistance, refIdx?, refCandidates?, roi?,
+ *            edgePrior?, edgePriorProvider? } — an
  * explicit refIdx wins (user designation / tests). Otherwise refCandidates
  * (baseline first, typically [center, sharpest...]) are confirmed by a trial
  * alignment: each candidate aligns the same few probe frames, scored by
@@ -242,6 +244,27 @@ export async function performInspection(gpu, frames, options, onProgress) {
     searchDistance,
   });
 
+  // Dense edge prior (e.g. the 'pyramid+edgePrior' aligner): resolve the
+  // edge map for the SETTLED reference frame — via options.edgePriorProvider
+  // (async, called with refIdx after the trial) or a ready options.edgePrior
+  // {edgeMap, strength}. Trial probe grids were computed plain, so they are
+  // not reused below when a prior is active; the main pass re-aligns every
+  // frame with the prior. The map is retained on the session: manual
+  // refinement's pairwise term consumes it too.
+  let edgePriorMap = null;
+  try {
+    edgePriorMap = options.edgePriorProvider
+      ? await options.edgePriorProvider(refIdx)
+      : (options.edgePrior?.edgeMap ?? null);
+  } catch { edgePriorMap = null; }
+  const edgePriorStrength = options.edgePrior?.strength ?? options.edgePriorStrength ?? 3;
+  session.edgeMap = edgePriorMap;
+  session.edgePriorStrength = edgePriorStrength;
+  const edgePrior = edgePriorMap ? {
+    edgeMap: edgePriorMap, strength: edgePriorStrength,
+    frame: { frameW: W, frameH: H, padX, padY, downscale: downscaleFactorArray[0] },
+  } : null;
+
   // ---- align every comparison frame, retaining only the small alignment grids
   const alignStart = performance.now();
   const perFrameMs = []; // prepare + pyramid + coarse-to-fine search + grid readback, per frame
@@ -251,7 +274,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
       session.addFrame({ idx: i, name: frames[i].name, isRef: true, texels: null, stats: null });
       continue;
     }
-    const pre = precomputedGrids.get(i);
+    const pre = edgePrior ? null : precomputedGrids.get(i); // trial grids are plain-pyramid; never reuse under a prior
     if (pre) {
       // trial probe of the winning candidate: the grid is bit-identical to what
       // the search below would compute (same setup, same inputs) — reuse it.
@@ -271,6 +294,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
       compBlackMean: blackMean(frames[i]),
       skipWarp: true,   // warped views render on demand from the grid — the
                       // upfront full-frame warp here was destroyed unread
+      edgePrior,
     });
     session.tileInfo.w = alignment.w;
     session.tileInfo.h = alignment.h;
@@ -347,6 +371,10 @@ export class InspectionSession {
     this.subjectMask = null;      // SlimSAM subject mask {mask|data, width, height, bbox} in reference-frame
                                   // fractions (set by main.js after the auto segmentation, or by the
                                   // inspector's click-to-segment UI); null when unavailable
+    this.edgeMap = null;          // dense semantic/depth edge map of the reference frame ({edge,width,height,...})
+                                  // when the inspection aligned with the edge prior; refineSegmented's
+                                  // pairwise term consumes it (tileEdgeWeights)
+    this.edgePriorStrength = 1;
 
     this.gridBuffers = new Map(); // idx -> GPUBuffer with the alignment grid (array<vec2<i32>>)
     this.zeroGrid = null;
@@ -668,6 +696,12 @@ export class InspectionSession {
     });
     const coverage = subjectCoverageGrid(subject, geom);
     const { alpha, blurred } = priorAlphaGrid(coverage, w, h, P.band);
+    // Measured same-side weights from the session's dense edge map (when the
+    // inspection computed one): smoothing stops at semantic/depth boundaries
+    // even where the subject α would otherwise couple the tiles.
+    const pairWeights = this.edgeMap
+      ? (() => { const { fx, fy } = tileCenterFractions(geom); return tileEdgeWeights(this.edgeMap, w, h, fx, fy); })()
+      : null;
     const region = new Uint8Array(w * h);
     const regionList = [];
     for (let i = 0; i < w * h; i++) {
@@ -932,6 +966,7 @@ export class InspectionSession {
       const relaxOpts = {
         w, h, regionList, candIndex, candDx, candDy, candCost, candStride: stride,
         alpha, predOut, priorScale, sigma: P.sigma, pairStrength: 0.5,
+        ...(pairWeights ? { pairWeights } : {}),
       };
       // (4) ICM pass 1, affine refit on the relaxed field, pass 2. Sweep budgets
       // are generous because a self-consistent wrong patch flips from its boundary

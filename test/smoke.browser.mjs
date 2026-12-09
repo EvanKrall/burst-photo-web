@@ -1676,6 +1676,46 @@ try {
       sessD.destroy();
     }
 
+    // ---- T22: pyramid edge prior (pyramid+edgePrior core) ----
+    const t22 = {};
+    {
+      const { computeEdgePriorGrids } = await import('/src/burst/align.js');
+      const frames22 = [mkFrame(0, 0), mkFrame(2, 1)];
+      // Edge probability 1 everywhere => all same-side weights 0 => the prior
+      // kernel degenerates to the plain argmin: grids must be bit-identical
+      // to a plain inspection of the same burst.
+      const onesEdge = { edge: new Float32Array(W * H).fill(1), width: W, height: H };
+      const gridsZero = await computeEdgePriorGrids(gpu, frames22,
+        { tileSize: opts.tileSize, searchDistance: opts.searchDistance, edgeMap: onesEdge });
+      const sess22 = await performInspection(gpu, frames22,
+        { tileSize: opts.tileSize, searchDistance: opts.searchDistance, refIdx: 0 }, null);
+      const plainTex = sess22.frameList.find((f) => f.idx === 1)?.texels;
+      let zeroMaxDelta = Infinity;
+      if (plainTex && gridsZero[1]) {
+        zeroMaxDelta = 0;
+        for (let i = 0; i < plainTex.length; i++) zeroMaxDelta = Math.max(zeroMaxDelta, Math.abs(plainTex[i] - gridsZero[1].texels[i]));
+      }
+      t22.zeroWeightMaxDelta = zeroMaxDelta;
+      t22.dims = gridsZero[1] ? `${gridsZero[1].w}×${gridsZero[1].h}` : null;
+      sess22.destroy();
+      // A strong vertical boundary at mid-frame with high prior strength:
+      // the search must still find the true (2,1) sensor shift (median
+      // level-0 texel ≈ (1, 0.5)) — data that clearly supports a flow wins.
+      const strongEdge = { edge: new Float32Array(W * H), width: W, height: H };
+      for (let y = 0; y < H; y++) for (const x of [W / 2 - 1, W / 2, W / 2 + 1]) strongEdge.edge[y * W + x] = 1;
+      const gridsEdge = await computeEdgePriorGrids(gpu, frames22,
+        { tileSize: opts.tileSize, searchDistance: opts.searchDistance, edgeMap: strongEdge, strength: 4 });
+      const tex = gridsEdge[1]?.texels;
+      const medOf = (off) => {
+        if (!tex) return NaN;
+        const v = [];
+        for (let i = off; i < tex.length; i += 2) v.push(tex[i]);
+        v.sort((a, b) => a - b);
+        return v[v.length >> 1];
+      };
+      t22.strongMedian = [medOf(0), medOf(1)];
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -1700,6 +1740,7 @@ try {
       t19,
       t20,
       t21,
+      t22,
     };
   });
 
@@ -2031,6 +2072,14 @@ try {
           `ref=${out.t21.roiTrialGlobal?.refIdx}`);
       }
       console.log('T21 details:', JSON.stringify(out.t21));
+    }
+    if (out.t22) {
+      check('T22 edge-prior kernel: all-zero weights reproduce the plain pyramid grids bit-exactly',
+        out.t22.zeroWeightMaxDelta === 0, `maxDelta=${out.t22.zeroWeightMaxDelta} dims=${out.t22.dims}`);
+      check('T22 edge-prior search: strong boundary + strength 4 still finds the true shift',
+        Math.abs(out.t22.strongMedian[0] - 1) <= 0.6 && Math.abs(out.t22.strongMedian[1] - 0.5) <= 0.6,
+        `median=${JSON.stringify(out.t22.strongMedian)}`);
+      console.log('T22 details:', JSON.stringify(out.t22));
     }
   }
 } catch (err) {

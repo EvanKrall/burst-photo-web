@@ -6,11 +6,12 @@
 import { sampleFrameSharpness, sampleFrameSharpnessRoi, analyzeReferenceSharpness } from '../src/reference_frame.js';
 import { afRoiFromTags, fixedAfBox, FUJI_AF_BOX_FRACTION } from '../src/af_area.js';
 import { alignmentRoughness, alignmentVariationInMask, diffScoreInMask, medoidShift, subjectMedoidShiftInRoi, subjectMedoidShiftInMask, subjectSampleFractions } from '../src/viz.js';
-import { pickMaskIndex, maskSizePenalty } from '../src/segment.js';
+import { pickMaskIndex, maskSizePenalty, accumulateMaskBoundaries } from '../src/segment.js';
 import { pickTrialProbes } from '../src/inspect.js';
 import {
   SEG_PRIOR_CAP_FRAC, subjectCoverageGrid, priorAlphaGrid,
   fitMotionModel, evalMotionModel, priorFactor, relaxRegion,
+  tileEdgeWeights, combineEdgeMaps, tileCenterFractions, gridGeomFrom,
 } from '../src/segment_prior.js';
 
 let failures = 0;
@@ -611,6 +612,75 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
     const r = relaxCase({ w: 1, h: 1, alphaV: 0.5, pinV: [2, 1], poutV: [0, 0], costs: [[10, 10]], init: Float32Array.from([0, 0]), scale: SEG_PRIOR_CAP_FRAC * 10 });
     check('seg relax: exact tie keeps the current flow', r.flows[0] === 0 && r.changedTiles === 0);
   }
+}
+
+// ---- dense edge maps (segment_prior tileEdgeWeights/combine, segment accumulation) ----
+{
+  // vertical edge line at x=0.5 in a 100x100 map
+  const ew = 100, eh = 100;
+  const emap = new Float32Array(ew * eh);
+  for (let y = 0; y < eh; y++) for (let x = 49; x <= 51; x++) emap[y * ew + x] = 1;
+  const fx = Float32Array.from([0.125, 0.375, 0.625, 0.875]);
+  const fy = Float32Array.from([0.25, 0.75]);
+  const { hW, vW } = tileEdgeWeights({ edge: emap, width: ew, height: eh }, 4, 2, fx, fy);
+  check('edge weights: segment crossing the boundary is cut', hW[1] < 0.05 && hW[4] < 0.05, `hW=${hW[1]}`);
+  check('edge weights: segments inside one object keep weight 1', hW[0] > 0.99 && hW[2] > 0.99, `hW=${hW[0]},${hW[2]}`);
+  check('edge weights: no horizontal edge -> vertical weights intact', vW.every((v) => v > 0.99), `vW=${vW[1]}`);
+  const none = tileEdgeWeights(null, 4, 2, fx, fy);
+  check('edge weights: null map passes all-ones', none.hW.every((v) => v === 1) && none.vW.every((v) => v === 1));
+
+  const zeros = { edge: new Float32Array(4), width: 2, height: 2 };
+  const ones = { edge: new Float32Array([1, 1, 1, 1]), width: 2, height: 2 };
+  const union = combineEdgeMaps(zeros, ones);
+  check('edge combine: union of zero and one maps is one', union.edge.every((v) => v === 1));
+  const half = combineEdgeMaps(zeros, ones, { gainB: 0.5 });
+  check('edge combine: gainB scales the second source', half.edge.every((v) => Math.abs(v - 0.5) < 1e-9), `v=${half.edge[0]}`);
+  const passA = combineEdgeMaps(ones, null);
+  const passB = combineEdgeMaps(null, ones);
+  check('edge combine: null side passes the other through', passA.edge[0] === 1 && passB.edge[0] === 1 && passB.width === 2);
+
+  // tile centers from a level-0 geom (window centers in frame fractions)
+  const g = gridGeomFrom({ gridW: 2, gridH: 1, tileSize: 32, downscale: 2, frameW: 640, frameH: 480, padX: 0, padY: 0 });
+  const { fx: cfx } = tileCenterFractions(g);
+  check('edge weights: tile centers are window centers', Math.abs(cfx[0] - 0.05) < 1e-6 && Math.abs(cfx[1] - 0.1) < 1e-6, `fx=${cfx[0]},${cfx[1]}`);
+
+  // boundary accumulation over synthetic candidates (score floor applies)
+  const m = (fn) => { const a = new Uint8Array(8); for (let i = 0; i < 8; i++) a[i] = fn(i % 4, (i / 4) | 0); return a; };
+  const acc = accumulateMaskBoundaries([
+    { mask: m((x) => (x < 2 ? 1 : 0)), score: 0.9 },
+    { mask: m(() => 0), score: 0.5 },
+    { mask: m(() => 1), score: 0.85 },
+  ], 4, 2, 0.8);
+  check('boundary accumulation: low-score mask skipped, split counted once',
+    acc.kept === 2 && acc.hSplit[1] === 1 && acc.hSplit[0] === 0 && acc.vSplit[1] === 0,
+    `kept=${acc.kept} h=${acc.hSplit[1]} v=${acc.vSplit[1]}`);
+}
+
+// relaxRegion pairwise term respects measured same-side weights: with α=0.5
+// the unary wells are exactly neutral, so only the pairwise term can flip
+// the ambiguous tile — and a zero edge weight between the tiles blocks it.
+{
+  const mkCase = (pairWeights) => {
+    const n = 2;
+    const candDx = new Int16Array([0, 2, 0, 2]), candDy = new Int16Array([0, 1, 0, 1]);
+    const candCost = new Float32Array([10, 7, 10, 10.4]); // tile0 firm for (2,1); tile1 data slightly prefers the wrong (0,0)
+    const pin = new Float32Array([2, 1, 2, 1]), pout = new Float32Array(4);
+    return relaxRegion({
+      w: 2, h: 1, regionList: [0, 1], candIndex: new Int32Array([0, 1]),
+      candDx, candDy, candCost, candStride: 2,
+      initFlows: Float32Array.from([2, 1, 0, 0]),
+      alpha: new Float32Array([0.5, 0.5]), predIn: pin, predOut: pout,
+      priorScale: new Float32Array(n).fill(SEG_PRIOR_CAP_FRAC * 20),
+      sigma: 1, pairStrength: 0.5, sweeps: 2,
+      ...(pairWeights ? { pairWeights } : {}),
+    });
+  };
+  const coupled = mkCase({ hW: Float32Array.from([1]), vW: new Float32Array(0) });
+  check('edge relax: same-side weight lets the pairwise term flip the ambiguous tile',
+    coupled.flows[2] === 2 && coupled.flows[3] === 1, `tile1=(${coupled.flows[2]},${coupled.flows[3]})`);
+  const cut = mkCase({ hW: Float32Array.from([0]), vW: new Float32Array(0) });
+  check('edge relax: zero same-side weight (boundary) blocks the flip',
+    cut.flows[2] === 0 && cut.flows[3] === 0, `tile1=(${cut.flows[2]},${cut.flows[3]})`);
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

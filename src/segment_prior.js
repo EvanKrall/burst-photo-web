@@ -143,6 +143,114 @@ export function priorAlphaGrid(coverage, w, h, bandTiles) {
   return { alpha, blurred };
 }
 
+// ------------------------------------------------------- dense edge maps
+//
+// A dense semantic edge map (edge probability per pixel in [0,1]: high along
+// boundaries that separate different objects, ~0 inside one object) gives a
+// MEASURED same-side probability between adjacent tiles, independent of any
+// subject selection: pairwise motion penalties are scaled by
+// `1 - edgeProb(segment between the tile centers)` instead of the subject
+// α-based factor. Sources: SlimSAM boundary accumulation (src/segment.js
+// semanticEdgeMap) and depth-gradient edges (src/depth.js) — combineEdgeMaps
+// merges sources probabilistically (either source seeing a boundary counts).
+
+/** Resolve an edge-map-like object ({edge|data, width, height}) to {data,width,height}, or null. */
+export function edgeMapData(edgeMap) {
+  const d = edgeMap?.edge ?? edgeMap?.data;
+  if (d && edgeMap.width && edgeMap.height) return { data: d, width: edgeMap.width, height: edgeMap.height };
+  return null;
+}
+
+/** Bilinear sample of a grid at frame fractions (fx, fy); fractions clamp to the border. */
+export function sampleGridBilinear(data, w, h, fx, fy) {
+  const gx = clamp(fx, 0, 1) * (w - 1), gy = clamp(fy, 0, 1) * (h - 1);
+  const x0 = Math.floor(gx), y0 = Math.floor(gy);
+  const x1 = Math.min(w - 1, x0 + 1), y1 = Math.min(h - 1, y0 + 1);
+  const tx = gx - x0, ty = gy - y0;
+  const v00 = data[y0 * w + x0], v10 = data[y0 * w + x1];
+  const v01 = data[y1 * w + x0], v11 = data[y1 * w + x1];
+  return (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
+}
+
+/**
+ * Per-tile-pair same-side weights from a dense edge map: for the segment
+ * between two horizontally/vertically adjacent tile CENTERS (frame-fraction
+ * centers fx[tx], fy[ty]), weight = 1 - max edge probability sampled along
+ * the segment. Returns {hW: Float32Array((w-1)*h), vW: Float32Array(w*(h-1))}
+ * indexed [ty*(w-1)+tx] / [ty*w+tx]. A null/empty edge map yields all-ones
+ * (no modulation) — callers can pass the result unconditionally.
+ */
+export function tileEdgeWeights(edgeMap, w, h, fx, fy) {
+  const em = edgeMapData(edgeMap);
+  const hW = new Float32Array(Math.max(0, w - 1) * h).fill(1);
+  const vW = new Float32Array(Math.max(0, h - 1) * w).fill(1);
+  if (!em || w < 1 || h < 1) return { hW, vW };
+  const { data, width: ew, height: eh } = em;
+  const segMax = (x0f, y0f, x1f, y1f) => {
+    const distPx = Math.hypot((x1f - x0f) * ew, (y1f - y0f) * eh);
+    const n = Math.max(2, Math.min(16, Math.ceil(distPx / 2)));
+    let m = 0;
+    for (let k = 0; k < n; k++) {
+      const t = (k + 0.5) / n;
+      const v = sampleGridBilinear(data, ew, eh, x0f + (x1f - x0f) * t, y0f + (y1f - y0f) * t);
+      if (v > m) m = v;
+    }
+    return Math.min(1, m);
+  };
+  for (let ty = 0; ty < h; ty++) {
+    for (let tx = 0; tx < w - 1; tx++) {
+      hW[ty * (w - 1) + tx] = 1 - segMax(fx[tx], fy[ty], fx[tx + 1], fy[ty]);
+    }
+    if (ty < h - 1) {
+      for (let tx = 0; tx < w; tx++) {
+        vW[ty * w + tx] = 1 - segMax(fx[tx], fy[ty], fx[tx], fy[ty + 1]);
+      }
+    }
+  }
+  return { hW, vW };
+}
+
+/** Frame-fraction centers of each tile column/row for a level-0 grid geom (tileWindowFractions' centers, clamped). */
+export function tileCenterFractions(g) {
+  const fx = new Float32Array(g.gridW), fy = new Float32Array(g.gridH);
+  for (let tx = 0; tx < g.gridW; tx++) {
+    const r = tileWindowFractions(tx, 0, g);
+    fx[tx] = clamp((r.x0 + r.x1) / 2, 0, 1);
+  }
+  for (let ty = 0; ty < g.gridH; ty++) {
+    const r = tileWindowFractions(0, ty, g);
+    fy[ty] = clamp((r.y0 + r.y1) / 2, 0, 1);
+  }
+  return { fx, fy };
+}
+
+/**
+ * Probabilistic-union combination of two edge maps (either source seeing a
+ * boundary counts): out = 1 - (1-a)(1-gainB*b). The result takes a's
+ * resolution (b is resampled bilinearly); a null side passes the other
+ * through. gainB lets a noisier source (depth) contribute at partial weight.
+ */
+export function combineEdgeMaps(a, b, { gainB = 1 } = {}) {
+  const ma = edgeMapData(a), mb = edgeMapData(b);
+  if (!ma && !mb) return null;
+  if (!ma) return { edge: Float32Array.from(mb.data), width: mb.width, height: mb.height };
+  if (!mb) return { edge: Float32Array.from(ma.data), width: ma.width, height: ma.height };
+  const { width: w, height: h } = ma;
+  const out = new Float32Array(w * h);
+  const sameRes = mb.width === w && mb.height === h;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const av = clamp(ma.data[i], 0, 1);
+      const bv = sameRes
+        ? clamp(mb.data[i], 0, 1)
+        : clamp(sampleGridBilinear(mb.data, mb.width, mb.height, (x + 0.5) / w, (y + 0.5) / h), 0, 1);
+      out[i] = 1 - (1 - av) * (1 - clamp(gainB, 0, 1) * bv);
+    }
+  }
+  return { edge: out, width: w, height: h };
+}
+
 // ------------------------------------------------------------------ motion fits
 
 function medianOf(arr) {
@@ -351,14 +459,19 @@ export function priorFactor(fx, fy, pin, pout, alpha, sigma) {
  *
  * opts: {w,h, regionList, candIndex, candDx, candDy, candCost, candStride,
  *        initFlows, alpha, predIn, predOut, priorScale,
- *        sigma=1, pairStrength=0.5, sweeps=3, onSweep(sweep, changed)}
+ *        sigma=1, pairStrength=0.5, sweeps=3, onSweep(sweep, changed),
+ *        pairWeights?: {hW, vW} same-side weights from tileEdgeWeights —
+ *        the subject-α same-side factor is multiplied by the measured edge
+ *        weight, so smoothing stops at semantic/depth boundaries even inside
+ *        one subject side}
+
  * returns {flows: Float32Array(2n, updated copy), changedTiles, sweepsRun}
  */
 export function relaxRegion(opts) {
   const {
     w, h, regionList, candIndex, candDx, candDy, candCost, candStride,
     initFlows, alpha, predIn, predOut, priorScale,
-    sigma = 1, pairStrength = 0.5, sweeps = 3, onSweep = null,
+    sigma = 1, pairStrength = 0.5, sweeps = 3, onSweep = null, pairWeights = null,
   } = opts;
   const flows = Float32Array.from(initFlows);
   // per-tile chosen-mode prediction (subject side when α ≥ 0.5, else background)
@@ -380,7 +493,14 @@ export function relaxRegion(opts) {
       for (const [nx, ny] of [[tx - 1, ty], [tx + 1, ty], [tx, ty - 1], [tx, ty + 1]]) {
         if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
         const ni = ny * w + nx;
-        const same = at * alpha[ni] + (1 - at) * (1 - alpha[ni]);
+        let ew = 1;
+        if (pairWeights) {
+          if (nx > tx) ew = pairWeights.hW[ty * (w - 1) + tx];
+          else if (nx < tx) ew = pairWeights.hW[ty * (w - 1) + tx - 1];
+          else if (ny > ty) ew = pairWeights.vW[ty * w + tx];
+          else ew = pairWeights.vW[(ty - 1) * w + tx];
+        }
+        const same = (at * alpha[ni] + (1 - at) * (1 - alpha[ni])) * ew;
         if (same < 0.01) continue;
         const ddx = (fx - flows[2 * ni]) - (predChosen[2 * t] - predChosen[2 * ni]);
         const ddy = (fy - flows[2 * ni + 1]) - (predChosen[2 * t + 1] - predChosen[2 * ni + 1]);

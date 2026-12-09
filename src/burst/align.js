@@ -9,6 +9,7 @@ import { packUniforms } from '../gpu.js';
 import { Plane, groups, prepareFrame, avgPool, blurPlane } from './planes.js';
 import { fitAffine, noiseSigma } from '../lkr_host.js';
 import { alignmentGridGeometry, deriveAlignmentSetup, srGuideBlock, frameCfa, black3 } from './setup.js';
+import { tileEdgeWeights, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
 // level i is avg_pool(blur(level i-1, kernel 2, mosaic 1), scale = downscale_list[i]).
@@ -45,7 +46,7 @@ function upsampleNearest(gpu, align, outW, outH) {
 // The returned tile geometry describes the level-0 grid: tiles of `tileSize` level-0 px with
 // 50% overlap, grid pitch = tileSize/2, tile (ix, iy) centered at level-0 (ix+1, iy+1)*tileSize/2
 // (see the warp kernel).
-export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false }) {
+export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null }) {
   const compPyramid = buildPyramid(gpu, compPadded, downscaleFactorArray, compBlackMean);
 
   // 1x1 initial alignment (all zeros)
@@ -91,10 +92,45 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
         [Math.ceil(nTilesX / 8), Math.ceil(nTilesY / 8), nPos2d]);
     }
 
-    const curAlign = new Plane(gpu.zeros('align-cur', nTilesX * nTilesY * 8), nTilesX, nTilesY);
+    let curAlign = new Plane(gpu.zeros('align-cur', nTilesX * nTilesY * 8), nTilesX, nTilesY);
     gpu.dispatch('find_best_tile_alignment',
       [{ buffer: tileDiff.buf }, { buffer: prevUp.buf }, { buffer: curAlign.buf },
        { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [nTilesX, nTilesY, nPos1d, 2, downscale]) }], groups(nTilesX, nTilesY));
+
+    // Edge-aware prior (optional): Jacobi ICM iterations over this level's
+    // candidate costs with pairwise weights from the dense semantic/depth
+    // edge map — smoothing stops at object boundaries, so a wrong coarse
+    // flow cannot drag tiles across an edge into the next level, and
+    // ambiguous tiles inherit their same-object neighbors' flow. Seeded at
+    // the independent argmin above; parity with the plain search is exact
+    // when the weights are all zero.
+    if (edgePrior?.edgeMap && edgePrior.frame) {
+      const { frameW, frameH, padX, padY, downscale: ds0 } = edgePrior.frame;
+      const scaleX = refPyramid[0].w / refLayer.w, scaleY = refPyramid[0].h / refLayer.h;
+      const clamp01 = (v) => Math.min(1, Math.max(0, v));
+      const fx = new Float32Array(nTilesX), fy = new Float32Array(nTilesY);
+      for (let tx = 0; tx < nTilesX; tx++) fx[tx] = clamp01((((tx + 1) * tile / 2) * scaleX * ds0 - padX) / frameW);
+      for (let ty = 0; ty < nTilesY; ty++) fy[ty] = clamp01((((ty + 1) * tile / 2) * scaleY * ds0 - padY) / frameH);
+      const { hW, vW } = tileEdgeWeights(edgePrior.edgeMap, nTilesX, nTilesY, fx, fy);
+      const strength = edgePrior.strength ?? 3;
+      const pairK = strength * SEG_PRIOR_CAP_FRAC * 0.5;
+      const sigma = edgePrior.sigma ?? 1.25;
+      const iterations = edgePrior.iterations ?? (i === 0 ? 10 : 6);
+      const hwBuf = gpu.storageFromData('edge-hw', hW);
+      const vwBuf = gpu.storageFromData('edge-vw', vW);
+      const prUniforms = packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
+        [nTilesX, nTilesY, nPos1d, 2, downscale, pairK, 2 * sigma * sigma]);
+      for (let it = 0; it < iterations; it++) {
+        const next = new Plane(gpu.zeros('align-prior', nTilesX * nTilesY * 8), nTilesX, nTilesY);
+        gpu.dispatch('find_best_tile_alignment_prior',
+          [{ buffer: tileDiff.buf }, { buffer: prevUp.buf }, { buffer: curAlign.buf }, { buffer: next.buf },
+           { buffer: hwBuf }, { buffer: vwBuf }, { buffer: prUniforms }],
+          groups(nTilesX, nTilesY));
+        curAlign.buf.destroy();
+        curAlign = next;
+      }
+      hwBuf.destroy(); vwBuf.destroy();
+    }
 
     if (prevAlign !== curAlign) prevAlign.buf.destroy();
     prevAlign = curAlign;
@@ -568,6 +604,50 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
 
   for (const p of refPyramid) p.buf.destroy();
   if (lkRef) { lkRef.refL0.buf.destroy(); lkRef.refGrad.buf.destroy(); lkRef.hess.buf.destroy(); }
+  return grids;
+}
+
+/**
+ * Fresh pyramid alignment with the dense edge prior active at every level
+ * (the 'pyramid+edgePrior' aligner): returns prealigned-style integer grids
+ * parallel to `frames` (entry 0 = null) — the edge map's frame fractions
+ * must describe frames[0] (the operators' reference). Every merge operator
+ * consumes these through its existing prealigned path.
+ */
+export async function computeEdgePriorGrids(gpu, frames, { tileSize, searchDistance, edgeMap, strength = 3, sigma = null, iterations = null, onProgress = null }) {
+  if (!edgeMap) throw new Error("computeEdgePriorGrids: an edge map is required (options.edgeMap)");
+  const mosaic = frames[0].mosaic ?? 2;
+  const W = frames[0].width, H = frames[0].height;
+  const setup = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
+  const { downscaleFactorArray, tileSizeArray, nLevels, padX, padY } = setup;
+  const geom = alignmentGridGeometry(
+    Math.floor((W + 2 * padX) / mosaic), Math.floor((H + 2 * padY) / mosaic),
+    downscaleFactorArray, tileSizeArray);
+  const { nTilesX, nTilesY } = geom;
+  const meanBlack = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
+  const edgePrior = {
+    edgeMap, strength,
+    ...(sigma != null ? { sigma } : {}),
+    ...(iterations != null ? { iterations } : {}),
+    frame: { frameW: W, frameH: H, padX, padY, downscale: downscaleFactorArray[0] },
+  };
+  const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
+  const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, meanBlack(frames[0]));
+  refPadded.buf.destroy();
+  const grids = new Array(frames.length).fill(null);
+  for (let f = 1; f < frames.length; f++) {
+    const compPadded = await prepareFrame(gpu, frames[f], padX, padY);
+    const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
+      nLevels, downscaleFactorArray, tileSizeArray,
+      compBlackMean: meanBlack(frames[f]), skipWarp: true, edgePrior,
+    });
+    const texels = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
+    alignment.buf.destroy();
+    compPadded.buf.destroy();
+    grids[f] = { texels, w: nTilesX, h: nTilesY };
+    onProgress?.({ stage: 'edge-prior-align', frame: f, total: frames.length - 1 });
+  }
+  for (const p of refPyramid) p.buf.destroy();
   return grids;
 }
 

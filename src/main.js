@@ -15,6 +15,7 @@ import { InspectorUI } from './inspector.js';
 import { decodeRaw, cropBayerFrame, developBayer } from './raw.js';
 import { downsampleRGBA } from './viz.js';
 import { segmentSubject } from './segment.js';
+import { edgeMapForFrame } from './edge_prior.js';
 import { detectAfAreaRoi, fixedAfBox } from './af_area.js';
 import {
   sampleFrameSharpness, analyzeReferenceSharpness, CENTRALITY_PENALTY,
@@ -550,9 +551,29 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     log(`Adapter: ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''} — max buffer ${(device.limits.maxStorageBufferBindingSize / 1e6).toFixed(0)} MB`);
     const gpu = new GPUContext(device);
     gpu.setShaderModule(WGSL);
+    // 'pyramid+edgePrior' aligner: the dense edge map is resolved for the
+    // settled reference frame (after the trial) by the provider below
+    // (SlimSAM boundary accumulation, + Depth Anything edges when the
+    // depth-edge checkbox is on); any failure falls back to plain pyramid.
+    const edgeAligner = document.getElementById('planAlign')?.value === 'pyramid+edgePrior';
     const options = {
       tileSize: Number(document.getElementById('tileSize').value),
       searchDistance: Number(document.getElementById('searchDistance').value),
+      ...(edgeAligner ? {
+        edgePriorProvider: async (idx) => {
+          setProgress(0, 'computing semantic edge map…');
+          const m = await edgeMapForFrame(loadedFrames[idx], {
+            useDepth: document.getElementById('depthEdgePrior')?.checked ?? false,
+            onProgress: (p) => {
+              if (p?.stage === 'edge-grid' && p.total > 1) setProgress(p.points / p.total, `semantic edge map… ${p.points}/${p.total}`);
+              else if (p?.status === 'progress' && p.progress != null) setProgress(0, `downloading segmentation/depth model… ${Math.round(p.progress)}%`);
+            },
+          });
+          if (m) log(`Semantic edge map (${m.sources?.sam ? 'SlimSAM' : ''}${m.sources?.sam && m.sources?.depth ? ' + ' : ''}${m.sources?.depth ? 'Depth Anything v3' : ''}): ${m.width}×${m.height}${m.kept != null ? `, ${m.kept} kept masks` : ''} — aligning with the edge prior at every pyramid level.`);
+          else log('Semantic edge map unavailable — aligning with the plain pyramid search.');
+          return m;
+        },
+      } : {}),
       // an explicit designation skips the trial entirely; otherwise the
       // [center, global sharp-pick, subject sharp-pick?] candidates go through
       // it (single-entry = no trial). With a subject rect the trial scores
@@ -596,6 +617,9 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       const searchDistance = Number(document.getElementById('searchDistance').value);
       if (tileSize !== options.tileSize || searchDistance !== options.searchDistance) {
         return { reason: `alignment parameters changed since the inspection (tile=${tileSize}, search=${searchDistance} vs ${options.tileSize}/${options.searchDistance})` };
+      }
+      if (document.getElementById('planAlign')?.value === 'pyramid+edgePrior' && !session.edgeMap) {
+        return { reason: 'the edge-prior aligner is selected but the inspection aligned with the plain pyramid search — merging aligns from scratch with the edge prior' };
       }
       const grids = new Map(session.frameList.map((f) =>
         [f.idx, f.isRef ? null : { texels: f.texels, w: session.tileInfo.w, h: session.tileInfo.h }]));
@@ -784,6 +808,24 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
       }
     }
   }
+  // 'pyramid+edgePrior' without reusable inspection grids: compute the edge
+  // map of the merge reference (frames[0] as ordered/cropped) and let
+  // mergeBurst run the edge-prior pyramid search centrally. Any failure
+  // falls back to the plain pyramid aligner for this merge.
+  let edgeMap = null;
+  if (plan.align === 'pyramid+edgePrior' && !prealigned) {
+    edgeMap = await edgeMapForFrame(frames[0], {
+      useDepth: document.getElementById('depthEdgePrior')?.checked ?? false,
+      onProgress: quiet ? null : (p) => {
+        if (p?.stage === 'edge-grid' && p.total > 1) setProgress(p.points / p.total, `semantic edge map… ${p.points}/${p.total}`);
+        else if (p?.status === 'progress' && p.progress != null) setProgress(0, `downloading segmentation/depth model… ${Math.round(p.progress)}%`);
+      },
+    });
+    if (!edgeMap) {
+      if (!quiet) log('Semantic edge map unavailable — falling back to the plain pyramid aligner for this merge.');
+      plan = { ...plan, align: 'pyramid' };
+    }
+  }
   const algoName = algorithm === 'custom'
     ? `custom plan (${plan.merge}, ${plan.align} + ${plan.trust})`
     : algorithm === 'hq'
@@ -798,7 +840,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     if (prealigned) log(`reference: frame ${String(refIdxCapture).padStart(2, '0')} (inspection reference) — the per-frame pyramid search is skipped.`);
   }
 
-  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned }, (p) => {
+  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, ...(edgeMap ? { edgeMap } : {}) }, (p) => {
     if (quiet) return;
     const inner = p.total > 1 ? p.frame / p.total : 1;
     setProgress(stageProgress('alignMerge', inner), `${p.stage} ${p.frame}/${p.total}`);
@@ -1188,7 +1230,7 @@ actionBtn.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'autoSharpRef', 'segmentSubject'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'autoSharpRef', 'segmentSubject', 'depthEdgePrior'];
 
 function loadSettings() {
   let saved;

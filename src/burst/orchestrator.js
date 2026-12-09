@@ -13,9 +13,9 @@ import { alignMergeFrequencyDomain } from '../merge_frequency.js';
 import { alignMergeSuperres } from '../merge_superres.js';
 import { alignMergeLkr } from '../merge_lkreloaded.js';
 import { alignMergeWeightedAverage } from './mergeWeightedAverage.js';
-import { computeRoundedRefinedGrids } from './align.js';
+import { computeRoundedRefinedGrids, computeEdgePriorGrids } from './align.js';
 
-export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal'];
+export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal', 'pyramid+edgePrior'];
 export const TRUSTS = ['spatial', 'freqMismatch', 'srRhat', 'lkrIterative', 'none'];
 export const MERGES = ['spatial-pairwise', 'freq-wiener', 'sr-gather', 'lkr-hqs', 'weighted-average'];
 export const OUTPUTS = ['mosaic', 'linearRGB'];
@@ -130,6 +130,21 @@ export function validatePlan(plan) {
 export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
   validatePlan(plan);
   const opts = { ...options, zoom: plan.zoom ?? options.zoom ?? 1, plan };
+  // 'pyramid+edgePrior': fresh pyramid searches with the dense edge prior
+  // active at every level, computed once here and fed to every operator via
+  // its prealigned path (integer level-0 grids, CFA-phase safe — behaves
+  // exactly like 'pyramid' downstream). The edge map (SlimSAM/depth, frame
+  // fractions of frames[0]) is the caller's; a caller-supplied prealigned
+  // set (e.g. an edge-prior inspection) takes precedence and is used as-is.
+  if (plan.align === 'pyramid+edgePrior' && !opts.prealigned) {
+    opts.prealigned = await computeEdgePriorGrids(gpu, frames, {
+      tileSize: options.tileSize ?? 32,
+      searchDistance: options.searchDistance ?? 64,
+      edgeMap: options.edgeMap ?? null,
+      strength: options.edgePriorStrength ?? 3,
+      onProgress,
+    });
+  }
   let result;
   switch (plan.merge) {
     case 'spatial-pairwise':

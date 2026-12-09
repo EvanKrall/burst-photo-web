@@ -437,6 +437,70 @@ fn find_best_tile_alignment(@builtin(global_invocation_id) gid3: vec3<u32>) {
         prev.y + (min_diff_idx / fbta_p.n_pos_1d) - fbta_p.search_dist);
 }
 
+// ============================================ find_best_tile_alignment_prior
+// Edge-aware variant of find_best_tile_alignment: one Jacobi ICM iteration.
+// Each tile re-picks among its 25 pyramid candidates minimizing data cost +
+// pair_k * (tile's best data cost) * Σ_neighbors w_ij * (1 - exp(-|f_i-f_j|²/σ²))
+// where w_ij are same-side weights (1 - edge probability between the tiles,
+// host-uploaded per pyramid level) and f_j are the NEIGHBOR flows from the
+// previous iterate buffer. The host seeds with the plain independent argmin
+// and ping-pongs this kernel a few times per level — parallel boundary-
+// inward propagation, the GPU analogue of relaxRegion's sweeps. With all
+// weights 0 (or pair_k 0) it degenerates to the plain argmin bit-exactly.
+// Params: n_tiles_x, n_tiles_y, n_pos_1d, search_dist, downscale, pair_k, sigma2 (= 2σ²)
+struct FbtaPrParams {
+    n_tiles_x: i32, n_tiles_y: i32, n_pos_1d: i32, search_dist: i32, downscale: i32,
+    pair_k: f32, sigma2: f32,
+};
+@group(0) @binding(0) var<storage, read>       fbp_diff:  array<f32>;
+@group(0) @binding(1) var<storage, read>       fbp_prev:  array<vec2<i32>>;
+@group(0) @binding(2) var<storage, read>       fbp_neigh: array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read_write> fbp_out:   array<vec2<i32>>;
+@group(0) @binding(4) var<storage, read>       fbp_hw:    array<f32>;
+@group(0) @binding(5) var<storage, read>       fbp_vw:    array<f32>;
+@group(0) @binding(6) var<uniform>             fbp_p:     FbtaPrParams;
+
+fn fbp_pair(cx: i32, cy: i32, nf: vec2<i32>, wgt: f32, scale: f32) -> f32 {
+    if (wgt <= 0.0 || scale <= 0.0) { return 0.0; }
+    let dx = f32(cx - nf.x);
+    let dy = f32(cy - nf.y);
+    return scale * wgt * (1.0 - exp(-(dx * dx + dy * dy) / fbp_p.sigma2));
+}
+
+@compute @workgroup_size(8, 8)
+fn find_best_tile_alignment_prior(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= fbp_p.n_tiles_x || ty >= fbp_p.n_tiles_y) { return; }
+    let nx = fbp_p.n_tiles_x;
+    let n_pos_2d = fbp_p.n_pos_1d * fbp_p.n_pos_1d;
+    let tile = ty * nx + tx;
+
+    var min_diff_val = 1e20;
+    for (var i = 0; i < n_pos_2d; i++) {
+        let d = fbp_diff[tile * n_pos_2d + i];
+        if (d < min_diff_val) { min_diff_val = d; }
+    }
+    let scale = fbp_p.pair_k * max(min_diff_val, 0.0);
+    let prev = fbp_prev[tile] * vec2<i32>(fbp_p.downscale, fbp_p.downscale);
+
+    var best_e = 1e30;
+    var best_f = vec2<i32>(prev.x - fbp_p.search_dist, prev.y - fbp_p.search_dist);
+    for (var i = 0; i < n_pos_2d; i++) {
+        let cx = prev.x + (i % fbp_p.n_pos_1d) - fbp_p.search_dist;
+        let cy = prev.y + (i / fbp_p.n_pos_1d) - fbp_p.search_dist;
+        var e = fbp_diff[tile * n_pos_2d + i];
+        if (scale > 0.0) {
+            if (tx > 0) { e += fbp_pair(cx, cy, fbp_neigh[tile - 1], fbp_hw[ty * (nx - 1) + (tx - 1)], scale); }
+            if (tx + 1 < nx) { e += fbp_pair(cx, cy, fbp_neigh[tile + 1], fbp_hw[ty * (nx - 1) + tx], scale); }
+            if (ty > 0) { e += fbp_pair(cx, cy, fbp_neigh[tile - nx], fbp_vw[(ty - 1) * nx + tx], scale); }
+            if (ty + 1 < fbp_p.n_tiles_y) { e += fbp_pair(cx, cy, fbp_neigh[tile + nx], fbp_vw[ty * nx + tx], scale); }
+        }
+        if (e < best_e) { best_e = e; best_f = vec2<i32>(cx, cy); }
+    }
+    fbp_out[tile] = best_f;
+}
+
 // ============================================ refine_tile_alignment
 // Manual alignment refinement (alignment inspector): one invocation per batch entry
 // searches the level-0 L1 differences within ±search_dist of a per-entry search

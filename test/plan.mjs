@@ -42,6 +42,10 @@ check('hybrid: pyramid + none trust + weighted-average validates',
   makePlan({ align: 'pyramid', trust: 'none', merge: 'weighted-average' }).trust === 'none');
 check('preset-equivalent custom plan validates',
   makePlan({ align: 'pyramid', trust: 'spatial', merge: 'spatial-pairwise' }).output === 'mosaic');
+check('valid: edgePrior integer aligner feeds every merge operator',
+  makePlan({ align: 'pyramid+edgePrior', trust: 'spatial', merge: 'spatial-pairwise' }).merge === 'spatial-pairwise'
+  && makePlan({ align: 'pyramid+edgePrior', trust: 'srRhat', merge: 'sr-gather' }).merge === 'sr-gather'
+  && makePlan({ align: 'pyramid+edgePrior', trust: 'none', merge: 'weighted-average' }).merge === 'weighted-average');
 
 // rejections (the §5 matrix)
 check('valid (rounded): srLK float -> spatial-pairwise',

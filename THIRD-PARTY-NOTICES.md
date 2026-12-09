@@ -91,6 +91,33 @@ file.
 - **ONNX Runtime** (MIT License, © Microsoft Corporation): the WASM/WebGPU
   execution backend fetched as part of transformers.js.
 
+## Depth Anything V3 (runtime-downloaded, optional)
+
+Used only when the "Depth-edge prior (Depth Anything v3)" setting is on,
+to fuse depth-gradient edges into the semantic edge map of the
+`pyramid+edgePrior` aligner (`src/depth.js`).
+
+- **Depth Anything V3 Small model** (ByteDance Seed; Apache License 2.0):
+  <https://github.com/ByteDance-Seed/Depth-Anything-3> — Lin et al.,
+  "Depth Anything 3: Recovering the Visual Space from Any Views"
+  (arXiv:2511.10647). Only the Small checkpoint is used (the larger
+  checkpoints carry non-commercial terms in the upstream family).
+- **ONNX exports** — `en970/depth-anything-v3-small-onnx` (Apache License
+  2.0, inherited from the base model; int8-quantized 28.9 MB export
+  produced for the browser, plus the fp16 export):
+  <https://huggingface.co/en970/depth-anything-v3-small-onnx>. Downloaded
+  from the Hugging Face hub on first use, cached in the browser; not
+  shipped in this repository.
+- **ONNX Runtime Web** (MIT License, © Microsoft Corporation): loaded
+  directly from the jsDelivr CDN (pinned at 1.22.0) in `src/depth.js` —
+  WebGPU execution provider first, WASM fallback.
+- **en970/depth-realtime** (MIT License, © 2026 Enes Öz) —
+  <https://github.com/en970/depth-realtime>: reference-only consulted for
+  the in-browser preprocessing/runtime approach (ImageNet normalization,
+  multiple-of-14 inputs, WebGPU-then-WASM fallback order); no code from
+  it is incorporated (`src/depth.js` is written against the measured
+  ONNX graph contract).
+
 ## Lucide icons
 
 - **Lucide** (ISC License, © Lucide Icons and Contributors):
@@ -125,8 +152,9 @@ its supplemental parameters; no code from either repository is copied):
 
 Applies to: LK-Reloaded Super-Resolution, @uswriting/exiftool, zeroperl
 (@6over3/zeroperl-ts), puppeteer-core, @huggingface/transformers, the
-SlimSAM-77 model weights (`Xenova/slimsam-77-uniform`), and the Apache-2.0
-option of flashraw.
+SlimSAM-77 model weights (`Xenova/slimsam-77-uniform`), the Depth Anything
+V3 Small model weights and the `en970/depth-anything-v3-small-onnx`
+exports, and the Apache-2.0 option of flashraw.
 
 
                                  Apache License
@@ -335,13 +363,16 @@ option of flashraw.
 
 ## MIT License
 
-Applies to: the MIT option of flashraw, and ONNX Runtime (© Microsoft
-Corporation; fetched at runtime as part of @huggingface/transformers).
+Applies to: the MIT option of flashraw, ONNX Runtime (© Microsoft
+Corporation; fetched at runtime as part of @huggingface/transformers and,
+for `src/depth.js`, directly from the jsDelivr CDN), and
+en970/depth-realtime (© 2026 Enes Öz; reference-only, no code incorporated).
 
 MIT License
 
 Copyright (c) 2026 Yassine Bouanane and FlashRaw contributors
 Copyright (c) Microsoft Corporation (ONNX Runtime)
+Copyright (c) 2026 Enes Öz (depth-realtime; reference only)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

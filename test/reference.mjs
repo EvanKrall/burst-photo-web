@@ -13,6 +13,7 @@ import {
   fitMotionModel, evalMotionModel, priorFactor, relaxRegion,
   tileEdgeWeights, combineEdgeMaps, tileCenterFractions, gridGeomFrom,
 } from '../src/segment_prior.js';
+import { depthToEdgeMap } from '../src/depth.js';
 
 let failures = 0;
 const check = (label, ok, detail = '') => {
@@ -681,6 +682,36 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
   const cut = mkCase({ hW: Float32Array.from([0]), vW: new Float32Array(0) });
   check('edge relax: zero same-side weight (boundary) blocks the flip',
     cut.flows[2] === 0 && cut.flows[3] === 0, `tile1=(${cut.flows[2]},${cut.flows[3]})`);
+}
+
+// ---- depth-gradient edges (src/depth.js depthToEdgeMap) ----
+{
+  const w = 16, h = 4;
+  const step = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) step[y * w + x] = x < 8 ? 1 : 2;
+  const em = depthToEdgeMap(step, w, h);
+  let argmaxX = -1, best = -1;
+  for (let x = 0; x < w; x++) { const v = em.edge[w + x]; if (v > best) { best = v; argmaxX = x; } }
+  check('depth edge: strongest response sits on the depth step', argmaxX >= 6 && argmaxX <= 9 && best > 0.5,
+    `argmaxX=${argmaxX} v=${best.toFixed(2)}`);
+  check('depth edge: flat interiors stay near zero', em.edge[w] < 0.05 && em.edge[w + 15] < 0.05,
+    `left=${em.edge[w].toFixed(3)} right=${em.edge[w + 15].toFixed(3)}`);
+  const inv = Float32Array.from(step, (v) => 1 / v);
+  const emInv = depthToEdgeMap(inv, w, h);
+  let argmaxInv = -1, bestInv = -1;
+  for (let x = 0; x < w; x++) { const v = emInv.edge[w + x]; if (v > bestInv) { bestInv = v; argmaxInv = x; } }
+  check('depth edge: inverted-depth convention localizes the same step (log-gradient)',
+    argmaxInv >= 6 && argmaxInv <= 9 && bestInv > 0.5, `argmaxX=${argmaxInv} v=${bestInv.toFixed(2)}`);
+  const flat = depthToEdgeMap(new Float32Array(w * h).fill(1.5), w, h);
+  check('depth edge: constant depth yields a zero map', flat.edge.every((v) => v === 0));
+  // speckle suppression: ±2% deterministic noise on both plateaus — the
+  // blurred log-gradient at the step must dominate interior noise response
+  const noisy = Float32Array.from(step, (v, i) => v * (1 + 0.02 * (((i * 2654435761) >>> 8) % 200 - 100) / 100));
+  const emN = depthToEdgeMap(noisy, w, h);
+  let bestN = -1;
+  for (let x = 0; x < w; x++) bestN = Math.max(bestN, emN.edge[w + x]);
+  check('depth edge: blur suppresses plateau speckle vs the step', emN.edge[w + 1] < bestN * 0.5,
+    `interior=${emN.edge[w + 1].toFixed(3)} step=${bestN.toFixed(2)}`);
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

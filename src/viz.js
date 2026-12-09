@@ -97,7 +97,7 @@ export function alignmentRoughness(texels, width, height, opts = {}) {
  * used for the inspector's frame-list thumbnails (the main alignment view renders the
  * warp's bilinear field on the GPU instead — kernels.js align_field_rgba8).
  * `offset` (level-0 px) is subtracted from every tile shift BEFORE the color mapping,
- * so the anchored tile becomes zero (port of the kernel's offset parameter).
+ * so the reference offset (the subject medoid) reads zero (port of the kernel's offset).
  *
  * Color mapping is the optical-flow wheel: hue = shift direction, brightness = shift
  * magnitude. A zero field (the reference frame) renders uniform black.
@@ -133,6 +133,39 @@ function flowColor(rgba, o, dx, dy, scale) {
   rgba[o + 1] = 255 * g * mag;
   rgba[o + 2] = 255 * b * mag;
   rgba[o + 3] = 255;
+}
+
+/**
+ * Geometric medoid of a set of 2-D shifts: the actual sample minimizing the sum
+ * of Euclidean distances to all samples (duplicate samples weight the sum).
+ * Shifts may be [dx, dy] pairs or {dx, dy} objects. Returns {dx, dy, count}
+ * (count = sample count) or null for no samples. Exact-duplicate aggregation
+ * keeps integer alignment grids (few distinct shifts) fast; the early exit
+ * prunes candidates that cannot win.
+ */
+export function medoidShift(shifts) {
+  if (!shifts || !shifts.length) return null;
+  const byKey = new Map();
+  for (const s of shifts) {
+    const dx = s[0] ?? s.dx, dy = s[1] ?? s.dy;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) continue;
+    const key = `${dx},${dy}`;
+    const e = byKey.get(key);
+    if (e) e.count++;
+    else byKey.set(key, { dx, dy, count: 1 });
+  }
+  const pts = [...byKey.values()];
+  if (!pts.length) return null;
+  let best = pts[0], bestSum = Infinity;
+  for (const cand of pts) {
+    let sum = 0;
+    for (const other of pts) {
+      sum += other.count * Math.hypot(cand.dx - other.dx, cand.dy - other.dy);
+      if (sum >= bestSum) break; // cannot win — prune the rest
+    }
+    if (sum < bestSum) { bestSum = sum; best = cand; }
+  }
+  return { dx: best.dx, dy: best.dy, count: shifts.length };
 }
 
 // ------------------------------------------------- LK-Reloaded solver field
@@ -171,8 +204,9 @@ export function lkrFieldScale(diag) {
 /**
  * Render the solver-refined motion field of one frame at render resolution
  * (each pixel samples the field at its frame position and maps it through the
- * same optical-flow wheel as the grid views). offsetX/offsetY (level-0 px) are
- * subtracted before the color mapping, so the anchored point reads zero.
+ * same optical-flow wheel as the grid views). offsetX/offsetY (level-0 px, the
+ * subject medoid motion) are subtracted before the color mapping, so the
+ * subject's representative motion reads zero.
  */
 export function renderLkrMotionField(diag, frameIdx, outW, outH, { scale = 8, offsetX = 0, offsetY = 0 } = {}) {
   const rgba = new Uint8ClampedArray(outW * outH * 4);
@@ -287,6 +321,70 @@ export function downsampleRGBAWindow(rgba, width, height, x0, y0, x1, y1, outW, 
 // ------------------------------------------------------------------ ROI scoring
 
 /**
+ * Tiles of an alignment grid selected by a subject rect (fractions), each as
+ * {shift:[dx,dy], fx, fy} with the tile-center frame fraction. Fully-inside
+ * tiles (center at least half a tile inside the rect) and overlapping tiles
+ * (center within half a tile of the rect) are collected separately — the
+ * same split alignmentVariationInRoi uses.
+ */
+function roiTileData(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                     roi, frameWidth, frameHeight, padX, padY) {
+  const inner = [], overlap = [];
+  if (!texels || texels.length < alignmentWidth * alignmentHeight * 2 || !roi) return { inner, overlap };
+  const halfTile = tileSize / 2;
+  const n = normalizeRoi(roi);
+  const x0 = (n.x0 * frameWidth + padX) / downscaleFactor;
+  const x1 = (n.x1 * frameWidth + padX) / downscaleFactor;
+  const y0 = (n.y0 * frameHeight + padY) / downscaleFactor;
+  const y1 = (n.y1 * frameHeight + padY) / downscaleFactor;
+  for (let ty = 0; ty < alignmentHeight; ty++) {
+    const cy = (ty + 1) * halfTile;
+    for (let tx = 0; tx < alignmentWidth; tx++) {
+      const cx = (tx + 1) * halfTile;
+      const entry = {
+        shift: [texels[(ty * alignmentWidth + tx) * 2], texels[(ty * alignmentWidth + tx) * 2 + 1]],
+        fx: (cx * downscaleFactor - padX) / frameWidth,
+        fy: (cy * downscaleFactor - padY) / frameHeight,
+      };
+      if (cx >= x0 + halfTile && cx <= x1 - halfTile && cy >= y0 + halfTile && cy <= y1 - halfTile) {
+        inner.push(entry);
+      } else if (cx >= x0 - halfTile && cx <= x1 + halfTile && cy >= y0 - halfTile && cy <= y1 + halfTile) {
+        overlap.push(entry);
+      }
+    }
+  }
+  return { inner, overlap };
+}
+
+/** The subject-rect tile selection used for scoring: inner tiles when there are at least four, else overlapping tiles. */
+function roiSelectedTiles(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                          roi, frameWidth, frameHeight, padX, padY) {
+  const { inner, overlap } = roiTileData(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                                         roi, frameWidth, frameHeight, padX, padY);
+  return inner.length >= 4 ? inner : overlap;
+}
+
+/** Shifts of the subject-rect tiles (see roiSelectedTiles). */
+export function subjectShiftsInRoi(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                                   roi, frameWidth, frameHeight, padX, padY) {
+  return roiSelectedTiles(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                          roi, frameWidth, frameHeight, padX, padY).map((t) => t.shift);
+}
+
+/**
+ * Geometric medoid shift of the subject-rect tiles (level-0 px): the actual
+ * tile shift minimizing total deviation from the subject's other tile shifts
+ * — the robust representative alignment of the subject, used as the zero
+ * reference of the alignment views / Original-view registration. Null when
+ * the rect selects no tiles.
+ */
+export function subjectMedoidShiftInRoi(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                                        roi, frameWidth, frameHeight, padX, padY) {
+  return medoidShift(subjectShiftsInRoi(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                                        roi, frameWidth, frameHeight, padX, padY));
+}
+
+/**
  * Variation of the tile alignment field inside a rectangle (fractions of the frame,
  * origin top-left): each tile's shift is compared to the per-axis median shift of the
  * region, combined to a magnitude, and averaged over all tiles in the region (no
@@ -300,30 +398,9 @@ export function downsampleRGBAWindow(rgba, width, height, x0, y0, x1, y1, outW, 
  */
 export function alignmentVariationInRoi(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
                                         roi, frameWidth, frameHeight, padX, padY) {
-  if (texels.length < alignmentWidth * alignmentHeight * 2) return null;
-  const halfTile = tileSize / 2;
-  const n = normalizeRoi(roi);
-  const x0 = (n.x0 * frameWidth + padX) / downscaleFactor;
-  const x1 = (n.x1 * frameWidth + padX) / downscaleFactor;
-  const y0 = (n.y0 * frameHeight + padY) / downscaleFactor;
-  const y1 = (n.y1 * frameHeight + padY) / downscaleFactor;
-
-  const inner = [];
-  const overlap = [];
-  for (let ty = 0; ty < alignmentHeight; ty++) {
-    const cy = (ty + 1) * halfTile;
-    for (let tx = 0; tx < alignmentWidth; tx++) {
-      const cx = (tx + 1) * halfTile;
-      const i = (ty * alignmentWidth + tx) * 2;
-      const shift = [texels[i], texels[i + 1]];
-      if (cx >= x0 + halfTile && cx <= x1 - halfTile && cy >= y0 + halfTile && cy <= y1 - halfTile) {
-        inner.push(shift);
-      } else if (cx >= x0 - halfTile && cx <= x1 + halfTile && cy >= y0 - halfTile && cy <= y1 + halfTile) {
-        overlap.push(shift);
-      }
-    }
-  }
-  const tiles = inner.length >= 4 ? inner : overlap;
+  if (!texels || texels.length < alignmentWidth * alignmentHeight * 2) return null;
+  const tiles = subjectShiftsInRoi(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                                   roi, frameWidth, frameHeight, padX, padY);
   if (tiles.length < 4) return null;
 
   // robust center: per-axis median shift, then mean per-tile deviation magnitude (the
@@ -349,6 +426,89 @@ export function maskAt(mask, fx, fy) {
 }
 
 /**
+ * Tiles whose centers fall inside a subject mask, each as {shift, fx, fy}.
+ * When no tile center falls inside (a mask smaller than the tile spacing),
+ * the single tile nearest the mask bbox center stands in, so a medoid/sample
+ * always exists; the variation score still requires ≥4 real tiles.
+ */
+function maskTileData(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                      mask, frameWidth, frameHeight, padX, padY) {
+  const tiles = [];
+  if (!texels || texels.length < alignmentWidth * alignmentHeight * 2 || !mask) return tiles;
+  const halfTile = tileSize / 2;
+  const bcx = mask.bbox ? (mask.bbox.x0 + mask.bbox.x1) / 2 : 0.5;
+  const bcy = mask.bbox ? (mask.bbox.y0 + mask.bbox.y1) / 2 : 0.5;
+  let nearest = null, nearestD = Infinity;
+  for (let ty = 0; ty < alignmentHeight; ty++) {
+    for (let tx = 0; tx < alignmentWidth; tx++) {
+      // tile center in unpadded level-0 px → frame fraction (same geometry as the ROI helper)
+      const cxL0 = (tx + 1) * halfTile - padX / downscaleFactor;
+      const cyL0 = (ty + 1) * halfTile - padY / downscaleFactor;
+      const fx = (cxL0 * downscaleFactor) / frameWidth;
+      const fy = (cyL0 * downscaleFactor) / frameHeight;
+      const i = (ty * alignmentWidth + tx) * 2;
+      const entry = { shift: [texels[i], texels[i + 1]], fx, fy };
+      const d = (fx - bcx) ** 2 + (fy - bcy) ** 2;
+      if (d < nearestD) { nearestD = d; nearest = entry; }
+      if (maskAt(mask, fx, fy)) tiles.push(entry);
+    }
+  }
+  return tiles.length ? tiles : (nearest ? [nearest] : tiles);
+}
+
+/** Shifts of the tiles whose centers fall inside the mask (nearest-tile fallback, see maskTileData). */
+export function subjectShiftsInMask(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                                    mask, frameWidth, frameHeight, padX, padY) {
+  return maskTileData(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                      mask, frameWidth, frameHeight, padX, padY).map((t) => t.shift);
+}
+
+/**
+ * Geometric medoid shift of the mask tiles (level-0 px) — the mask analogue
+ * of subjectMedoidShiftInRoi. Null only when the grid/mask is unusable.
+ */
+export function subjectMedoidShiftInMask(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                                         mask, frameWidth, frameHeight, padX, padY) {
+  return medoidShift(subjectShiftsInMask(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                                         mask, frameWidth, frameHeight, padX, padY));
+}
+
+/** Resolve a subject ({kind:'mask',mask} | {kind:'box',roi} | raw mask | raw roi) to {mask}|{roi}|{}. */
+function resolveSubjectForSamples(subject) {
+  if (!subject) return {};
+  if (subject.kind === 'mask' && subject.mask) return { mask: subject.mask };
+  if (subject.kind === 'box' && subject.roi) return { roi: subject.roi };
+  if (subject.mask?.width && (subject.mask.data || subject.mask.mask)) return { mask: subject.mask };
+  if (subject.width && (subject.data || subject.mask)) return { mask: subject };
+  if (subject.roi) return { roi: subject.roi };
+  if (subject.x0 !== undefined) return { roi: subject };
+  return {};
+}
+
+/**
+ * Frame-fraction sample points inside a subject — the tile centers the
+ * subject selection uses (roiSelectedTiles for a box, centers inside the
+ * mask, nearest-tile/bbox-center fallback). Used to sample continuous
+ * alignment fields (LK-Reloaded solver motion) at the subject for a medoid.
+ */
+export function subjectSampleFractions(subject, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                                       frameWidth, frameHeight, padX, padY) {
+  const { mask, roi } = resolveSubjectForSamples(subject);
+  if (mask) {
+    // centers only — texels unused; pass a correctly-sized dummy grid
+    return maskTileData(new Int32Array(alignmentWidth * alignmentHeight * 2), alignmentWidth, alignmentHeight,
+                        tileSize, downscaleFactor, mask, frameWidth, frameHeight, padX, padY)
+      .map((t) => ({ fx: t.fx, fy: t.fy }));
+  }
+  if (roi) {
+    return roiSelectedTiles(new Int32Array(alignmentWidth * alignmentHeight * 2), alignmentWidth, alignmentHeight,
+                            tileSize, downscaleFactor, roi, frameWidth, frameHeight, padX, padY)
+      .map((t) => ({ fx: t.fx, fy: t.fy }));
+  }
+  return [];
+}
+
+/**
  * Alignment-field variation inside a subject MASK (the mask analogue of
  * alignmentVariationInRoi): tiles whose centers fall inside the mask,
  * per-axis median shift, mean per-tile deviation magnitude (level-0 px).
@@ -357,20 +517,11 @@ export function maskAt(mask, fx, fy) {
 export function alignmentVariationInMask(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
                                           mask, frameWidth, frameHeight, padX, padY) {
   if (!texels || texels.length < alignmentWidth * alignmentHeight * 2) return null;
-  const halfTile = tileSize / 2;
-  const tiles = [];
-  for (let ty = 0; ty < alignmentHeight; ty++) {
-    for (let tx = 0; tx < alignmentWidth; tx++) {
-      // tile center in unpadded level-0 px → frame fraction (same geometry as the ROI helper)
-      const cxL0 = (tx + 1) * halfTile - padX / downscaleFactor;
-      const cyL0 = (ty + 1) * halfTile - padY / downscaleFactor;
-      const fx = (cxL0 * downscaleFactor) / frameWidth;
-      const fy = (cyL0 * downscaleFactor) / frameHeight;
-      if (!maskAt(mask, fx, fy)) continue;
-      const i = (ty * alignmentWidth + tx) * 2;
-      tiles.push([texels[i], texels[i + 1]]);
-    }
-  }
+  // real inside-mask tiles only (no nearest-tile fallback): count from the raw getter by
+  // checking centers again would duplicate the loop — maskTileData's fallback yields one
+  // tile, which the <4 check below rejects exactly as before.
+  const tiles = subjectShiftsInMask(texels, alignmentWidth, alignmentHeight, tileSize, downscaleFactor,
+                                    mask, frameWidth, frameHeight, padX, padY);
   if (tiles.length < 4) return null;
   const medX = medianOfSorted(tiles.map((t) => t[0]).sort((a, b) => a - b));
   const medY = medianOfSorted(tiles.map((t) => t[1]).sort((a, b) => a - b));

@@ -761,7 +761,7 @@ try {
   const statsAfterDown = await page.evaluate(() => document.getElementById('inspStatsLine').textContent);
   check('arrow-down selects the next frame', /frame 2/.test(statsAfterDown), statsAfterDown.slice(0, 60));
 
-  // image-area interactions: wheel zoom, drag = subject area, click = anchor, esc = clear ROI
+  // image-area interactions: wheel zoom, drag = subject area, esc = clear ROI
   const overlayBox = await (await page.$('#inspOverlay')).boundingBox();
   const cx = overlayBox.x + overlayBox.width / 2, cy = overlayBox.y + overlayBox.height / 2;
 
@@ -1122,7 +1122,7 @@ try {
   check('cursor badge: Alt shows a red − badge southeast of the cursor',
     badgeSub.mod === 'subtract' && badgeSub.r > badgeSub.g && badgeSub.a > 200, JSON.stringify(badgeSub));
   await page.keyboard.up('Alt');
-  await page.click('#inspToolBox'); // restore the default tool for the anchor/drag tests below
+  await page.click('#inspToolBox'); // restore the default tool for the drag tests below
 
   // gesture preview at CROPPED zoom: the crop canvas alone would reveal black
   // holder area when transform-scaled down, so a full-frame preview bitmap is
@@ -1208,24 +1208,25 @@ try {
   const roiState = await page.evaluate(() => ({
     roi: window.__inspector.state.roi,
     clearBtn: document.getElementById('inspClearRoi').hidden === false,
-    anchorFollows: window.__inspector.state.anchorManual === false,
+    hasAnchorState: 'anchor' in window.__inspector.state || 'anchorManual' in window.__inspector.state,
+    clearAnchorBtn: document.getElementById('inspClearAnchor') !== null,
+    renderedInfo: window.__inspector.state.renderedInfo,
   }));
   check('drag sets the subject area', roiState.roi != null && roiState.clearBtn,
     `roi=${JSON.stringify(roiState.roi)}`);
-  check('anchor follows the ROI until taken manually', roiState.anchorFollows);
+  check('anchor UI/state removed; alignment view is subject-medoid-relative',
+    !roiState.hasAnchorState && !roiState.clearAnchorBtn && /subject medoid/.test(roiState.renderedInfo),
+    `info=${roiState.renderedInfo.slice(0, 120)}`);
 
-  // a plain click sets the anchor and takes manual control
+  // a plain click with the Box tool does nothing (no anchor to set)
+  const roiBeforeClick = await page.evaluate(() => JSON.stringify(window.__inspector.state.roi));
   await page.mouse.move(cx + overlayBox.width * 0.25, cy + overlayBox.height * 0.1);
   await page.mouse.down();
   await page.mouse.up();
   await new Promise((r) => setTimeout(r, 600));
-  const anchorState = await page.evaluate(() => ({
-    anchor: window.__inspector.state.anchor,
-    manual: window.__inspector.state.anchorManual,
-    clearBtn: document.getElementById('inspClearAnchor').hidden === false,
-  }));
-  check('click sets the anchor point', anchorState.anchor != null && anchorState.manual && anchorState.clearBtn,
-    `anchor=${JSON.stringify(anchorState.anchor)}`);
+  const afterClick = await page.evaluate(() => JSON.stringify(window.__inspector.state.roi));
+  check('plain click does not change the subject (no anchor)',
+    afterClick === roiBeforeClick, `roi=${afterClick}`);
 
   // escape clears the subject area
   await page.keyboard.press('Escape');
@@ -1241,7 +1242,6 @@ try {
   await page.evaluate(() => window.__inspector.applyAfAreaRoi({ x0: 0.3, y0: 0.3, x1: 0.6, y1: 0.6 }));
   const afShown = await page.evaluate(() => ({
     hidden: document.getElementById('inspSetAfRoi').hidden,
-    anchorStillManual: window.__inspector.state.anchorManual,
   }));
   check('AF-subject button appears once an AF area exists', afShown.hidden === false);
   await page.click('#inspSetAfRoi');
@@ -1249,20 +1249,13 @@ try {
   const afApplied = await page.evaluate(() => {
     const s = window.__inspector.state;
     return { roi: s.roi, touched: s.roiTouched, clearBtn: !document.getElementById('inspClearRoi').hidden,
-             anchor: s.anchor, anchorManual: s.anchorManual };
+             hasAnchorState: 'anchor' in s };
   });
   check('AF-subject button applies the detected area',
-    afApplied.touched && afApplied.clearBtn
+    afApplied.touched && afApplied.clearBtn && !afApplied.hasAnchorState
     && Math.abs(afApplied.roi.x0 - 0.3) < 1e-9 && Math.abs(afApplied.roi.y0 - 0.3) < 1e-9
     && Math.abs(afApplied.roi.x1 - 0.6) < 1e-9 && Math.abs(afApplied.roi.y1 - 0.6) < 1e-9,
     `roi=${JSON.stringify(afApplied.roi)}`);
-  // the anchor follows the AF area (center of 0.3..0.6) even though a manual anchor was
-  // set earlier in the test: the button hands anchor control back to the automatic placement
-  check('AF-subject button re-places the anchor at the AF-area center',
-    afApplied.anchor != null && afApplied.anchorManual === false
-    && Math.abs(afApplied.anchor.u - 0.45) < 1e-9 && Math.abs(afApplied.anchor.v - 0.45) < 1e-9
-    && Number.isInteger(afApplied.anchor.tileX) && Number.isInteger(afApplied.anchor.tileY),
-    `anchor=${JSON.stringify(afApplied.anchor)} manual=${afApplied.anchorManual}`);
 
   // ---- manual alignment refinement ("Refine alignment" mode) ----
   // The subject frame's moved block is misaligned after the pyramid search (its (8,6)

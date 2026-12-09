@@ -200,7 +200,7 @@ try {
       const r = await session.renderFrame(1, {
         mode, alignmentScale: session.alignmentScale, outWidth: 64, outHeight: 64,
         diffGain: 4, diffWhiteOverride: null, matchExposure: true,
-        anchor: { u: 0.5, v: 0.5, tileX: session.tileInfo.w >> 1, tileY: session.tileInfo.h >> 1 },
+        subject: { kind: 'box', roi: { x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 } },
       });
       const px = r.bitmap.rgba;
       let nonBlack = 0;
@@ -289,8 +289,8 @@ try {
       t6c.maxDev = maxDev;
     }
 
-    // T7: rendering the REFERENCE frame in difference mode (with brightness match + anchor,
-    // so localMatch/globalMatch run) must not clobber the retained reference plane — the
+    // T7: rendering the REFERENCE frame in difference mode (with brightness match + subject,
+    // so subjectMatch/globalMatch run) must not clobber the retained reference plane — the
     // match helpers used to destroy the caller-owned refCropped buffer, blacking out every
     // subsequent render that reads it (reference/original modes, all further diff renders).
     const t7 = {};
@@ -298,7 +298,7 @@ try {
       const common = {
         alignmentScale: session.alignmentScale, outWidth: 64, outHeight: 64,
         diffGain: 4, diffWhiteOverride: null, matchExposure: true,
-        anchor: { u: 0.5, v: 0.5, tileX: session.tileInfo.w >> 1, tileY: session.tileInfo.h >> 1 },
+        subject: { kind: 'box', roi: { x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 } },
       };
       const nb = (r) => {
         const px = r.bitmap.rgba;

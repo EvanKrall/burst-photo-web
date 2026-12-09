@@ -379,8 +379,6 @@ function carriedInspectionState() {
     roi: s.roi, // in mask mode this is the mask bbox (see InspectorUI.applySubjectMask)
     subjectSource: s.subjectSource,
     roiTouched: s.roiTouched,
-    anchor: s.anchor ? { u: s.anchor.u, v: s.anchor.v } : null,
-    anchorManual: s.anchorManual,
     mode: s.mode === 'merged' ? 'alignment' : s.mode, // the merged result is stale after re-alignment
     alignShared: s.alignShared,
     alignManualScale: s.alignManualScale,
@@ -422,7 +420,7 @@ let remergePending = null;
 // the sharpness pick (loadedRefAnalysis, src/reference_frame.js) challenges it in
 // a trial alignment inside performInspection — unless "Sharp reference" is off,
 // which keeps the Burst Photo center default. carried: user decisions from a
-// previous inspection view (exclusions, subject area, anchor, controls) to restore
+// previous inspection view (exclusions, subject area, controls) to restore
 // in the rebuilt view. autoMerge: start merging all frames as soon as alignment
 // finishes ("Inspect alignment first" unchecked) — the view still comes up; the
 // merged result is added to it.

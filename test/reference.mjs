@@ -5,7 +5,7 @@
 // scaled twin. No GPU needed.
 import { sampleFrameSharpness, sampleFrameSharpnessRoi, analyzeReferenceSharpness } from '../src/reference_frame.js';
 import { afRoiFromTags, fixedAfBox, FUJI_AF_BOX_FRACTION } from '../src/af_area.js';
-import { alignmentRoughness, alignmentVariationInMask, diffScoreInMask } from '../src/viz.js';
+import { alignmentRoughness, alignmentVariationInMask, diffScoreInMask, medoidShift, subjectMedoidShiftInRoi, subjectMedoidShiftInMask, subjectSampleFractions } from '../src/viz.js';
 import { pickMaskIndex, maskSizePenalty } from '../src/segment.js';
 import { pickTrialProbes } from '../src/inspect.js';
 import {
@@ -483,6 +483,26 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
     dRight != null && Math.abs(dRight - 52) < 1e-9, `right=${dRight}`);
   check('mask diff: empty mask → null',
     diffScoreInMask(vals, 10, 10, { width: 4, height: 4, data: new Uint8Array(16) }) === null);
+
+  // subject medoid: the robust representative shift the alignment views subtract.
+  // Left mask = constant (1,0) → medoid (1,0). Right mask alternates (-1,0)/(3,y) —
+  // the medoid is an actual tile shift, not their average.
+  const mLeft = subjectMedoidShiftInMask(tex, gw, gh, 16, 2, leftMask, 128, 128, 0, 0);
+  check('subject medoid (mask): constant region medoid is its shift',
+    mLeft && mLeft.dx === 1 && mLeft.dy === 0, JSON.stringify(mLeft));
+  const roiLeft = { x0: 0, y0: 0, x1: 0.5, y1: 1 };
+  const mRoi = subjectMedoidShiftInRoi(tex, gw, gh, 16, 2, roiLeft, 128, 128, 0, 0);
+  check('subject medoid (box): constant region medoid is its shift',
+    mRoi && mRoi.dx === 1 && mRoi.dy === 0, JSON.stringify(mRoi));
+  check('medoid: empty set → null', medoidShift([]) === null && medoidShift(null) === null);
+  const mOut = medoidShift([[0, 0], [0, 0], [0, 0], [9, 9], [-9, -3]]);
+  check('medoid: majority cluster beats outliers',
+    mOut && mOut.dx === 0 && mOut.dy === 0 && mOut.count === 5, JSON.stringify(mOut));
+  const samples = subjectSampleFractions({ kind: 'mask', mask: leftMask }, gw, gh, 16, 2, 128, 128, 0, 0);
+  check('subject samples (mask): centers inside the mask only',
+    samples.length > 0 && samples.every((p) => p.fx < 0.5), `n=${samples.length}`);
+  const samplesNone = subjectSampleFractions(null, gw, gh, 16, 2, 128, 128, 0, 0);
+  check('subject samples: no subject → none', samplesNone.length === 0);
 }
 
 // --- trial probes: spread, candidate-free, deterministic

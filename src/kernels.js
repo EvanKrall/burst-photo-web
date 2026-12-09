@@ -754,8 +754,8 @@ fn warp_xtrans(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // area-averaged down to out_w × out_h, and packed as RGBA8 u32 (r | g<<8 | b<<16 | a<<24)
 // for a cheap readback (same conventions as diff_rgba8/gray_rgba8). Color mapping is the
 // optical-flow wheel (hue = shift direction, brightness = magnitude); 'offset' is
-// subtracted from the interpolated shift BEFORE the mapping, so the anchored tile renders
-// as zero (the reference's zero grid is uniform black). Interpolation runs in level-0 px:
+// subtracted from the interpolated shift BEFORE the mapping, so the reference offset
+// (the subject medoid) renders as zero (the reference's zero grid is uniform black). Interpolation runs in level-0 px:
 // warp_bayer's per-node ×downscale distributes over the bilinear blend.
 // Params: in_w, in_h (padded sensor dims), out_w, out_h, n_tiles_x, n_tiles_y,
 //         half_tile (sensor px), scale, offset_x, offset_y (level-0 px)

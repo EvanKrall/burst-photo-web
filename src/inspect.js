@@ -30,6 +30,7 @@ import {
 } from './burst/trust.js';
 import {
   alignmentStats, alignmentRoughness, alignmentVariationInRoi, alignmentVariationInMask, diffScoreInMask, normalizeRoi,
+  subjectMedoidShiftInRoi, subjectMedoidShiftInMask, subjectSampleFractions, medoidShift, maskAt,
   brightnessMatchValues, robustBrightnessMatchValues, medianOfSorted,
   downsampleValues, grayBitmapFromValues, rgbaFromPackedU32, downsampleU16, downsampleRGBA, downsampleRGBAWindow,
   renderLkrMotionField, renderLkrWeights, lkrMotionAt as lkrMotionAtWrap,
@@ -412,6 +413,60 @@ export class InspectionSession {
     const y = Math.min(Math.max(tileY, 0), this.tileInfo.h - 1);
     const i = (y * this.tileInfo.w + x) * 2;
     return [f.texels[i], f.texels[i + 1]];
+  }
+
+  /**
+   * Subject medoid alignment of a frame: the geometric medoid of the tile
+   * shifts inside the current subject ({kind:'mask',mask}|{kind:'box',roi}),
+   * in level-0 px. The alignment views display shifts relative to it and the
+   * Original view registers by it (replacing the old clickable anchor tile).
+   * [0,0] for the reference frame, no subject, or an unselectable subject.
+   * texelsOverride supplies the grid the caller renders (display texels).
+   */
+  subjectMedoidShift(idx, subject, texelsOverride = null) {
+    const f = this.frame(idx);
+    if (!f || f.isRef || !subject) return [0, 0];
+    const texels = texelsOverride ?? f.texels;
+    if (!texels) return [0, 0];
+    const ti = this.tileInfo;
+    const med = subject.kind === 'mask'
+      ? subjectMedoidShiftInMask(texels, ti.w, ti.h, ti.tileSize, ti.downscale, subject.mask, this.width, this.height, this.padX, this.padY)
+      : subject.kind === 'box'
+        ? subjectMedoidShiftInRoi(texels, ti.w, ti.h, ti.tileSize, ti.downscale, subject.roi, this.width, this.height, this.padX, this.padY)
+        : null;
+    return med ? [med.dx, med.dy] : [0, 0];
+  }
+
+  /**
+   * Medoid offset (level-0 px) of an LK-Reloaded solver field over the
+   * subject: solver motion sampled at subject tile centers (capped at 512
+   * evenly-spaced samples), geometric medoid, sensor→level-0 (÷2). Subject
+   * fractions map into the diagnostics' (merged/crop) coordinates via the
+   * merged result, exactly as the inspector's old anchor mapping did.
+   */
+  lkrSubjectMedoidOffset(diag, mergeIdx, subject) {
+    if (!diag || !(mergeIdx >= 1) || !subject) return [0, 0];
+    const ti = this.tileInfo;
+    let pts = subjectSampleFractions(subject, ti.w, ti.h, ti.tileSize, ti.downscale,
+                                     this.width, this.height, this.padX, this.padY);
+    if (!pts.length) return [0, 0];
+    const MAX = 512;
+    if (pts.length > MAX) {
+      const step = pts.length / MAX;
+      pts = Array.from({ length: MAX }, (_, i) => pts[Math.floor(i * step)]);
+    }
+    const m = this.mergedResult;
+    const motions = [];
+    for (const p of pts) {
+      let x = m?.crop ? p.fx * m.crop.fullWidth - m.crop.x0 : p.fx * this.width;
+      let y = m?.crop ? p.fy * m.crop.fullHeight - m.crop.y0 : p.fy * this.height;
+      x = Math.min(diag.W - 1, Math.max(0, x));
+      y = Math.min(diag.H - 1, Math.max(0, y));
+      const v = lkrMotionAtWrap(diag, mergeIdx, x, y);
+      motions.push([v.dx / 2, v.dy / 2]);
+    }
+    const med = medoidShift(motions);
+    return med ? [med.dx, med.dy] : [0, 0];
   }
 
   /** ROI alignment-variation score in level-0 px (lower = more rigid mapping); null if unscoreable. */
@@ -1204,12 +1259,15 @@ export class InspectionSession {
   }
 
   /**
-   * Robust brightness match from a window of pooled pixels around the anchor point, so that
-   * the fit describes the neighborhood the user chose instead of the global image (whose
-   * moving content and occlusions would otherwise bias a global fit).
-   * Port of InspectorModel.local_brightness_match.
+   * Robust brightness match fitted on the pooled pixels inside the current
+   * subject ({kind:'mask',mask}|{kind:'box',roi}), so the fit describes the
+   * subject the user chose instead of the global image (whose moving content
+   * and occlusions would otherwise bias a global fit). Replaces the old
+   * anchor-window local fit. Returns null (caller falls back to the global
+   * fit) for no subject or fewer than 16 subject samples.
    */
-  async localMatch(idx, anchor) {
+  async subjectMatch(idx, subject) {
+    if (!subject) return null;
     await this.ensureRefPooled();
     const aligned = await this.alignedPlane(idx);
     const pool = InspectionSession.pickPool(this.refCropped, 4);
@@ -1217,30 +1275,51 @@ export class InspectionSession {
     if (!this.frame(idx).isRef) aligned.buf.destroy(); // the ref returns the retained refCropped
     const { values: comp, width, height } = pooled;
     const ref = this.refPooled.values;
-    const centerX = Math.min(Math.max(Math.round(anchor.u * width), 0), width - 1);
-    const centerY = Math.min(Math.max(Math.round(anchor.v * height), 0), height - 1);
-    const radius = 48;
-    let refWindow = [];
-    let compWindow = [];
-    for (let y = Math.max(0, centerY - radius); y <= Math.min(height - 1, centerY + radius); y++) {
-      for (let x = Math.max(0, centerX - radius); x <= Math.min(width - 1, centerX + radius); x++) {
-        const i = y * width + x;
-        refWindow.push(ref[i]);
-        compWindow.push(comp[i]);
+
+    // restrict the scan to the subject's pooled-pixel bbox first
+    let px0 = 0, py0 = 0, px1 = width, py1 = height;
+    const clampPx = (v, hi) => Math.min(hi, Math.max(0, v));
+    if (subject.kind === 'box' && subject.roi) {
+      const n = normalizeRoi(subject.roi);
+      px0 = clampPx(Math.floor(n.x0 * width), width); px1 = clampPx(Math.ceil(n.x1 * width), width);
+      py0 = clampPx(Math.floor(n.y0 * height), height); py1 = clampPx(Math.ceil(n.y1 * height), height);
+    } else if (subject.kind === 'mask' && subject.mask) {
+      const bb = subject.mask.bbox;
+      if (bb && (bb.x1 > bb.x0 || bb.y1 > bb.y0)) {
+        px0 = clampPx(Math.floor(bb.x0 * width), width); px1 = clampPx(Math.ceil(bb.x1 * width), width);
+        py0 = clampPx(Math.floor(bb.y0 * height), height); py1 = clampPx(Math.ceil(bb.y1 * height), height);
+      }
+    } else {
+      return null;
+    }
+    if (px1 <= px0 || py1 <= py0) return null;
+
+    let refSamples = [];
+    let compSamples = [];
+    for (let y = py0; y < py1; y++) {
+      const fy = (y + 0.5) / height;
+      const row = y * width;
+      for (let x = px0; x < px1; x++) {
+        if (subject.kind === 'mask' && !maskAt(subject.mask, (x + 0.5) / width, fy)) continue;
+        const i = row + x;
+        refSamples.push(ref[i]);
+        compSamples.push(comp[i]);
       }
     }
-    // cap the number of samples for the (gain × offset) inlier search
-    if (refWindow.length > 4096) {
-      const step = (refWindow.length / 4096 | 0) + 1;
-      refWindow = refWindow.filter((_, i) => i % step === 0);
-      compWindow = compWindow.filter((_, i) => i % step === 0);
-    }
+    if (refSamples.length < 16) return null;
+
     let meanRef = 0;
-    for (const v of refWindow) meanRef += v;
-    meanRef /= refWindow.length;
+    for (const v of refSamples) meanRef += v;
+    meanRef /= refSamples.length;
+    // cap the number of samples for the (gain × offset) inlier search
+    if (refSamples.length > 4096) {
+      const step = (refSamples.length / 4096 | 0) + 1;
+      refSamples = refSamples.filter((_, i) => i % step === 0);
+      compSamples = compSamples.filter((_, i) => i % step === 0);
+    }
     const tolerance = Math.max(0.01, 0.04 * meanRef);
-    const fit = robustBrightnessMatchValues(refWindow, compWindow, tolerance);
-    return fit;
+    const fit = robustBrightnessMatchValues(refSamples, compSamples, tolerance);
+    return { ...fit, count: refSamples.length };
   }
 
   /** Mean of an f32 plane via the two-stage sum kernels (array length must be ≤ ~2^31). */
@@ -1516,12 +1595,14 @@ export class InspectionSession {
    * params: {
    *   mode: 'alignment' | 'flow' | 'difference' | 'original' | 'warped' | 'reference',
    *   alignmentScale,               // level-0 px mapped to full saturation (alignment/flow)
-   *   offsetX, offsetY,             // anchor offset subtracted from the field (level-0 px)
+   *   offsetX, offsetY,             // subtracted from the field (level-0 px; legacy callers)
    *   outWidth, outHeight,          // pooled render size for the photo modes
    *   diffGain,                     // difference gain multiplier
    *   diffWhiteOverride,            // shared white point (gain × median), or null = per-frame
    *   matchExposure,                // brightness-match before differencing
-   *   anchor,                       // {u, v} fractions — enables the anchor-local robust fit
+   *   subject,                      // {kind:'mask',mask}|{kind:'box',roi}|null — the current
+   *                                 // subject: alignment/Original views are relative to its
+   *                                 // medoid shift, Difference fits brightness inside it
    * }
    * Port of InspectorModel.render (see AlignmentInspectorView.swift for the Swift originals
    * of the per-mode info strings).
@@ -1553,19 +1634,19 @@ export class InspectionSession {
    * Developed-RGB photo view (Original / Warped / Reference tabs): the frame's Bayer data
    * — or the warped plane, converted back to u16 Bayer — is developed with the whole
    * flashraw chain (src/raw.js developBayer: demosaic, as-shot WB, color matrix, sRGB)
-   * and box-averaged to the display size. Cached per (view, frame, anchor shift, size);
+   * and box-averaged to the display size. Cached per (view, frame, subject shift, size);
    * returns null when the develop fails so the caller can fall back to the gray view.
-   * Returns { bitmap, dx, dy } (the anchor shift applied, for the info line).
+   * Returns { bitmap, dx, dy } (the subject medoid shift applied, for the info line).
    */
   /**
    * Full-resolution developed RGBA source for a photo mode (Original/Warped/
    * Reference/Merged), via the shared develop cache — no display-size
-   * downsampling. Returns { dev: {rgba, width, height}, dx, dy } (the anchor
-   * shift applied for Original) or null for Merged with no result yet. Used by
-   * developedPhotoView and by the inspector's gesture-preview swap, which
-   * needs the full-frame image without a JS box-average pass over it.
+   * downsampling. Returns { dev: {rgba, width, height}, dx, dy } (the subject
+   * medoid shift applied for Original) or null for Merged with no result yet.
+   * Used by developedPhotoView and by the inspector's gesture-preview swap,
+   * which needs the full-frame image without a JS box-average pass over it.
    */
-  async photoSource(mode, idx, anchor) {
+  async photoSource(mode, idx, subject) {
     if (mode === 'merged') {
       const m = this.mergedResult;
       if (!m) return null;
@@ -1574,8 +1655,9 @@ export class InspectionSession {
     }
     let dx = 0, dy = 0;
     const f = this.frame(idx);
-    if (mode === 'original' && anchor && !f.isRef) {
-      [dx, dy] = this.texelOffset(idx, anchor.tileX, anchor.tileY);
+    if (mode === 'original' && subject && !f.isRef) {
+      // register by the subject medoid shift on the same display texels the Warped view uses
+      [dx, dy] = this.subjectMedoidShift(idx, subject, await this.displayTexels(idx));
     }
     const key = (mode === 'warped' ? `w:${idx}` : `p:${idx}`) + (dx || dy ? `:${dx},${dy}` : '');
     const dev = await this.developSourceCached(key, async () => {
@@ -1595,7 +1677,7 @@ export class InspectionSession {
    * copy (~100MB putImageData/drawImage) blocked the main thread for hundreds
    * of ms right at pinch start — a ~fit-size memcpy is ~10ms.
    */
-  cachedFitBitmap(mode, idx, anchor) {
+  cachedFitBitmap(mode, idx, subject) {
     if (mode === 'merged') {
       const c = this._mergedCache;
       return c && c.for === this.mergedResult ? c.bitmap : null;
@@ -1603,18 +1685,18 @@ export class InspectionSession {
     if (mode !== 'original' && mode !== 'warped' && mode !== 'reference') return null;
     let dx = 0, dy = 0;
     const f = this.frame(idx);
-    if (mode === 'original' && anchor && !f.isRef) {
-      [dx, dy] = this.texelOffset(idx, anchor.tileX, anchor.tileY);
+    if (mode === 'original' && subject && !f.isRef) {
+      [dx, dy] = this.subjectMedoidShift(idx, subject, this.displayTexelsCached(idx) ?? f.texels);
     }
     const key = (mode === 'warped' ? `w:${idx}` : `p:${idx}`) + (dx || dy ? `:${dx},${dy}` : '');
     return this._rgbCache.get(key)?.bitmap ?? null;
   }
 
-  async developedPhotoView(mode, idx, outW, outH, anchor, crop = null) {
+  async developedPhotoView(mode, idx, outW, outH, subject, crop = null) {
     try {
       // develop source (cached, full resolution); the expensive part stays identical for
       // full-frame and crop renders
-      const { dev, dx, dy } = await this.photoSource(mode, idx, anchor);
+      const { dev, dx, dy } = await this.photoSource(mode, idx, subject);
       const f = this.frame(idx);
       const key = (mode === 'warped' ? `w:${idx}` : `p:${idx}`) + (dx || dy ? `:${dx},${dy}` : '');
       if (crop) {
@@ -1655,7 +1737,7 @@ export class InspectionSession {
     return { ...this.framesIn[idx], data, width: plane.w, height: plane.h };
   }
 
-  /** Original (unwarped) frame shifted by a constant (dx, dy) to match the anchor. */
+  /** Original (unwarped) frame shifted by a constant (dx, dy) — the subject medoid shift. */
   async shiftedBayerU16(idx, dx, dy) {
     const compPadded = await prepareFrame(this.gpu, this.framesIn[idx], this.padX, this.padY);
     const grid = this.constantGridBuffer(dx, dy);
@@ -2134,13 +2216,12 @@ export class InspectionSession {
                    info: 'reference frame · the solver fixes its motion at identity (uniform black)' };
         }
         let offsetX = 0, offsetY = 0;
-        if (params.anchor) {
-          const v = lkrMotionAtWrap(diag, mergeIdxA, params.anchor.u * this.width, params.anchor.v * this.height);
-          offsetX = v.dx / 2; offsetY = v.dy / 2;
+        if (params.subject) {
+          [offsetX, offsetY] = this.lkrSubjectMedoidOffset(diag, mergeIdxA, params.subject);
         }
         const bitmap = renderLkrMotionField(diag, mergeIdxA, outW, outH, { scale, offsetX, offsetY });
         let info = `LK-Reloaded solver motion · per-tile affine + 16-px local blocks, refined during the solve · saturates at ${scale} level-0 px (${scale * 2} sensor px)`;
-        if (offsetX !== 0 || offsetY !== 0) info += ' · RELATIVE to anchor';
+        if (params.subject) info += ' · RELATIVE to subject medoid';
         return { bitmap, info };
       }
 
@@ -2180,16 +2261,23 @@ export class InspectionSession {
         // hue = shift direction, brightness = magnitude (the reference's zero grid is black)
         const ti = this.tileInfo;
         const halfTile = ti.downscale === 2 ? ti.tileSize : ti.downscale * ti.tileSize;
+        const dispTexels = f.isRef ? null : await this.displayTexels(idx);
         const gridBuf = f.isRef
           ? this.gpu.zeros('align-field-grid', ti.w * ti.h * 8)  // zero grid → uniform black
-          : this.gpu.storageFromData('align-field-grid', await this.displayTexels(idx));
+          : this.gpu.storageFromData('align-field-grid', dispTexels);
+        // subject-relative display: subtract the subject medoid shift (computed on the
+        // same display texels being rendered); explicit offsets remain as a legacy path
+        let offsetX = params.offsetX || 0, offsetY = params.offsetY || 0;
+        if (params.subject && !f.isRef) {
+          [offsetX, offsetY] = this.subjectMedoidShift(idx, params.subject, dispTexels);
+        }
         const outW = params.outWidth, outH = params.outHeight;
         const out = this.gpu.zeros('align-rgba8', outW * outH * 4);
         this.gpu.dispatch('align_field_rgba8',
           [{ buffer: gridBuf }, { buffer: out },
            { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32'],
              [this.width + 2 * this.padX, this.height + 2 * this.padY, outW, outH,
-              ti.w, ti.h, halfTile, params.alignmentScale, params.offsetX || 0, params.offsetY || 0]) }],
+              ti.w, ti.h, halfTile, params.alignmentScale, offsetX, offsetY]) }],
           groups(outW, outH));
         const packed = await this.gpu.readBack(out, outW * outH * 4);
         out.destroy();
@@ -2200,7 +2288,7 @@ export class InspectionSession {
         }
         let info = `alignment colors saturate at ${params.alignmentScale} level-0 px (${params.alignmentScale * ti.downscale} sensor px), shared by all frames · hue = direction, brightness = magnitude`;
         info += ' · bilinearly interpolated per pixel, exactly like the warp';
-        if ((params.offsetX || 0) !== 0 || (params.offsetY || 0) !== 0) info += ' · RELATIVE to anchor';
+        if (params.subject) info += ' · RELATIVE to subject medoid';
         return { bitmap: { rgba: rgbaFromPackedU32(packed), width: outW, height: outH }, info };
       }
 
@@ -2210,14 +2298,14 @@ export class InspectionSession {
         const alignedOwned = !f.isRef; // the reference frame's "aligned" plane is the retained ref plane
         let gain = 1, offset = 0, fitNote = '';
         if (params.matchExposure) {
-          if (params.anchor && this.calibrated) {
-            const local = await this.localMatch(idx, params.anchor);
-            gain = local.gain; offset = local.offset;
-            fitNote = `local robust fit around anchor, ${(local.inlierFraction * 100).toFixed(0)}% inliers`;
+          const subjFit = (params.subject && this.calibrated) ? await this.subjectMatch(idx, params.subject) : null;
+          if (subjFit) {
+            gain = subjFit.gain; offset = subjFit.offset;
+            fitNote = `subject robust fit (${params.subject.kind === 'mask' ? 'inside mask' : 'inside subject area'}, ${(subjFit.inlierFraction * 100).toFixed(0)}% inliers)`;
           } else {
             const global = await this.globalMatch(idx);
             gain = global.gain; offset = global.offset;
-            fitNote = params.anchor && !this.calibrated ? 'global fit (local needs calibration)' : 'global fit';
+            fitNote = params.subject && !this.calibrated ? 'global fit (subject fit needs calibration)' : 'global fit';
           }
         }
         // render-time statistics (mean |diff|), exactly like Swift's texture_stats on the
@@ -2262,15 +2350,15 @@ export class InspectionSession {
         // box-averaged to the display size, cached per (frame, view, shift, size).
         // Zoomed-in views pass a normalized `crop`: only the visible region is rendered,
         // at pane resolution, so detail stays 1:1 with the screen at any zoom.
-        const rgb = await this.developedPhotoView(params.mode, idx, params.outWidth, params.outHeight, params.anchor, params.crop || null);
+        const rgb = await this.developedPhotoView(params.mode, idx, params.outWidth, params.outHeight, params.subject, params.crop || null);
         if (rgb) {
           const DEV = 'developed RGB (demosaic, as-shot WB, color matrix, sRGB)';
           const info = params.mode === 'reference'
             ? `reference frame · ${DEV}`
             : params.mode === 'warped'
               ? `warped candidate frame · ${DEV}`
-              : (params.anchor && !f.isRef
-                  ? `original frame, shifted by (${rgb.dx}, ${rgb.dy}) l0-px to match the anchor · ${DEV}`
+              : (params.subject && !f.isRef
+                  ? `original frame, shifted by (${rgb.dx}, ${rgb.dy}) l0-px to match the subject medoid · ${DEV}`
                   : `original frame, exposure-equalized · ${DEV}`);
           return { bitmap: rgb.bitmap, info, crop: params.crop || null };
         }
@@ -2289,11 +2377,11 @@ export class InspectionSession {
             info = 'reference frame · unwarped by definition';
           } else {
             const compPadded = await prepareFrame(this.gpu, this.framesIn[idx], this.padX, this.padY);
-            if (params.anchor) {
-              // shift the unwarped frame by this frame's alignment at the anchor tile, so it
-              // stays registered with the reference around the anchor (like the alignment
-              // views, which treat the anchor as zero)
-              const [dx, dy] = this.texelOffset(idx, params.anchor.tileX, params.anchor.tileY);
+            if (params.subject) {
+              // shift the unwarped frame by the subject medoid shift, so it stays
+              // registered with the reference over the subject (like the alignment
+              // views, which treat the subject medoid as zero)
+              const [dx, dy] = this.subjectMedoidShift(idx, params.subject, await this.displayTexels(idx));
               const grid = this.constantGridBuffer(dx, dy);
               const out = new Plane(this.gpu.zeros('shifted', compPadded.size), compPadded.w, compPadded.h);
               const halfTile = this.tileInfo.downscale === 2 ? this.tileInfo.tileSize : this.tileInfo.downscale * this.tileInfo.tileSize;
@@ -2307,7 +2395,7 @@ export class InspectionSession {
               plane = crop(this.gpu, out, this.padX, this.padY);
               out.buf.destroy();
               owned = true;
-              info = `original (unwarped) frame, shifted by (${dx}, ${dy}) l0-px to match the anchor`;
+              info = `original (unwarped) frame, shifted by (${dx}, ${dy}) l0-px to match the subject medoid`;
             } else {
               plane = crop(this.gpu, compPadded, this.padX, this.padY);
               compPadded.buf.destroy();

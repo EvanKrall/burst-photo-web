@@ -10,18 +10,17 @@
 // - The alignment color scale and the difference white point are SHARED ACROSS ALL FRAMES of a
 //   burst (median-based, computed in the session's calibration pass), so images are comparable
 //   between frames. Until calibration completes, difference renders fall back to per-frame scale.
-// - Clicking the image sets an ANCHOR POINT: the alignment visualization (main view and
-//   thumbnails) subtracts the shift of the anchored tile of its own frame, so the anchor reads
-//   zero and the field shows the deformation RELATIVE to it. With an anchor set, the Difference
-//   mode fits the brightness match locally and robustly around it instead of globally.
+// - The alignment visualization (main view and thumbnails) is RELATIVE to the SUBJECT
+//   MEDOID: each frame's medoid tile shift inside the current subject (mask or box) is
+//   subtracted, so the subject's representative motion reads zero and the field shows
+//   deformation around it. The Original view registers by the same medoid shift, and the
+//   Difference mode fits its brightness match robustly on the pixels inside the subject.
 // - Dragging on the image marks the SUBJECT AREA (region of interest). Both scores in the frame
 //   list — mean brightness-matched difference and alignment-field variation — are computed inside
 //   it; the list can be sorted by either. The default subject area comes from the reference
 //   frame's autofocus-area metadata when available (src/af_area.js, WASM exiftool — the Swift
 //   app reads the same maker-note tags natively), otherwise it is the centered half of the frame;
-//   the toolbar's "Set subject from autofocus point" re-applies the detected area at any time
-//   and re-places the anchor at the area's center (handing anchor control back to the
-//   automatic placement).
+//   the toolbar's "Set subject from autofocus point" re-applies the detected area at any time.
 // - The frame list supports checking/unchecking images (excluded from the merge), and multi-
 //   selection with cmd-click (toggle one) and shift-click (toggle a range).
 // - "Make reference" (merge-bar button or the r key) designates the selected frame as the
@@ -30,7 +29,7 @@
 // - Arrow keys scrub through frames IN LOCKSTEP with the preview: while a render is in flight,
 //   repeated steps coalesce into one pending move that is applied when the render finishes.
 
-import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, lkrMotionAt as lkrMotionAtWrap, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap } from './viz.js';
+import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap } from './viz.js';
 import { developBayer } from './raw.js';
 import { prepareSegmentation, decodeSegmentation } from './segment.js';
 import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions } from './segment_prior.js';
@@ -127,7 +126,6 @@ export class InspectorUI {
       diffGain: $('inspDiffGain'),
       srControls: $('inspSrControls'),
       srGamma: $('inspSrGamma'),
-      clearAnchor: $('inspClearAnchor'),
       setAfRoi: $('inspSetAfRoi'),
       clearRoi: $('inspClearRoi'),
       crop: $('inspCrop'),
@@ -191,8 +189,6 @@ export class InspectorUI {
       debugViews: !!debugViews, // gate the Contribution/Weights/Σ Weights tabs (settings checkbox)
       scrollToZoom: !!scrollToZoom, // plain wheel zooms the image (settings checkbox); pinch always does
       matchExposure: true,
-      anchor: null, // {u, v, tileX, tileY} | null
-      anchorManual: false,
       // Subject source, most-recent-wins: 'mask' (SlimSAM subject mask — the
       // auto-segmentation at load, or the user's click-to-segment) scores
       // inside the mask; 'box' (dragged rect, AF box, or the centered-half
@@ -206,8 +202,8 @@ export class InspectorUI {
       zoom: 1,
       renderedInfo: '',
       refineInfo: null, // manual refinement progress/result (survives re-renders)
-      refineMode: false, // "Refine alignment" toggle: clicks re-align instead of anchoring
-      // Subject selection tool (toolbar): 'box' (drag rect; plain click anchors),
+      refineMode: false, // "Refine alignment" toggle: clicks re-align the subject
+      // Subject selection tool (toolbar): 'box' (drag rect; plain click does nothing),
       // 'lasso' (freehand outline → mask), 'slimsam' (click-to-segment point),
       // 'paint'/'erase' (brush-edit the subject mask). Non-box tools are
       // exclusive with refineMode (except box, which coexists as before).
@@ -279,9 +275,7 @@ export class InspectorUI {
     const first = this.state.selectedIdx;
     this.state.selection = new Set([first]);
     this.state.lastClicked = first;
-    // anchor starts at the subject-area midpoint (still automatic; a manual click or
-    // "Clear anchor" hands control to the user)
-    this.state.anchor = this.sceneAnchor((this.state.roi.x0 + this.state.roi.x1) / 2, (this.state.roi.y0 + this.state.roi.y1) / 2);
+    this._subjectVersion = 0; // bumped on every subject mutation; part of render/thumb keys (mask data is never serialized)
 
     // render queue (port of the Swift render_queue/pump_renders lockstep machinery)
     this.renderQueue = [];
@@ -310,13 +304,25 @@ export class InspectorUI {
 
   // ------------------------------------------------------------- session helpers
 
-  sceneAnchor(u, v) {
+  /** Lightweight render-key fragment for a subject (never serializes mask data). */
+  _subjectRenderKey(subject) {
+    if (!subject) return 'none';
+    if (subject.kind === 'mask') return `mask#${this._subjectVersion ?? 0}:${subject.mask.width}x${subject.mask.height}`;
+    if (subject.kind === 'box') {
+      const r = subject.roi;
+      return `box:${r.x0},${r.y0},${r.x1},${r.y1}`;
+    }
+    return 'none';
+  }
+
+  /** Map frame fractions to the alignment tile under them (refinement seed clicks). */
+  sceneTile(u, v) {
     const ti = this.session.tileInfo;
     const downscale = ti.downscale;
     const halfTile = ti.tileSize / 2;
     const gx = ((u * this.session.width + this.session.padX) / downscale + 0.5) / halfTile - 1;
     const gy = ((v * this.session.height + this.session.padY) / downscale + 0.5) / halfTile - 1;
-    return { u, v, tileX: clamp(Math.round(gx), 0, ti.w - 1), tileY: clamp(Math.round(gy), 0, ti.h - 1) };
+    return { tileX: clamp(Math.round(gx), 0, ti.w - 1), tileY: clamp(Math.round(gy), 0, ti.h - 1) };
   }
 
   /** Frame indices in current display order (capture order, or score-sorted, ref pinned top). */
@@ -570,15 +576,9 @@ export class InspectorUI {
       this.drawOverlay();
     }, { signal });
 
-    el.clearAnchor.addEventListener('click', () => {
-      this.state.anchor = null;
-      this.state.anchorManual = true; // manual removal: ROI changes no longer re-place the anchor
-      this.refreshToolbar();
-      this.scheduleRender();
-    }, { signal });
     // manual refinement mode: clicks on the preview (in ANY view mode) segment-refine
     // the CURRENT SUBJECT (mask or box, set independently — segmentation is a separate
-    // step), seeded at the clicked tile, instead of setting the anchor
+    // step), seeded at the clicked tile
     el.refine.addEventListener('click', () => {
       this.state.refineMode = !this.state.refineMode;
       if (this.state.refineMode && this.state.subjectTool !== 'box') this.state.subjectTool = 'box'; // editing tools are exclusive with refinement
@@ -638,12 +638,9 @@ export class InspectorUI {
     }, { signal });
     el.clearRoi.addEventListener('click', () => this.setRoi(null), { signal });
     el.crop.addEventListener('change', () => { this.state.cropMerge = el.crop.checked; this.updateMergeBar(); }, { signal });
-    // re-apply the AF-area-derived subject area (hidden until detection reports one). Like
-    // the automatic application, the anchor is re-placed at the area's center: hand anchor
-    // control back to the automatic placement, then setRoi puts the anchor at the midpoint.
+    // re-apply the AF-area-derived subject area (hidden until detection reports one)
     el.setAfRoi.addEventListener('click', () => {
       if (!this.afRoi) return;
-      this.state.anchorManual = false;
       this.setRoi(this.afRoi);
     }, { signal });
 
@@ -660,7 +657,7 @@ export class InspectorUI {
       this.rowClicked(idx, e.metaKey || e.ctrlKey, e.shiftKey);
     }, { signal });
 
-    // image area: drag = mark subject area, plain click = anchor, double-click = reset zoom
+    // image area: drag = mark subject area, plain click = nothing (Box tool), double-click = reset zoom
     let drag = null; // {startX, startY, isRoi, liveRect, clickCount}
     let lastClickTime = 0;
     const overlay = el.overlay;
@@ -753,7 +750,7 @@ export class InspectorUI {
           this.drawOverlay();
           return;
         }
-        drag = { inside: drag.inside }; // plain click: fall through to click actions (anchor)
+        drag = { inside: drag.inside }; // plain click: fall through to click actions (double-click zoom reset / refine / SlimSAM)
       }
       const wasDrag = drag.isRoi;
       const live = drag.liveRect;
@@ -803,7 +800,7 @@ export class InspectorUI {
         this.refineAt(u, v);
         return;
       }
-      this.setAnchor(u, v);
+      // plain click with the Box tool: nothing (alignment views are subject-medoid-relative)
     }, { signal });
     overlay.addEventListener('pointercancel', () => {
       drag = null;
@@ -884,7 +881,7 @@ export class InspectorUI {
       previewAnchor = { vx, vy };
       if (this._renderedCrop) {
         const bitmap = this.session.cachedFitBitmap(this.state.mode, this.state.selectedIdx,
-          this.currentRenderParams().anchor);
+          this.currentRenderParams().subject);
         if (bitmap) {
           const pc = el.previewCanvas;
           const full = this.fullCssSize();
@@ -1175,7 +1172,7 @@ export class InspectorUI {
   /**
    * Carry user decisions over from a previous inspection view (used when the burst is
    * re-aligned against a newly designated reference): frame exclusions, subject area,
-   * anchor position, mode and control settings. Selection resets to the new reference.
+   * mode and control settings. Selection resets to the new reference.
    */
   restoreState(carried) {
     if (!carried) return;
@@ -1189,11 +1186,6 @@ export class InspectorUI {
       // the carried bbox as a box (subjectIsMask guards on the mask existing)
       s.subjectSource = carried.subjectSource ?? (s.roi ? 'box' : 'none');
       this.el.clearRoi.hidden = !s.roi;
-    }
-    if (carried.anchor !== undefined) {
-      s.anchor = carried.anchor && this.session.frame(this.state.selectedIdx)
-        ? this.sceneAnchor(carried.anchor.u, carried.anchor.v) : carried.anchor;
-      s.anchorManual = !!carried.anchorManual;
     }
     if (carried.alignShared !== undefined) {
       s.alignShared = carried.alignShared;
@@ -1410,11 +1402,7 @@ export class InspectorUI {
     if (this.subjectIsMask()) {
       // The auto-segmented subject mask (derived from this same AF area) is
       // the most recent subject — keep it (and its bbox as state.roi); scores
-      // stay mask-based. The anchor still follows the subject center.
-      if (!this.state.anchorManual && this.state.roi) {
-        this.state.anchor = this.sceneAnchor((this.state.roi.x0 + this.state.roi.x1) / 2, (this.state.roi.y0 + this.state.roi.y1) / 2);
-        this.refreshToolbar();
-      }
+      // stay mask-based.
       this.refreshScores();
       this.drawOverlay();
       this.scheduleRender();
@@ -1423,13 +1411,9 @@ export class InspectorUI {
     }
     this.state.roi = roi;
     this.state.subjectSource = 'box';
-    // programmatic update: the user still has not touched the area (and the anchor
-    // follows it until taken manually)
+    // programmatic update: the user still has not touched the area
     this.el.clearRoi.hidden = false;
-    if (!this.state.anchorManual) {
-      this.state.anchor = this.sceneAnchor((roi.x0 + roi.x1) / 2, (roi.y0 + roi.y1) / 2);
-      this.refreshToolbar();
-    }
+    this._subjectVersion++;
     this.refreshScores();
     this.drawOverlay();
     this.scheduleRender();
@@ -1454,10 +1438,7 @@ export class InspectorUI {
     if (this.state.refineMode) this.scheduleAutoRefine(); // subject changed under the tool: re-run
     if (seg.bbox) this.state.roi = { ...seg.bbox };
     this.el.clearRoi.hidden = !this.state.roi;
-    if (!this.state.anchorManual && this.state.roi) {
-      this.state.anchor = this.sceneAnchor((this.state.roi.x0 + this.state.roi.x1) / 2, (this.state.roi.y0 + this.state.roi.y1) / 2);
-      this.refreshToolbar();
-    }
+    this._subjectVersion++; // mask identity/content changed (paint edits mutate in place)
     this.refreshScores();
     this.drawOverlay();
     this.scheduleRender();
@@ -1683,7 +1664,9 @@ export class InspectorUI {
     if (this.subjectIsMask()) {
       return { kind: 'mask', mask: this.session.subjectMask, label: 'subject mask' };
     }
-    if (this.state.roi && this.state.subjectSource === 'box') {
+    if (this.state.roi && this.state.subjectSource !== 'none') {
+      // box subject — also the fallback when a carried 'mask' source has no mask in the
+      // new session (scores already fall back to the carried bbox the same way)
       return { kind: 'box', roi: { ...this.state.roi }, label: 'subject box' };
     }
     return null;
@@ -2148,29 +2131,12 @@ export class InspectorUI {
     this.state.subjectSource = roi ? 'box' : 'none'; // a user box (or clearing) is the most recent subject
     this.state.roiTouched = true; // user edit: block late AF-area results
     this.el.clearRoi.hidden = !roi;
-    // while the user has not taken manual control of the anchor, it follows the subject area
-    if (!this.state.anchorManual) {
-      this.state.anchor = roi ? this.sceneAnchor((roi.x0 + roi.x1) / 2, (roi.y0 + roi.y1) / 2) : null;
-      this.refreshToolbar();
-    }
+    this._subjectVersion++;
     this.refreshScores();
     this.drawOverlay();
     this.scheduleRender();
     this.updateMergeBar();
     if (this.state.refineMode) this.scheduleAutoRefine(); // subject changed under the tool: re-run
-  }
-
-  setAnchor(u, v) {
-    const uC = clamp(u, 0, 1), vC = clamp(v, 0, 1);
-    // the alignment view renders the true padded-frame geometry now, so the same scene
-    // mapping as the photo views lands the click on the tile under the cursor
-    const scene = this.sceneAnchor(uC, vC);
-    const tileX = scene.tileX;
-    const tileY = scene.tileY;
-    this.state.anchor = { u: uC, v: vC, tileX, tileY };
-    this.state.anchorManual = true;
-    this.refreshToolbar();
-    this.scheduleRender();
   }
 
   rowClicked(idx, cmd, shift) {
@@ -2180,7 +2146,7 @@ export class InspectorUI {
       else selection.add(idx);
     } else if (shift) {
       // the range follows the current display order (capture order or score-sorted), not the
-      // raw frame indices — the rows the user sees between the anchor and the clicked row
+      // raw frame indices — the rows the user sees between the last-clicked and clicked row
       const order = this.displayIndices();
       const a = order.indexOf(this.state.lastClicked);
       const b = order.indexOf(idx);
@@ -2259,7 +2225,7 @@ export class InspectorUI {
   /** Refinement-mode click: seed tile for the shared refinement run. */
   refineAt(u, v) {
     if (this.refining) return; // one refinement at a time
-    const scene = this.sceneAnchor(clamp(u, 0, 1), clamp(v, 0, 1));
+    const scene = this.sceneTile(clamp(u, 0, 1), clamp(v, 0, 1));
     this._runRefinement({ tileX: scene.tileX, tileY: scene.tileY });
   }
 
@@ -2448,7 +2414,6 @@ export class InspectorUI {
     el.alignControls.hidden = !MODE_IS_ALIGNMENT(mode);
     el.diffControls.hidden = mode !== 'difference';
     el.srControls.hidden = !(SR_MODES.includes(mode) && mode !== 'srflow');
-    el.clearAnchor.hidden = !this.state.anchor;
     el.refine.hidden = this.state.algorithm === 'lkr';   // no block grids to refine
     el.alignScaleLabel.hidden = this.state.alignShared;
     el.alignScale.hidden = this.state.alignShared;
@@ -2479,7 +2444,7 @@ export class InspectorUI {
     // fits the pane the holder is centered there (margin:auto in index.html), so
     // the offsets are > 0 at fit and collapse to 0 per axis once the image
     // overflows that axis (scrolling takes over). Hardcoding 0 here drew the
-    // subject box / anchor marker shifted by exactly that centering offset —
+    // subject box shifted by exactly that centering offset —
     // visibly drifting relative to the image during wheel zoom until both axes
     // overflowed — and skewed every pointer mapping that uses this rect.
     return { x: this.el.holder.offsetLeft, y: this.el.holder.offsetTop, w: full.w, h: full.h };
@@ -2817,21 +2782,6 @@ export class InspectorUI {
       ctx.textBaseline = 'middle';
       ctx.fillText(this._cursorMod === 'add' ? '+' : '−', px, py + 0.5);
     }
-
-    // circular anchor marker
-    const anchor = this.state.anchor;
-    if (anchor) {
-      const cx = rect.x + anchor.u * rect.w;
-      const cy = rect.y + anchor.v * rect.h;
-      const r = 6.5;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, 2 * Math.PI);
-      ctx.fillStyle = 'rgba(0,0,0,0.35)';
-      ctx.fill();
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = 'rgba(255,255,255,0.95)';
-      ctx.stroke();
-    }
   }
 
   // -------------------------------------------------------------- render queue
@@ -2941,7 +2891,7 @@ export class InspectorUI {
     return {
       mode: s.mode,
       alignmentScale: s.alignShared ? this.session.alignmentScale : Math.max(Math.round(s.alignManualScale), 1),
-      anchor: s.anchor,
+      subject: this.currentSubject(),
       // the mask view computes the selected merge algorithm's robustness weights
       ...(s.mode === 'mask' ? { algorithm: s.algorithm, noiseReduction: s.noiseReduction } : {}),
       diffWhiteOverride: (s.mode === 'difference' && s.diffShared && s.matchExposure && this.session.calibrated)
@@ -2959,7 +2909,8 @@ export class InspectorUI {
   scheduleRender() {
     this.updateThumbnails();
     const params = this.currentRenderParams();
-    const key = JSON.stringify(params);
+    // the subject (mask data) must never be serialized into the key — use its lightweight fragment
+    const key = JSON.stringify(params, (k, v) => (k === 'subject' ? this._subjectRenderKey(v) : v));
     // a parameter change invalidates queued requests so control changes respond instantly;
     // repeated identical requests coalesce
     if (key !== this.lastQueuedKey) {
@@ -2984,16 +2935,9 @@ export class InspectorUI {
     this.el.spinner.hidden = false;
     try {
       const s = this.state;
-      // per-frame anchor offset is computed at render time (level-0 px); the
-      // grid views subtract the anchored tile's block-matching shift, the
-      // LK-Reloaded view evaluates its own field at the anchor position instead
-      let offsetX = 0, offsetY = 0;
-      if (req.params.mode === 'alignment' && req.params.anchor) {
-        [offsetX, offsetY] = this.session.texelOffset(req.idx, req.params.anchor.tileX, req.params.anchor.tileY);
-      }
-      const anchorUV = req.params.anchor && req.params.mode === 'lkr-alignment'
-        ? { u: req.params.anchor.u, v: req.params.anchor.v } : undefined;
-      const { bitmap, info, crop } = await this.session.renderFrame(req.idx, { ...req.params, offsetX, offsetY, anchorUV });
+      // subject-relative offsets (alignment/Original medoid, Difference subject fit)
+      // are computed inside the session from req.params.subject at render time
+      const { bitmap, info, crop } = await this.session.renderFrame(req.idx, req.params);
       const prevBmp = this.currentBitmap;
       // on a mode switch, capture where the viewport center sits in the current image
       // (normalized 0..1 of the WHOLE image extent) so the same content point can be
@@ -3043,7 +2987,7 @@ export class InspectorUI {
       this.updateZoomBadge(); // percent tracks mode/resize too (merged width, pane fit)
       // restore the pre-switch content point under the viewport center (zoom level is
       // untouched). At fit this degrades to plain centering; same-mode renders (frame
-      // scrubs, anchor edits, target-size drift) keep the scroll exactly.
+      // scrubs, subject edits, target-size drift) keep the scroll exactly.
       if (modeChanged) {
         const wrap = this.el.imageWrap, holder = this.el.holder;
         const f = centerFrac || { x: 0.5, y: 0.5 };
@@ -3083,9 +3027,10 @@ export class InspectorUI {
     const scale = s.alignShared ? this.session.alignmentScale : Math.max(Math.round(s.alignManualScale), 1);
     // calibration progress is part of the key so difference/warped thumbnails are regenerated
     // periodically while the calibration pass fills in the per-frame data
+    const subject = this.currentSubject();
     const key = [
       s.mode, scale,
-      s.anchor ? `${s.anchor.tileX},${s.anchor.tileY}` : 'none',
+      MODE_IS_ALIGNMENT(s.mode) ? this._subjectRenderKey(subject) : '',
       s.mode === 'difference' ? s.diffGain : 0,
       s.mode === 'mask' ? `${s.algorithm}|${s.noiseReduction}` : '',
       this.session.calibrated,
@@ -3106,7 +3051,7 @@ export class InspectorUI {
         // alias the flow wheel, and the per-tile look communicates the grid structure
         const texels = f.isRef ? new Int32Array(this.session.tileInfo.w * this.session.tileInfo.h * 2) : (this.session.displayTexelsCached?.(f.idx) ?? f.texels);
         let ox = 0, oy = 0;
-        if (s.anchor && !f.isRef) [ox, oy] = this.session.texelOffset(f.idx, s.anchor.tileX, s.anchor.tileY);
+        if (subject && !f.isRef) [ox, oy] = this.session.subjectMedoidShift(f.idx, subject, texels);
         bitmap = renderAlignmentField(texels, this.session.tileInfo.w, this.session.tileInfo.h, {
           scale, offsetX: ox, offsetY: oy,
         });
@@ -3158,18 +3103,10 @@ export class InspectorUI {
           // diag slots are merge-frame order — translate the capture index
           const slot = this.mergedResult?.mergeContext?.frameIndices?.indexOf(f.idx) ?? -1;
           const lkrScale = lkrFieldScale(diag);
-          const anchor = s.anchor;
-          // the diagnostics live in the MERGED image's coordinates: a crop's
-          // origin is offset from the frame's, so the anchor (normalized on
-          // the frame) maps to (u·fullW − crop.x0) in crop px
-          const m0 = this.mergedResult;
-          const ax = m0?.crop ? anchor.u * m0.crop.fullWidth - m0.crop.x0 : anchor.u * this.session.width;
-          const ay = m0?.crop ? anchor.v * m0.crop.fullHeight - m0.crop.y0 : anchor.v * this.session.height;
           if (s.mode === 'lkr-alignment') {
             let ox = 0, oy = 0;
-            if (anchor && slot >= 1) {
-              const v = lkrMotionAtWrap(diag, slot, ax, ay);
-              ox = v.dx / 2; oy = v.dy / 2;
+            if (subject && slot >= 1) {
+              [ox, oy] = this.session.lkrSubjectMedoidOffset(diag, slot, subject);
             }
             bitmap = f.isRef || slot < 1
               ? { rgba: new Uint8ClampedArray(44 * 30 * 4), width: 44, height: 30 }
@@ -3289,11 +3226,13 @@ export class InspectorUI {
     } else {
       stats = `frame ${f.idx} — ${f.name}`;
     }
-    let anchorText = '';
-    if (s.anchor) {
-      const [dx, dy] = this.session.texelOffset(s.selectedIdx, s.anchor.tileX, s.anchor.tileY);
+    let medoidText = '';
+    const subjNow = this.currentSubject();
+    if (subjNow && !f.isRef && (s.mode === 'alignment' || s.mode === 'original')) {
+      const [dx, dy] = this.session.subjectMedoidShift(s.selectedIdx, subjNow,
+        this.session.displayTexelsCached?.(s.selectedIdx) ?? f.texels);
       const factor = this.session.tileInfo.downscale;
-      anchorText = ` · anchor tile (${s.anchor.tileX}, ${s.anchor.tileY}): shift (${dx}, ${dy}) l0-px = (${(dx * factor).toFixed(0)}, ${(dy * factor).toFixed(0)}) sensor px`;
+      medoidText = ` · subject medoid shift (${dx}, ${dy}) l0-px = (${(dx * factor).toFixed(0)}, ${(dy * factor).toFixed(0)}) sensor px`;
     }
     const calibrating = s.mode === 'difference' && s.diffShared && s.matchExposure && !this.session.calibrated;
     const calibText = calibrating ? ` · measuring shared scale… ${this.session.calibrationProgress}/${this.session.comparisonFrames().length}` : '';
@@ -3308,9 +3247,9 @@ export class InspectorUI {
             ? 'PAINT: drag to add to the subject mask (Alt erases)'
             : s.subjectTool === 'erase'
               ? 'ERASE: drag to remove from the subject mask (Shift paints)'
-              : 'click = anchor, drag = subject area (Shift/Alt+drag add/subtract a box)';
+              : 'drag = subject area (Shift/Alt+drag add/subtract a box)';
     const refineText = s.refineInfo ? ` · ${s.refineInfo}` : '';
-    this.el.infoLine.textContent = [s.renderedInfo, anchorText].filter(Boolean).join('')
+    this.el.infoLine.textContent = [s.renderedInfo, medoidText].filter(Boolean).join('')
       + refineText
       + `  — ↑/↓ frame · ←/→ mode · space = check · r = make reference · ${actions} · wheel = zoom, double-click reset`;
   }

@@ -1104,14 +1104,21 @@ try {
     return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]];
   });
   await page.waitForFunction(() =>
-    !document.getElementById('inspSegBeforeAfter').disabled, { timeout: 30000 });
-  await page.click('#inspSegBeforeAfter');
+    !document.getElementById('inspSegBefore').disabled
+    && !document.getElementById('inspSegAfter').disabled, { timeout: 30000 });
+  await page.click('#inspSegBefore');
   await page.waitForFunction(() =>
     window.__inspector._refineBefore === true, { timeout: 30000 });
   const beforeCenter = await centerOf();
+  const baSegState = await page.evaluate(() => ({
+    before: document.getElementById('inspSegBefore').classList.contains('active'),
+    after: document.getElementById('inspSegAfter').classList.contains('active'),
+  }));
+  check('before/after segmented control highlights the shown state (Before)',
+    baSegState.before && !baSegState.after, JSON.stringify(baSegState));
   check('before/after toggle shows the pre-refinement grids',
     beforeCenter.join(',') === '6,6', JSON.stringify(beforeCenter));
-  await page.click('#inspSegBeforeAfter');
+  await page.click('#inspSegAfter');
   await page.waitForFunction(() =>
     window.__inspector._refineBefore === false, { timeout: 30000 });
   const afterCenter = await centerOf();

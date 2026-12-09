@@ -131,9 +131,8 @@
     .insp-ctl { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: #8a929c; }
     .insp-ctl input[type="range"] { width: 110px; }
     .insp-ctl input[type="checkbox"] { accent-color: #4a9eff; }
-    #inspClearAnchor, #inspSetAfRoi, #inspClearRoi, #inspRefine, #inspMaskSubject, #inspSegUndo, #inspSegBeforeAfter { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
-    #inspSegUndo:disabled, #inspSegBeforeAfter:disabled { opacity: 0.4; cursor: default; }
-    #inspSegBeforeAfter.active { background: #1c4e80; color: #fff; font-weight: 600; }
+    #inspClearAnchor, #inspSetAfRoi, #inspClearRoi, #inspRefine, #inspMaskSubject, #inspSegUndo { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
+    #inspSegUndo:disabled, #inspSegBeforeAfterSeg button:disabled { opacity: 0.4; cursor: default; }
     #inspRefine.active, #inspMaskSubject.active { background: #1c4e80; color: #fff; font-weight: 600; }
     #inspRefine:disabled { opacity: 0.4; cursor: default; }
     #inspRoiColor, #inspMaskColor { font-size: 0.75rem; }
@@ -467,7 +466,9 @@
             <span id="inspSegSigmaLabel"></span>
             <label title="Highlight the tiles where the prior is bimodal (near the subject boundary)"><input type="checkbox" id="inspSegShowBand">band</label>
             <button id="inspSegUndo" disabled title="Undo the last refinement (restores the previous alignment grids)">Undo</button>
-            <button id="inspSegBeforeAfter" disabled title="Toggle the preview between the alignment before and after the most recent refinement (display and scores only — the refined grids are kept)">Before</button>
+            <span class="seg small" id="inspSegBeforeAfterSeg" title="Preview the alignment before or after the most recent refinement (the highlighted side is the one currently shown; display and scores only — the refined grids are kept)">
+              <button id="inspSegBefore" disabled title="Show the alignment before the most recent refinement">Before</button><button id="inspSegAfter" class="active" disabled title="Show the alignment after the most recent refinement">After</button>
+            </span>
           </span>
           <button id="inspClearAnchor" hidden>Clear anchor</button>
           <button id="inspSetAfRoi" hidden title="Use the autofocus area read from the reference frame's maker notes as the subject area">Set subject from autofocus point</button>

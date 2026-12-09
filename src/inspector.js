@@ -161,7 +161,8 @@ export class InspectorUI {
       segSigmaLabel: $('inspSegSigmaLabel'),
       segShowBand: $('inspSegShowBand'),
       segUndo: $('inspSegUndo'),
-      segBeforeAfter: $('inspSegBeforeAfter'),
+      segBefore: $('inspSegBefore'),
+      segAfter: $('inspSegAfter'),
       maskSubject: $('inspMaskSubject'),
       maskColor: $('inspMaskColor'),
     };
@@ -576,7 +577,8 @@ export class InspectorUI {
       this.drawOverlay();
     }, { signal });
     el.segUndo?.addEventListener('click', () => { this.undoRefine(); }, { signal });
-    el.segBeforeAfter?.addEventListener('click', () => { this.toggleRefineBefore(); }, { signal });
+    el.segBefore?.addEventListener('click', () => { this.setRefineBeforeView(true); }, { signal });
+    el.segAfter?.addEventListener('click', () => { this.setRefineBeforeView(false); }, { signal });
     // click-to-segment mode: clicks segment the object at the point (SlimSAM)
     // and make it the subject (scores/overlay follow the mask until a box is
     // drawn or re-applied). The prompt point is in reference-frame fractions.
@@ -1385,11 +1387,14 @@ export class InspectorUI {
   _refreshUndoButton() {
     const has = this._refineUndo.length > 0;
     if (this.el.segUndo) this.el.segUndo.disabled = !has;
-    const b = this.el.segBeforeAfter;
-    if (b) {
-      b.disabled = !has;
-      b.textContent = this._refineBefore ? 'After' : 'Before';
-      b.classList.toggle('active', this._refineBefore);
+    // segmented Before|After: the highlighted side is the state currently shown
+    if (this.el.segBefore) {
+      this.el.segBefore.disabled = !has;
+      this.el.segBefore.classList.toggle('active', has && this._refineBefore);
+    }
+    if (this.el.segAfter) {
+      this.el.segAfter.disabled = !has;
+      this.el.segAfter.classList.toggle('active', !this._refineBefore);
     }
   }
 
@@ -1510,14 +1515,14 @@ export class InspectorUI {
    * follow; the refined state is retained). Starting a new refinement or
    * leaving the tool restores the after state first.
    */
-  toggleRefineBefore() {
+  setRefineBeforeView(toBefore) {
     if (this.refining || this._beforeBusy || !this._refineUndo.length) return;
+    if (toBefore === this._refineBefore) return; // already showing that state
     const entry = this._refineUndo[this._refineUndo.length - 1];
     if (!entry.after) return;
     this._beforeBusy = true;
     (async () => {
       try {
-        const toBefore = !this._refineBefore;
         await this._applyEntryState(entry, !toBefore);
         this._refineBefore = toBefore;
         this.state.refineInfo = toBefore

@@ -928,14 +928,18 @@ export class InspectionSession {
         w, h, regionList, candIndex, candDx, candDy, candCost, candStride: stride,
         alpha, predOut, priorScale, sigma: P.sigma, pairStrength: 0.5,
       };
-      // (4) ICM pass 1, affine refit on the relaxed field, pass 2
-      const pass1 = relaxRegion({ ...relaxOpts, initFlows, predIn, sweeps: 1 });
+      // (4) ICM pass 1, affine refit on the relaxed field, pass 2. Sweep budgets
+      // are generous because a self-consistent wrong patch flips from its boundary
+      // inward (~one tile per sweep in the unfavorable raster direction) — too few
+      // sweeps leaves island interiors untouched even at maximum prior strength.
+      // relaxRegion stops early on a changeless sweep, so converged fields stay cheap.
+      const pass1 = relaxRegion({ ...relaxOpts, initFlows, predIn, sweeps: 2 });
       if (!cancelled()) {
         const model2 = fitMotionModel(pass1.flows, w, h, coreIn, { seedModel });
         if (model2) predIn = evalAll(model2);
       }
       const pass2 = relaxRegion({
-        ...relaxOpts, initFlows: pass1.flows, predIn, sweeps: 4,
+        ...relaxOpts, initFlows: pass1.flows, predIn, sweeps: 8,
         onSweep: (sweep, changed) => onProgress?.({ phase: 'relax', processed: regionList.length, updated: changed }),
       });
       const flows = pass2.flows;

@@ -1393,17 +1393,100 @@ export class InspectorUI {
     }
   }
 
-  /** Swap the entry's frame grids to its before (or after) snapshots + recalibrate. */
+  /** Deep-copy a frameData entry (small downsamples; treated as immutable afterwards). */
+  _cloneFrameData(fd) {
+    if (!fd) return null;
+    const c = (d) => (d ? { values: Float32Array.from(d.values), width: d.width, height: d.height } : d);
+    return { warped48: c(fd.warped48), diff48: c(fd.diff48), diff192: c(fd.diff192), diffMean: fd.diffMean, warpedMax: fd.warpedMax };
+  }
+
+  /** Derived-data snapshot of one frame (calibration outputs + shared median). */
+  _snapshotMeas(idx) {
+    return {
+      frameData: this._cloneFrameData(this.session.frameData.get(idx) ?? null),
+      match: this.session.matchCache.has(idx) ? { ...this.session.matchCache.get(idx) } : null,
+      median: this.session.medianDiffMean,
+    };
+  }
+
+  /** Full per-frame snapshot for Undo/Before-After entries: texels + derived data. */
+  _captureFrameSnap(idx) {
+    return { texels: Int32Array.from(this.session.frame(idx).texels), meas: this._snapshotMeas(idx) };
+  }
+
+  /** The selected frame's developed-photo cache entries (w:/p: keys) for preservation. */
+  _captureFrameCaches(idx) {
+    const match = (k) => k === `w:${idx}` || k.startsWith(`w:${idx}:`) || k === `p:${idx}` || k.startsWith(`p:${idx}:`);
+    const dev = new Map(), rgb = new Map();
+    for (const [k, v] of this.session._developCache) if (match(k)) dev.set(k, v);
+    for (const [k, v] of this.session._rgbCache) if (match(k)) rgb.set(k, v);
+    return { dev, rgb };
+  }
+
+  _installFrameCaches(cap) {
+    if (!cap) return;
+    const devCache = this.session._developCache;
+    for (const [k, v] of cap.dev ?? []) { devCache.delete(k); devCache.set(k, v); }
+    while (devCache.size > 3) devCache.delete(devCache.keys().next().value); // LRU cap, as in developSourceCached
+    for (const [k, v] of cap.rgb ?? []) this.session._rgbCache.set(k, v);
+  }
+
+  /** Recalibrate frames in the background (their thumbnails/scores catch up off the critical path). */
+  _backgroundRecalibrate(list) {
+    (async () => {
+      for (const idx of list) {
+        if (this.aborted || this.session.destroyed) return;
+        await this.session.recalibrateFrame(idx);
+      }
+      this.refreshScores();
+      this.scheduleRender();
+    })();
+  }
+
+  /**
+   * Swap the entry's frame grids to its before (or after) snapshots. Fast
+   * path: when the snapshot carries derived data (frameData/match/median),
+   * restore it directly instead of re-running the GPU recalibration per
+   * frame; frames missing a snapshot recalibrate (selected awaited, the
+   * rest in the background). The selected frame's developed-photo caches
+   * are preserved across the swap (both states), so repeated toggling
+   * reuses the expensive warped develops instead of redoing them.
+   */
   async _applyEntryState(entry, useAfter) {
     const src = useAfter ? entry.after : entry.frames;
     if (!src) return;
-    for (const [idx, tex] of src) {
-      const f = this.session.frame(idx);
-      if (!f || f.isRef) continue;
-      f.texels.set(tex);
-      this.session._afterRefinement(idx); // caches follow the swapped grids
+    const sel = this.state.selectedIdx;
+    const hasSel = src.has(sel);
+    let selCap = null;
+    if (hasSel) {
+      selCap = this._captureFrameCaches(sel); // belongs to the state we are leaving
+      if (useAfter) { entry.devBefore = selCap.dev; entry.rgbBefore = selCap.rgb; }
+      else { entry.devAfter = selCap.dev; entry.rgbAfter = selCap.rgb; }
     }
-    for (const idx of src.keys()) await this.session.recalibrateFrame(idx);
+    const missing = [];
+    let median = null;
+    for (const [idx, snap] of src) {
+      const f = this.session.frame(idx);
+      if (!f || f.isRef || !snap) continue;
+      f.texels.set(snap.texels);
+      this.session._afterRefinement(idx); // stats + cache invalidation (cheap CPU)
+      if (snap.meas?.frameData) this.session.frameData.set(idx, this._cloneFrameData(snap.meas.frameData));
+      else missing.push(idx);
+      if (snap.meas?.match) this.session.matchCache.set(idx, { ...snap.meas.match });
+      if (median == null && snap.meas && Number.isFinite(snap.meas.median)) median = snap.meas.median;
+    }
+    if (median != null) this.session.medianDiffMean = median;
+    if (hasSel) {
+      this._installFrameCaches(useAfter
+        ? { dev: entry.devAfter, rgb: entry.rgbAfter }
+        : { dev: entry.devBefore, rgb: entry.rgbBefore });
+    }
+    const background = [];
+    for (const idx of missing) {
+      if (idx === sel) await this.session.recalibrateFrame(idx);
+      else background.push(idx);
+    }
+    if (background.length) this._backgroundRecalibrate(background);
   }
 
   /** Exit the before-preview: put the most recent refinement's grids back. */
@@ -1531,13 +1614,7 @@ export class InspectorUI {
     const wasBefore = this._refineBefore;
     this._refineBefore = false;
     this._refreshUndoButton();
-    for (const [idx, texels] of wasBefore ? [] : entry.frames) {
-      const f = this.session.frame(idx);
-      if (!f || f.isRef) continue;
-      f.texels.set(texels);
-      this.session._afterRefinement(idx);
-      await this.session.recalibrateFrame(idx);
-    }
+    if (!wasBefore) await this._applyEntryState(entry, false); // fast snapshot swap (recalibrates only what lacks derived data)
     this.state.refineInfo = 'refinement undone — previous alignment restored';
     this.lastThumbKey = null;
     this.refreshScores();
@@ -1744,7 +1821,7 @@ export class InspectorUI {
     if (this._refineBefore) await this._restoreRefinedState();
     // snapshot the target grids for Undo (only frames that actually change are kept)
     const snapshots = new Map();
-    for (const t of targets) snapshots.set(t, Int32Array.from(this.session.frame(t).texels));
+    for (const t of targets) snapshots.set(t, this._captureFrameSnap(t));
     this.refining = true;
     this.el.refine.disabled = true;
     const run = ++this._refineRun;
@@ -1808,7 +1885,7 @@ export class InspectorUI {
         const top = this._refineUndo[this._refineUndo.length - 1];
         const captureAfter = (framesMap) => {
           const m = new Map();
-          for (const idx of framesMap.keys()) m.set(idx, Int32Array.from(this.session.frame(idx).texels));
+          for (const idx of framesMap.keys()) m.set(idx, this._captureFrameSnap(idx));
           return m;
         };
         if (!clickTile && top?.auto) {
@@ -1818,6 +1895,8 @@ export class InspectorUI {
           top.after = captureAfter(top.frames);
           top.rect = union;
         } else {
+          // only the top entry's preserved photo caches are retained (bounded memory)
+          if (top) { top.devBefore = top.devAfter = top.rgbBefore = top.rgbAfter = null; }
           this._refineUndo.push({ frames: updatedFrames, after: captureAfter(updatedFrames), rect: union, auto: !clickTile });
           if (this._refineUndo.length > 8) this._refineUndo.shift();
         }

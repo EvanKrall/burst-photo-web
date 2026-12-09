@@ -1092,6 +1092,38 @@ try {
     covAfterBoxSub < boxAddState.coverage - 0.005,
     JSON.stringify({ afterSub: covAfterBoxSub, afterAdd: boxAddState.coverage }));
 
+  // modifier badge: holding Shift/Alt shows a +/− badge southeast of the cursor
+  await page.click('#inspToolPaint');
+  const badgeAt = () => page.evaluate(() => {
+    const insp = window.__inspector;
+    const ov = document.getElementById('inspOverlay');
+    const ctx = ov.getContext('2d');
+    const wrap = insp.el.imageWrap;
+    const full = insp.fittedRect();
+    const rect = { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
+    const rCss = (insp.state.brush.size * rect.w) / 2;
+    const px = rect.x + insp._cursor.u * rect.w + rCss * 0.75 + 4;
+    const py = rect.y + insp._cursor.v * rect.h + rCss * 0.75 - 4;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const data = ctx.getImageData(Math.round(px * dpr), Math.round(py * dpr), 1, 1).data;
+    return { mod: insp._cursorMod, r: data[0], g: data[1], a: data[3] };
+  });
+  await page.keyboard.down('Shift');
+  await page.mouse.move(cx + 40, cy + 30);
+  await new Promise((r) => setTimeout(r, 300));
+  const badgeAdd = await badgeAt();
+  check('cursor badge: Shift shows a green + badge southeast of the cursor',
+    badgeAdd.mod === 'add' && badgeAdd.g > badgeAdd.r && badgeAdd.a > 200, JSON.stringify(badgeAdd));
+  await page.keyboard.up('Shift');
+  await page.keyboard.down('Alt');
+  await page.mouse.move(cx + 41, cy + 31);
+  await new Promise((r) => setTimeout(r, 300));
+  const badgeSub = await badgeAt();
+  check('cursor badge: Alt shows a red − badge southeast of the cursor',
+    badgeSub.mod === 'subtract' && badgeSub.r > badgeSub.g && badgeSub.a > 200, JSON.stringify(badgeSub));
+  await page.keyboard.up('Alt');
+  await page.click('#inspToolBox'); // restore the default tool for the anchor/drag tests below
+
   // gesture preview at CROPPED zoom: the crop canvas alone would reveal black
   // holder area when transform-scaled down, so a full-frame preview bitmap is
   // swapped in for the gesture (and removed again at gestureend)

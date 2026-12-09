@@ -269,6 +269,7 @@ export class InspectorUI {
     this._tintCache = new WeakMap(); // seg object -> {color, canvas} tint renders
     this._alphaCache = null; // cached subject-α grid for the band overlay
     this._cursor = null; // last pointer position over the image {u,v} fractions (brush cursor)
+    this._cursorMod = null; // selection modifier at the cursor: 'add' (Shift) | 'subtract' (Alt) | null
     this._brushStroke = null; // in-progress paint/erase stroke {erase, alpha, mw, mh, seg, points, lastU, lastV}
     this._lassoPoints = null; // in-progress lasso outline [{u,v}...]
     this._segAutoTimer = null; // debounce timer for automatic refinement re-runs
@@ -692,6 +693,7 @@ export class InspectorUI {
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
       this._cursor = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? { u, v } : null;
+      this._cursorMod = e.altKey ? 'subtract' : e.shiftKey ? 'add' : null;
       const tool = this.state.subjectTool;
       if (drag?.brush) {
         this._moveBrushStroke(u, v);
@@ -719,8 +721,17 @@ export class InspectorUI {
       drag.liveRect = this.clampToRect(rect, drag.startX, drag.startY, pos.x, pos.y);
       this.drawOverlay(drag.liveRect);
     }, { signal });
+    // modifier press/release redraws the +/- cursor badge even without motion
+    const modKey = (e) => {
+      if (e.key !== 'Shift' && e.key !== 'Alt') return;
+      this._cursorMod = e.altKey ? 'subtract' : e.shiftKey ? 'add' : null;
+      this.drawOverlay();
+    };
+    window.addEventListener('keydown', modKey, { signal });
+    window.addEventListener('keyup', modKey, { signal });
     overlay.addEventListener('pointerleave', () => {
       this._cursor = null;
+      this._cursorMod = null;
       if (this.state.subjectTool === 'slimsam') { this._clearSegPreview(); this.drawOverlay(); }
       else if (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase') this.drawOverlay();
     }, { signal });
@@ -2782,6 +2793,29 @@ export class InspectorUI {
         ctx.arc(cx, cy, 1.2, 0, 2 * Math.PI);
         ctx.fill();
       }
+    }
+
+    // selection-modifier badge (+ green / − red) southeast of the cursor
+    // while Shift/Alt is held (subject tools only; refine mode has no modifiers)
+    if (this._cursor && this._cursorMod && !this.state.refineMode) {
+      const brush = this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase';
+      const rCss = brush ? (this.state.brush.size * rect.w) / 2 : 0;
+      const dx = brush ? rCss * 0.75 : 10;
+      const dy = brush ? rCss * 0.75 : 12;
+      const px = rect.x + this._cursor.u * rect.w + dx;
+      const py = rect.y + this._cursor.v * rect.h + dy;
+      ctx.beginPath();
+      ctx.arc(px, py, 7.5, 0, 2 * Math.PI);
+      ctx.fillStyle = this._cursorMod === 'add' ? 'rgba(46, 160, 80, 0.95)' : 'rgba(210, 80, 60, 0.95)';
+      ctx.fill();
+      ctx.lineWidth = 1.25;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+      ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.font = '700 11px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(this._cursorMod === 'add' ? '+' : '−', px, py + 0.5);
     }
 
     // circular anchor marker

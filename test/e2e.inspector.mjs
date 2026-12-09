@@ -1096,6 +1096,28 @@ try {
   check('entering the tool auto-refines without a click (voted seed wins)',
     autoCenter.join(',') === '8,6', JSON.stringify(autoCenter));
 
+  // Before/After toggle: preview the pre-refinement grids, then back
+  const centerOf = () => page.evaluate(() => {
+    const insp = window.__inspector;
+    const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
+    const w = insp.session.tileInfo.w;
+    return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]];
+  });
+  await page.waitForFunction(() =>
+    !document.getElementById('inspSegBeforeAfter').disabled, { timeout: 30000 });
+  await page.click('#inspSegBeforeAfter');
+  await page.waitForFunction(() =>
+    window.__inspector._refineBefore === true, { timeout: 30000 });
+  const beforeCenter = await centerOf();
+  check('before/after toggle shows the pre-refinement grids',
+    beforeCenter.join(',') === '6,6', JSON.stringify(beforeCenter));
+  await page.click('#inspSegBeforeAfter');
+  await page.waitForFunction(() =>
+    window.__inspector._refineBefore === false, { timeout: 30000 });
+  const afterCenter = await centerOf();
+  check('before/after toggle restores the refined grids',
+    afterCenter.join(',') === '8,6', JSON.stringify(afterCenter));
+
   await page.mouse.move(cx, cy); // overlay center = subject-block center = tile (3, 3)
   await page.mouse.down();
   await page.mouse.up();

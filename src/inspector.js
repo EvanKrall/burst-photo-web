@@ -161,6 +161,7 @@ export class InspectorUI {
       segSigmaLabel: $('inspSegSigmaLabel'),
       segShowBand: $('inspSegShowBand'),
       segUndo: $('inspSegUndo'),
+      segBeforeAfter: $('inspSegBeforeAfter'),
       maskSubject: $('inspMaskSubject'),
       maskColor: $('inspMaskColor'),
     };
@@ -234,7 +235,9 @@ export class InspectorUI {
       cropMerge: false, // "Crop to subject": merge only the subject area (needs a box)
     };
     this.refining = false; // a segment refinement is running (button disabled meanwhile)
-    this._refineUndo = []; // stack of {frames: Map<idx, Int32Array snapshot>, rect} for Undo
+    this._refineUndo = []; // stack of {frames: before-snapshots, after: after-snapshots, rect, auto} for Undo / Before-After
+    this._refineBefore = false; // true while the preview shows the top entry's BEFORE grids
+    this._beforeBusy = false; // a before/after swap is in flight
     this._segHandle = null; // cached SlimSAM encode of the reference frame (click-to-segment)
     this._segHandleKey = null;
     this._alphaCache = null; // cached subject-α grid for the band overlay
@@ -553,7 +556,10 @@ export class InspectorUI {
       this.refreshToolbar(); // shows/hides the all-frames scope checkbox with the mode
       this.refreshStatsBar();
       if (this.state.refineMode) this.scheduleAutoRefine(50); // entering the tool refines immediately
-      else if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
+      else {
+        if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
+        if (this._refineBefore) this._restoreRefinedState(); // leaving the tool: back to the refined grids
+      }
     }, { signal });
     // segment-refinement sliders (persisted; band changes redraw the overlay)
     const segInput = (elm, apply) => elm?.addEventListener('input', () => {
@@ -570,6 +576,7 @@ export class InspectorUI {
       this.drawOverlay();
     }, { signal });
     el.segUndo?.addEventListener('click', () => { this.undoRefine(); }, { signal });
+    el.segBeforeAfter?.addEventListener('click', () => { this.toggleRefineBefore(); }, { signal });
     // click-to-segment mode: clicks segment the object at the point (SlimSAM)
     // and make it the subject (scores/overlay follow the mask until a box is
     // drawn or re-applied). The prompt point is in reference-frame fractions.
@@ -1376,7 +1383,73 @@ export class InspectorUI {
   }
 
   _refreshUndoButton() {
-    if (this.el.segUndo) this.el.segUndo.disabled = !this._refineUndo.length;
+    const has = this._refineUndo.length > 0;
+    if (this.el.segUndo) this.el.segUndo.disabled = !has;
+    const b = this.el.segBeforeAfter;
+    if (b) {
+      b.disabled = !has;
+      b.textContent = this._refineBefore ? 'After' : 'Before';
+      b.classList.toggle('active', this._refineBefore);
+    }
+  }
+
+  /** Swap the entry's frame grids to its before (or after) snapshots + recalibrate. */
+  async _applyEntryState(entry, useAfter) {
+    const src = useAfter ? entry.after : entry.frames;
+    if (!src) return;
+    for (const [idx, tex] of src) {
+      const f = this.session.frame(idx);
+      if (!f || f.isRef) continue;
+      f.texels.set(tex);
+      this.session._afterRefinement(idx); // caches follow the swapped grids
+    }
+    for (const idx of src.keys()) await this.session.recalibrateFrame(idx);
+  }
+
+  /** Exit the before-preview: put the most recent refinement's grids back. */
+  async _restoreRefinedState() {
+    if (!this._refineBefore || this._beforeBusy) return;
+    const entry = this._refineUndo[this._refineUndo.length - 1];
+    if (!entry?.after) { this._refineBefore = false; return; }
+    this._beforeBusy = true;
+    try {
+      await this._applyEntryState(entry, true);
+      this._refineBefore = false;
+    } finally {
+      this._beforeBusy = false;
+      this._refreshUndoButton();
+    }
+  }
+
+  /**
+   * Before/After toggle for the most recent refinement: swaps the session
+   * grids between the entry's before/after snapshots (display + scores
+   * follow; the refined state is retained). Starting a new refinement or
+   * leaving the tool restores the after state first.
+   */
+  toggleRefineBefore() {
+    if (this.refining || this._beforeBusy || !this._refineUndo.length) return;
+    const entry = this._refineUndo[this._refineUndo.length - 1];
+    if (!entry.after) return;
+    this._beforeBusy = true;
+    (async () => {
+      try {
+        const toBefore = !this._refineBefore;
+        await this._applyEntryState(entry, !toBefore);
+        this._refineBefore = toBefore;
+        this.state.refineInfo = toBefore
+          ? 'showing BEFORE the last refinement (Undo discards it for good)'
+          : 'showing AFTER the last refinement';
+        this.lastThumbKey = null;
+        this.refreshScores();
+        this.lastQueuedKey = null;
+        this.scheduleRender();
+        this.refreshStatsBar();
+      } finally {
+        this._beforeBusy = false;
+        this._refreshUndoButton();
+      }
+    })();
   }
 
   /**
@@ -1450,11 +1523,15 @@ export class InspectorUI {
 
   /** Undo the most recent refinement: restore the snapshotted grids. */
   async undoRefine() {
-    if (this.refining) return;
+    if (this.refining || this._beforeBusy) return;
     const entry = this._refineUndo.pop();
     if (!entry) return;
+    // undoing while previewing BEFORE: the grids already show entry.frames,
+    // so popping the entry is the whole undo (the after state is discarded)
+    const wasBefore = this._refineBefore;
+    this._refineBefore = false;
     this._refreshUndoButton();
-    for (const [idx, texels] of entry.frames) {
+    for (const [idx, texels] of wasBefore ? [] : entry.frames) {
       const f = this.session.frame(idx);
       if (!f || f.isRef) continue;
       f.texels.set(texels);
@@ -1662,6 +1739,9 @@ export class InspectorUI {
       : selectedIsComparison
         ? [idx, ...comparisonIdx.filter((i) => i !== idx)]
         : comparisonIdx;
+    // a new run always starts from the refined (after) grids, never from a
+    // before-preview: exit the compare state first
+    if (this._refineBefore) await this._restoreRefinedState();
     // snapshot the target grids for Undo (only frames that actually change are kept)
     const snapshots = new Map();
     for (const t of targets) snapshots.set(t, Int32Array.from(this.session.frame(t).texels));
@@ -1723,11 +1803,22 @@ export class InspectorUI {
         // Automatic re-runs (slider drags etc.) coalesce into the previous
         // auto entry, keeping its pre-sequence snapshot: one Undo steps all
         // the way back to before the drag started. Manual clicks push their own.
+        // Entries also capture the AFTER grids (the refined state) so the
+        // Before/After toggle can swap the preview without losing them.
         const top = this._refineUndo[this._refineUndo.length - 1];
+        const captureAfter = (framesMap) => {
+          const m = new Map();
+          for (const idx of framesMap.keys()) m.set(idx, Int32Array.from(this.session.frame(idx).texels));
+          return m;
+        };
         if (!clickTile && top?.auto) {
+          for (const [idx, snap] of updatedFrames) {
+            if (!top.frames.has(idx)) top.frames.set(idx, snap);
+          }
+          top.after = captureAfter(top.frames);
           top.rect = union;
         } else {
-          this._refineUndo.push({ frames: updatedFrames, rect: union, auto: !clickTile });
+          this._refineUndo.push({ frames: updatedFrames, after: captureAfter(updatedFrames), rect: union, auto: !clickTile });
           if (this._refineUndo.length > 8) this._refineUndo.shift();
         }
         this._refreshUndoButton();

@@ -93,6 +93,7 @@ import {
   meanPreserve, shadowWeight, finishLookRest, binnedGrey, greyMedian,
 } from './lkr_host.js';
 import { gridAffineSeed, localFieldSeed, refineGridSubpixel } from './burst/align.js';
+import { clampBlockRect } from './burst/planes.js';
 
 // The grid->affine/local seed converters live in src/burst/align.js
 // (phase 2) and are re-exported for existing importers/tests.
@@ -1167,6 +1168,19 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   for (let yi = 0; yi < ys.length; yi++)
     for (let xi = 0; xi < xs.length; xi++)
       jobs.push({ gx: xs[xi], gy: ys[yi], L: xi > 0, R: xi + 1 < xs.length, T: yi > 0, B: yi + 1 < ys.length });
+  // Optional block window (sensor/LR px): only tiles intersecting the rect
+  // are solved (tiles are independent given the global seeds above, and
+  // feather weights still span the full tile grid, so pixels inside the
+  // rect are bit-identical to a full solve). Diagnostics keep the full job
+  // list; skipped tiles' diag entries stay zero (block merges are the
+  // inspector's internal region updates, whose payload is patch-only).
+  const blk = clampBlockRect(options.blockRect ?? null, W, H, mosaic);
+  const runJi = blk
+    ? jobs.map((job, i) => i).filter((i) => {
+      const job2 = jobs[i];
+      return job2.gx < blk.x1 && job2.gx + tileEdge > blk.x0 && job2.gy < blk.y1 && job2.gy + tileEdge > blk.y0;
+    })
+    : jobs.map((_, i) => i);
 
   const outW = s * W, outH = s * H;
   const rgb = new Float32Array(outW * outH * 3);
@@ -1491,16 +1505,19 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
     });
   };
 
-  // prime the pipeline: prep + submit tile 0, then per tile — prep N+1
-  // while N's GPU work drains, await N, submit N+1, finish N
-  let cur = prepTile(0);
-  let solvePromise = startSolve(cur);
-  for (let ji = 0; ji < jobs.length; ji++) {
-    const nxt = ji + 1 < jobs.length ? prepTile(ji + 1) : null;
-    const res = await solvePromise;
-    if (nxt) solvePromise = startSolve(nxt);
-    finishBlend(cur, res);
-    cur = nxt;
+  // prime the pipeline: prep + submit the first run tile, then per tile —
+  // prep N+1 while N's GPU work drains, await N, submit N+1, finish N
+  // (runJi indexes jobs so diag indices stay the full-grid ones)
+  if (runJi.length) {
+    let cur = prepTile(runJi[0]);
+    let solvePromise = startSolve(cur);
+    for (let n = 0; n < runJi.length; n++) {
+      const nxt = n + 1 < runJi.length ? prepTile(runJi[n + 1]) : null;
+      const res = await solvePromise;
+      if (nxt) solvePromise = startSolve(nxt);
+      finishBlend(cur, res);
+      cur = nxt;
+    }
   }
 
   iw.buf.destroy();
@@ -1510,10 +1527,14 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   if (rawBufs) for (const b of rawBufs) b.destroy();
 
   // ---- 5h. normalize by the total feather weight (Σ w·x / Σ w) ---------
-  for (let y = 0; y < outH; y++) {
+  // (windowed to the block rect when block merging: outside pixels are
+  // never patched by the region update and stay unnormalized zeros)
+  const ny0 = blk ? s * blk.y0 : 0, ny1 = blk ? s * blk.y1 : outH;
+  const nx0 = blk ? s * blk.x0 : 0, nx1 = blk ? s * blk.x1 : outW;
+  for (let y = ny0; y < ny1; y++) {
     const wr = wrow[y];
     const orow = y * outW;
-    for (let x = 0; x < outW; x++) {
+    for (let x = nx0; x < nx1; x++) {
       const inv = 1 / (wr * wcol[x] || 1);
       const o = (orow + x) * 3;
       rgb[o] *= inv; rgb[o + 1] *= inv; rgb[o + 2] *= inv;
@@ -1523,8 +1544,14 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
   // ---- 6) output: clamp to 16-bit raw code units -----------------------
   const pixels = new Uint16Array(outW * outH * 3);
   const lim = Math.min(white, 65535);
-  for (let i = 0; i < pixels.length; i++) {
-    pixels[i] = Math.max(0, Math.min(lim, Math.round(rgb[i])));
+  for (let y = ny0; y < ny1; y++) {
+    const orow = y * outW * 3;
+    for (let x = nx0; x < nx1; x++) {
+      const o = orow + x * 3;
+      pixels[o] = Math.max(0, Math.min(lim, Math.round(rgb[o])));
+      pixels[o + 1] = Math.max(0, Math.min(lim, Math.round(rgb[o + 1])));
+      pixels[o + 2] = Math.max(0, Math.min(lim, Math.round(rgb[o + 2])));
+    }
   }
 
   // per-frame motion summary for the log (mean |t| of the final affines of

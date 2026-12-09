@@ -265,7 +265,8 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
   const u16Plane = new Plane(gpu.zeros('wa-u16', W * H * 4), W, H);
   gpu.dispatch('convert_to_u16',
     [{ buffer: outF32.buf }, { buffer: refBlack4 }, { buffer: u16Plane.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [W, H, whiteLevel, 1, mosaic]) }], groups(W, H));
+     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+       [W, H, whiteLevel, 1, mosaic, 0, 0, W, H]) }], groups(W, H));
   refBlack4.destroy();
   outF32.buf.destroy();
 

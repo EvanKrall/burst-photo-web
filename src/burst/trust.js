@@ -18,7 +18,7 @@
 // merge_lkreloaded.js solveTile).
 
 import { packUniforms } from '../gpu.js';
-import { Plane, groups, prepareFrame, blurPlane, avgPool, cropRectFn, sumToScalar } from './planes.js';
+import { Plane, groups, prepareFrame, blurPlane, avgPool, cropRectFn, sumToScalar, blkParams } from './planes.js';
 import { TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup, alignmentGridGeometry } from './setup.js';
 import { buildLKGradHess } from './align.js';
 
@@ -26,13 +26,15 @@ import { buildLKGradHess } from './align.js';
 
 // Per-superpixel (per CFA cell) summed absolute difference —
 // merge/spatial.metal:color_difference (verbatim; formerly in pipeline.js).
-export function colorDifference(gpu, plane1, plane2, mosaic) {
+export function colorDifference(gpu, plane1, plane2, mosaic, winCells = null) {
   const outW = Math.floor(plane1.w / mosaic);
   const outH = Math.floor(plane1.h / mosaic);
   const out = new Plane(gpu.zeros('color-diff', outW * outH * 4), outW, outH);
+  const w = winCells ?? { x0: 0, y0: 0, x1: outW, y1: outH };
   gpu.dispatch('color_difference',
     [{ buffer: plane1.buf }, { buffer: plane2.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32'], [plane1.w, outH, mosaic]) }], groups(outW, outH));
+     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+       [plane1.w, outH, mosaic, ...blkParams(w, outW, outH)]) }], groups(w.x1 - w.x0, w.y1 - w.y0));
   return out;
 }
 
@@ -55,16 +57,32 @@ export async function buildSpatialRefState(gpu, refCropped, mosaic) {
 // Per-cell merge weight for one aligned comparison frame. Returns an owned
 // cell-resolution weight plane (caller destroys); blur/diff intermediates
 // are destroyed here.
-export function computeSpatialWeight(gpu, refState, aligned, noiseReduction) {
+export function computeSpatialWeight(gpu, refState, aligned, noiseReduction, win = null) {
   const robustness = spatialRobustnessFromNR(noiseReduction);
-  const compBlurred = blurPlane(gpu, aligned, 16, refState.mosaic);
-  const diff = colorDifference(gpu, refState.refBlurred, compBlurred, refState.mosaic);
+  // The bilinear weight upsample reads one cell past the block's right/bottom
+  // edge (the ceil tap at the last pixel row/column), so the weight window
+  // expands by one CFA cell there. (Left/top need none: block origins are
+  // snapped to a mosaic multiple by clampBlockRect, making the upsample
+  // coordinate integral — a single tap — at the edge.)
+  const winB = win ? {
+    x0: win.x0, y0: win.y0,
+    x1: Math.min(aligned.w, win.x1 + refState.mosaic),
+    y1: Math.min(aligned.h, win.y1 + refState.mosaic),
+  } : null;
+  const compBlurred = blurPlane(gpu, aligned, 16, refState.mosaic, winB);
+  const winCells = winB ? {
+    x0: Math.floor(winB.x0 / refState.mosaic), y0: Math.floor(winB.y0 / refState.mosaic),
+    x1: Math.ceil(winB.x1 / refState.mosaic), y1: Math.ceil(winB.y1 / refState.mosaic),
+  } : null;
+  const diff = colorDifference(gpu, refState.refBlurred, compBlurred, refState.mosaic, winCells);
   compBlurred.buf.destroy();
   const weight = new Plane(gpu.zeros('merge-weight', diff.size), diff.w, diff.h);
+  const w = winCells ?? { x0: 0, y0: 0, x1: diff.w, y1: diff.h };
   gpu.dispatch('compute_merge_weight',
     [{ buffer: diff.buf }, { buffer: weight.buf },
-     { buffer: packUniforms(['i32', 'i32', 'f32', 'f32'], [diff.w, diff.h, refState.noiseSd, robustness]) }],
-    groups(diff.w, diff.h));
+     { buffer: packUniforms(['i32', 'i32', 'f32', 'f32', 'i32', 'i32', 'i32', 'i32'],
+       [diff.w, diff.h, refState.noiseSd, robustness, ...blkParams(w, diff.w, diff.h)]) }],
+    groups(w.x1 - w.x0, w.y1 - w.y0));
   diff.buf.destroy();
   return { weight, robustness, noiseSd: refState.noiseSd };
 }

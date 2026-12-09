@@ -1663,8 +1663,9 @@ export class InspectionSession {
     const halfTile = this.tileInfo.downscale === 2 ? this.tileInfo.tileSize : this.tileInfo.downscale * this.tileInfo.tileSize;
     this.gpu.dispatch('warp_bayer',
       [{ buffer: compPadded.buf }, { buffer: out.buf }, { buffer: grid },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-         [compPadded.w, compPadded.h, halfTile, this.tileInfo.w, this.tileInfo.h, this.tileInfo.downscale]) }],
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+         [compPadded.w, compPadded.h, halfTile, this.tileInfo.w, this.tileInfo.h, this.tileInfo.downscale,
+          0, 0, compPadded.w, compPadded.h]) }],
       groups(compPadded.w, compPadded.h));
     grid.destroy();
     const plane = crop(this.gpu, out, this.padX, this.padY);
@@ -2298,8 +2299,9 @@ export class InspectionSession {
               const halfTile = this.tileInfo.downscale === 2 ? this.tileInfo.tileSize : this.tileInfo.downscale * this.tileInfo.tileSize;
               this.gpu.dispatch('warp_bayer',
                 [{ buffer: compPadded.buf }, { buffer: out.buf }, { buffer: grid },
-                 { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-                   [compPadded.w, compPadded.h, halfTile, this.tileInfo.w, this.tileInfo.h, this.tileInfo.downscale]) }],
+                 { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+                   [compPadded.w, compPadded.h, halfTile, this.tileInfo.w, this.tileInfo.h, this.tileInfo.downscale,
+                    0, 0, compPadded.w, compPadded.h]) }],
                 groups(compPadded.w, compPadded.h));
               grid.destroy();
               plane = crop(this.gpu, out, this.padX, this.padY);

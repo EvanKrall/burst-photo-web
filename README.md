@@ -555,8 +555,13 @@ with the refined alignment using the merge context of the result being
 updated (same frames, algorithm and noise reduction) and patches only the
 refined region into the displayed result — outside it the output is
 pixel-identical — then re-renders once: the old image stays up until the
-new one is ready, so nothing flashes. The DNG download keeps reflecting
-the last full merge; re-merge to refresh it.
+new one is ready, so nothing flashes. For the spatial and LK-Reloaded
+operators the re-merge itself is block-windowed (same-size buffers,
+compute dispatched only inside the rect + halo; pixels inside are
+bit-identical to a full merge — on the owl burst a spatial region update
+drops from ~800ms to ~430ms for a ~2MP block; frame uploads and
+reference setup remain full-frame costs). The DNG download keeps
+reflecting the last full merge; re-merge to refresh it.
 
 Every frame is scored inside the subject area — mean brightness-matched
 difference and alignment-field variation (mean per-tile deviation from the

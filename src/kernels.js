@@ -61,17 +61,27 @@ fn prepare_bayer(@builtin(global_invocation_id) gid3: vec3<u32>) {
     plane_out[o] = max(pixel_value, 0.0);
 }
 
+// Block-window convention (spatial pipeline kernels below): params carry
+// blk_x0/blk_y0/blk_x1/blk_y1 in the kernel's own texel/output coords; the
+// host dispatches only the covering workgroups and the kernel offsets its
+// global id by (blk_x0, blk_y0). Buffers stay full-size, so reads outside
+// the window hit the same values as a full dispatch — results inside the
+// window are bit-identical to a full-frame run. Full-frame callers pass
+// blk = (0, 0, plane_w, plane_h).
+
 // ==================================================================== blur
 // Port of texture.metal:blur_mosaic_texture (separable binomial filter, verbatim).
 // Params: w (plane width), h (plane height), size (dim along blur direction), kernel_size, mosaic, direction
-struct BlurParams { w: i32, h: i32, size: i32, kernel_size: i32, mosaic: i32, direction: i32, };
+struct BlurParams { w: i32, h: i32, size: i32, kernel_size: i32, mosaic: i32, direction: i32, blk_x0: i32, blk_y0: i32, blk_x1: i32, blk_y1: i32, };
 @group(0) @binding(0) var<storage, read>       blur_in:  array<f32>;
 @group(0) @binding(1) var<storage, read_write> blur_out: array<f32>;
 @group(0) @binding(2) var<uniform>             blur_p:   BlurParams;
 
 @compute @workgroup_size(8, 8)
 fn blur(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    if (i32(gid3.x) >= blur_p.w || i32(gid3.y) >= blur_p.h) { return; }  // exact-dispatch guard
+    let gx0 = i32(gid3.x) + blur_p.blk_x0;
+    let gy0 = i32(gid3.y) + blur_p.blk_y0;
+    if (gx0 >= blur_p.blk_x1 || gy0 >= blur_p.blk_y1) { return; }  // block-window guard
     // binomial kernel weights (truncated so removed weights contribute < 0.25%)
     var bw = array<f32, 9>(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     var kernel_size_trunc = blur_p.kernel_size;
@@ -89,8 +99,8 @@ fn blur(@builtin(global_invocation_id) gid3: vec3<u32>) {
     var total_intensity = 0.0;
     var total_weight = 0.0;
 
-    let gx = i32(gid3.x);
-    let gy = i32(gid3.y);
+    let gx = gx0;
+    let gy = gy0;
     // direction == 0: blur along x, direction == 1: blur along y
     let i0 = select(gx, gy, blur_p.direction == 1);
     let step = blur_p.mosaic;   // taps are spaced one mosaic cell apart
@@ -599,6 +609,7 @@ fn lk_grid_refine(@builtin(global_invocation_id) gid3: vec3<u32>) {
 struct WarpParams {
     in_w: i32, in_h: i32, half_tile: i32,
     n_tiles_x: i32, n_tiles_y: i32, downscale: i32,
+    blk_x0: i32, blk_y0: i32, blk_x1: i32, blk_y1: i32,
 };
 @group(0) @binding(0) var<storage, read>       warp_in:  array<f32>;
 @group(0) @binding(1) var<storage, read_write> warp_out: array<f32>;
@@ -607,9 +618,9 @@ struct WarpParams {
 
 @compute @workgroup_size(8, 8)
 fn warp_bayer(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let x = i32(gid3.x);
-    let y = i32(gid3.y);
-    if (x >= warp_p.in_w || y >= warp_p.in_h) { return; }  // exact-dispatch guard
+    let x = i32(gid3.x) + warp_p.blk_x0;
+    let y = i32(gid3.y) + warp_p.blk_y0;
+    if (x >= warp_p.blk_x1 || y >= warp_p.blk_y1) { return; }  // block-window guard
     let hts = f32(warp_p.half_tile);
 
     let x_grid = (f32(x) + 0.5) / hts - 1.0;
@@ -664,6 +675,7 @@ fn warp_bayer(@builtin(global_invocation_id) gid3: vec3<u32>) {
 struct WarpXParams {
     in_w: i32, in_h: i32, tile_width: i32,
     n_tiles_x: i32, n_tiles_y: i32, downscale: i32,
+    blk_x0: i32, blk_y0: i32, blk_x1: i32, blk_y1: i32,
 };
 @group(0) @binding(0) var<storage, read>       xw_in:   array<f32>;
 @group(0) @binding(1) var<storage, read_write> xw_out:  array<f32>;
@@ -682,9 +694,9 @@ fn xw_grid_shift(xg: i32, yg: i32) -> vec2<i32> {
 
 @compute @workgroup_size(8, 8)
 fn warp_xtrans(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let x = i32(gid3.x);
-    let y = i32(gid3.y);
-    if (x >= xw_p.in_w || y >= xw_p.in_h) { return; }  // exact-dispatch guard
+    let x = i32(gid3.x) + xw_p.blk_x0;
+    let y = i32(gid3.y) + xw_p.blk_y0;
+    if (x >= xw_p.blk_x1 || y >= xw_p.blk_y1) { return; }  // block-window guard
     let ths = xw_p.tile_width / 2;                     // tile half width, sensor px
     let span_x = f32(xw_p.in_w - xw_p.tile_width - 1);
     let span_y = f32(xw_p.in_h - xw_p.tile_width - 1);
@@ -826,7 +838,7 @@ fn align_field_rgba8(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // ========================================================= color_difference
 // Port of merge/spatial.metal:color_difference (verbatim).
 // Params: w (plane width), out_h, mosaic
-struct CdParams { w: i32, out_h: i32, mosaic: i32, };
+struct CdParams { w: i32, out_h: i32, mosaic: i32, blk_x0: i32, blk_y0: i32, blk_x1: i32, blk_y1: i32, };
 @group(0) @binding(0) var<storage, read>       cd_t1:  array<f32>;
 @group(0) @binding(1) var<storage, read>       cd_t2:  array<f32>;
 @group(0) @binding(2) var<storage, read_write> cd_out: array<f32>;
@@ -834,10 +846,12 @@ struct CdParams { w: i32, out_h: i32, mosaic: i32, };
 
 @compute @workgroup_size(8, 8)
 fn color_difference(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    if (i32(gid3.y) >= cd_p.out_h) { return; }  // exact-dispatch guard
+    let cx = i32(gid3.x) + cd_p.blk_x0;
+    let cy = i32(gid3.y) + cd_p.blk_y0;
+    if (cx >= cd_p.blk_x1 || cy >= cd_p.blk_y1) { return; }  // block-window guard (cell coords)
     var total_diff = 0.0;
-    let x0 = i32(gid3.x) * cd_p.mosaic;
-    let y0 = i32(gid3.y) * cd_p.mosaic;
+    let x0 = cx * cd_p.mosaic;
+    let y0 = cy * cd_p.mosaic;
     for (var dx = 0; dx < cd_p.mosaic; dx++) {
         for (var dy = 0; dy < cd_p.mosaic; dy++) {
             let x = x0 + dx;
@@ -845,22 +859,24 @@ fn color_difference(@builtin(global_invocation_id) gid3: vec3<u32>) {
             total_diff += abs(cd_t1[y * cd_p.w + x] - cd_t2[y * cd_p.w + x]);
         }
     }
-    cd_out[i32(gid3.y) * (cd_p.w / cd_p.mosaic) + i32(gid3.x)] = total_diff;
+    cd_out[cy * (cd_p.w / cd_p.mosaic) + cx] = total_diff;
 }
 
 // ===================================================== compute_merge_weight
 // Port of merge/spatial.metal:compute_merge_weight (verbatim; noise_sd passed
 // as a uniform scalar instead of a buffer).
 // Params: w (diff-plane width), h, noise_sd, robustness
-struct MwParams { w: i32, h: i32, noise_sd: f32, robustness: f32, };
+struct MwParams { w: i32, h: i32, noise_sd: f32, robustness: f32, blk_x0: i32, blk_y0: i32, blk_x1: i32, blk_y1: i32, };
 @group(0) @binding(0) var<storage, read>       mw_diff:   array<f32>;
 @group(0) @binding(1) var<storage, read_write> mw_weight: array<f32>;
 @group(0) @binding(2) var<uniform>             mw_p:      MwParams;
 
 @compute @workgroup_size(8, 8)
 fn compute_merge_weight(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    if (i32(gid3.x) >= mw_p.w || i32(gid3.y) >= mw_p.h) { return; }  // exact-dispatch guard
-    let i = i32(gid3.y) * mw_p.w + i32(gid3.x);
+    let x = i32(gid3.x) + mw_p.blk_x0;
+    let y = i32(gid3.y) + mw_p.blk_y0;
+    if (x >= mw_p.blk_x1 || y >= mw_p.blk_y1) { return; }  // block-window guard
+    let i = y * mw_p.w + x;
     let diff = mw_diff[i];
     var weight: f32;
     if (mw_p.robustness == 0.0) {
@@ -875,16 +891,18 @@ fn compute_merge_weight(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // ========================================================= upsample_bilinear
 // Port of texture.metal:upsample_bilinear_float (verbatim; reads clamped).
 // Params: in_w, in_h, out_w, out_h, scale_x, scale_y
-struct UpsBLParams { in_w: i32, in_h: i32, out_w: i32, out_h: i32, scale_x: f32, scale_y: f32, };
+struct UpsBLParams { in_w: i32, in_h: i32, out_w: i32, out_h: i32, scale_x: f32, scale_y: f32, blk_x0: i32, blk_y0: i32, blk_x1: i32, blk_y1: i32, };
 @group(0) @binding(0) var<storage, read>       upsbl_in:  array<f32>;
 @group(0) @binding(1) var<storage, read_write> upsbl_out: array<f32>;
 @group(0) @binding(2) var<uniform>             upsbl_p:   UpsBLParams;
 
 @compute @workgroup_size(8, 8)
 fn upsample_bilinear(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    if (i32(gid3.x) >= upsbl_p.out_w || i32(gid3.y) >= upsbl_p.out_h) { return; }  // exact-dispatch guard
-    let x = f32(i32(gid3.x)) / upsbl_p.scale_x;
-    let y = f32(i32(gid3.y)) / upsbl_p.scale_y;
+    let ox = i32(gid3.x) + upsbl_p.blk_x0;
+    let oy = i32(gid3.y) + upsbl_p.blk_y0;
+    if (ox >= upsbl_p.blk_x1 || oy >= upsbl_p.blk_y1) { return; }  // block-window guard (output coords)
+    let x = f32(ox) / upsbl_p.scale_x;
+    let y = f32(oy) / upsbl_p.scale_y;
     let epsilon = 1e-5;
     let in_w = upsbl_p.in_w;
 
@@ -913,13 +931,13 @@ fn upsample_bilinear(@builtin(global_invocation_id) gid3: vec3<u32>) {
     } else {
         i = (ceil(y) - y) * i1 + (y - floor(y)) * i2;
     }
-    upsbl_out[i32(gid3.y) * upsbl_p.out_w + i32(gid3.x)] = i;
+    upsbl_out[oy * upsbl_p.out_w + ox] = i;
 }
 
 // ======================================================= add_texture_weighted
 // Port of texture.metal:add_texture_weighted (verbatim).
 // Params: w, h
-struct AtwParams { w: i32, h: i32, };
+struct AtwParams { w: i32, h: i32, blk_x0: i32, blk_y0: i32, blk_x1: i32, blk_y1: i32, };
 @group(0) @binding(0) var<storage, read>       atw_t1: array<f32>;
 @group(0) @binding(1) var<storage, read>       atw_t2: array<f32>;
 @group(0) @binding(2) var<storage, read>       atw_wt: array<f32>;
@@ -928,8 +946,10 @@ struct AtwParams { w: i32, h: i32, };
 
 @compute @workgroup_size(8, 8)
 fn add_texture_weighted(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    if (i32(gid3.x) >= atw_p.w || i32(gid3.y) >= atw_p.h) { return; }  // exact-dispatch guard
-    let i = i32(gid3.y) * atw_p.w + i32(gid3.x);
+    let x = i32(gid3.x) + atw_p.blk_x0;
+    let y = i32(gid3.y) + atw_p.blk_y0;
+    if (x >= atw_p.blk_x1 || y >= atw_p.blk_y1) { return; }  // block-window guard
+    let i = y * atw_p.w + x;
     let intensity1 = atw_t1[i];
     let intensity2 = atw_t2[i];
     let weight = atw_wt[i];
@@ -939,22 +959,24 @@ fn add_texture_weighted(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // ================================================================ accumulate
 // Port of texture.metal:add_texture: out += in / n_textures.
 // Params: w, h, n
-struct AccParams { w: i32, h: i32, n: f32, };
+struct AccParams { w: i32, h: i32, n: f32, blk_x0: i32, blk_y0: i32, blk_x1: i32, blk_y1: i32, };
 @group(0) @binding(0) var<storage, read>       acc_in:  array<f32>;
 @group(0) @binding(1) var<storage, read_write> acc_out: array<f32>;
 @group(0) @binding(2) var<uniform>             acc_p:   AccParams;
 
 @compute @workgroup_size(8, 8)
 fn accumulate(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    if (i32(gid3.x) >= acc_p.w || i32(gid3.y) >= acc_p.h) { return; }  // exact-dispatch guard
-    let i = i32(gid3.y) * acc_p.w + i32(gid3.x);
+    let x = i32(gid3.x) + acc_p.blk_x0;
+    let y = i32(gid3.y) + acc_p.blk_y0;
+    if (x >= acc_p.blk_x1 || y >= acc_p.blk_y1) { return; }  // block-window guard
+    let i = y * acc_p.w + x;
     acc_out[i] = acc_out[i] + acc_in[i] / acc_p.n;
 }
 
 // ============================================================ convert_to_u16
 // Port of texture.metal:convert_float_to_uint16 (verbatim, with factor_16bit).
 // Params: w, h, white_level, factor_16bit, mosaic
-struct ConvParams { w: i32, h: i32, white_level: i32, factor_16bit: i32, mosaic: i32, };
+struct ConvParams { w: i32, h: i32, white_level: i32, factor_16bit: i32, mosaic: i32, blk_x0: i32, blk_y0: i32, blk_x1: i32, blk_y1: i32, };
 @group(0) @binding(0) var<storage, read>       conv_in:    array<f32>;
 @group(0) @binding(1) var<storage, read>       conv_black: array<f32>;
 @group(0) @binding(2) var<storage, read_write> conv_out:   array<u32>;
@@ -962,9 +984,9 @@ struct ConvParams { w: i32, h: i32, white_level: i32, factor_16bit: i32, mosaic:
 
 @compute @workgroup_size(8, 8)
 fn convert_to_u16(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let x = i32(gid3.x);
-    let y = i32(gid3.y);
-    if (x >= conv_p.w || y >= conv_p.h) { return; }  // exact-dispatch guard
+    let x = i32(gid3.x) + conv_p.blk_x0;
+    let y = i32(gid3.y) + conv_p.blk_y0;
+    if (x >= conv_p.blk_x1 || y >= conv_p.blk_y1) { return; }  // block-window guard
     let black_level = conv_black[u32((y % conv_p.mosaic) + conv_p.mosaic * (x % conv_p.mosaic))];
     var out_value = i32(round(f32(conv_p.factor_16bit) * (conv_in[y * conv_p.w + x] - black_level) + black_level));
     out_value = clampi(out_value, 0, min(conv_p.white_level, i32(UINT16_MAX_VAL)));
@@ -974,17 +996,19 @@ fn convert_to_u16(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // ================================================================ crop
 // Port of texture.metal:crop_texture (verbatim).
 // Params: in_w, out_w, out_h, pad_left, pad_top
-struct CropParams { in_w: i32, out_w: i32, out_h: i32, pad_left: i32, pad_top: i32, };
+struct CropParams { in_w: i32, out_w: i32, out_h: i32, pad_left: i32, pad_top: i32, blk_x0: i32, blk_y0: i32, blk_x1: i32, blk_y1: i32, };
 @group(0) @binding(0) var<storage, read>       crop_in:  array<f32>;
 @group(0) @binding(1) var<storage, read_write> crop_out: array<f32>;
 @group(0) @binding(2) var<uniform>             crop_p:   CropParams;
 
 @compute @workgroup_size(8, 8)
 fn crop(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    if (i32(gid3.x) >= crop_p.out_w || i32(gid3.y) >= crop_p.out_h) { return; }  // exact-dispatch guard
-    let x = i32(gid3.x) + crop_p.pad_left;
-    let y = i32(gid3.y) + crop_p.pad_top;
-    crop_out[i32(gid3.y) * crop_p.out_w + i32(gid3.x)] = crop_in[y * crop_p.in_w + x];
+    let ox = i32(gid3.x) + crop_p.blk_x0;
+    let oy = i32(gid3.y) + crop_p.blk_y0;
+    if (ox >= crop_p.blk_x1 || oy >= crop_p.blk_y1) { return; }  // block-window guard (output coords)
+    let x = ox + crop_p.pad_left;
+    let y = oy + crop_p.pad_top;
+    crop_out[oy * crop_p.out_w + ox] = crop_in[y * crop_p.in_w + x];
 }
 
 // ============================================================ area_pool_f32

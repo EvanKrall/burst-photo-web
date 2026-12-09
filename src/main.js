@@ -690,7 +690,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
 // zoom / noise reduction to a previous merge's context, because the region update must
 // reproduce THAT merge, not whatever the selects show when the refinement lands.
 // Returns the payload; throws on failure (callers log their own errors).
-async function computeMergedPayload({ frameIndices = null, reuse = null, overrides = null, quiet = false, cropRoi = null } = {}) {
+async function computeMergedPayload({ frameIndices = null, reuse = null, overrides = null, quiet = false, cropRoi = null, blockRect = null } = {}) {
   const indices = frameIndices && frameIndices.length >= 2
     ? frameIndices
     : loadedFrames.map((_, i) => i);
@@ -765,6 +765,10 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     searchDistance: Number(document.getElementById('searchDistance').value),
     noiseReduction: overrides?.noiseReduction ?? Number(document.getElementById('noiseReduction').value),
     dctPrior: document.getElementById('lkrPrior').checked,
+    // block-windowed merge (region updates only): same-size buffers, compute
+    // dispatched only inside the rect; pixels there are bit-identical to a
+    // full merge. Null (user merges) = full frame, exactly as before.
+    blockRect: blockRect ?? null,
   };
   // validate the reuse offer (grid presence is guaranteed — the inspection aligned
   // every frame — but stay defensive)
@@ -975,9 +979,20 @@ async function runMergedRegionUpdate(rect) {
     }
     const ctx = lastMergeContext;
     if (!ctx) return;
-    log(`Updating the Merged view in the refined region (x ${rect.x0}–${rect.x1}, y ${rect.y0}–${rect.y1}) — re-merging ${ctx.frameIndices.length} frames with the refined alignment (${ctx.algorithm})…`);
+    // Block-windowed re-merge where the operator supports it (spatial and
+    // LK-Reloaded dispatch compute only inside the rect; the payload is
+    // full-size and only the rect is patched below). Other operators keep
+    // the full re-merge. Slight expansion guards tile-boundary effects.
+    const blockSupported = ctx.plan?.merge === 'spatial-pairwise' || ctx.plan?.merge === 'lkr-hqs';
+    const blockRect = blockSupported
+      ? {
+        x0: Math.max(0, rect.x0 - 32), y0: Math.max(0, rect.y0 - 32),
+        x1: rect.x1 + 32, y1: rect.y1 + 32,
+      }
+      : null;
+    log(`Updating the Merged view in the refined region (x ${rect.x0}–${rect.x1}, y ${rect.y0}–${rect.y1}) — re-merging ${ctx.frameIndices.length} frames with the refined alignment (${ctx.algorithm})${blockRect ? ' (block-windowed)' : ''}…`);
     const t0 = performance.now();
-    const fresh = await computeMergedPayload({ frameIndices: ctx.frameIndices, reuse, overrides: ctx, quiet: true });
+    const fresh = await computeMergedPayload({ frameIndices: ctx.frameIndices, reuse, overrides: ctx, quiet: true, blockRect });
     if (!inspector || !inspector.mergedResult) return; // view disposed while re-merging
     const patched = inspector.applyMergedPatch(rect, fresh);
     log(patched

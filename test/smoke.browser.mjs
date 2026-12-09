@@ -336,6 +336,17 @@ try {
       }
       t8.identical = r8full.pixels.length === r8reuse.pixels.length && maxDelta === 0;
       t8.maxDelta = maxDelta;
+      // Block-windowed merge (region-update path): pixels inside the rect
+      // must be bit-identical to the full reuse merge.
+      const blkRect8 = { x0: 8, y0: 8, x1: 40, y1: 40 };
+      const r8block = await alignMergeSpatial(gpu, frames8, { ...opts, prealigned, blockRect: blkRect8 }, null);
+      let blkDelta = 0;
+      for (let y = blkRect8.y0; y < blkRect8.y1; y++) {
+        for (let x = blkRect8.x0; x < blkRect8.x1; x++) {
+          blkDelta = Math.max(blkDelta, Math.abs(r8full.pixels[y * W + x] - r8block.pixels[y * W + x]));
+        }
+      }
+      t8.blockMaxDelta = blkDelta;
       // grid dims must line up with what the merge derives (otherwise warpWithGrid throws)
       t8.gridDims = `${session8.tileInfo.w}×${session8.tileInfo.h}`;
 
@@ -1129,6 +1140,20 @@ try {
       let lkReuseDelta = 0;
       for (let i = 0; i < rLkFresh.pixels.length; i++) lkReuseDelta = Math.max(lkReuseDelta, Math.abs(rLkFresh.pixels[i] - rLkReuse.pixels[i]));
       t16.reuseMaxDelta = lkReuseDelta;
+      // Block-windowed merge: pixels inside the rect identical to the full reuse merge
+      const blkRectL = { x0: 8, y0: 8, x1: 40, y1: 40 };
+      const rLkBlock = await alignMergeLkr(gpu, [ref, mkFrame(2, 1)],
+        { ...lkrOpts, prealigned: gridsL, blockRect: blkRectL }, null);
+      let lkBlockDelta = 0;
+      for (let y = blkRectL.y0; y < blkRectL.y1; y++) {
+        for (let x = blkRectL.x0; x < blkRectL.x1; x++) {
+          for (let c = 0; c < 3; c++) {
+            const i = (y * W + x) * 3 + c;
+            lkBlockDelta = Math.max(lkBlockDelta, Math.abs(rLkReuse.pixels[i] - rLkBlock.pixels[i]));
+          }
+        }
+      }
+      t16.blockMaxDelta = lkBlockDelta;
       sessionL.destroy();
     }
 
@@ -1732,6 +1757,8 @@ try {
       `mean=${out.t6m.ref.mean}`);
     check('T8 reuse-merge output is pixel-identical to a full align+merge', out.t8.identical,
       `maxDelta=${out.t8.maxDelta} grid=${out.t8.gridDims} reuseMs=${out.t8.reuseMs?.toFixed(0)}`);
+    check('T8 block-windowed merge is pixel-identical inside the block',
+      out.t8.blockMaxDelta === 0, `blockMaxDelta=${out.t8.blockMaxDelta}`);
     check('T9 merged view renders developed RGB (cached across frames)',
       out.t9 && out.t9.lit > 0.1 && out.t9.colored > 0.02 && out.t9.cached,
       `lit=${((out.t9?.lit || 0) * 100).toFixed(0)}% colored=${((out.t9?.colored || 0) * 100).toFixed(0)}% cached=${out.t9?.cached} — ${(out.t9?.info || '').slice(0, 60)}`);
@@ -1855,6 +1882,8 @@ try {
       JSON.stringify(out.t16.zoom2));
     check('T16 prealigned-grid reuse ≈ fresh alignment (max delta < 4)',
       out.t16.reuseMaxDelta < 4, `maxDelta=${out.t16.reuseMaxDelta}`);
+    check('T16 block-windowed merge is pixel-identical inside the block',
+      out.t16.blockMaxDelta === 0, `blockMaxDelta=${out.t16.blockMaxDelta}`);
     console.log('T16 details:', JSON.stringify(out.t16, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
 
     // ---- X-Trans (6x6 CFA) merges (T17) ----

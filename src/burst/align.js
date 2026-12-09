@@ -137,9 +137,9 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
  * or a grid uploaded from an inspection session's retained texels). Shared by the
  * align+merge pipeline and the alignment-reuse path so the warp is defined in one place.
  */
-export function warpWithGrid(gpu, refPyramid, compPadded, align, { downscaleFactorArray, tileSizeArray }) {
+export function warpWithGrid(gpu, refPyramid, compPadded, align, { downscaleFactorArray, tileSizeArray, block = null }) {
   return warpPlane(gpu, compPadded, align,
-    alignmentGridGeometry(refPyramid[0].w, refPyramid[0].h, downscaleFactorArray, tileSizeArray));
+    { ...alignmentGridGeometry(refPyramid[0].w, refPyramid[0].h, downscaleFactorArray, tileSizeArray), block });
 }
 
 /** Warp with an explicit geometry (see alignmentGridGeometry) — used by the spatial
@@ -147,15 +147,23 @@ export function warpWithGrid(gpu, refPyramid, compPadded, align, { downscaleFact
  *  re-places the result into the per-iteration merge canvases). Bayer (downscale 2)
  *  uses the bilinear warp_bayer kernel; any other mosaic width (X-Trans 6) uses
  *  warp_xtrans — the same choice warp_texture() makes in Swift. */
-export function warpPlane(gpu, compPadded, align, { halfTile, nTilesX, nTilesY, downscale }) {
+export function warpPlane(gpu, compPadded, align, { halfTile, nTilesX, nTilesY, downscale, block = null }) {
   if (align.w !== nTilesX || align.h !== nTilesY) {
     throw new Error(`alignment grid ${align.w}×${align.h} does not match the derived tile grid ${nTilesX}×${nTilesY}`);
   }
   const out = new Plane(gpu.zeros('warped', compPadded.size), compPadded.w, compPadded.h);
+  // block window (padded coords) — only the window's pixels are computed;
+  // comp/grid reads use absolute coords, so inside the window the result
+  // is bit-identical to a full warp. Null = the full padded plane.
+  const bx0 = block ? Math.max(0, block.x0) : 0;
+  const by0 = block ? Math.max(0, block.y0) : 0;
+  const bx1 = block ? Math.min(compPadded.w, block.x1) : compPadded.w;
+  const by1 = block ? Math.min(compPadded.h, block.y1) : compPadded.h;
   gpu.dispatch(downscale === 2 ? 'warp_bayer' : 'warp_xtrans',
     [{ buffer: compPadded.buf }, { buffer: out.buf }, { buffer: align.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-       [compPadded.w, compPadded.h, halfTile, nTilesX, nTilesY, downscale]) }], groups(compPadded.w, compPadded.h));
+     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+       [compPadded.w, compPadded.h, halfTile, nTilesX, nTilesY, downscale, bx0, by0, bx1, by1]) }],
+    groups(Math.max(1, bx1 - bx0), Math.max(1, by1 - by0)));
   return out;
 }
 

@@ -22,6 +22,7 @@
 import { packUniforms } from './gpu.js';
 import {
   Plane, groups, prepareFrame, blurPlane, avgPool, crop, cropRectFn, sumToScalar,
+  clampBlockRect, blkParams,
 } from './burst/planes.js';
 import { deriveAlignmentSetup, alignmentGridGeometry } from './burst/setup.js';
 import { buildPyramid, alignTextureEx, alignTexture, warpWithGrid, warpPlane } from './burst/align.js';
@@ -81,6 +82,17 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   // texels are exactly what alignTextureEx produces, so the warp below yields
   // bit-identical results — only the pyramid search is skipped.
   const prealigned = options.prealigned ?? null;
+  // Optional block window (sensor px, unpadded): buffers stay full-size but
+  // every compute dispatch is restricted to the rect — pixels inside are
+  // bit-identical to the full merge. Used by the inspector's region update.
+  const blk = clampBlockRect(options.blockRect ?? null, W, H, mosaic);
+  // Warp/crop must cover a WIDER rect than the patch block: downstream blur
+  // passes read aligned pixels up to 2× the blur halo outside the block
+  // (pass-1 writes blk±halo reading input at blk±2·halo), and those reads
+  // must find real warped values, not the zeros outside a blk-only warp.
+  const blkWide = blk
+    ? clampBlockRect({ x0: blk.x0 - 128, y0: blk.y0 - 128, x1: blk.x1 + 128, y1: blk.y1 + 128 }, W, H, mosaic)
+    : null;
   const tAlign = performance.now();
   const frameTimings = []; // per-frame wall-clock of the three sub-stages (GPU-drained)
   for (let f = 1; f < nImages; f++) {
@@ -95,23 +107,26 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
     if (pre) {
       preBuf = gpu.storageFromData(`align-reuse-${f}`, pre.texels);
       alignedPadded = warpWithGrid(gpu, refPyramid, compPadded, new Plane(preBuf, pre.w, pre.h),
-        { downscaleFactorArray, tileSizeArray });
+        {
+          downscaleFactorArray, tileSizeArray,
+          block: blkWide ? { x0: blkWide.x0 + padX, y0: blkWide.y0 + padY, x1: blkWide.x1 + padX, y1: blkWide.y1 + padY } : null,
+        });
     } else {
       alignedPadded = alignTexture(gpu, refPyramid, compPadded, {
         nLevels, downscaleFactorArray, tileSizeArray,
         compBlackMean: Math.max(0, comp.blackLevel.reduce((a, b) => a + b, 0) / comp.blackLevel.length),
       });
     }
-    const aligned = crop(gpu, alignedPadded, padX, padY);
+    const aligned = crop(gpu, alignedPadded, padX, padY, blkWide);
     await device.queue.onSubmittedWorkDone();
     const tAligned = performance.now();
 
     // robust spatial merge (port of robust_merge): per-cell trust weight
-    const { weight } = computeSpatialWeight(gpu, spatialRef, aligned, noiseReduction);
+    const { weight } = computeSpatialWeight(gpu, spatialRef, aligned, noiseReduction, blk);
 
-    const weightUp = upsampleBilinear(gpu, weight, W, H);
-    const merged = addWeighted(gpu, refCropped, aligned, weightUp);
-    accumulate(gpu, outPlane, merged, nImages);
+    const weightUp = upsampleBilinear(gpu, weight, W, H, blk);
+    const merged = addWeighted(gpu, refCropped, aligned, weightUp, blk);
+    accumulate(gpu, outPlane, merged, nImages, blk);
 
     // free per-frame intermediates
     for (const b of [compPadded.buf, alignedPadded.buf, aligned.buf,
@@ -146,21 +161,35 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   // frame counter at its end value: caller-side frame/total progress then
   // lands on 1 instead of jumping back to the start of the stage
   onProgress?.({ stage: 'accumulate-ref', frame: nImages, total: nImages });
-  accumulate(gpu, outPlane, refCropped, nImages);
+  accumulate(gpu, outPlane, refCropped, nImages, blk);
 
   const tMerge = performance.now();
 
   // ---- finalize: float -> uint16 --------------------------------------------
   const whiteLevel = ref.whiteLevel > 0 ? ref.whiteLevel : 65535;
   const u16Plane = new Plane(gpu.zeros('out-u16', W * H * 4), W, H);
+  const convBlk = blk ?? { x0: 0, y0: 0, x1: W, y1: H };
   gpu.dispatch('convert_to_u16',
     [{ buffer: outPlane.buf }, { buffer: refBlack4 }, { buffer: u16Plane.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [W, H, whiteLevel, 1, mosaic]) }], groups(W, H));
+     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+       [W, H, whiteLevel, 1, mosaic, ...blkParams(convBlk, W, H)]) }],
+    groups(convBlk.x1 - convBlk.x0, convBlk.y1 - convBlk.y0));
 
-  const raw = await gpu.readBack(u16Plane.buf, W * H * 4);
-  const u32 = new Uint32Array(raw);
   const pixels = new Uint16Array(W * H);
-  for (let i = 0; i < pixels.length; i++) pixels[i] = u32[i];
+  if (blk) {
+    const rect = await gpu.readBackRect(u16Plane.buf, {
+      srcW: W, srcX: blk.x0, srcY: blk.y0, w: blk.x1 - blk.x0, h: blk.y1 - blk.y0, elemBytes: 4,
+    });
+    const u32 = new Uint32Array(rect);
+    const bw = blk.x1 - blk.x0;
+    for (let y = 0; y < blk.y1 - blk.y0; y++) {
+      pixels.set(u32.subarray(y * bw, (y + 1) * bw), (blk.y0 + y) * W + blk.x0);
+    }
+  } else {
+    const raw = await gpu.readBack(u16Plane.buf, W * H * 4);
+    const u32 = new Uint32Array(raw);
+    for (let i = 0; i < pixels.length; i++) pixels[i] = u32[i];
+  }
   u16Plane.buf.destroy();
   outPlane.buf.destroy();
 
@@ -178,25 +207,31 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
 // stage helpers (plane stages live in src/burst/planes.js; buildPyramid below
 // is the pyramid builder used by the alignment search in src/burst/align.js)
 
-function upsampleBilinear(gpu, plane, outW, outH) {
+function upsampleBilinear(gpu, plane, outW, outH, win = null) {
   const out = new Plane(gpu.zeros('ups-bl', outW * outH * 4), outW, outH);
+  const w = win ?? { x0: 0, y0: 0, x1: outW, y1: outH };
   gpu.dispatch('upsample_bilinear',
     [{ buffer: plane.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
-       [plane.w, plane.h, outW, outH, outW / plane.w, outH / plane.h]) }], groups(outW, outH));
+     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'i32', 'i32', 'i32', 'i32'],
+       [plane.w, plane.h, outW, outH, outW / plane.w, outH / plane.h, ...blkParams(w, outW, outH)]) }],
+    groups(w.x1 - w.x0, w.y1 - w.y0));
   return out;
 }
 
-function addWeighted(gpu, plane1, plane2, weight) {
+function addWeighted(gpu, plane1, plane2, weight, win = null) {
   const out = new Plane(gpu.zeros('add-weighted', plane1.size), plane1.w, plane1.h);
+  const w = win ?? { x0: 0, y0: 0, x1: plane1.w, y1: plane1.h };
   gpu.dispatch('add_texture_weighted',
     [{ buffer: plane1.buf }, { buffer: plane2.buf }, { buffer: weight.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32'], [plane1.w, plane1.h]) }], groups(plane1.w, plane1.h));
+     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+       [plane1.w, plane1.h, ...blkParams(w, plane1.w, plane1.h)]) }], groups(w.x1 - w.x0, w.y1 - w.y0));
   return out;
 }
 
-function accumulate(gpu, outPlane, plane, nImages) {
+function accumulate(gpu, outPlane, plane, nImages, win = null) {
+  const w = win ?? { x0: 0, y0: 0, x1: plane.w, y1: plane.h };
   gpu.dispatch('accumulate',
     [{ buffer: plane.buf }, { buffer: outPlane.buf },
-     { buffer: packUniforms(['i32', 'i32', 'f32'], [plane.w, plane.h, nImages]) }], groups(plane.w, plane.h));
+     { buffer: packUniforms(['i32', 'i32', 'f32', 'i32', 'i32', 'i32', 'i32'],
+       [plane.w, plane.h, nImages, ...blkParams(w, plane.w, plane.h)]) }], groups(w.x1 - w.x0, w.y1 - w.y0));
 }

@@ -142,6 +142,30 @@ export class GPUContext {
     staging.destroy();
     return copy;
   }
+
+  /**
+   * Read back only a rect of a row-major buffer (per-row strip copies):
+   * {srcW, srcX, srcY, w, h, elemBytes} in texels. Returns the packed rect
+   * bytes (row-major, no padding).
+   */
+  async readBackRect(buffer, { srcW, srcX, srcY, w, h, elemBytes = 4 }) {
+    const rowBytes = w * elemBytes;
+    const staging = this.device.createBuffer({
+      label: 'staging-readback-rect',
+      size: Math.max(16, aligned4(rowBytes * h)),
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const encoder = this.device.createCommandEncoder();
+    for (let y = 0; y < h; y++) {
+      encoder.copyBufferToBuffer(buffer, ((srcY + y) * srcW + srcX) * elemBytes, staging, y * rowBytes, rowBytes);
+    }
+    this.device.queue.submit([encoder.finish()]);
+    await staging.mapAsync(GPUMapMode.READ);
+    const copy = staging.getMappedRange().slice(0, rowBytes * h);
+    staging.unmap();
+    staging.destroy();
+    return copy;
+  }
 }
 
 export function aligned4(n) {

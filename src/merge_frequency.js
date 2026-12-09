@@ -158,7 +158,8 @@ function canvasChannelBlackLevels(blackLevel, mosaic, ox, oy, padX, padY) {
 function accumulate(gpu, outPlane, plane, n) {
   gpu.dispatch('accumulate',
     [{ buffer: plane.buf }, { buffer: outPlane.buf },
-     { buffer: packUniforms(['i32', 'i32', 'f32'], [plane.w, plane.h, n]) }], groups(plane.w, plane.h));
+     { buffer: packUniforms(['i32', 'i32', 'f32', 'i32', 'i32', 'i32', 'i32'],
+       [plane.w, plane.h, n, 0, 0, plane.w, plane.h]) }], groups(plane.w, plane.h));
 }
 
 // ---- main pipeline ----------------------------------------------------------
@@ -294,7 +295,8 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
   const u16Plane = new Plane(gpu.zeros('freq-u16', W * H * 4), W, H);
   gpu.dispatch('convert_to_u16',
     [{ buffer: finalPlane.buf }, { buffer: refBlack4 }, { buffer: u16Plane.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [W, H, whiteLevel, 1, mosaic]) }], groups(W, H));
+     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+       [W, H, whiteLevel, 1, mosaic, 0, 0, W, H]) }], groups(W, H));
   refBlack4.destroy();
   finalPlane.buf.destroy();
 

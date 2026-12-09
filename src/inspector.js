@@ -2531,19 +2531,24 @@ export class InspectorUI {
       const rInCss = rOutCss * this.state.brush.hardness;
       const st = this._brushStroke;
       if (st?.points?.length) {
+        // one thick polyline for the swept area (per-dab circles would leave
+        // a trail of ghost cursor outlines along the path in erase mode)
+        ctx.beginPath();
+        st.points.forEach((p, i) => {
+          const x = rect.x + p.u * rect.w, y = rect.y + p.v * rect.h;
+          if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+        });
+        ctx.lineWidth = Math.max(1, rOutCss * 2);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
         if (st.erase) {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-          ctx.lineWidth = 1;
-          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+          ctx.setLineDash([6, 4]);
         } else {
           const [tr, tg, tb] = MASK_TINTS[this.state.maskColor] ?? MASK_TINTS.red;
-          ctx.fillStyle = `rgba(${tr}, ${tg}, ${tb}, 0.45)`;
+          ctx.strokeStyle = `rgba(${tr}, ${tg}, ${tb}, 0.45)`;
         }
-        for (const p of st.points) {
-          ctx.beginPath();
-          ctx.arc(rect.x + p.u * rect.w, rect.y + p.v * rect.h, Math.max(0.5, rOutCss), 0, 2 * Math.PI);
-          if (st.erase) ctx.stroke(); else ctx.fill();
-        }
+        ctx.stroke();
         ctx.setLineDash([]);
       }
       if (this._cursor && !liveRect) {

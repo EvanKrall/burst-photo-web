@@ -239,7 +239,7 @@ export class InspectorUI {
           if (!saved || typeof saved !== 'object') return dflt;
           const num = (v, lo, hi, d) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
           return {
-            strength: num(saved.strength, 0, 6, dflt.strength),
+            strength: num(saved.strength, 0, 12, dflt.strength),
             radius: num(saved.radius, 2, 10, dflt.radius),
             band: num(saved.band, 0, 4, dflt.band),
             sigma: num(saved.sigma, 0.25, 3, dflt.sigma),

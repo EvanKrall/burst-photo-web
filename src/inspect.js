@@ -938,7 +938,18 @@ export class InspectionSession {
       // inward (~one tile per sweep in the unfavorable raster direction) — too few
       // sweeps leaves island interiors untouched even at maximum prior strength.
       // relaxRegion stops early on a changeless sweep, so converged fields stay cheap.
-      const pass1 = relaxRegion({ ...relaxOpts, initFlows, predIn, sweeps: 2 });
+      // Initialize pass 1 at the mode predictions (subject affine inside, local-median
+      // background outside) instead of the pyramid flows: starting from wild flows,
+      // a self-consistent (or mutually inconsistent) wrong patch is an ICM local
+      // minimum — every neighbor disagrees with the smooth candidate, so no single
+      // tile can move first. Starting smooth, a tile only leaves the prediction
+      // where its data term genuinely demands its own flow.
+      const initPred = new Float32Array(w * h * 2);
+      for (let i = 0; i < w * h; i++) {
+        const src = alpha[i] >= 0.5 ? predIn : predOut;
+        initPred[2 * i] = src[2 * i]; initPred[2 * i + 1] = src[2 * i + 1];
+      }
+      const pass1 = relaxRegion({ ...relaxOpts, initFlows: initPred, predIn, sweeps: 2 });
       if (!cancelled()) {
         const model2 = fitMotionModel(pass1.flows, w, h, coreIn, { seedModel });
         if (model2) predIn = evalAll(model2);

@@ -346,8 +346,9 @@ scores run inside it (instead of the subject box) whenever the mask is the
 most recently set subject: the auto-segmentation at load sets it first;
 dragging a box overrides it (box wins, crop-to-subject follows the box);
 the subject toolbar (*Box / Lasso / SlimSAM / Paint / Erase*, keys
-B/L/S/P/E) picks the editing tool: SlimSAM re-segments at a clicked point
-(on the reference frame, so warped/reference views are exact), Lasso
+B/L/S/P/E) picks the editing tool: SlimSAM previews its mask as you hover
+(decode ~60ms with the cached image embedding; click applies it — on the
+reference frame, so warped/reference views are exact), Lasso
 fills a dragged freehand outline into a mask, and Paint/Erase brush-edit
 the subject mask directly (size = hard-edged brush diameter as % of
 frame width, shown as a circular cursor) — most-

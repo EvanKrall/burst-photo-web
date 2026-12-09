@@ -259,6 +259,14 @@ export class InspectorUI {
     this._beforeBusy = false; // a before/after swap is in flight
     this._segHandle = null; // cached SlimSAM encode of the reference frame (click-to-segment)
     this._segHandleKey = null;
+    this._segHandlePromise = null; // in-flight encode (dedupe concurrent prepare calls)
+    this._segDecodeChain = null; // promise mutex serializing SlimSAM decodes (preview vs click)
+    this._segPreviewSeg = null; // hover-preview mask from the SlimSAM tool (not yet applied)
+    this._segPreviewPos = null; // frame fractions the preview was queried at
+    this._segPreviewWant = null; // latest hover position awaiting decode
+    this._segPreviewToken = 0; // bumped to invalidate in-flight preview results
+    this._segPreviewBusy = false; // the preview loop is running
+    this._tintCache = new WeakMap(); // seg object -> {color, canvas} tint renders
     this._alphaCache = null; // cached subject-α grid for the band overlay
     this._cursor = null; // last pointer position over the image {u,v} fractions (brush cursor)
     this._brushStroke = null; // in-progress paint/erase stroke {erase, alpha, mw, mh, seg, points, lastU, lastV}
@@ -696,6 +704,7 @@ export class InspectorUI {
       }
       if (!drag) {
         if (tool === 'paint' || tool === 'erase') this.drawOverlay(); // brush cursor follows
+        else if (tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v); // hover preview
         return;
       }
       if (!drag.isRoi) {
@@ -707,7 +716,8 @@ export class InspectorUI {
     }, { signal });
     overlay.addEventListener('pointerleave', () => {
       this._cursor = null;
-      if (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase') this.drawOverlay();
+      if (this.state.subjectTool === 'slimsam') { this._clearSegPreview(); this.drawOverlay(); }
+      else if (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase') this.drawOverlay();
     }, { signal });
     overlay.addEventListener('pointerup', (e) => {
       if (!drag) return;
@@ -753,6 +763,16 @@ export class InspectorUI {
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
       if (this.state.subjectTool === 'slimsam') {
+        // apply the fresh hover preview instantly when it matches the click
+        if (this._segPreviewSeg && this._segPreviewPos
+          && Math.hypot(u - this._segPreviewPos.u, v - this._segPreviewPos.v) < 0.01) {
+          const seg = this._segPreviewSeg;
+          this._clearSegPreview();
+          this.applySubjectMask(seg);
+          this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
+          this.refreshStatsBar();
+          return;
+        }
         this.segmentAt(u, v);
         return;
       }
@@ -1406,7 +1426,7 @@ export class InspectorUI {
     this.session.subjectMask = seg;
     this.state.subjectSource = 'mask';
     this.state.roiTouched = true; // user edit: block late AF-area results
-    this._maskTintEl = null;  // rebuild the overlay tint lazily
+    this._tintCache.delete(seg);  // rebuild the overlay tint lazily (seg may have been mutated in place)
     this._alphaCache = null;  // subject changed: rebuild the band α grid lazily
     if (this.state.refineMode) this.scheduleAutoRefine(); // subject changed under the tool: re-run
     if (seg.bbox) this.state.roi = { ...seg.bbox };
@@ -1654,6 +1674,7 @@ export class InspectorUI {
   setSubjectTool(tool) {
     if (!['box', 'lasso', 'slimsam', 'paint', 'erase'].includes(tool)) return;
     this.state.subjectTool = tool;
+    if (tool !== 'slimsam') this._clearSegPreview(); // hover preview belongs to the SlimSAM tool
     if (tool !== 'box' && this.state.refineMode) {
       this.state.refineMode = false;
       this.el.refine?.classList.toggle('active', false);
@@ -1823,15 +1844,88 @@ export class InspectorUI {
   async _segmentationHandle() {
     const key = `${this.session.refIdx}:${this.session.width}x${this.session.height}`;
     if (this._segHandle && this._segHandleKey === key) return this._segHandle;
-    const refFrame = this.session.framesIn[this.session.refIdx];
-    const dev = await developBayer(refFrame, { demosaic: 'half-size' });
-    const segW = 1024;
-    const segH = Math.max(1, Math.round(segW * dev.height / dev.width));
-    const small = downsampleRGBA(dev.rgba, dev.width, dev.height, segW, segH);
-    const handle = await prepareSegmentation({ rgba: small.rgba, width: segW, height: segH });
-    this._segHandle = handle;
-    this._segHandleKey = key;
-    return handle;
+    if (this._segHandlePromise?.key === key) return this._segHandlePromise.promise;
+    const promise = (async () => {
+      const refFrame = this.session.framesIn[this.session.refIdx];
+      const dev = await developBayer(refFrame, { demosaic: 'half-size' });
+      const segW = 1024;
+      const segH = Math.max(1, Math.round(segW * dev.height / dev.width));
+      const small = downsampleRGBA(dev.rgba, dev.width, dev.height, segW, segH);
+      const handle = await prepareSegmentation({ rgba: small.rgba, width: segW, height: segH });
+      this._segHandle = handle;
+      this._segHandleKey = key;
+      return handle;
+    })();
+    this._segHandlePromise = { key, promise };
+    try {
+      return await promise;
+    } finally {
+      if (this._segHandlePromise?.promise === promise) this._segHandlePromise = null;
+    }
+  }
+
+  /**
+   * Decode one SlimSAM prompt (serialized against preview decodes via a
+   * promise-chain mutex — concurrent model runs on one session are avoided).
+   * Isolated as a method so tests can stub the decoder.
+   */
+  _decodePromptLocked(handle, prompt) {
+    const run = () => decodeSegmentation(handle, prompt);
+    const p = (this._segDecodeChain ?? Promise.resolve()).then(run, run);
+    this._segDecodeChain = p.catch(() => {});
+    return p;
+  }
+
+  /** Drop the hover preview (invalidates any in-flight preview decode). */
+  _clearSegPreview() {
+    this._segPreviewToken++;
+    this._segPreviewSeg = null;
+    this._segPreviewPos = null;
+    this._segPreviewWant = null;
+  }
+
+  /**
+   * SlimSAM hover preview loop: decodes at the latest cursor position
+   * (~60-80ms per decode with the cached embedding), coalescing moves that
+   * arrive mid-decode and discarding results whose position was superseded.
+   * The preview is display-only until a click applies it.
+   */
+  async _previewSegmentAt(u, v) {
+    this._segPreviewWant = { u, v };
+    if (this._segPreviewBusy || this.aborted) return;
+    this._segPreviewBusy = true;
+    try {
+      while (this._segPreviewWant && this.state.subjectTool === 'slimsam' && !this.aborted) {
+        const myToken = this._segPreviewToken;
+        const want = this._segPreviewWant;
+        this._segPreviewWant = null;
+        if (this._segPreviewPos && this._segPreviewSeg
+          && Math.hypot(want.u - this._segPreviewPos.u, want.v - this._segPreviewPos.v) < 0.004) {
+          continue; // same spot as the showing preview
+        }
+        if (!this._segHandle) {
+          this.el.spinner.textContent = 'encoding image for SlimSAM…';
+          this.el.spinner.hidden = false;
+        }
+        const handle = await this._segmentationHandle();
+        if (!this._segHandle) { this.el.spinner.hidden = true; this.el.spinner.textContent = 'rendering…'; }
+        if (!handle || this.aborted || this.state.subjectTool !== 'slimsam') break;
+        if (myToken !== this._segPreviewToken) continue; // cleared/changed while encoding
+        const box = fixedAfBox({ x0: want.u, y0: want.v, x1: want.u, y1: want.v });
+        const seg = await this._decodePromptLocked(handle, { cx: want.u, cy: want.v, box });
+        if (this.aborted || this.state.subjectTool !== 'slimsam') break;
+        if (myToken !== this._segPreviewToken) continue; // superseded: loop picks up the newest want (or exits)
+        if (seg) {
+          this._segPreviewSeg = seg;
+          this._segPreviewPos = want;
+          this.drawOverlay();
+        }
+      }
+    } catch (err) {
+      console.warn('SlimSAM hover preview failed:', err);
+    } finally {
+      this._segPreviewBusy = false;
+    }
   }
 
   /**
@@ -1892,9 +1986,10 @@ export class InspectorUI {
     if (entry.rect) this.queueMergedRegionUpdate(entry.rect);
   }
 
-  /** Click-to-segment ("Mask subject" mode): segment the object at (u, v) on the reference frame. */
+  /** Click-to-segment (SlimSAM tool): segment the object at (u, v) on the reference frame. */
   async segmentAt(u, v) {
     if (this._segmenting || this.aborted) return;
+    this._clearSegPreview(); // the click supersedes any hover preview
     this._segmenting = true;
     const runId = (this._segmentRun = (this._segmentRun ?? 0) + 1);
     this.el.spinner.textContent = 'segmenting subject…';
@@ -1902,7 +1997,7 @@ export class InspectorUI {
     try {
       const handle = await this._segmentationHandle(); // encode once per reference frame
       const box = fixedAfBox({ x0: u, y0: v, x1: u, y1: v });
-      const seg = handle ? await decodeSegmentation(handle, { cx: u, cy: v, box }) : null;
+      const seg = handle ? await this._decodePromptLocked(handle, { cx: u, cy: v, box }) : null;
       if (this.aborted || runId !== this._segmentRun) return;
       if (!seg) {
         this.state.refineInfo = 'segmentation failed — keeping the current subject';
@@ -2403,13 +2498,13 @@ export class InspectorUI {
     if (this.el.zoomBadge.style.bottom !== badgeBottom) this.el.zoomBadge.style.bottom = badgeBottom;
   }
 
-  /** Pre-rendered tint canvas of the current subject mask (cached per mask object + color). */
-  _maskTintCanvas() {
-    const seg = this.session.subjectMask;
+  /** Pre-rendered tint canvas for a mask object (cached per object + color). */
+  _tintCanvasFor(seg) {
     const data = seg?.mask ?? seg?.data;
     if (!seg || !data || !seg.width || !seg.height) return null;
-    const color = this.state.maskColor;
-    if (this._maskTintSource === seg && this._maskTintColor === color && this._maskTintEl) return this._maskTintEl;
+    const color = this.state.maskColor === 'hide' ? 'red' : this.state.maskColor;
+    const hit = this._tintCache.get(seg);
+    if (hit && hit.color === color) return hit.canvas;
     const [tr, tg, tb] = MASK_TINTS[color] ?? MASK_TINTS.red;
     const cv = document.createElement('canvas');
     cv.width = seg.width;
@@ -2423,10 +2518,12 @@ export class InspectorUI {
       }
     }
     cctx.putImageData(img, 0, 0);
-    this._maskTintSource = seg;
-    this._maskTintColor = color;
-    this._maskTintEl = cv;
+    this._tintCache.set(seg, { color, canvas: cv });
     return cv;
+  }
+
+  _maskTintCanvas() {
+    return this._tintCanvasFor(this.session.subjectMask);
   }
 
   drawOverlay(liveRect = null, rectOverride = null) {
@@ -2453,6 +2550,29 @@ export class InspectorUI {
         ctx.globalAlpha = 0.45;
         ctx.drawImage(tint, rect.x, rect.y, rect.w, rect.h);
         ctx.restore();
+      }
+    }
+
+    // SlimSAM hover preview (SlimSAM tool only): the mask the next click
+    // would apply, lighter than the applied tint + dashed bbox
+    if (this.state.subjectTool === 'slimsam' && this._segPreviewSeg && !liveRect) {
+      const tint = this._tintCanvasFor(this._segPreviewSeg);
+      if (tint) {
+        ctx.save();
+        ctx.globalAlpha = 0.3;
+        ctx.drawImage(tint, rect.x, rect.y, rect.w, rect.h);
+        ctx.restore();
+        const b = this._segPreviewSeg.bbox;
+        if (b) {
+          const [tr, tg, tb] = MASK_TINTS[this.state.maskColor === 'hide' ? 'red' : this.state.maskColor] ?? MASK_TINTS.red;
+          ctx.save();
+          ctx.strokeStyle = `rgba(${tr}, ${tg}, ${tb}, 0.9)`;
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([6, 4]);
+          ctx.strokeRect(rect.x + b.x0 * rect.w, rect.y + b.y0 * rect.h,
+            Math.max(0, (b.x1 - b.x0) * rect.w), Math.max(0, (b.y1 - b.y0) * rect.h));
+          ctx.restore();
+        }
       }
     }
 

@@ -977,6 +977,69 @@ try {
     boxToolState.tool === 'box' && boxToolState.brushHidden && boxToolState.boxActive,
     JSON.stringify(boxToolState));
 
+  // SlimSAM hover preview (stubbed decoder): moving the cursor previews a
+  // mask at that spot; moving elsewhere updates it; clicking applies it.
+  await page.evaluate(() => {
+    const insp = window.__inspector;
+    insp._segmentationHandle = async () => ({ stub: true });
+    insp._decodePromptLocked = async (handle, prompt) => {
+      const MW = 128, MH = 128;
+      const data = new Uint8Array(MW * MH);
+      const cxp = prompt.cx * MW, cyp = prompt.cy * MH;
+      let covered = 0, minX = MW, minY = MH, maxX = -1, maxY = -1;
+      for (let y = 0; y < MH; y++) {
+        for (let x = 0; x < MW; x++) {
+          if (Math.hypot(x - cxp, y - cyp) > 24) continue;
+          data[y * MW + x] = 1;
+          covered++;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+      return {
+        mask: data, width: MW, height: MH, score: 0.9, device: 'stub',
+        coverage: covered / (MW * MH),
+        bbox: { x0: minX / MW, y0: minY / MH, x1: (maxX + 1) / MW, y1: (maxY + 1) / MH },
+        candidates: null, chosenIndex: 0,
+      };
+    };
+    document.getElementById('inspToolSlimsam').click();
+  });
+  await page.mouse.move(cx - 60, cy - 30);
+  await page.waitForFunction(() => window.__inspector._segPreviewSeg != null, { timeout: 30000 });
+  const preview1 = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const b = insp._segPreviewSeg.bbox;
+    return {
+      tool: insp.state.subjectTool,
+      pos: insp._segPreviewPos,
+      center: { u: (b.x0 + b.x1) / 2, v: (b.y0 + b.y1) / 2 },
+    };
+  });
+  check('SlimSAM hover: moving the cursor previews a mask at the cursor',
+    preview1.tool === 'slimsam'
+    && Math.abs(preview1.center.u - preview1.pos.u) < 0.05
+    && Math.abs(preview1.center.v - preview1.pos.v) < 0.05,
+    JSON.stringify(preview1));
+  await page.mouse.move(cx + 70, cy + 35);
+  await page.waitForFunction((prev) => {
+    const p = window.__inspector._segPreviewPos;
+    return p != null && Math.hypot(p.u - prev.u, p.v - prev.v) > 0.05;
+  }, { timeout: 30000 }, preview1.pos);
+  await page.mouse.down();
+  await page.mouse.up();
+  await new Promise((r) => setTimeout(r, 300));
+  const previewApplied = await page.evaluate(() => ({
+    source: window.__inspector.state.subjectSource,
+    device: window.__inspector.session.subjectMask?.device ?? null,
+  }));
+  check('SlimSAM hover: clicking applies the previewed mask',
+    previewApplied.source === 'mask' && previewApplied.device === 'stub',
+    JSON.stringify(previewApplied));
+  await page.click('#inspToolBox'); // restore the default tool for the anchor/drag tests below
+
   // gesture preview at CROPPED zoom: the crop canvas alone would reveal black
   // holder area when transform-scaled down, so a full-frame preview bitmap is
   // swapped in for the gesture (and removed again at gestureend)

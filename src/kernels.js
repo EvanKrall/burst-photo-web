@@ -448,12 +448,14 @@ fn find_best_tile_alignment(@builtin(global_invocation_id) gid3: vec3<u32>) {
 //   [best_x, best_y, best_diff, prior_diff, surface...]
 // Tile geometry matches compute_tile_differences: tile (ix, iy) at level-0 origin
 // (ix·tile/2, iy·tile/2), L1 on level 0 (the pyramid uses SSD only on coarser
-// levels), out-of-frame comparison pixels contribute the same
-// 2·FLOAT16_MIN_VAL penalty.
+// levels). Unlike compute_tile_differences, out-of-frame pixels are excluded and
+// the sum is normalized by the valid overlap (see rf_tile_l1).
 // Params: level_w, level_h, tile_size, search_dist, count, out_stride
 struct RefineParams {
     level_w: i32, level_h: i32, tile_size: i32,
     search_dist: i32, count: i32, out_stride: i32,
+    // unpadded frame rect in level-0 px (pixel centers inside it are "in frame")
+    frame_x0: f32, frame_y0: f32, frame_x1: f32, frame_y1: f32,
 };
 @group(0) @binding(0) var<storage, read>       rf_ref:    array<f32>;
 @group(0) @binding(1) var<storage, read>       rf_comp:   array<f32>;
@@ -464,26 +466,37 @@ struct RefineParams {
 @group(0) @binding(6) var<uniform>             rf_p:      RefineParams;
 
 fn rf_tile_l1(x0: i32, y0: i32, dx: i32, dy: i32) -> f32 {
+    // Overlap-normalized L1 over the UNPADDED frame: only pixels whose centers lie
+    // inside the frame rect in BOTH planes contribute, scaled to the full tile
+    // window. (compute_tile_differences penalizes out-of-frame comp pixels by
+    // ~the pixel brightness, and the padded planes otherwise let border tiles
+    // match replicated padding at wild shifts — both make the correct flow at
+    // frame edges look many times worse than an inward-shifted one, which no
+    // capped prior can overcome. The pyramid search keeps its convention; the
+    // refinement data term must not inherit it.) Zero valid overlap (padding
+    // tiles) returns a constant huge cost so the prior alone decides there.
     var diff = 0.0;
+    var count = 0.0;
     for (var dy1: i32 = 0; dy1 < rf_p.tile_size; dy1++) {
         for (var dx1: i32 = 0; dx1 < rf_p.tile_size; dx1++) {
+            let ref_cx = f32(x0 + dx1) + 0.5;
+            let ref_cy = f32(y0 + dy1) + 0.5;
+            if (ref_cx < rf_p.frame_x0 || ref_cy < rf_p.frame_y0 ||
+                ref_cx >= rf_p.frame_x1 || ref_cy >= rf_p.frame_y1) { continue; }
+            let comp_cx = ref_cx + f32(dx);
+            let comp_cy = ref_cy + f32(dy);
+            if (comp_cx < rf_p.frame_x0 || comp_cy < rf_p.frame_y0 ||
+                comp_cx >= rf_p.frame_x1 || comp_cy >= rf_p.frame_y1) { continue; }
             let ref_x = x0 + dx1;
             let ref_y = y0 + dy1;
-            let comp_x = ref_x + dx;
-            let comp_y = ref_y + dy;
-            var diff_abs: f32;
-            if (comp_x < 0 || comp_y < 0 ||
-                comp_x >= rf_p.level_w || comp_y >= rf_p.level_h) {
-                // out of frame: same large penalty as compute_tile_differences
-                diff_abs = abs(rf_ref[ref_y * rf_p.level_w + ref_x] - 2.0 * FLOAT16_MIN_VAL);
-            } else {
-                diff_abs = abs(rf_ref[ref_y * rf_p.level_w + ref_x]
-                             - rf_comp[comp_y * rf_p.level_w + comp_x]);
-            }
-            diff += diff_abs;
+            diff += abs(rf_ref[ref_y * rf_p.level_w + ref_x]
+                      - rf_comp[(ref_y + dy) * rf_p.level_w + (ref_x + dx)]);
+            count += 1.0;
         }
     }
-    return diff;
+    if (count <= 0.0) { return 1e30; }
+    let full = f32(rf_p.tile_size * rf_p.tile_size);
+    return diff * full / count;
 }
 
 @compute @workgroup_size(64, 1, 1)

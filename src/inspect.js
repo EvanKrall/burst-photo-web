@@ -577,11 +577,16 @@ export class InspectionSession {
     const centerBuf = this.gpu.storageFromData('refine-centers', centers);
     const priorBuf = this.gpu.storageFromData('refine-priors', priors);
     const outBuf = this.gpu.zeros('refine-out', count * stride * 4);
+    // unpadded frame rect in level-0 px: the cost kernel only counts pixels inside
+    // it (in both planes), so padding-border tiles carry no fake data term
+    const l0ds = this.alignmentSetup?.downscaleFactorArray?.[0] ?? this.tileInfo.downscale;
+    const fx0 = this.padX / l0ds, fy0 = this.padY / l0ds;
     this.gpu.dispatch('refine_tile_alignment',
       [{ buffer: refL0.buf }, { buffer: compL0.buf }, { buffer: tileBuf }, { buffer: centerBuf },
        { buffer: priorBuf }, { buffer: outBuf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-         [refL0.w, refL0.h, this.tileInfo.tileSize, radius, count, stride]) }],
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
+         [refL0.w, refL0.h, this.tileInfo.tileSize, radius, count, stride,
+          fx0, fy0, fx0 + this.width / l0ds, fy0 + this.height / l0ds]) }],
       [Math.ceil(count / 64), 1, 1]);
     const raw = new Float32Array(await this.gpu.readBack(outBuf, count * stride * 4));
     for (const b of [tileBuf, centerBuf, priorBuf, outBuf]) b.destroy();

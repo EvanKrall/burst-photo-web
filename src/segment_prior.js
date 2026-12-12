@@ -150,9 +150,11 @@ export function priorAlphaGrid(coverage, w, h, bandTiles) {
 // MEASURED same-side probability between adjacent tiles, independent of any
 // subject selection: pairwise motion penalties are scaled by
 // `1 - edgeProb(segment between the tile centers)` instead of the subject
-// α-based factor. Sources: SlimSAM boundary accumulation (src/segment.js
-// semanticEdgeMap) and depth-gradient edges (src/depth.js) — combineEdgeMaps
-// merges sources probabilistically (either source seeing a boundary counts).
+// α-based factor. Sources are exclusive (chosen in src/edge_prior.js):
+// SlimSAM boundary accumulation (src/segment.js semanticEdgeMap) by
+// default, or depth-gradient edges (src/depth.js) when the depth-edge
+// prior is checked. combineEdgeMaps (probabilistic union) is retained as
+// a utility but no longer used by the provider.
 
 /** Resolve an edge-map-like object ({edge|data, width, height}) to {data,width,height}, or null. */
 export function edgeMapData(edgeMap) {

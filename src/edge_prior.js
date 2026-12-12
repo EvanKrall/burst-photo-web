@@ -1,18 +1,17 @@
 // Dense edge-map provider for the 'pyramid+edgePrior' aligner and the
-// refinement pairwise weights: computes (and caches) the combined semantic
-// edge map of one frame — SlimSAM boundary accumulation, optionally fused
-// with Depth Anything v3 depth-gradient edges — from the frame's developed
-// half-size image downscaled to ≤1024 px. Any failure (model download,
-// runtime, degenerate output) yields null for that source and callers fall
-// back gracefully (combined map from whichever source succeeded, else the
-// plain pyramid search). Sources are cached separately per frame identity
-// (name + dimensions + crop origin), so toggling the depth source does not
-// recompute the SlimSAM grid; each source map is ~4 MB, caches capped.
+// refinement pairwise weights: computes (and caches) the edge map of one
+// frame from the frame's developed half-size image downscaled to ≤1024 px.
+// The source is exclusive, chosen by opts.useDepth: SlimSAM boundary
+// accumulation by default, or — when the depth-edge prior is checked —
+// Depth Anything v3 depth-gradient edges ONLY (SlimSAM is not computed in
+// that mode). Any failure (model download, runtime, degenerate output)
+// yields null and callers fall back to the plain pyramid search; there is
+// no silent cross-source fallback. Results are cached per frame identity
+// (name + dimensions + crop origin); each source map is ~4 MB, caches capped.
 
 import { developBayer } from './raw.js';
 import { downsampleRGBA } from './viz.js';
 import { prepareSegmentation, semanticEdgeMapFromHandle } from './segment.js';
-import { combineEdgeMaps } from './segment_prior.js';
 
 const samCache = new Map();   // frameKey -> Promise<samEdge|null>
 const depthCache = new Map(); // frameKey -> Promise<{edgeMap, depth}|null>
@@ -96,26 +95,28 @@ async function depthEdgeFor(frame, image, opts) {
 }
 
 /**
- * Combined dense edge map for a raw frame (developed + downscaled inside).
- * opts: {useDepth=false, depthGain=0.85, handle=null (pre-encoded SlimSAM
- * handle to reuse), onProgress({stage, ...}), cancelled()=>bool}
+ * Dense edge map for a raw frame (developed + downscaled inside), from ONE
+ * exclusive source: Depth Anything v3 when opts.useDepth, else SlimSAM.
+ * opts: {useDepth=false, handle=null (pre-encoded SlimSAM handle, SlimSAM
+ * mode only), onProgress({stage, ...}), cancelled()=>bool}
  * Returns {edge, width, height, samEdge?, depthEdge?, depth?, sources} | null.
  */
 export async function edgeMapForFrame(frame, opts = {}) {
   try {
     if (opts.cancelled?.()) return null;
     const image = await developedImage(frame);
-    const [samEdge, depthRes] = await Promise.all([
-      samEdgeFor(frame, image, opts),
-      opts.useDepth && !opts.cancelled?.()
-        ? depthEdgeFor(frame, image, opts)
-        : Promise.resolve(null),
-    ]);
+    let samEdge = null;
+    let depthRes = null;
+    if (opts.useDepth) {
+      if (!opts.cancelled?.()) depthRes = await depthEdgeFor(frame, image, opts);
+    } else {
+      samEdge = await samEdgeFor(frame, image, opts);
+    }
     const depthEdge = depthRes?.edgeMap ?? null;
     if (!samEdge && !depthEdge) return null;
-    const edge = combineEdgeMaps(samEdge, depthEdge, { gainB: opts.depthGain ?? 0.85 });
+    const base = depthEdge ?? samEdge; // mutually exclusive by construction
     return {
-      ...edge,
+      ...base,
       samEdge: samEdge ?? undefined,
       depthEdge: depthEdge ?? undefined,
       depth: depthRes?.depth ?? undefined,

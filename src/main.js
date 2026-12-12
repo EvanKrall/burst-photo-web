@@ -1312,8 +1312,8 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
   });
 }
 // Depth edges feed the same inspection alignment when the edge-prior
-// aligner is selected: toggling re-inspects (same reference) so the view
-// reflects the combined map instead of the previous source mix.
+// aligner is selected (depth-only in that mode): toggling re-inspects
+// (same reference) so the view reflects the newly selected source.
 document.getElementById('depthEdgePrior')?.addEventListener('change', () => {
   saveSettings();
   if (inspector && loadedFrames.length >= 2

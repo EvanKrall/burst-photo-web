@@ -339,7 +339,7 @@
         <label style="flex-direction:row; align-items:center;" title="Mouse wheel over the image zooms it. Uncheck to let the wheel scroll instead (pan the zoomed image / scroll the page); trackpad pinch-to-zoom always zooms either way.">Scroll wheel zooms
           <input type="checkbox" id="scrollToZoom" checked style="accent-color:#4a9eff;">
         </label>
-        <label style="flex-direction:row; align-items:center;" title="Show the Super-res merge diagnostic tabs (Contribution, Weights, Σ Weights) in the inspector. They only exist for Super-res merges, so they are hidden by default to keep the tab bar focused.">Enable debug views
+        <label style="flex-direction:row; align-items:center;" title="Show the diagnostic tabs in the inspector: the Super-res merge tabs (Contribution, Weights, Σ Weights — Super-res merges only) and the Edge prior tab (the SlimSAM/depth edge map behind the edge-prior aligner). Hidden by default to keep the tab bar focused.">Enable debug views
           <input type="checkbox" id="debugViews" style="accent-color:#4a9eff;">
         </label>
       </div>
@@ -436,6 +436,7 @@
             <button data-mode="original">Original</button>
             <button data-mode="warped">Warped</button>
             <button data-mode="reference">Reference</button>
+            <button data-mode="edgeprior" hidden title="Debug: the dense SlimSAM/depth edge map behind the motion prior — dark = object/depth boundary that alignment smoothing will not cross. Exists when the session aligned with “Pyramid + semantic edge prior”; the info line reports the sources (enable via “Enable debug views” if hidden)">Edge prior</button>
             <button data-mode="contribution" hidden title="Super-res merge: this frame's numerator Σ weight·brightness over its gathered same-color samples (exists after a Super-res merge)">Contribution</button>
             <button data-mode="weights" hidden title="Super-res merge: this frame's denominator Σ weight over its gathered same-color samples — robustness × local input-area factor (exists after a Super-res merge)">Weights</button>
             <button data-mode="sumweights" hidden title="Super-res merge: the output's total Σ weights across all frames (robustness × local input-area factor) — R/G/B imbalance here is the per-channel weight error behind RGB stripes/dots (same for every frame)">Σ Weights</button>

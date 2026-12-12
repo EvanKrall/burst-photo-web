@@ -40,7 +40,7 @@ import { developBayer } from './raw.js';
 import {
   SEG_PRIOR_CAP_FRAC, gridGeomFrom, subjectCoverageGrid, priorAlphaGrid,
   fitMotionModel, evalMotionModel, localMedianPrediction, relaxRegion,
-  tileEdgeWeights, tileCenterFractions,
+  tileEdgeWeights, tileCenterFractions, edgeMapData, sampleGridBilinear,
 } from './segment_prior.js';
 
 const WORKGROUP = 8;
@@ -2138,6 +2138,59 @@ export class InspectionSession {
     return this._srFlowWhite.white;
   }
 
+  /**
+   * Edge-prior debug view: the session's dense semantic/depth edge map as a
+   * grayscale image (dark = object/depth boundary the motion prior will not
+   * smooth across, light = one object). Frame-independent (reference-frame
+   * fractions), crop-aware like the photo views. Without an edge map (the
+   * session aligned with the plain pyramid search) renders a placeholder
+   * that says so — the absence is itself the diagnostic.
+   */
+  renderEdgePriorView(params) {
+    const outW = Math.max(1, params.outWidth || 512), outH = Math.max(1, params.outHeight || 384);
+    const rgba = new Uint8ClampedArray(outW * outH * 4);
+    const em = edgeMapData(this.edgeMap);
+    if (!em) {
+      rgba.fill(56);
+      for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
+      return {
+        bitmap: { rgba, width: outW, height: outH },
+        info: 'edge prior: no edge map on this session — align with "Pyramid + semantic edge prior" (Custom plan) to compute one',
+        crop: null,
+      };
+    }
+    const crop = params.crop || null;
+    const cx0 = crop ? crop.x : 0, cy0 = crop ? crop.y : 0;
+    const cw = crop ? crop.w : 1, ch = crop ? crop.h : 1;
+    for (let py = 0; py < outH; py++) {
+      const fy = cy0 + ((py + 0.5) / outH) * ch;
+      for (let px = 0; px < outW; px++) {
+        const fx = cx0 + ((px + 0.5) / outW) * cw;
+        const v = Math.min(1, Math.max(0, sampleGridBilinear(em.data, em.width, em.height, fx, fy)));
+        const g = Math.round(255 * (1 - Math.pow(v, 0.6)));
+        const o = (py * outW + px) * 4;
+        rgba[o] = g; rgba[o + 1] = g; rgba[o + 2] = g; rgba[o + 3] = 255;
+      }
+    }
+    if (!this.edgeMap._priorStats) {
+      let n02 = 0, n05 = 0;
+      for (let i = 0; i < em.width * em.height; i++) {
+        if (em.data[i] > 0.2) n02++;
+        if (em.data[i] > 0.5) n05++;
+      }
+      this.edgeMap._priorStats = { frac02: n02 / (em.width * em.height), frac05: n05 / (em.width * em.height) };
+    }
+    const parts = [];
+    if (this.edgeMap.samEdge) parts.push(`SlimSAM${this.edgeMap.samEdge.kept != null ? ` · ${this.edgeMap.samEdge.kept} masks` : ''}`);
+    if (this.edgeMap.depthEdge) parts.push('Depth Anything v3');
+    const st = this.edgeMap._priorStats;
+    return {
+      bitmap: { rgba, width: outW, height: outH },
+      info: `edge prior (${parts.join(' + ') || 'combined'}): ${em.width}x${em.height} · dark = object/depth boundary the motion prior will not smooth across · strong-edge pixels ${(st.frac02 * 100).toFixed(1)}% >0.2, ${(st.frac05 * 100).toFixed(2)}% >0.5`,
+      crop,
+    };
+  }
+
   async renderFrame(idx, params) {
     const f = this.frame(idx);
     switch (params.mode) {
@@ -2247,6 +2300,11 @@ export class InspectionSession {
         // super-resolution per-frame refined LK flow — what the merge actually
         // warps by (the Alignment tab shows the coarser pre-refinement match)
         return this.renderSrFlowView(idx, params);
+
+      case 'edgeprior':
+        // debug: the dense edge map behind the edge-prior aligner /
+        // refinement pairwise weights (see renderEdgePriorView)
+        return this.renderEdgePriorView(params);
 
       case 'lkr-alignment': {
         // LK-Reloaded's solver-refined motion (per-tile affine + local blocks),

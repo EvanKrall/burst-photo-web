@@ -1328,6 +1328,57 @@ try {
   });
   await new Promise((r) => setTimeout(r, 300));
 
+  // ---- Edge prior debug tab ----
+  // Gated behind debug views; with no edge map on the session it renders the
+  // explanatory placeholder, with one it renders the map (dark boundary).
+  await page.evaluate(() => window.__inspector.setDebugViews(true));
+  const edgeTabPre = await page.evaluate(() => {
+    const b = document.querySelector('[data-mode="edgeprior"]');
+    return { hidden: b.hidden, hasMap: !!window.__inspector.session.edgeMap };
+  });
+  check('Edge prior tab appears with debug views (no map on this session)',
+    edgeTabPre.hidden === false && edgeTabPre.hasMap === false, JSON.stringify(edgeTabPre));
+  await page.evaluate(() => window.__inspector.setMode('edgeprior'));
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'edgeprior' && !window.__inspector.renderBusy, { timeout: 30000 });
+  const edgeInfoNone = await page.evaluate(() =>
+    document.getElementById('inspInfoLine').textContent);
+  check('Edge prior tab without a map explains how to compute one',
+    edgeInfoNone.includes('no edge map'), edgeInfoNone.slice(0, 120));
+  await page.evaluate(() => {
+    const w = 64, h = 64;
+    const edge = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) for (const x of [31, 32, 33]) edge[y * w + x] = 1;
+    window.__inspector.session.edgeMap = {
+      edge, width: w, height: h,
+      samEdge: { edge, width: w, height: h, kept: 12 },
+      sources: { sam: true, depth: false },
+    };
+    window.__inspector.scheduleRender();
+  });
+  await page.waitForFunction(() =>
+    document.getElementById('inspInfoLine').textContent.includes('SlimSAM'), { timeout: 30000 });
+  const edgePixels = await page.evaluate(() => {
+    const c = window.__inspector.el.canvas;
+    const ctx = c.getContext('2d');
+    const d = ctx.getImageData(0, 0, c.width, c.height).data;
+    let dark = 0, light = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i] < 100) dark++;
+      if (d[i] > 200) light++;
+    }
+    return { dark, light, total: d.length / 4 };
+  });
+  check('Edge prior tab renders the synthetic boundary dark-on-light with source info',
+    edgePixels.dark > edgePixels.total * 0.02 && edgePixels.light > edgePixels.total * 0.3,
+    JSON.stringify(edgePixels));
+  await page.evaluate(() => {
+    delete window.__inspector.session.edgeMap;
+    window.__inspector.setMode('alignment');
+    window.__inspector.setDebugViews(false);
+  });
+  await new Promise((r) => setTimeout(r, 300));
+
   // ---- manual alignment refinement ("Refine alignment" mode) ----
   // The subject frame's moved block is misaligned after the pyramid search (its (8,6)
   // l0-px displacement exceeds the per-level search reach), which is exactly what the

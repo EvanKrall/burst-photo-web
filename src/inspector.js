@@ -54,11 +54,16 @@ const LKR_MODES = ['lkr-alignment', 'lkr-weights'];
 // they are hidden for every other algorithm (and read "no merge result yet"
 // until an SR merge exists).
 const SR_MODES = ['contribution', 'weights', 'sumweights', 'srflow'];
+// Edge-prior debug view: the dense SlimSAM/depth edge map the motion prior
+// consumes. Algorithm-independent (it feeds the pyramid seed of every
+// merge), so unlike the SR diagnostics it is not tied to one algorithm —
+// but still a debug view, gated the same way.
+const EDGE_PRIOR_MODES = ['edgeprior'];
 // The per-frame accumulator planes + total denominator are debug views: gated
 // behind the "Enable debug views" settings checkbox (state.debugViews), unlike
 // srflow, which stays available for SR merges like the other algorithm views.
-const DEBUG_MODES = ['contribution', 'weights', 'sumweights'];
-const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === 'merged' || m === 'sumweights'; // thumbnails keep previous mode
+const DEBUG_MODES = ['contribution', 'weights', 'sumweights', ...EDGE_PRIOR_MODES];
+const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === 'merged' || m === 'sumweights' || m === 'edgeprior'; // thumbnails keep previous mode
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 
@@ -101,7 +106,7 @@ export class InspectorUI {
    *   subject area, new merged result) — main.js refreshes the single action button
    *   (Merge / Re-process burst / Download DNG) from it. Merging itself is main.js's
    *   job now (the bottom-right action button), not this view's.
-   *   debugViews: show the gated SR diagnostic tabs (Contribution/Weights/Σ Weights).
+   *   debugViews: show the gated diagnostic tabs (Contribution/Weights/Σ Weights, Edge prior).
    *   scrollToZoom: plain mouse wheel over the image zooms (vs scrolls naturally);
    *   trackpad pinch (ctrl+wheel / gesture events) always zooms.
    *   initialMode / initialZoom / initialViewCenter: carried-over view from a
@@ -181,7 +186,7 @@ export class InspectorUI {
       selection: new Set(),
       lastClicked: 0,
       excluded: new Set(),
-      mode: (initialMode && (MODES.includes(initialMode) || SR_MODES.includes(initialMode))) ? initialMode : 'alignment', // bilinearly interpolated shift field (the warp's actual deformation): hue = direction, brightness = magnitude
+      mode: (initialMode && (MODES.includes(initialMode) || SR_MODES.includes(initialMode) || EDGE_PRIOR_MODES.includes(initialMode))) ? initialMode : 'alignment', // bilinearly interpolated shift field (the warp's actual deformation): hue = direction, brightness = magnitude
       algorithm: 'fast',   // merge algorithm the Robustness (mask) view mirrors — set by main.js
       noiseReduction: 13, // noise-reduction setting the spatial/frequency masks depend on
       alignShared: true,
@@ -1230,7 +1235,7 @@ export class InspectorUI {
         this.updateZoomBadge();
       }
     }
-    if (carried.mode && (MODES.includes(carried.mode) || SR_MODES.includes(carried.mode) || carried.mode === 'merged')) {
+    if (carried.mode && (MODES.includes(carried.mode) || SR_MODES.includes(carried.mode) || EDGE_PRIOR_MODES.includes(carried.mode) || carried.mode === 'merged')) {
       const known = this.modesForAlgorithm();
       s.mode = known.includes(carried.mode) ? carried.mode : known[0];
     }
@@ -1304,7 +1309,7 @@ export class InspectorUI {
     if (planMerge === 'lkr-hqs') algorithm = 'lkr';
     else if (planMerge === 'sr-gather') algorithm = 'sr';
     else if (planMerge) algorithm = 'fast'; // e.g. weighted-average: grid views, no solver/SR tabs
-    const known = this.mergedResult ? [...MODES, ...LKR_MODES, ...SR_MODES, 'merged'] : [...MODES, ...LKR_MODES, ...SR_MODES];
+    const known = this.mergedResult ? [...MODES, ...EDGE_PRIOR_MODES, ...LKR_MODES, ...SR_MODES, 'merged'] : [...MODES, ...EDGE_PRIOR_MODES, ...LKR_MODES, ...SR_MODES];
     let modes;
     if (algorithm === 'lkr') {
       // the LK-Reloaded views take the Alignment/Robustness positions: keep
@@ -1347,6 +1352,9 @@ export class InspectorUI {
       if (LKR_MODES.includes(b.dataset.mode)) b.hidden = !lkr;
       if (SR_MODES.includes(b.dataset.mode)) {
         b.hidden = !sr || (DEBUG_MODES.includes(b.dataset.mode) && !this.state.debugViews);
+      }
+      if (EDGE_PRIOR_MODES.includes(b.dataset.mode)) {
+        b.hidden = !this.state.debugViews;
       }
     }
     this.el.refine.hidden = lkr;   // manual refinement edits the block grids

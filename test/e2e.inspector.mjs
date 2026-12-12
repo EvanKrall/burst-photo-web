@@ -1257,6 +1257,42 @@ try {
     && Math.abs(afApplied.roi.x1 - 0.6) < 1e-9 && Math.abs(afApplied.roi.y1 - 0.6) < 1e-9,
     `roi=${JSON.stringify(afApplied.roi)}`);
 
+  // ---- edge-prior aligner toggle re-inspects immediately ----
+  // The Alignment view shows the inspection grids, so switching planAlign
+  // to/from 'pyramid+edgePrior' mid-session must re-run the inspection
+  // (same reference) rather than silently keeping the previous alignment.
+  // The edge-map provider is stubbed via the window.__edgeMapForFrame seam.
+  const hadEdgeBefore = await page.evaluate(() => !!window.__inspector.session.edgeMap);
+  await page.evaluate(() => {
+    window.__edgeMapForFrame = async () => ({
+      edge: new Float32Array(64).fill(0), width: 8, height: 8, sources: { sam: true, depth: false },
+    });
+    const ma = document.getElementById('mergeAlgorithm');
+    ma.value = 'custom'; ma.dispatchEvent(new Event('change', { bubbles: true }));
+    const pa = document.getElementById('planAlign');
+    pa.value = 'pyramid+edgePrior'; pa.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await page.waitForFunction(() => !!window.__inspector?.session?.edgeMap, { timeout: 60000 });
+  const hasEdgeAfter = await page.evaluate(() => !!window.__inspector.session.edgeMap);
+  check('edge-prior toggle re-inspects and the session carries the edge map',
+    hadEdgeBefore === false && hasEdgeAfter === true,
+    `hadEdgeBefore=${hadEdgeBefore} hasEdgeAfter=${hasEdgeAfter}`);
+  await page.evaluate(() => {
+    window.__edgeSession1 = window.__inspector.session;
+    const pa = document.getElementById('planAlign');
+    pa.value = 'pyramid'; pa.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await page.waitForFunction(() =>
+    !!window.__inspector?.session && window.__inspector.session !== window.__edgeSession1
+    && !window.__inspector.session.edgeMap, { timeout: 60000 });
+  check('toggling back to the plain pyramid re-inspects without an edge map', true);
+  await page.evaluate(() => {
+    delete window.__edgeMapForFrame;
+    const ma = document.getElementById('mergeAlgorithm');
+    ma.value = 'fast'; ma.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await new Promise((r) => setTimeout(r, 300));
+
   // ---- manual alignment refinement ("Refine alignment" mode) ----
   // The subject frame's moved block is misaligned after the pyramid search (its (8,6)
   // l0-px displacement exceeds the per-level search reach), which is exactly what the

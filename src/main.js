@@ -16,6 +16,9 @@ import { decodeRaw, cropBayerFrame, developBayer } from './raw.js';
 import { downsampleRGBA } from './viz.js';
 import { segmentSubject } from './segment.js';
 import { edgeMapForFrame } from './edge_prior.js';
+// Test seam (e2e): window.__edgeMapForFrame overrides the provider so the
+// re-inspection-on-toggle flow can be exercised without a model download.
+const computeEdgeMap = (...args) => (window.__edgeMapForFrame ?? edgeMapForFrame)(...args);
 import { detectAfAreaRoi, fixedAfBox } from './af_area.js';
 import {
   sampleFrameSharpness, analyzeReferenceSharpness, CENTRALITY_PENALTY,
@@ -392,12 +395,12 @@ function carriedInspectionState() {
 // Designate frame idx as the new reference: dispose the current inspection view
 // (freeing its GPU planes), re-align the whole burst against the new reference and
 // rebuild the view with the user's decisions carried over.
-async function redesignateReference(idx) {
+async function redesignateReference(idx, reason = 'reference change') {
   if (decoding || processing) {
     log('Still working — the reference can only be changed while the burst is idle.');
     return;
   }
-  log(`Re-aligning with frame ${String(idx).padStart(2, '0')} (${loadedFrames[idx].name}) as the reference…`);
+  log(`Re-aligning (${reason}) with frame ${String(idx).padStart(2, '0')} (${loadedFrames[idx].name}) as the reference…`);
   const carried = carriedInspectionState();
   disposeInspector();
   await runInspection(idx, carried);
@@ -562,7 +565,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       ...(edgeAligner ? {
         edgePriorProvider: async (idx) => {
           setProgress(0, 'computing semantic edge map…');
-          const m = await edgeMapForFrame(loadedFrames[idx], {
+          const m = await computeEdgeMap(loadedFrames[idx], {
             useDepth: document.getElementById('depthEdgePrior')?.checked ?? false,
             onProgress: (p) => {
               if (p?.stage === 'edge-grid' && p.total > 1) setProgress(p.points / p.total, `semantic edge map… ${p.points}/${p.total}`);
@@ -814,7 +817,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   // falls back to the plain pyramid aligner for this merge.
   let edgeMap = null;
   if (plan.align === 'pyramid+edgePrior' && !prealigned) {
-    edgeMap = await edgeMapForFrame(frames[0], {
+    edgeMap = await computeEdgeMap(frames[0], {
       useDepth: document.getElementById('depthEdgePrior')?.checked ?? false,
       onProgress: quiet ? null : (p) => {
         if (p?.stage === 'edge-grid' && p.total > 1) setProgress(p.points / p.total, `semantic edge map… ${p.points}/${p.total}`);
@@ -1286,8 +1289,31 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
       const algo = algorithmSetting();
       inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForCurrentSelectionOrNull() });
     }
+    // The Alignment view shows the INSPECTION grids: toggling the
+    // edge-prior aligner after loading must re-run the inspection (same
+    // reference, user state carried over) or the view silently keeps
+    // showing the plain-pyramid alignment. Session.edgeMap records
+    // whether the current grids were aligned with the prior.
+    if (id === 'planAlign' && inspector && loadedFrames.length >= 2) {
+      const nowEdge = document.getElementById('planAlign').value === 'pyramid+edgePrior';
+      const wasEdge = !!inspector.session.edgeMap;
+      if (nowEdge !== wasEdge) {
+        void redesignateReference(inspector.session.refIdx,
+          nowEdge ? 'semantic edge-prior aligner selected' : 'plain pyramid aligner selected');
+      }
+    }
   });
 }
+// Depth edges feed the same inspection alignment when the edge-prior
+// aligner is selected: toggling re-inspects (same reference) so the view
+// reflects the combined map instead of the previous source mix.
+document.getElementById('depthEdgePrior')?.addEventListener('change', () => {
+  saveSettings();
+  if (inspector && loadedFrames.length >= 2
+    && document.getElementById('planAlign')?.value === 'pyramid+edgePrior') {
+    void redesignateReference(inspector.session.refIdx, 'depth-edge prior toggled');
+  }
+});
 // The DCT prior changes the LK-Reloaded result: persist + refresh the button.
 document.getElementById('lkrPrior').addEventListener('change', () => {
   saveSettings();

@@ -113,7 +113,7 @@ export class InspectorUI {
    *   previous inspection (re-inspection) — applied from the FIRST render so
    *   the view neither flashes the default Alignment tab nor loses the zoom.
    */
-  constructor(session, { onMergeStateChange = null, onReferenceChange = null, onRemerge = null, debugViews = false, scrollToZoom = true, initialRoi = null, initialMode = null, initialZoom = 1, initialViewCenter = null }) {
+  constructor(session, { onMergeStateChange = null, onReferenceChange = null, onRemerge = null, debugViews = false, scrollToZoom = true, initialRoi = null, initialMode = null, initialZoom = 1, initialViewCenter = null, initialSelectedIdx = null }) {
     this.onReferenceChange = onReferenceChange;
     this.onRemerge = onRemerge;
     this.onMergeStateChange = onMergeStateChange;
@@ -182,7 +182,9 @@ export class InspectorUI {
 
     // ---- UI state (port of InspectorContentView's @State vars) ----
     this.state = {
-      selectedIdx: session.comparisonFrames()[0]?.idx ?? session.refIdx,
+      selectedIdx: (initialSelectedIdx != null && session.byIdx.has(initialSelectedIdx))
+        ? initialSelectedIdx
+        : (session.comparisonFrames()[0]?.idx ?? session.refIdx),
       selection: new Set(),
       lastClicked: 0,
       excluded: new Set(),
@@ -1186,7 +1188,9 @@ export class InspectorUI {
   /**
    * Carry user decisions over from a previous inspection view (used when the burst is
    * re-aligned against a newly designated reference): frame exclusions, subject area,
-   * mode and control settings. Selection resets to the new reference.
+   * mode and control settings. The viewed frame is preserved when the reference is
+   * unchanged (aligner/depth toggles); on an actual reference change selection
+   * resets to the new reference's first comparison frame, as before.
    */
   restoreState(carried) {
     if (!carried) return;
@@ -1234,6 +1238,16 @@ export class InspectorUI {
         }
         this.updateZoomBadge();
       }
+    }
+    if (carried.selectedIdx !== undefined && carried.refIdx === this.session.refIdx
+      && this.session.byIdx.has(carried.selectedIdx)) {
+      s.selectedIdx = carried.selectedIdx;
+      const selArr = carried.selection instanceof Set ? [...carried.selection]
+        : (Array.isArray(carried.selection) ? carried.selection : []);
+      s.selection = new Set(selArr.filter((i) => this.session.byIdx.has(i)));
+      if (!s.selection.has(s.selectedIdx)) s.selection.add(s.selectedIdx);
+      s.lastClicked = this.session.byIdx.has(carried.lastClicked) ? carried.lastClicked : carried.selectedIdx;
+      this.refreshSelection();
     }
     if (carried.mode && (MODES.includes(carried.mode) || SR_MODES.includes(carried.mode) || EDGE_PRIOR_MODES.includes(carried.mode) || carried.mode === 'merged')) {
       const known = this.modesForAlgorithm();

@@ -1262,6 +1262,14 @@ try {
   // to/from 'pyramid+edgePrior' mid-session must re-run the inspection
   // (same reference) rather than silently keeping the previous alignment.
   // The edge-map provider is stubbed via the window.__edgeMapForFrame seam.
+  // select a non-default frame first: the toggle re-inspections must keep it
+  await page.evaluate(() => {
+    const row = [...document.querySelectorAll('.insp-row')]
+      .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng');
+    row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  await new Promise((r) => setTimeout(r, 400));
+  const selBefore = await page.evaluate(() => window.__inspector.state.selectedIdx);
   const hadEdgeBefore = await page.evaluate(() => !!window.__inspector.session.edgeMap);
   await page.evaluate(() => {
     window.__edgeMapForFrame = async () => ({
@@ -1274,9 +1282,10 @@ try {
   });
   await page.waitForFunction(() => !!window.__inspector?.session?.edgeMap, { timeout: 60000 });
   const hasEdgeAfter = await page.evaluate(() => !!window.__inspector.session.edgeMap);
+  const selAfterToggle = await page.evaluate(() => window.__inspector.state.selectedIdx);
   check('edge-prior toggle re-inspects and the session carries the edge map',
-    hadEdgeBefore === false && hasEdgeAfter === true,
-    `hadEdgeBefore=${hadEdgeBefore} hasEdgeAfter=${hasEdgeAfter}`);
+    hadEdgeBefore === false && hasEdgeAfter === true && selAfterToggle === selBefore,
+    `hadEdgeBefore=${hadEdgeBefore} hasEdgeAfter=${hasEdgeAfter} selBefore=${selBefore} selAfter=${selAfterToggle}`);
   // zoom, viewport center and tab survive the re-inspection (toggle back)
   await page.evaluate(() => {
     const insp = window.__inspector;
@@ -1298,6 +1307,7 @@ try {
     zoom: window.__inspector.state.zoom,
     center: window.__inspector.viewCenterFractions(),
     mode: window.__inspector.state.mode,
+    selectedIdx: window.__inspector.state.selectedIdx,
   }));
   await page.evaluate(() => {
     window.__edgeSession1 = window.__inspector.session;
@@ -1314,13 +1324,15 @@ try {
     zoom: window.__inspector.state.zoom,
     center: window.__inspector.viewCenterFractions(),
     mode: window.__inspector.state.mode,
+    selectedIdx: window.__inspector.state.selectedIdx,
   }));
-  check('re-inspection keeps zoom, viewport center and tab',
+  check('re-inspection keeps zoom, viewport center, tab and selected frame',
     Math.abs(viewAfter.zoom - viewBefore.zoom) < 0.01
     && Math.abs(viewAfter.center.x - viewBefore.center.x) < 0.06
     && Math.abs(viewAfter.center.y - viewBefore.center.y) < 0.06
-    && viewAfter.mode === 'warped',
-    `before=${JSON.stringify(viewBefore)} after=${JSON.stringify(viewAfter)}`);
+    && viewAfter.mode === 'warped'
+    && viewAfter.selectedIdx === viewBefore.selectedIdx && viewBefore.selectedIdx === selBefore,
+    `before=${JSON.stringify(viewBefore)} after=${JSON.stringify(viewAfter)} selBefore=${selBefore}`);
   await page.evaluate(() => {
     delete window.__edgeMapForFrame;
     const ma = document.getElementById('mergeAlgorithm');

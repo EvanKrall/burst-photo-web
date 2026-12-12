@@ -391,6 +391,12 @@ function carriedInspectionState() {
     matchExposure: s.matchExposure,
     zoom: s.zoom, // keep the user's zoom (and viewport center) across re-inspection
     viewCenter: inspector.viewCenterFractions ? inspector.viewCenterFractions() : null,
+    // viewed frame: preserved across same-reference re-inspections (aligner
+    // toggles); restoreState ignores it when the reference changed
+    selectedIdx: s.selectedIdx,
+    selection: new Set(s.selection),
+    lastClicked: s.lastClicked,
+    refIdx: inspector.session.refIdx,
   };
 }
 
@@ -652,6 +658,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       initialMode: carried?.mode ?? null,
       initialZoom: carried?.zoom ?? 1,
       initialViewCenter: carried?.viewCenter ?? null,
+      initialSelectedIdx: (carried && carried.refIdx === session.refIdx) ? carried.selectedIdx : null,
       // "Make reference" re-aligns the burst against the chosen frame and rebuilds
       // this view with the user's decisions carried over
       onReferenceChange: (idx) => redesignateReference(idx),

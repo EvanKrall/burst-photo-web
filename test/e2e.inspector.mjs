@@ -1410,6 +1410,26 @@ try {
   check('Clear subject also clears the mask (not just the box/source)',
     afterClear.mask === null && afterClear.source === 'none' && afterClear.roi === null,
     JSON.stringify(afterClear));
+  // Reference vs Original must not replay each other's cached photo. With no
+  // subject the Original cache key has no shift suffix — the collision case
+  // where Reference (keyed by the selected frame) replayed the Original.
+  const sampleMode = async (mode) => {
+    await page.evaluate((m) => window.__inspector.setMode(m), mode);
+    await page.waitForFunction((m) =>
+      window.__inspector._renderedMode === m && !window.__inspector.renderBusy,
+      { timeout: 30000 }, mode);
+    return page.evaluate(() => {
+      const c = window.__inspector.el.canvas;
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      let s = 0;
+      for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] * 2 + d[i + 2] * 3;
+      return s;
+    });
+  };
+  const origSum = await sampleMode('original');
+  const refSum = await sampleMode('reference');
+  check('Reference tab shows the reference frame, not the Original cache',
+    origSum !== refSum && refSum > 0, `orig=${origSum} ref=${refSum}`);
   // restore the default centered subject box for the refinement tests
   await page.evaluate(() => window.__inspector.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }));
   await new Promise((r) => setTimeout(r, 200));

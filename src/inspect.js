@@ -1701,6 +1701,19 @@ export class InspectionSession {
    * Used by developedPhotoView and by the inspector's gesture-preview swap,
    * which needs the full-frame image without a JS box-average pass over it.
    */
+  /**
+   * Develop/photo cache key for a photo mode. Reference must NOT share
+   * Original's key space: it is keyed by the reference frame alone
+   * (`r:<refIdx>`, selection-independent), whereas Original is `p:<idx>`
+   * (+ medoid-shift suffix). Sharing `p:<idx>` made Reference replay
+   * whichever of Original/Reference was developed first.
+   */
+  _photoKey(mode, idx, dx = 0, dy = 0) {
+    if (mode === 'warped') return `w:${idx}`;
+    if (mode === 'reference') return `r:${this.refIdx}`;
+    return `p:${idx}` + (dx || dy ? `:${dx},${dy}` : '');
+  }
+
   async photoSource(mode, idx, subject) {
     if (mode === 'merged') {
       const m = this.mergedResult;
@@ -1714,7 +1727,7 @@ export class InspectionSession {
       // register by the subject medoid shift on the same display texels the Warped view uses
       [dx, dy] = this.subjectMedoidShift(idx, subject, await this.displayTexels(idx));
     }
-    const key = (mode === 'warped' ? `w:${idx}` : `p:${idx}`) + (dx || dy ? `:${dx},${dy}` : '');
+    const key = this._photoKey(mode, idx, dx, dy);
     const dev = await this.developSourceCached(key, async () => {
       if (mode === 'warped') return this.warpedBayerU16(idx);
       if (dx || dy) return this.shiftedBayerU16(idx, dx, dy);
@@ -1743,7 +1756,7 @@ export class InspectionSession {
     if (mode === 'original' && subject && !f.isRef) {
       [dx, dy] = this.subjectMedoidShift(idx, subject, this.displayTexelsCached(idx) ?? f.texels);
     }
-    const key = (mode === 'warped' ? `w:${idx}` : `p:${idx}`) + (dx || dy ? `:${dx},${dy}` : '');
+    const key = this._photoKey(mode, idx, dx, dy);
     return this._rgbCache.get(key)?.bitmap ?? null;
   }
 
@@ -1753,7 +1766,7 @@ export class InspectionSession {
       // full-frame and crop renders
       const { dev, dx, dy } = await this.photoSource(mode, idx, subject);
       const f = this.frame(idx);
-      const key = (mode === 'warped' ? `w:${idx}` : `p:${idx}`) + (dx || dy ? `:${dx},${dy}` : '');
+      const key = this._photoKey(mode, idx, dx, dy);
       if (crop) {
         // zoomed view: render only the visible region, at pane resolution — no per-size
         // caching (crop bitmaps are cheap to re-box-average from the cached source, and

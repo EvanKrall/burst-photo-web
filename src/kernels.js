@@ -243,6 +243,104 @@ fn correct_upsampling_error(@builtin(global_invocation_id) gid3: vec3<u32>) {
     }
 }
 
+// ============================================ correct_upsampling_error_prior
+// Edge-prior variant of correct_upsampling_error: identical data costs and
+// tie-breaking, plus a one-pass prior penalty for BORROWING a neighbor's
+// parent vector across a strong semantic/depth edge: candidate 1/2 (the
+// ±x/±y neighbors' vectors) pay scale·(1−w)·ρ(|f_cand − f_own|) where w is
+// the same-side weight between this tile and the source tile, ρ the usual
+// saturating exp term (flows in level px), and scale = pair_k × (cheapest
+// candidate cost). Borrowing within one object (w≈1) is free; borrowing
+// across a boundary (w≈0) must be justified by the data term. With
+// pair_k = 0 it degenerates to the plain kernel bit-exactly.
+// Params: level_w, level_h, n_tiles_x, n_tiles_y, tile_size, downscale,
+//         weight_ssd, pair_k, sigma2 (= 2σ²)
+struct CuePrParams {
+    level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
+    tile_size: i32, downscale: i32, weight_ssd: i32,
+    pair_k: f32, sigma2: f32,
+};
+@group(0) @binding(0) var<storage, read>       cuepr_ref:    array<f32>;
+@group(0) @binding(1) var<storage, read>       cuepr_comp:   array<f32>;
+@group(0) @binding(2) var<storage, read>       cuepr_prev:   array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read_write> cuepr_out:    array<vec2<i32>>;
+@group(0) @binding(4) var<storage, read>       cuepr_hw:     array<f32>;
+@group(0) @binding(5) var<storage, read>       cuepr_vw:     array<f32>;
+@group(0) @binding(6) var<uniform>             cuepr_p:      CuePrParams;
+
+fn cuepr_rho(ddx: f32, ddy: f32) -> f32 {
+    return 1.0 - exp(-(ddx * ddx + ddy * ddy) / cuepr_p.sigma2);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn correct_upsampling_error_prior(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    if (i32(gid3.x) >= cuepr_p.n_tiles_x || i32(gid3.y) >= cuepr_p.n_tiles_y) { return; }
+    let gx = i32(gid3.x);
+    let gy = i32(gid3.y);
+    let x0 = gx * cuepr_p.tile_size / 2;
+    let y0 = gy * cuepr_p.tile_size / 2;
+
+    let sx = select(1, -1, gid3.x % 2u == 0u);
+    let sy = select(1, -1, gid3.y % 2u == 0u);
+    let tx = clampi(gx + sx, 0, cuepr_p.n_tiles_x - 1);
+    let ty = clampi(gy + sy, 0, cuepr_p.n_tiles_y - 1);
+
+    let tile = gy * cuepr_p.n_tiles_x + gx;
+    let p0 = cuepr_prev[tile];
+    let p1 = cuepr_prev[gy * cuepr_p.n_tiles_x + tx];
+    let p2 = cuepr_prev[ty * cuepr_p.n_tiles_x + gx];
+    let dx0 = cuepr_p.downscale * vec3<i32>(p0.x, p1.x, p2.x);
+    let dy0 = cuepr_p.downscale * vec3<i32>(p0.y, p1.y, p2.y);
+
+    var diff = vec3<f32>(0.0, 0.0, 0.0);
+    for (var dx1 = 0; dx1 < cuepr_p.tile_size; dx1++) {
+        for (var dy1 = 0; dy1 < cuepr_p.tile_size; dy1++) {
+            let ref_tile_x = x0 + dx1;
+            let ref_tile_y = y0 + dy1;
+            let ref_v = cuepr_ref[ref_tile_y * cuepr_p.level_w + ref_tile_x];
+            for (var c = 0; c < 3; c++) {
+                let comp_tile_x = ref_tile_x + dx0[c];
+                let comp_tile_y = ref_tile_y + dy0[c];
+                var diff_abs: f32;
+                if (comp_tile_x < 0 || comp_tile_y < 0 ||
+                    comp_tile_x >= cuepr_p.level_w || comp_tile_y >= cuepr_p.level_h) {
+                    diff_abs = abs(ref_v - 2.0 * FLOAT16_MIN_VAL);
+                } else {
+                    diff_abs = abs(ref_v - cuepr_comp[comp_tile_y * cuepr_p.level_w + comp_tile_x]);
+                }
+                diff[c] += (1.0 - f32(cuepr_p.weight_ssd)) * diff_abs
+                          + f32(cuepr_p.weight_ssd) * diff_abs * diff_abs;
+            }
+        }
+    }
+
+    // prior: borrowing a neighbor vector across a strong edge costs extra
+    let dmin = min(diff[0], min(diff[1], diff[2]));
+    let scale = cuepr_p.pair_k * max(dmin, 0.0);
+    if (scale > 0.0) {
+        if (tx != gx) {
+            var wx = 1.0;
+            if (tx > gx) { wx = cuepr_hw[gy * (cuepr_p.n_tiles_x - 1) + gx]; }
+            else { wx = cuepr_hw[gy * (cuepr_p.n_tiles_x - 1) + (gx - 1)]; }
+            diff[1] += scale * (1.0 - wx) * cuepr_rho(f32(dx0[1] - dx0[0]), f32(dy0[1] - dy0[0]));
+        }
+        if (ty != gy) {
+            var wy = 1.0;
+            if (ty > gy) { wy = cuepr_vw[gy * cuepr_p.n_tiles_x + gx]; }
+            else { wy = cuepr_vw[(gy - 1) * cuepr_p.n_tiles_x + gx]; }
+            diff[2] += scale * (1.0 - wy) * cuepr_rho(f32(dx0[2] - dx0[0]), f32(dy0[2] - dy0[0]));
+        }
+    }
+
+    if (diff[0] < diff[1] && diff[0] < diff[2]) {
+        cuepr_out[tile] = p0;
+    } else if (diff[1] < diff[2]) {
+        cuepr_out[tile] = p1;
+    } else {
+        cuepr_out[tile] = p2;
+    }
+}
+
 // ================================================ compute_tile_differences
 // Port of align.metal:compute_tile_differences (generic search-distance
 // variant; the N=25 optimized kernel is an optimization we skip in the PoC).
@@ -438,15 +536,18 @@ fn find_best_tile_alignment(@builtin(global_invocation_id) gid3: vec3<u32>) {
 }
 
 // ============================================ find_best_tile_alignment_prior
-// Edge-aware variant of find_best_tile_alignment: one Jacobi ICM iteration.
-// Each tile re-picks among its 25 pyramid candidates minimizing data cost +
+// Edge-aware variant of find_best_tile_alignment: a ONE-PASS combination of
+// the compute_tile_differences data costs with the edge prior. Each tile
+// picks among its 25 pyramid candidates minimizing data cost +
 // pair_k * (tile's best data cost) * Σ_neighbors w_ij * (1 - exp(-|f_i-f_j|²/σ²))
 // where w_ij are same-side weights (1 - edge probability between the tiles,
-// host-uploaded per pyramid level) and f_j are the NEIGHBOR flows from the
-// previous iterate buffer. The host seeds with the plain independent argmin
-// and ping-pongs this kernel a few times per level — parallel boundary-
-// inward propagation, the GPU analogue of relaxRegion's sweeps. With all
-// weights 0 (or pair_k 0) it degenerates to the plain argmin bit-exactly.
+// host-uploaded per pyramid level) and f_j are the NEIGHBOR flows of the
+// corrected PARENT field (fbp_neigh, parent-level px — scaled by downscale
+// here), i.e. smoothness is measured against the already-regularized
+// coarser level rather than iterated at this level. No ICM loop: the prior
+// enters the level's cost function directly and propagates coarse→fine
+// through the parent chain. With all weights 0 (or pair_k 0) it degenerates
+// to the plain argmin bit-exactly.
 // Params: n_tiles_x, n_tiles_y, n_pos_1d, search_dist, downscale, pair_k, sigma2 (= 2σ²)
 struct FbtaPrParams {
     n_tiles_x: i32, n_tiles_y: i32, n_pos_1d: i32, search_dist: i32, downscale: i32,
@@ -491,10 +592,13 @@ fn find_best_tile_alignment_prior(@builtin(global_invocation_id) gid3: vec3<u32>
         let cy = prev.y + (i / fbp_p.n_pos_1d) - fbp_p.search_dist;
         var e = fbp_diff[tile * n_pos_2d + i];
         if (scale > 0.0) {
-            if (tx > 0) { e += fbp_pair(cx, cy, fbp_neigh[tile - 1], fbp_hw[ty * (nx - 1) + (tx - 1)], scale); }
-            if (tx + 1 < nx) { e += fbp_pair(cx, cy, fbp_neigh[tile + 1], fbp_hw[ty * (nx - 1) + tx], scale); }
-            if (ty > 0) { e += fbp_pair(cx, cy, fbp_neigh[tile - nx], fbp_vw[(ty - 1) * nx + tx], scale); }
-            if (ty + 1 < fbp_p.n_tiles_y) { e += fbp_pair(cx, cy, fbp_neigh[tile + nx], fbp_vw[ty * nx + tx], scale); }
+            // neighbor flows come from the parent field (parent-level px):
+            // scale into this level's px like the candidate center above
+            let nscale = vec2<i32>(fbp_p.downscale, fbp_p.downscale);
+            if (tx > 0) { e += fbp_pair(cx, cy, fbp_neigh[tile - 1] * nscale, fbp_hw[ty * (nx - 1) + (tx - 1)], scale); }
+            if (tx + 1 < nx) { e += fbp_pair(cx, cy, fbp_neigh[tile + 1] * nscale, fbp_hw[ty * (nx - 1) + tx], scale); }
+            if (ty > 0) { e += fbp_pair(cx, cy, fbp_neigh[tile - nx] * nscale, fbp_vw[(ty - 1) * nx + tx], scale); }
+            if (ty + 1 < fbp_p.n_tiles_y) { e += fbp_pair(cx, cy, fbp_neigh[tile + nx] * nscale, fbp_vw[ty * nx + tx], scale); }
         }
         if (e < best_e) { best_e = e; best_f = vec2<i32>(cx, cy); }
     }

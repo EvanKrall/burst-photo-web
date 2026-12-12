@@ -71,10 +71,42 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     // (see the kernel comment) — rescues tiles stranded on the wrong side of a motion
     // boundary, where the true alignment lies outside compute_tile_differences' ±2 radius
     const prevUp = new Plane(gpu.zeros('align-corrected', nTilesX * nTilesY * 8), nTilesX, nTilesY);
-    gpu.dispatch('correct_upsampling_error',
-      [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUpRaw.buf }, { buffer: prevUp.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-         [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, downscale, useSsd]) }], groups(nTilesX, nTilesY));
+
+    // Edge-prior weights for this level (shared by the upsampling correction
+    // and the candidate pick below): same-side weight per tile pair, sampled
+    // from the reference edge map between tile centers. The prior enters
+    // both cost functions directly (one pass, no ICM loop): borrowing a
+    // parent vector across a strong edge is penalized in the correction,
+    // and candidate flows are penalized against the corrected parent field.
+    const useEdgePrior = !!(edgePrior?.edgeMap && edgePrior.frame);
+    let hwBuf = null, vwBuf = null;
+    let pairK = 0, sigma2 = 2 * 1.25 * 1.25;
+    if (useEdgePrior) {
+      const { frameW, frameH, padX, padY, downscale: ds0 } = edgePrior.frame;
+      const scaleX = refPyramid[0].w / refLayer.w, scaleY = refPyramid[0].h / refLayer.h;
+      const clamp01 = (v) => Math.min(1, Math.max(0, v));
+      const fx = new Float32Array(nTilesX), fy = new Float32Array(nTilesY);
+      for (let tx = 0; tx < nTilesX; tx++) fx[tx] = clamp01((((tx + 1) * tile / 2) * scaleX * ds0 - padX) / frameW);
+      for (let ty = 0; ty < nTilesY; ty++) fy[ty] = clamp01((((ty + 1) * tile / 2) * scaleY * ds0 - padY) / frameH);
+      const { hW, vW } = tileEdgeWeights(edgePrior.edgeMap, nTilesX, nTilesY, fx, fy);
+      const strength = edgePrior.strength ?? 3;
+      const sigma = edgePrior.sigma ?? 1.25;
+      pairK = strength * SEG_PRIOR_CAP_FRAC * 0.5;
+      sigma2 = 2 * sigma * sigma;
+      hwBuf = gpu.storageFromData('edge-hw', hW);
+      vwBuf = gpu.storageFromData('edge-vw', vW);
+      gpu.dispatch('correct_upsampling_error_prior',
+        [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUpRaw.buf }, { buffer: prevUp.buf },
+         { buffer: hwBuf }, { buffer: vwBuf },
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
+           [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, downscale, useSsd, pairK, sigma2]) }],
+        groups(nTilesX, nTilesY));
+    } else {
+      gpu.dispatch('correct_upsampling_error',
+        [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUpRaw.buf }, { buffer: prevUp.buf },
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+           [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, downscale, useSsd]) }], groups(nTilesX, nTilesY));
+    }
     prevUpRaw.buf.destroy();
 
     tileDiff = new Plane(gpu.zeros('tile-diff', nTilesX * nTilesY * nPos2d * 4), nTilesX * nPos2d, nTilesY);
@@ -93,44 +125,23 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     }
 
     let curAlign = new Plane(gpu.zeros('align-cur', nTilesX * nTilesY * 8), nTilesX, nTilesY);
-    gpu.dispatch('find_best_tile_alignment',
-      [{ buffer: tileDiff.buf }, { buffer: prevUp.buf }, { buffer: curAlign.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [nTilesX, nTilesY, nPos1d, 2, downscale]) }], groups(nTilesX, nTilesY));
-
-    // Edge-aware prior (optional): Jacobi ICM iterations over this level's
-    // candidate costs with pairwise weights from the dense semantic/depth
-    // edge map — smoothing stops at object boundaries, so a wrong coarse
-    // flow cannot drag tiles across an edge into the next level, and
-    // ambiguous tiles inherit their same-object neighbors' flow. Seeded at
-    // the independent argmin above; parity with the plain search is exact
-    // when the weights are all zero.
-    if (edgePrior?.edgeMap && edgePrior.frame) {
-      const { frameW, frameH, padX, padY, downscale: ds0 } = edgePrior.frame;
-      const scaleX = refPyramid[0].w / refLayer.w, scaleY = refPyramid[0].h / refLayer.h;
-      const clamp01 = (v) => Math.min(1, Math.max(0, v));
-      const fx = new Float32Array(nTilesX), fy = new Float32Array(nTilesY);
-      for (let tx = 0; tx < nTilesX; tx++) fx[tx] = clamp01((((tx + 1) * tile / 2) * scaleX * ds0 - padX) / frameW);
-      for (let ty = 0; ty < nTilesY; ty++) fy[ty] = clamp01((((ty + 1) * tile / 2) * scaleY * ds0 - padY) / frameH);
-      const { hW, vW } = tileEdgeWeights(edgePrior.edgeMap, nTilesX, nTilesY, fx, fy);
-      const strength = edgePrior.strength ?? 3;
-      const pairK = strength * SEG_PRIOR_CAP_FRAC * 0.5;
-      const sigma = edgePrior.sigma ?? 1.25;
-      const iterations = edgePrior.iterations ?? (i === 0 ? 10 : 6);
-      const hwBuf = gpu.storageFromData('edge-hw', hW);
-      const vwBuf = gpu.storageFromData('edge-vw', vW);
-      const prUniforms = packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
-        [nTilesX, nTilesY, nPos1d, 2, downscale, pairK, 2 * sigma * sigma]);
-      for (let it = 0; it < iterations; it++) {
-        const next = new Plane(gpu.zeros('align-prior', nTilesX * nTilesY * 8), nTilesX, nTilesY);
-        gpu.dispatch('find_best_tile_alignment_prior',
-          [{ buffer: tileDiff.buf }, { buffer: prevUp.buf }, { buffer: curAlign.buf }, { buffer: next.buf },
-           { buffer: hwBuf }, { buffer: vwBuf }, { buffer: prUniforms }],
-          groups(nTilesX, nTilesY));
-        curAlign.buf.destroy();
-        curAlign = next;
-      }
-      hwBuf.destroy(); vwBuf.destroy();
+    if (useEdgePrior && i < nLevels - 1) {
+      // one-pass prior pick: candidates scored against the corrected parent
+      // field (prevUp bound as both the candidate center and the neighbor
+      // reference). Skipped at the coarsest level, where the parent field
+      // is the trivial 1x1 zero grid and would only shrink flows to zero.
+      gpu.dispatch('find_best_tile_alignment_prior',
+        [{ buffer: tileDiff.buf }, { buffer: prevUp.buf }, { buffer: prevUp.buf }, { buffer: curAlign.buf },
+         { buffer: hwBuf }, { buffer: vwBuf },
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
+           [nTilesX, nTilesY, nPos1d, 2, downscale, pairK, sigma2]) }],
+        groups(nTilesX, nTilesY));
+    } else {
+      gpu.dispatch('find_best_tile_alignment',
+        [{ buffer: tileDiff.buf }, { buffer: prevUp.buf }, { buffer: curAlign.buf },
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [nTilesX, nTilesY, nPos1d, 2, downscale]) }], groups(nTilesX, nTilesY));
     }
+    hwBuf?.destroy(); vwBuf?.destroy();
 
     if (prevAlign !== curAlign) prevAlign.buf.destroy();
     prevAlign = curAlign;
@@ -614,7 +625,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
  * must describe frames[0] (the operators' reference). Every merge operator
  * consumes these through its existing prealigned path.
  */
-export async function computeEdgePriorGrids(gpu, frames, { tileSize, searchDistance, edgeMap, strength = 3, sigma = null, iterations = null, onProgress = null }) {
+export async function computeEdgePriorGrids(gpu, frames, { tileSize, searchDistance, edgeMap, strength = 3, sigma = null, onProgress = null }) {
   if (!edgeMap) throw new Error("computeEdgePriorGrids: an edge map is required (options.edgeMap)");
   const mosaic = frames[0].mosaic ?? 2;
   const W = frames[0].width, H = frames[0].height;
@@ -628,7 +639,6 @@ export async function computeEdgePriorGrids(gpu, frames, { tileSize, searchDista
   const edgePrior = {
     edgeMap, strength,
     ...(sigma != null ? { sigma } : {}),
-    ...(iterations != null ? { iterations } : {}),
     frame: { frameW: W, frameH: H, padX, padY, downscale: downscaleFactorArray[0] },
   };
   const refPadded = await prepareFrame(gpu, frames[0], padX, padY);

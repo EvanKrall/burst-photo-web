@@ -1681,12 +1681,12 @@ try {
     {
       const { computeEdgePriorGrids } = await import('/src/burst/align.js');
       const frames22 = [mkFrame(0, 0), mkFrame(2, 1)];
-      // Edge probability 1 everywhere => all same-side weights 0 => the prior
-      // kernel degenerates to the plain argmin: grids must be bit-identical
-      // to a plain inspection of the same burst.
+      // Strength 0 => pairK 0 in BOTH prior kernels (correction + pick):
+      // the one-pass prior path degenerates to the plain search and grids
+      // must be bit-identical to a plain inspection of the same burst.
       const onesEdge = { edge: new Float32Array(W * H).fill(1), width: W, height: H };
       const gridsZero = await computeEdgePriorGrids(gpu, frames22,
-        { tileSize: opts.tileSize, searchDistance: opts.searchDistance, edgeMap: onesEdge });
+        { tileSize: opts.tileSize, searchDistance: opts.searchDistance, edgeMap: onesEdge, strength: 0 });
       const sess22 = await performInspection(gpu, frames22,
         { tileSize: opts.tileSize, searchDistance: opts.searchDistance, refIdx: 0 }, null);
       const plainTex = sess22.frameList.find((f) => f.idx === 1)?.texels;
@@ -2074,7 +2074,7 @@ try {
       console.log('T21 details:', JSON.stringify(out.t21));
     }
     if (out.t22) {
-      check('T22 edge-prior kernel: all-zero weights reproduce the plain pyramid grids bit-exactly',
+      check('T22 edge-prior kernels: strength 0 reproduces the plain pyramid grids bit-exactly',
         out.t22.zeroWeightMaxDelta === 0, `maxDelta=${out.t22.zeroWeightMaxDelta} dims=${out.t22.dims}`);
       check('T22 edge-prior search: strong boundary + strength 4 still finds the true shift',
         Math.abs(out.t22.strongMedian[0] - 1) <= 0.6 && Math.abs(out.t22.strongMedian[1] - 0.5) <= 0.6,

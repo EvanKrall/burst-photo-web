@@ -1714,6 +1714,42 @@ try {
         return v[v.length >> 1];
       };
       t22.strongMedian = [medOf(0), medOf(1)];
+
+      // T22b: align_field_rgba8 X-Trans geometry. Synthetic 16×16 grid with
+      // dx = 2·tx (brightness ramp), rendered at scale 30: under correct
+      // warp_xtrans placement (tile_width 96, centers on the normalized
+      // span of a 768px padded frame) the right edge samples tile 15
+      // (dx≈30, full saturation); under warp_bayer math at half_tile=96 the
+      // right edge would only reach tile ~7 (dx≈14, half brightness) — the
+      // "upper-left quadrant" bug this guards.
+      {
+        const GN = 16;
+        const gtex = new Int32Array(GN * GN * 2);
+        for (let ty = 0; ty < GN; ty++) for (let tx = 0; tx < GN; tx++) {
+          gtex[(ty * GN + tx) * 2] = tx * 2;
+        }
+        const gridBuf2 = gpu.storageFromData('af8-test-grid', gtex);
+        const outBuf2 = gpu.zeros('af8-test-out', 256 * 256 * 4);
+        gpu.dispatch('align_field_rgba8',
+          [{ buffer: gridBuf2 }, { buffer: outBuf2 },
+           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32'],
+             [768, 768, 256, 256, GN, GN, 96, 1, 30, 0, 0]) }],
+          [32, 32, 1]);
+        const packed2 = new Uint32Array(await gpu.readBack(outBuf2, 256 * 256 * 4));
+        outBuf2.destroy(); gridBuf2.destroy();
+        const brightAt = (ox, oy) => {
+          const v = packed2[oy * 256 + ox];
+          return Math.max(v & 255, (v >> 8) & 255, (v >> 16) & 255);
+        };
+        t22.af8Left = brightAt(2, 128);
+        t22.af8Center = brightAt(128, 128);
+        // ox=240 (sensor ~720, just inside tile 15's center): warp_xtrans
+        // averages mostly tile 15 (dx≈30 → near saturation); Bayer math at
+        // half_tile=96 would sample tile ~6.5 (dx≈13, half brightness). The
+        // extreme edge (ox=250) is dimmer by design: the nonexistent tile
+        // 16 contributes zero shift with weight, exactly as the warp does.
+        t22.af8Right = brightAt(240, 128);
+      }
     }
 
     return {
@@ -2079,6 +2115,10 @@ try {
       check('T22 edge-prior search: strong boundary + strength 4 still finds the true shift',
         Math.abs(out.t22.strongMedian[0] - 1) <= 0.6 && Math.abs(out.t22.strongMedian[1] - 0.5) <= 0.6,
         `median=${JSON.stringify(out.t22.strongMedian)}`);
+      check('T22 align-field X-Trans geometry: full grid spanned (no 2x quadrant compression)',
+        out.t22.af8Left < 40 && out.t22.af8Right > 180
+        && out.t22.af8Center > 70 && out.t22.af8Center < 190 && out.t22.af8Right > out.t22.af8Center + 40,
+        `left=${out.t22.af8Left} center=${out.t22.af8Center} right=${out.t22.af8Right}`);
       console.log('T22 details:', JSON.stringify(out.t22));
     }
   }

@@ -2370,8 +2370,9 @@ export class InspectionSession {
 
       case 'alignment': {
         // the shift field exactly as the warp applies it: each display pixel area-averages
-        // warp_bayer's bilinearly interpolated shifts (four surrounding tiles, kernel
-        // weights) over its source box, then maps the mean vector to optical-flow colors:
+        // the warp's interpolated shifts (warp_bayer bilinear / warp_xtrans normalized-span
+        // diamond weights — the kernel picks by mosaic) over its source box, then maps the
+        // mean vector to optical-flow colors:
         // hue = shift direction, brightness = magnitude (the reference's zero grid is black)
         const ti = this.tileInfo;
         const halfTile = ti.downscale === 2 ? ti.tileSize : ti.downscale * ti.tileSize;
@@ -2389,9 +2390,9 @@ export class InspectionSession {
         const out = this.gpu.zeros('align-rgba8', outW * outH * 4);
         this.gpu.dispatch('align_field_rgba8',
           [{ buffer: gridBuf }, { buffer: out },
-           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32'],
+           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32'],
              [this.width + 2 * this.padX, this.height + 2 * this.padY, outW, outH,
-              ti.w, ti.h, halfTile, params.alignmentScale, offsetX, offsetY]) }],
+              ti.w, ti.h, halfTile, ti.downscale !== 2 ? 1 : 0, params.alignmentScale, offsetX, offsetY]) }],
           groups(outW, outH));
         const packed = await this.gpu.readBack(out, outW * outH * 4);
         out.destroy();

@@ -928,31 +928,79 @@ fn warp_xtrans(@builtin(global_invocation_id) gid3: vec3<u32>) {
 }
 
 // ======================================================== align_field_rgba8
-// Visualization counterpart of warp_bayer: render the alignment grid the way the warp
-// actually applies it. Each sampled sensor pixel's shift is bilinearly interpolated from
-// the four surrounding grid nodes with warp_bayer's exact coordinates and weights
-// (x_grid = (x + 0.5)/half_tile − 1, weight = (x % half_tile + 0.5)/(2·half_tile)) —
-// area-averaged down to out_w × out_h, and packed as RGBA8 u32 (r | g<<8 | b<<16 | a<<24)
-// for a cheap readback (same conventions as diff_rgba8/gray_rgba8). Color mapping is the
-// optical-flow wheel (hue = shift direction, brightness = magnitude); 'offset' is
-// subtracted from the interpolated shift BEFORE the mapping, so the reference offset
-// (the subject medoid) renders as zero (the reference's zero grid is uniform black). Interpolation runs in level-0 px:
-// warp_bayer's per-node ×downscale distributes over the bilinear blend.
+// Visualization counterpart of warp_bayer / warp_xtrans: render the alignment
+// grid the way the warp actually applies it. Each sampled sensor pixel's shift
+// is interpolated from the surrounding grid nodes with the warp's exact
+// coordinates and weights — warp_bayer's bilinear (x_grid = (x + 0.5)/half_tile
+// − 1, weight = (x % half_tile + 0.5)/(2·half_tile)) for Bayer, and warp_xtrans's
+// normalized-span centers + diamond weights for X-Trans (xtrans=1, half_tile =
+// tile WIDTH in sensor px). The two geometries differ by a factor ~2 in node
+// pitch: applying the Bayer formula with the X-Trans tile width samples only
+// the left/top half of the grid across the whole frame. Shifts are
+// area-averaged down to out_w × out_h and packed as RGBA8 u32
+// (r | g<<8 | b<<16 | a<<24) for a cheap readback (same conventions as
+// diff_rgba8/gray_rgba8). Color mapping is the optical-flow wheel (hue = shift
+// direction, brightness = magnitude); 'offset' is subtracted from the
+// interpolated shift BEFORE the mapping, so the reference offset (the subject
+// medoid) renders as zero (the reference's zero grid is uniform black).
+// Interpolation runs in level-0 px: the warps' per-node ×downscale distributes
+// over the blend.
 // Params: in_w, in_h (padded sensor dims), out_w, out_h, n_tiles_x, n_tiles_y,
-//         half_tile (sensor px), scale, offset_x, offset_y (level-0 px)
+//         half_tile (sensor px; Bayer pitch / X-Trans tile width), xtrans,
+//         scale, offset_x, offset_y (level-0 px)
 struct Af8Params {
     in_w: i32, in_h: i32, out_w: i32, out_h: i32,
-    n_tiles_x: i32, n_tiles_y: i32, half_tile: i32,
+    n_tiles_x: i32, n_tiles_y: i32, half_tile: i32, xtrans: i32,
     scale: f32, offset_x: f32, offset_y: f32,
 };
 @group(0) @binding(0) var<storage, read>       af8_grid: array<vec2<i32>>;
 @group(0) @binding(1) var<storage, read_write> af8_out:  array<u32>;
 @group(0) @binding(2) var<uniform>             af8_p:    Af8Params;
 
+// warp_xtrans's exact math, returning the level-0 shift: tile centers on the
+// normalized span, a tile contributes only where the pixel lies inside it
+// (|dx| ≤ ths, |dy| ≤ ths) with diamond weight (tw − |dx| − |dy|)², diagonals
+// counted twice via the {⌊⌋,⌊⌋,⌈⌉,⌈⌉}×{⌊⌋,⌈⌉,⌊⌋,⌈⌉} candidate lists, and
+// out-of-grid candidates contribute shift (0,0) WITH their weight (the warp's
+// zero texture reads) — the weighted average below mirrors its intensity ratio.
+fn af8_grid_shift_xtrans(sx: i32, sy: i32) -> vec2<f32> {
+    if (af8_p.n_tiles_x <= 1 || af8_p.n_tiles_y <= 1) {
+        return vec2<f32>(af8_grid[0]);
+    }
+    let ths = af8_p.half_tile / 2;
+    let span_x = f32(af8_p.in_w - af8_p.half_tile - 1);
+    let span_y = f32(af8_p.in_h - af8_p.half_tile - 1);
+    let x1_grid = f32(sx - ths) / span_x * f32(af8_p.n_tiles_x - 1);
+    let y1_grid = f32(sy - ths) / span_y * f32(af8_p.n_tiles_y - 1);
+    var xs = array<i32, 4>(i32(floor(x1_grid)), i32(floor(x1_grid)), i32(ceil(x1_grid)), i32(ceil(x1_grid)));
+    var ys = array<i32, 4>(i32(floor(y1_grid)), i32(ceil(y1_grid)), i32(floor(y1_grid)), i32(ceil(y1_grid)));
+    var sum = vec2<f32>(0.0, 0.0);
+    var total_w = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let xg = xs[i];
+        let yg = ys[i];
+        let x0 = i32(floor(f32(ths) + f32(xg) / f32(af8_p.n_tiles_x - 1) * span_x));
+        let y0 = i32(floor(f32(ths) + f32(yg) / f32(af8_p.n_tiles_y - 1) * span_y));
+        let dx = abs(sx - x0);
+        let dy = abs(sy - y0);
+        if (dx <= ths && dy <= ths) {
+            let w = f32(af8_p.half_tile - dx - dy);
+            let cw = w * w;
+            total_w += cw;
+            if (xg >= 0 && yg >= 0 && xg < af8_p.n_tiles_x && yg < af8_p.n_tiles_y) {
+                sum += cw * vec2<f32>(af8_grid[yg * af8_p.n_tiles_x + xg]);
+            }
+        }
+    }
+    if (total_w <= 0.0) { return vec2<f32>(0.0, 0.0); }
+    return sum / total_w;
+}
+
 // Bilinear grid lookup at a padded sensor position — warp_bayer's exact math. The outer
 // border clamps stand in for the out-of-bounds zero reads WebGPU hands the warp kernel
 // past the last node (see the header note on clamped coordinates).
 fn af8_grid_shift(sx: i32, sy: i32) -> vec2<f32> {
+    if (af8_p.xtrans == 1) { return af8_grid_shift_xtrans(sx, sy); }
     let hts = f32(af8_p.half_tile);
     let x_grid = (f32(sx) + 0.5) / hts - 1.0;
     let y_grid = (f32(sy) + 0.5) / hts - 1.0;

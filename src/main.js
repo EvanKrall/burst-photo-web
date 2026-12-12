@@ -389,6 +389,8 @@ function carriedInspectionState() {
     diffShared: s.diffShared,
     diffGain: s.diffGain,
     matchExposure: s.matchExposure,
+    zoom: s.zoom, // keep the user's zoom (and viewport center) across re-inspection
+    viewCenter: inspector.viewCenterFractions ? inspector.viewCenterFractions() : null,
   };
 }
 
@@ -645,6 +647,11 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       onMergeStateChange: () => updateActionButton(),
       debugViews: document.getElementById('debugViews').checked,
       scrollToZoom: document.getElementById('scrollToZoom').checked,
+      // carried-over view (zoom/center/mode) applies from the first render —
+      // no Alignment-tab flash, no zoom reset on re-inspection
+      initialMode: carried?.mode ?? null,
+      initialZoom: carried?.zoom ?? 1,
+      initialViewCenter: carried?.viewCenter ?? null,
       // "Make reference" re-aligns the burst against the chosen frame and rebuilds
       // this view with the user's decisions carried over
       onReferenceChange: (idx) => redesignateReference(idx),

@@ -1277,6 +1277,28 @@ try {
   check('edge-prior toggle re-inspects and the session carries the edge map',
     hadEdgeBefore === false && hasEdgeAfter === true,
     `hadEdgeBefore=${hadEdgeBefore} hasEdgeAfter=${hasEdgeAfter}`);
+  // zoom, viewport center and tab survive the re-inspection (toggle back)
+  await page.evaluate(() => {
+    const insp = window.__inspector;
+    insp.setZoom(2.5);
+    insp.setMode('warped');
+  });
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy, { timeout: 30000 });
+  // pan off-center so the preserved center is meaningfully non-central
+  await page.evaluate(() => {
+    const wrap = window.__inspector.el.imageWrap;
+    wrap.scrollLeft += 120; wrap.scrollTop += 80;
+    wrap.dispatchEvent(new Event('scroll', { bubbles: true }));
+  });
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy, { timeout: 30000 });
+  await new Promise((r) => setTimeout(r, 300));
+  const viewBefore = await page.evaluate(() => ({
+    zoom: window.__inspector.state.zoom,
+    center: window.__inspector.viewCenterFractions(),
+    mode: window.__inspector.state.mode,
+  }));
   await page.evaluate(() => {
     window.__edgeSession1 = window.__inspector.session;
     const pa = document.getElementById('planAlign');
@@ -1286,6 +1308,19 @@ try {
     !!window.__inspector?.session && window.__inspector.session !== window.__edgeSession1
     && !window.__inspector.session.edgeMap, { timeout: 60000 });
   check('toggling back to the plain pyramid re-inspects without an edge map', true);
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy, { timeout: 30000 });
+  const viewAfter = await page.evaluate(() => ({
+    zoom: window.__inspector.state.zoom,
+    center: window.__inspector.viewCenterFractions(),
+    mode: window.__inspector.state.mode,
+  }));
+  check('re-inspection keeps zoom, viewport center and tab',
+    Math.abs(viewAfter.zoom - viewBefore.zoom) < 0.01
+    && Math.abs(viewAfter.center.x - viewBefore.center.x) < 0.06
+    && Math.abs(viewAfter.center.y - viewBefore.center.y) < 0.06
+    && viewAfter.mode === 'warped',
+    `before=${JSON.stringify(viewBefore)} after=${JSON.stringify(viewAfter)}`);
   await page.evaluate(() => {
     delete window.__edgeMapForFrame;
     const ma = document.getElementById('mergeAlgorithm');

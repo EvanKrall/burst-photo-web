@@ -104,8 +104,11 @@ export class InspectorUI {
    *   debugViews: show the gated SR diagnostic tabs (Contribution/Weights/Σ Weights).
    *   scrollToZoom: plain mouse wheel over the image zooms (vs scrolls naturally);
    *   trackpad pinch (ctrl+wheel / gesture events) always zooms.
+   *   initialMode / initialZoom / initialViewCenter: carried-over view from a
+   *   previous inspection (re-inspection) — applied from the FIRST render so
+   *   the view neither flashes the default Alignment tab nor loses the zoom.
    */
-  constructor(session, { onMergeStateChange = null, onReferenceChange = null, onRemerge = null, debugViews = false, scrollToZoom = true, initialRoi = null }) {
+  constructor(session, { onMergeStateChange = null, onReferenceChange = null, onRemerge = null, debugViews = false, scrollToZoom = true, initialRoi = null, initialMode = null, initialZoom = 1, initialViewCenter = null }) {
     this.onReferenceChange = onReferenceChange;
     this.onRemerge = onRemerge;
     this.onMergeStateChange = onMergeStateChange;
@@ -178,7 +181,7 @@ export class InspectorUI {
       selection: new Set(),
       lastClicked: 0,
       excluded: new Set(),
-      mode: 'alignment', // bilinearly interpolated shift field (the warp's actual deformation): hue = direction, brightness = magnitude
+      mode: (initialMode && (MODES.includes(initialMode) || SR_MODES.includes(initialMode))) ? initialMode : 'alignment', // bilinearly interpolated shift field (the warp's actual deformation): hue = direction, brightness = magnitude
       algorithm: 'fast',   // merge algorithm the Robustness (mask) view mirrors — set by main.js
       noiseReduction: 13, // noise-reduction setting the spatial/frequency masks depend on
       alignShared: true,
@@ -199,7 +202,7 @@ export class InspectorUI {
       roi: (session.subjectMask?.bbox ? { ...session.subjectMask.bbox } : null) || initialRoi || { x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }, // default subject area: centered half
       roiTouched: false, // set once the user edits the area themselves (blocks late AF-area results)
       sortMode: 0,
-      zoom: 1,
+      zoom: Number.isFinite(initialZoom) ? clamp(initialZoom, 1, 64) : 1,
       renderedInfo: '',
       refineInfo: null, // manual refinement progress/result (survives re-renders)
       refineMode: false, // "Refine alignment" toggle: clicks re-align the subject
@@ -286,6 +289,12 @@ export class InspectorUI {
     this._renderedMode = null;   // mode of the last completed render
     this._renderedCrop = null;   // normalized crop of the last render (null = full frame)
     this._lastFullDims = null;   // bitmap dims of the last full (non-crop) render
+    // carried-over viewport center to restore after the first render (re-inspection)
+    this._restoreView = (initialViewCenter && Number.isFinite(initialViewCenter.x) && Number.isFinite(initialViewCenter.y))
+      ? { x: clamp(initialViewCenter.x, 0, 1), y: clamp(initialViewCenter.y, 0, 1) } : null;
+    // pre-seed the fit scale from the pane target so zoomed-crop geometry is
+    // valid before the first bitmap lands (recomputed on dims change anyway)
+    this.baseScale = this.baseScaleFor(this.renderTargetSize());
 
     this.rows = new Map(); // idx -> row element
     this.thumbs = new Map(); // idx -> ImageBitmap-ish {rgba, width, height}
@@ -1202,6 +1211,24 @@ export class InspectorUI {
       this.el.diffGainLabel.textContent = `gain ${s.diffGain.toFixed(1)}`;
       this.el.matchExposure.checked = s.matchExposure;
       this.el.diffShared.disabled = !s.matchExposure;
+    }
+    if (carried.zoom !== undefined || carried.viewCenter) {
+      const z = clamp(Number(carried.zoom) || 1, 1, 64);
+      const center = (carried.viewCenter && Number.isFinite(carried.viewCenter.x) && Number.isFinite(carried.viewCenter.y))
+        ? { x: clamp(carried.viewCenter.x, 0, 1), y: clamp(carried.viewCenter.y, 0, 1) } : null;
+      const alreadyRestoring = !!this._restoreView && !!center
+        && Math.abs(this._restoreView.x - center.x) < 1e-9 && Math.abs(this._restoreView.y - center.y) < 1e-9;
+      if (!alreadyRestoring && (z !== s.zoom || center)) {
+        s.zoom = z;
+        if (this.currentBitmap) {
+          this.setZoom(z);
+          if (center) this._centerViewAt(center);
+          this._restoreView = null;
+        } else if (center) {
+          this._restoreView = center; // applied by the first render (see pumpRenders)
+        }
+        this.updateZoomBadge();
+      }
     }
     if (carried.mode && (MODES.includes(carried.mode) || SR_MODES.includes(carried.mode) || carried.mode === 'merged')) {
       const known = this.modesForAlgorithm();
@@ -2475,6 +2502,26 @@ export class InspectorUI {
     return this.baseScale * this.state.zoom;
   }
 
+  /** Content point (image fractions 0..1) currently at the viewport center. */
+  viewCenterFractions() {
+    const wrap = this.el.imageWrap, holder = this.el.holder;
+    const full = this.fullCssSize();
+    if (!(full.w > 0 && full.h > 0)) return { x: 0.5, y: 0.5 };
+    return {
+      x: clamp((wrap.scrollLeft + wrap.clientWidth / 2 - holder.offsetLeft) / full.w, 0, 1),
+      y: clamp((wrap.scrollTop + wrap.clientHeight / 2 - holder.offsetTop) / full.h, 0, 1),
+    };
+  }
+
+  /** Scroll so the given content point (image fractions) sits at the viewport center. */
+  _centerViewAt(center) {
+    if (!center) return;
+    const wrap = this.el.imageWrap, holder = this.el.holder;
+    const full = this.fullCssSize();
+    wrap.scrollLeft = clamp(center.x, 0, 1) * full.w + holder.offsetLeft - wrap.clientWidth / 2;
+    wrap.scrollTop = clamp(center.y, 0, 1) * full.h + holder.offsetTop - wrap.clientHeight / 2;
+  }
+
   overlayPos(e) {
     const r = this.el.overlay.getBoundingClientRect();
     const wrap = this.el.imageWrap;
@@ -2895,10 +2942,21 @@ export class InspectorUI {
       // coordinates (nonzero on an axis the image still fits and is centered on —
       // there the scroll is 0 and the fractions clamp to the full extent, as before)
       const ox = this.el.holder.offsetLeft, oy = this.el.holder.offsetTop;
-      const x0 = clamp((wrap.scrollLeft - ox) / full.w, 0, 1);
-      const y0 = clamp((wrap.scrollTop - oy) / full.h, 0, 1);
-      const x1 = clamp((wrap.scrollLeft - ox + wrap.clientWidth) / full.w, 0, 1);
-      const y1 = clamp((wrap.scrollTop - oy + wrap.clientHeight) / full.h, 0, 1);
+      let x0 = clamp((wrap.scrollLeft - ox) / full.w, 0, 1);
+      let y0 = clamp((wrap.scrollTop - oy) / full.h, 0, 1);
+      let x1 = clamp((wrap.scrollLeft - ox + wrap.clientWidth) / full.w, 0, 1);
+      let y1 = clamp((wrap.scrollTop - oy + wrap.clientHeight) / full.h, 0, 1);
+      // re-inspection restore: the scroll position is still the fresh-view
+      // default (top-left), so center the crop on the carried-over point
+      // instead — the first paint already shows the restored region.
+      if (this._restoreView) {
+        const vw = wrap.clientWidth / full.w, vh = wrap.clientHeight / full.h;
+        if (vw > 0 && vw < 1 && vh > 0 && vh < 1) {
+          x0 = clamp(this._restoreView.x - vw / 2, 0, 1 - vw);
+          y0 = clamp(this._restoreView.y - vh / 2, 0, 1 - vh);
+          x1 = x0 + vw; y1 = y0 + vh;
+        }
+      }
       if (x1 - x0 > 0.01 && y1 - y0 > 0.01) {
         crop = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -2972,6 +3030,10 @@ export class InspectorUI {
         const cx = wrap.scrollLeft + wrap.clientWidth / 2 - holder.offsetLeft;
         const cy = wrap.scrollTop + wrap.clientHeight / 2 - holder.offsetTop;
         centerFrac = { x: clamp(cx / full.w, 0, 1), y: clamp(cy / full.h, 0, 1) };
+      } else if (modeChanged && this._restoreView) {
+        // first render of a re-inspected view: restore the carried-over
+        // viewport center instead of defaulting to the image center
+        centerFrac = { ...this._restoreView };
       }
       this._renderedCrop = crop || null;
       this.currentBitmap = bitmap;
@@ -3014,9 +3076,12 @@ export class InspectorUI {
         const full = this.fullCssSize();
         wrap.scrollLeft = f.x * full.w + holder.offsetLeft - wrap.clientWidth / 2;
         wrap.scrollTop = f.y * full.h + holder.offsetTop - wrap.clientHeight / 2;
+        const restoredView = this._restoreView;
+        this._restoreView = null;
         // a crop render was computed from the pre-switch scroll position — re-crop around
-        // the restored point (one cheap pane-sized render)
-        if (crop) this.scheduleRender();
+        // the restored point (one cheap pane-sized render); likewise the first
+        // render of a restored view may have been computed full-frame
+        if (crop || restoredView) this.scheduleRender();
       }
       this.drawOverlay();
       this.refreshStatsBar();

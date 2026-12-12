@@ -169,6 +169,8 @@ export class InspectorUI {
       segUndo: $('inspSegUndo'),
       segBefore: $('inspSegBefore'),
       segAfter: $('inspSegAfter'),
+      segRun: $('inspSegRun'),
+      autoRefineOnSelect: $('inspAutoRefineOnSelect'),
       subjectTools: $('inspSubjectTools'),
       brushWrap: $('inspBrushWrap'),
       brushSize: $('inspBrushSize'),
@@ -256,6 +258,12 @@ export class InspectorUI {
             showBand: !!saved.showBand,
           };
         } catch { return dflt; }
+      })(),
+      // "refine automatically when selection changes" (panel checkbox, persisted):
+      // finishing a selection (box/lasso/paint/SlimSAM) runs the refinement on
+      // it and then clears the subject/mask. Default off.
+      autoRefineOnSelect: (() => {
+        try { return localStorage.getItem('bpw.autoRefineOnSelect') === '1'; } catch { return false; }
       })(),
       cropMerge: false, // "Crop to subject": merge only the subject area (needs a box)
     };
@@ -624,6 +632,15 @@ export class InspectorUI {
     el.segUndo?.addEventListener('click', () => { this.undoRefine(); }, { signal });
     el.segBefore?.addEventListener('click', () => { this.setRefineBeforeView(true); }, { signal });
     el.segAfter?.addEventListener('click', () => { this.setRefineBeforeView(false); }, { signal });
+    // panel Run button: discrete (never coalesced) auto-seeded run on the
+    // current subject, independent of the click-to-seed refinement mode
+    el.segRun?.addEventListener('click', () => {
+      if (!this.refining) this._runRefinement(null, { coalesceAuto: false });
+    }, { signal });
+    el.autoRefineOnSelect?.addEventListener('change', () => {
+      this.state.autoRefineOnSelect = !!el.autoRefineOnSelect.checked;
+      try { localStorage.setItem('bpw.autoRefineOnSelect', this.state.autoRefineOnSelect ? '1' : '0'); } catch { /* ignore */ }
+    }, { signal });
     // subject selection tools (segmented toolbar): Box / Lasso / SlimSAM /
     // Paint / Erase. Non-box tools turn refinement mode off (editing the
     // subject and refining it are separate steps, in either order).
@@ -652,7 +669,7 @@ export class InspectorUI {
       for (const b of el.colHead.querySelectorAll('button')) b.classList.toggle('active', b === btn);
       this.rebuildOrder();
     }, { signal });
-    el.clearRoi.addEventListener('click', () => this.setRoi(null), { signal });
+    el.clearRoi.addEventListener('click', () => this.clearSubject(), { signal });
     el.crop.addEventListener('change', () => { this.state.cropMerge = el.crop.checked; this.updateMergeBar(); }, { signal });
     // re-apply the AF-area-derived subject area (hidden until detection reports one)
     el.setAfRoi.addEventListener('click', () => {
@@ -779,7 +796,7 @@ export class InspectorUI {
         // Shift/Alt at drag start made it an add/subtract edit instead of a new box.
         if (live && !roiIsDegenerate(live)) {
           if (modOp === 'add' || modOp === 'subtract') this._applyBoxOp(live, modOp);
-          else this.setRoi(live);
+          else { this.setRoi(live); this._subjectSelectionFinished(); }
         }
         return;
       }
@@ -807,6 +824,7 @@ export class InspectorUI {
           this.applySubjectMask(seg);
           this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
           this.refreshStatsBar();
+          this._subjectSelectionFinished();
           return;
         }
         this.segmentAt(u, v, modOp);
@@ -1525,6 +1543,30 @@ export class InspectorUI {
     }, delay);
   }
 
+  /**
+   * A subject selection just finished (box drag released, lasso closed,
+   * paint/erase stroke ended, SlimSAM click applied). With the panel's
+   * "refine automatically when selection changes" checkbox on, run the
+   * refinement on it now and clear the subject/mask afterwards.
+   */
+  _subjectSelectionFinished() {
+    if (!this.state.autoRefineOnSelect || this.aborted) return;
+    void this._autoRefineOnFinish();
+  }
+
+  async _autoRefineOnFinish() {
+    if (!this.state.autoRefineOnSelect || this.aborted) return;
+    if (this.refining) { this._finishAutoPending = true; return; }
+    // supersede any debounced refineMode auto-run queued by the same edit
+    if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
+    this._segAutoPending = false;
+    if (!this.currentSubject()) return;
+    const version = this._subjectVersion;
+    await this._runRefinement(null, { coalesceAuto: false });
+    // clear only if the subject was not changed underneath us meanwhile
+    if (this._subjectVersion === version && this.currentSubject()) this.clearSubject();
+  }
+
   /** Push state.segRefine into the slider elements + value labels. */
   _syncSegRefineControls() {
     const el = this.el, s = this.state.segRefine;
@@ -1533,6 +1575,7 @@ export class InspectorUI {
     if (el.segBand && Number(el.segBand.value) !== s.band) el.segBand.value = s.band;
     if (el.segSigma && Number(el.segSigma.value) !== s.sigma) el.segSigma.value = s.sigma;
     if (el.segShowBand) el.segShowBand.checked = s.showBand;
+    if (el.autoRefineOnSelect) el.autoRefineOnSelect.checked = !!this.state.autoRefineOnSelect;
     if (el.segStrengthLabel) el.segStrengthLabel.textContent = `×${s.strength.toFixed(1)}`;
     if (el.segRadiusLabel) el.segRadiusLabel.textContent = `${s.radius}px`;
     if (el.segBandLabel) el.segBandLabel.textContent = `±${s.band}`;
@@ -1871,6 +1914,7 @@ export class InspectorUI {
     this.applySubjectMask(seg);
     this.state.refineInfo = `${label}: coverage ${(seg.coverage * 100).toFixed(1)}%`;
     this.refreshStatsBar();
+    this._subjectSelectionFinished(); // brush/lasso/box-op/SlimSAM-combine edits land here
     return true;
   }
 
@@ -2152,6 +2196,7 @@ export class InspectorUI {
         this.applySubjectMask(seg);
         this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
         this.refreshStatsBar();
+        this._subjectSelectionFinished();
       } else {
         const base = this._editableMaskBase(op);
         if (!base) return;
@@ -2173,6 +2218,18 @@ export class InspectorUI {
         this.el.spinner.textContent = 'rendering…';
       }
     }
+  }
+
+  /**
+   * Clear the subject completely: mask AND box (the Clear subject button,
+   * and the tail of an auto-refine-on-selection-change run). setRoi(null)
+   * alone would leave session.subjectMask alive behind a 'none' source.
+   */
+  clearSubject() {
+    this.session.subjectMask = null;
+    this._clearSegPreview();
+    this._alphaCache = null;
+    this.setRoi(null);
   }
 
   setRoi(roi) {
@@ -2285,7 +2342,7 @@ export class InspectorUI {
    * settings/subject change). The selected frame is refined first so the
    * preview updates before the remaining frames follow.
    */
-  async _runRefinement(clickTile) {
+  async _runRefinement(clickTile, { coalesceAuto = true } = {}) {
     if (this.refining) return; // one refinement at a time
     const idx = this.state.selectedIdx;
     const allFrames = this.el.refineAll.checked;
@@ -2323,6 +2380,7 @@ export class InspectorUI {
     for (const t of targets) snapshots.set(t, this._captureFrameSnap(t));
     this.refining = true;
     this.el.refine.disabled = true;
+    if (this.el.segRun) this.el.segRun.disabled = true;
     const run = ++this._refineRun;
     // refinement progress/result lives in its own info slot: the render pump owns
     // renderedInfo and would overwrite it as soon as the post-refine re-render lands
@@ -2387,7 +2445,7 @@ export class InspectorUI {
           for (const idx of framesMap.keys()) m.set(idx, this._captureFrameSnap(idx));
           return m;
         };
-        if (!clickTile && top?.auto) {
+        if (!clickTile && coalesceAuto && top?.auto) {
           for (const [idx, snap] of updatedFrames) {
             if (!top.frames.has(idx)) top.frames.set(idx, snap);
           }
@@ -2396,7 +2454,7 @@ export class InspectorUI {
         } else {
           // only the top entry's preserved photo caches are retained (bounded memory)
           if (top) { top.devBefore = top.devAfter = top.rgbBefore = top.rgbAfter = null; }
-          this._refineUndo.push({ frames: updatedFrames, after: captureAfter(updatedFrames), rect: union, auto: !clickTile });
+          this._refineUndo.push({ frames: updatedFrames, after: captureAfter(updatedFrames), rect: union, auto: !clickTile && coalesceAuto });
           if (this._refineUndo.length > 8) this._refineUndo.shift();
         }
         this._refreshUndoButton();
@@ -2413,9 +2471,14 @@ export class InspectorUI {
     } finally {
       this.refining = false;
       this.el.refine.disabled = false;
+      if (this.el.segRun) this.el.segRun.disabled = false;
       if (this._segAutoPending) {
         this._segAutoPending = false;
         if (this.state.refineMode) this.scheduleAutoRefine(100); // settings changed mid-run: settle with a fresh run
+      }
+      if (this._finishAutoPending) {
+        this._finishAutoPending = false;
+        void this._autoRefineOnFinish(); // a selection finished mid-run: refine it now
       }
     }
   }
@@ -2487,9 +2550,9 @@ export class InspectorUI {
     el.alignScaleLabel.hidden = this.state.alignShared;
     el.alignScale.hidden = this.state.alignShared;
     el.alignScaleLabel.textContent = `±${Math.round(this.state.alignManualScale)} px`;
-    // the all-frames scope only means something while refinement mode is on
-    el.refineAllWrap.hidden = !this.state.refineMode;
-    if (el.segRefineWrap) el.segRefineWrap.hidden = !this.state.refineMode;
+    // the refinement panel (sliders, all-frames scope, Run/Undo/Before-After)
+    // lives under the frame list and is always visible; the top-bar Refine
+    // toggle only controls click-to-seed mode
     this._syncSegRefineControls();
     this._refreshUndoButton();
     // subject tools segmented control + brush sliders + native cursor visibility

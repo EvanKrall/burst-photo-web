@@ -1391,6 +1391,29 @@ try {
   });
   await new Promise((r) => setTimeout(r, 300));
 
+  // ---- Clear subject also clears the mask ----
+  await page.evaluate(() => {
+    const w = 64, h = 64;
+    const mask = new Uint8Array(w * h).fill(1);
+    window.__inspector.applySubjectMask({
+      mask, data: mask, width: w, height: h, coverage: 1,
+      bbox: { x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }, score: 0.9,
+    });
+  });
+  await page.click('#inspClearRoi');
+  await new Promise((r) => setTimeout(r, 300));
+  const afterClear = await page.evaluate(() => ({
+    mask: window.__inspector.session.subjectMask,
+    source: window.__inspector.state.subjectSource,
+    roi: window.__inspector.state.roi,
+  }));
+  check('Clear subject also clears the mask (not just the box/source)',
+    afterClear.mask === null && afterClear.source === 'none' && afterClear.roi === null,
+    JSON.stringify(afterClear));
+  // restore the default centered subject box for the refinement tests
+  await page.evaluate(() => window.__inspector.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }));
+  await new Promise((r) => setTimeout(r, 200));
+
   // ---- manual alignment refinement ("Refine alignment" mode) ----
   // The subject frame's moved block is misaligned after the pyramid search (its (8,6)
   // l0-px displacement exceeds the per-level search reach), which is exactly what the
@@ -1525,9 +1548,9 @@ try {
     hidden: document.getElementById('inspRefineAllWrap').hidden,
     active: document.getElementById('inspRefine').classList.contains('active'),
   }));
-  check('all-frames checkbox follows the refinement toggle',
-    allFramesOffState.hidden && !allFramesOffState.active
-    && !allFramesOnState.hidden && allFramesOnState.active,
+  check('all-frames checkbox lives in the always-visible refinement panel (toggle only flips its active state)',
+    allFramesOffState.hidden === false && !allFramesOffState.active
+    && allFramesOnState.hidden === false && allFramesOnState.active,
     JSON.stringify({ off: allFramesOffState, on: allFramesOnState }));
   await page.evaluate(() => { document.getElementById('inspRefineAll').checked = true; });
 
@@ -1567,6 +1590,40 @@ try {
     && allTexels['d_subject.dng'].center.join(',') === '8,6'
     && allTexels['d_subject.dng'].corner.join(',') === '0,0',
     JSON.stringify(allTexels));
+
+  // ---- auto-refine when selection changes (panel checkbox) ----
+  // finishing a lasso selection runs the refinement, then clears subject+mask
+  await page.evaluate(() => {
+    const cb = document.getElementById('inspAutoRefineOnSelect');
+    cb.checked = true;
+    cb.dispatchEvent(new Event('change', { bubbles: true }));
+    window.__inspector._finishLasso(
+      [{ u: 0.3, v: 0.3 }, { u: 0.7, v: 0.3 }, { u: 0.7, v: 0.7 }, { u: 0.3, v: 0.7 }], 'replace');
+  });
+  await page.waitForFunction(() =>
+    window.__inspector.state.subjectSource === 'none'
+    && window.__inspector.session.subjectMask === null
+    && document.getElementById('inspInfoLine').textContent.includes('refine done (all'),
+    { timeout: 120000 });
+  const autoState = await page.evaluate(() => ({
+    roi: window.__inspector.state.roi,
+    undoDisabled: document.getElementById('inspSegUndo').disabled,
+  }));
+  check('auto-refine on selection finish runs refinement then clears subject+mask',
+    autoState.roi === null && autoState.undoDisabled === false,
+    JSON.stringify(autoState));
+  // restore a subject box + uncheck, then exercise the panel Run button itself
+  await page.evaluate(() => {
+    const cb = document.getElementById('inspAutoRefineOnSelect');
+    cb.checked = false;
+    cb.dispatchEvent(new Event('change', { bubbles: true }));
+    window.__inspector.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 });
+  });
+  await page.click('#inspSegRun');
+  await page.waitForFunction(() =>
+    document.getElementById('inspInfoLine').textContent.includes('refine done (all'),
+    { timeout: 120000 });
+  check('panel Run refinement button runs on the current subject', true);
 
   await page.click('#inspRefine'); // leave refinement mode for the rest of the run
   await new Promise((r) => setTimeout(r, 200));

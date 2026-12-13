@@ -1018,7 +1018,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // pipelines actually received (and the slot order of per-frame diagnostics like
     // lkrDiagnostics/srDiagnostics). The inspector's slot mapping and the LKR/sr
     // views translate capture idx → merge slot with indexOf on this list.
-    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, cropRoi: crop ? { ...cropRoi } : null },
+    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
   };
 }
 
@@ -1203,6 +1203,11 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
 //   - not merged yet, or the selected frames/crop differ: "Merge M of N images"
 // Merging/re-processing always runs the currently checked frames with the
 // current settings (alignment reuse + crop handling as in mergeIncluded).
+/** Sum of per-frame robustness-override versions: changes on every painted edit. */
+function robustnessStamp() {
+  return loadedFrames.reduce((sum, f) => sum + (f.robustnessOverride?.version ?? 0), 0);
+}
+
 function currentSettingsSnapshot() {
   const algo = algorithmSetting();
   return {
@@ -1213,6 +1218,7 @@ function currentSettingsSnapshot() {
     searchDistance: Number(document.getElementById('searchDistance').value),
     dctPrior: document.getElementById('lkrPrior').checked,
     plan: (() => { const pl = planForCurrentSelectionOrNull(); return pl ? JSON.stringify([pl.align, pl.trust, pl.merge, pl.zoom]) : null; })(),
+    robustness: robustnessStamp(),
   };
 }
 
@@ -1227,6 +1233,7 @@ function mergedSettingsMismatch() {
   if (ctx.searchDistance !== undefined && ctx.searchDistance !== cur.searchDistance) return true;
   if (ctx.algorithm === 'lkr' && ctx.dctPrior !== undefined && ctx.dctPrior !== cur.dctPrior) return true;
   if (ctx.plan && cur.plan && JSON.stringify([ctx.plan.align, ctx.plan.trust, ctx.plan.merge, ctx.plan.zoom]) !== cur.plan) return true;
+  if (ctx.robustness !== undefined && ctx.robustness !== cur.robustness) return true; // painted overrides changed since the merge
   return false;
 }
 

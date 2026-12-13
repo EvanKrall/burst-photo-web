@@ -2235,16 +2235,35 @@ export class InspectorUI {
     return rec.robustnessOverride ?? null;
   }
 
-  /** Commit bookkeeping shared by every robustness edit. */
-  _commitRobustEdit(idx, label) {
+  /** Fraction rect -> sensor-px rect (clamped), or null when degenerate. */
+  _fracRectToSensor(frac) {
+    if (!frac) return null;
+    const W = this.session.width, H = this.session.height;
+    const x0 = Math.max(0, Math.floor(clamp(frac.x0, 0, 1) * W));
+    const y0 = Math.max(0, Math.floor(clamp(frac.y0, 0, 1) * H));
+    const x1 = Math.min(W, Math.ceil(clamp(frac.x1, 0, 1) * W));
+    const y1 = Math.min(H, Math.ceil(clamp(frac.y1, 0, 1) * H));
+    return x1 > x0 && y1 > y0 ? { x0, y0, x1, y1 } : null;
+  }
+
+  /**
+   * Commit bookkeeping shared by every robustness edit: bumps the override
+   * version (mask cache keys), re-renders the current view, queues a
+   * Merged-view region update for the painted rect (applied when the Merged
+   * tab is opened, like refinement), and flags the merge dirty (the
+   * overrides are part of main's settings snapshot).
+   */
+  _commitRobustEdit(idx, label, sensorRect = null) {
     const ov = this.session.framesIn?.[idx]?.robustnessOverride;
     if (ov) ov.version++;
     this.session.invalidateRobustness?.(idx);
     this.lastThumbKey = null; // frame-list mask thumbnails re-derive from the cache
     this.state.refineInfo = `${label} on frame ${String(idx).padStart(2, '0')} — applies to the Robustness view and the next merge`;
+    if (sensorRect) this.queueMergedRegionUpdate(sensorRect); // appends the deferred note when applicable
     this.refreshStatsText();
     this.scheduleRender();
     this.drawOverlay();
+    this.onMergeStateChange?.(); // overrides changed: the last merge is stale (button -> Re-process)
   }
 
   /** Paint a coverage plane (alpha meaning) into frame idx's override at the include/exclude target. */
@@ -2253,7 +2272,21 @@ export class InspectorUI {
     if (!rec || !coverage) return false;
     const ov = this._robustOverrideFor(idx, true);
     applyRobustnessCoverage(ov, coverage, covW, covH, this.state.robustInclude ? 1 : 0);
-    this._commitRobustEdit(idx, label);
+    // painted region (for the Merged-view region update): bounds of coverage > 0
+    let bx0 = 1, by0 = 1, bx1 = 0, by1 = 0;
+    for (let y = 0; y < covH; y++) {
+      for (let x = 0; x < covW; x++) {
+        if (!(coverage[y * covW + x] > 0)) continue;
+        if (x < bx0 * covW) bx0 = x / covW;
+        if (y < by0 * covH) by0 = y / covH;
+        if (x + 1 > bx1 * covW) bx1 = (x + 1) / covW;
+        if (y + 1 > by1 * covH) by1 = (y + 1) / covH;
+      }
+    }
+    const rect = bx1 >= bx0 && by1 >= by0
+      ? this._fracRectToSensor({ x0: bx0, y0: by0, x1: bx1, y1: by1 })
+      : null;
+    this._commitRobustEdit(idx, label, rect);
     return true;
   }
 
@@ -2294,9 +2327,21 @@ export class InspectorUI {
       strength: Float32Array.from(existing.strength),
       value: Float32Array.from(existing.value),
     };
-    this._robustStroke = { idx: ctl.idx, target: ctl.target, ov, points: [{ u, v }], lastU: u, lastV: v };
+    this._robustStroke = { idx: ctl.idx, target: ctl.target, ov, points: [{ u, v }], lastU: u, lastV: v, bbox: null };
+    this._robustStrokeExpand(u, v);
     stampRobustnessDab(ov, u, v, this.state.brush.size, this.state.brush.hardness, ctl.target);
     return true;
+  }
+
+  /** Grow the in-progress stroke's painted bbox (fraction rect, dab radius included). */
+  _robustStrokeExpand(u, v) {
+    const st = this._robustStroke;
+    if (!st) return;
+    const rx = this.state.brush.size / 2;
+    const ry = rx * (st.ov.width / st.ov.height);
+    const b = st.bbox ?? (st.bbox = { x0: 1, y0: 1, x1: 0, y1: 0 });
+    b.x0 = Math.min(b.x0, u - rx); b.y0 = Math.min(b.y0, v - ry);
+    b.x1 = Math.max(b.x1, u + rx); b.y1 = Math.max(b.y1, v + ry);
   }
 
   _moveRobustStroke(u, v) {
@@ -2309,6 +2354,7 @@ export class InspectorUI {
       const uu = st.lastU + (u - st.lastU) * (i / steps);
       const vv = st.lastV + (v - st.lastV) * (i / steps);
       stampRobustnessDab(st.ov, uu, vv, this.state.brush.size, this.state.brush.hardness, st.target);
+      this._robustStrokeExpand(uu, vv);
       st.points.push({ u: uu, v: vv });
     }
     st.lastU = u; st.lastV = v;
@@ -2323,7 +2369,7 @@ export class InspectorUI {
     const rec = this.session.framesIn?.[st.idx];
     if (!rec) return;
     rec.robustnessOverride = st.ov;
-    this._commitRobustEdit(st.idx, `robustness painted ${st.target ? 'include' : 'exclude'}`);
+    this._commitRobustEdit(st.idx, `robustness painted ${st.target ? 'include' : 'exclude'}`, this._fracRectToSensor(st.bbox));
   }
 
   /** Robustness-mode SlimSAM click: segment on the reference frame, paint the segment at the target. */

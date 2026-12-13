@@ -2559,6 +2559,52 @@ try {
   check('pass 2: Merged view re-rendered without blanking', mergedCanvas > 0.9,
     `lit=${(mergedCanvas * 100).toFixed(0)}%`);
 
+  // ---- robustness edits queue a deferred Merged-view region update ----
+  // Undo the refinement first: with refined alignment every frame contributes
+  // the same texture (excluding one is pixel-identical), but with the
+  // misaligned block back, forcing INCLUDE on d_subject measurably pulls its
+  // shifted block into the merged center.
+  const mergedBeforeRobust = await mergedRegionSum();
+  await page.evaluate(async () => {
+    const insp = window.__inspector;
+    while (insp._refineUndo.length) await insp.undoRefine();
+  });
+  await page.evaluate(() => {
+    window.__inspector.setRobustPanelOpen(true);
+    window.__inspector.setMode('original');
+  });
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'original' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  await page.click('#inspRobustTools button[data-rtool="box"]');
+  await page.click('#inspRobustIncludeSeg button[data-rinclude="1"]');
+  const ovBoxR = await (await page.$('#inspOverlay')).boundingBox();
+  await page.mouse.move(ovBoxR.x + ovBoxR.width * 0.4, ovBoxR.y + ovBoxR.height * 0.4);
+  await page.mouse.down();
+  await page.mouse.move(ovBoxR.x + ovBoxR.width * 0.6, ovBoxR.y + ovBoxR.height * 0.6, { steps: 5 });
+  await page.mouse.up();
+  await page.waitForFunction(() =>
+    window.__inspector.infoText.includes('the Merged view will update when you open it'),
+    { timeout: 60000 });
+  const dirtyBtn = await page.evaluate(() => document.getElementById('actionBtn').textContent);
+  check('robustness edit queues deferred Merged update and marks the merge dirty',
+    dirtyBtn.includes('Re-process'), dirtyBtn);
+  await page.click('#inspMergedMode');
+  await page.waitForFunction(() =>
+    window.__inspector.infoText.includes('Merged view updated'), { timeout: 120000 });
+  await new Promise((r) => setTimeout(r, 800)); // let the follow-up render land
+  const mergedAfterRobust = await mergedRegionSum();
+  check('pass 2: Merged view updated in the robustness-painted region (center changed, corner untouched)',
+    mergedAfterRobust.center !== mergedBeforeRobust.center && mergedAfterRobust.corner === mergedBeforeRobust.corner,
+    `center ${mergedBeforeRobust.center} → ${mergedAfterRobust.center}, corner ${mergedBeforeRobust.corner} → ${mergedAfterRobust.corner}`);
+  await page.evaluate(() => {
+    window.__inspector.setRobustPanelOpen(false);
+    // opening the Robustness panel collapsed the Refinement panel (exclusivity)
+    // and persisted that; restore the persisted refine-open state the
+    // portrait persistence check below expects after reload
+    localStorage.setItem('bpw.refinePanelOpen', '1');
+  });
+
   // ---- crop-to-subject merge (the pass-2 burst is still loaded) ----
   // Tick "Crop to subject" (the subject area is still the default centered half →
   // sensor rect 64..192 on the 256px frames) and merge: the crop geometry must

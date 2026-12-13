@@ -1723,76 +1723,94 @@ try {
     && allTexels['d_subject.dng'].corner.join(',') === '0,0',
     JSON.stringify(allTexels));
 
-  // ---- auto-refine when selection changes (panel checkbox) ----
-  // finishing a lasso selection runs the refinement, then clears subject+mask
+  // ---- finishing a selection does NOT auto-refine; the button does ----
+  // (auto-refine-on-selection removed: the lasso only sets the subject;
+  // the manual Refine selection button then refines the whole selected
+  // area and the selection stays active afterwards)
+  const undoDepthBefore = await page.evaluate(() => window.__inspector._refineUndo.length);
   await page.evaluate(() => {
-    const cb = document.getElementById('inspAutoRefineOnSelect');
-    cb.checked = true;
-    cb.dispatchEvent(new Event('change', { bubbles: true }));
     window.__inspector._finishLasso(
       [{ u: 0.3, v: 0.3 }, { u: 0.7, v: 0.3 }, { u: 0.7, v: 0.7 }, { u: 0.3, v: 0.7 }], 'replace');
   });
-  await page.waitForFunction(() =>
-    window.__inspector.state.subjectSource === 'none'
-    && window.__inspector.session.subjectMask === null
-    && window.__inspector.infoText.includes('refine done (all'),
-    { timeout: 120000 });
-  const autoState = await page.evaluate(() => ({
-    roi: window.__inspector.state.roi,
-    undoDisabled: document.getElementById('inspSegUndo').disabled,
+  await new Promise((r) => setTimeout(r, 800));
+  const noAutoState = await page.evaluate(() => ({
+    source: window.__inspector.state.subjectSource,
+    hasMask: window.__inspector.session.subjectMask !== null,
+    undoDepth: window.__inspector._refineUndo.length,
+    runDisabled: document.getElementById('inspSegRun').disabled,
+    runLabel: document.getElementById('inspSegRun').textContent,
   }));
-  check('auto-refine on selection finish runs refinement then clears subject+mask',
-    autoState.roi === null && autoState.undoDisabled === false,
-    JSON.stringify(autoState));
-  // restore a subject box + uncheck, then exercise the panel Run button itself
-  await page.evaluate(() => {
-    const cb = document.getElementById('inspAutoRefineOnSelect');
-    cb.checked = false;
-    cb.dispatchEvent(new Event('change', { bubbles: true }));
-    window.__inspector.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 });
-  });
+  check('finishing a selection does not auto-refine (subject kept, Refine selection enabled)',
+    noAutoState.source === 'mask' && noAutoState.hasMask
+    && noAutoState.undoDepth === undoDepthBefore && noAutoState.runDisabled === false
+    && noAutoState.runLabel.includes('Refine selection'),
+    JSON.stringify({ undoDepthBefore, ...noAutoState }));
   await page.click('#inspSegRun');
   await page.waitForFunction(() =>
     window.__inspector.infoText.includes('refine done (all'),
     { timeout: 120000 });
-  check('panel Run refinement button runs on the current subject', true);
-
-  // ---- auto-refine checkbox is a standing opt-in across panel switches ----
-  // Panels are mutually exclusive, so a selection can only finish while the
-  // Refinement panel is closed (Select open): the checkbox (set here while
-  // collapsed, as persisted state) still triggers run-then-clear on finish.
-  const undoDepthBefore = await page.evaluate(() => window.__inspector._refineUndo.length);
-  await page.evaluate(() => {
-    const insp = window.__inspector;
-    insp.setRefinePanelOpen(false);
-    const cb = document.getElementById('inspAutoRefineOnSelect');
-    cb.checked = true;
-    cb.dispatchEvent(new Event('change', { bubbles: true }));
-    insp.setSelectPanelOpen(true);
-    insp._finishLasso(
-      [{ u: 0.3, v: 0.3 }, { u: 0.7, v: 0.3 }, { u: 0.7, v: 0.7 }, { u: 0.3, v: 0.7 }], 'replace');
-  });
-  await page.waitForFunction(() =>
-    window.__inspector.state.subjectSource === 'none'
-    && window.__inspector.session.subjectMask === null
-    && window.__inspector.infoText.includes('refine done (all'),
-    { timeout: 120000 });
-  const standingOptIn = await page.evaluate(() => ({
-    refineOpen: window.__inspector.state.refinePanelOpen,
-    selectOpen: window.__inspector.state.selectPanelOpen,
-    undoDepth: window.__inspector._refineUndo.length,
+  const afterManualRun = await page.evaluate(() => ({
+    source: window.__inspector.state.subjectSource,
+    hasMask: window.__inspector.session.subjectMask !== null,
+    undoDisabled: document.getElementById('inspSegUndo').disabled,
   }));
-  // (the waitForFunction above already proved the finish path ran: the
-  // subject is cleared only after _runRefinement completes; the grids were
-  // already refined by earlier runs, so this run may push no Undo entry)
-  check('selection finish honors the kept auto-refine checkbox with Refinement collapsed (refines, then clears)',
-    standingOptIn.refineOpen === false && standingOptIn.selectOpen === true
-    && standingOptIn.undoDepth >= undoDepthBefore,
-    JSON.stringify({ undoDepthBefore, ...standingOptIn }));
+  check('Refine selection button refines the whole selected area; selection stays active',
+    afterManualRun.source === 'mask' && afterManualRun.hasMask && afterManualRun.undoDisabled === false,
+    JSON.stringify(afterManualRun));
+
+  // ---- Refinement panel's own tools edit the selection; grey-out state ----
+  await page.evaluate(() => window.__inspector.clearSubject());
+  await new Promise((r) => setTimeout(r, 300));
+  const greyed = await page.evaluate(() => ({
+    runDisabled: document.getElementById('inspSegRun').disabled,
+  }));
+  check('Refine selection is greyed out with no selection', greyed.runDisabled === true,
+    JSON.stringify(greyed));
+  await page.click('#inspRefineToolBox');
+  const ovBoxRefine = await (await page.$('#inspOverlay')).boundingBox();
+  await page.mouse.move(ovBoxRefine.x + ovBoxRefine.width * 0.35, ovBoxRefine.y + ovBoxRefine.height * 0.35);
+  await page.mouse.down();
+  await page.mouse.move(ovBoxRefine.x + ovBoxRefine.width * 0.65, ovBoxRefine.y + ovBoxRefine.height * 0.65, { steps: 5 });
+  await page.mouse.up();
+  await new Promise((r) => setTimeout(r, 400));
+  const drawnState = await page.evaluate(() => ({
+    source: window.__inspector.state.subjectSource,
+    roi: window.__inspector.state.roi,
+    runDisabled: document.getElementById('inspSegRun').disabled,
+    refineBoxActive: document.getElementById('inspRefineToolBox').classList.contains('active'),
+    selectBoxActive: document.getElementById('inspToolBox').classList.contains('active'),
+  }));
+  check('Refinement Box tool draws the subject selection (tool state synced across panels) and enables Refine selection',
+    drawnState.source === 'box' && drawnState.roi != null && drawnState.runDisabled === false
+    && drawnState.refineBoxActive && drawnState.selectBoxActive,
+    JSON.stringify(drawnState));
+  await page.click('#inspSegRun');
+  await page.waitForFunction(() =>
+    window.__inspector.infoText.includes('refine done (all'),
+    { timeout: 120000 });
+  check('Refine selection button refines the box drawn with Refinement tools', true);
+
+  // ---- brush-size sliders are linked across all three panels ----
   await page.evaluate(() => {
-    const cb = document.getElementById('inspAutoRefineOnSelect');
-    cb.checked = false;
-    cb.dispatchEvent(new Event('change', { bubbles: true }));
+    const el = document.getElementById('inspRefineBrushSize');
+    el.value = '12';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const linkedBrush = await page.evaluate(() => ({
+    size: window.__inspector.state.brush.size,
+    selectVal: Number(document.getElementById('inspBrushSize').value),
+    refineVal: Number(document.getElementById('inspRefineBrushSize').value),
+    robustVal: Number(document.getElementById('inspRobustBrushSize').value),
+    label: document.getElementById('inspRobustBrushSizeLabel').textContent,
+  }));
+  check('brush size sliders are linked across Select/Refinement/Robustness panels',
+    Math.abs(linkedBrush.size - 0.12) < 1e-9 && linkedBrush.selectVal === 12
+    && linkedBrush.refineVal === 12 && linkedBrush.robustVal === 12 && linkedBrush.label === '12.0%',
+    JSON.stringify(linkedBrush));
+  await page.evaluate(() => {
+    const el = document.getElementById('inspRefineBrushSize');
+    el.value = '3';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
   // ---- robustness editing (Robustness tab): paint include/exclude weights ----
@@ -1816,16 +1834,17 @@ try {
     panelCollapsed: document.getElementById('inspRobustPanel').classList.contains('collapsed'),
     toolsHidden: document.getElementById('inspRobustTools').hidden,
     includeHidden: document.getElementById('inspRobustIncludeSeg').hidden,
-    brushHidden: document.getElementById('inspBrushWrap').hidden,
+    brushHidden: document.getElementById('inspRobustBrushWrap').hidden,
+    selectBrushHidden: document.getElementById('inspBrushWrap').hidden,
     hardHidden: document.getElementById('inspBrushHardWrap').hidden,
   }));
-  check('expanded Robustness panel shows robustness tools + include/exclude (Select collapsed by exclusivity; paint default: brush + hardness visible)',
+  check('expanded Robustness panel shows robustness tools + include/exclude + own brush slider (Select collapsed by exclusivity; paint default: brush + hardness visible)',
     robustUi.subjectHidden === false && robustUi.selectCollapsed === true && !robustUi.panelCollapsed && !robustUi.toolsHidden && !robustUi.includeHidden
-    && !robustUi.brushHidden && !robustUi.hardHidden,
+    && !robustUi.brushHidden && robustUi.selectBrushHidden === true && !robustUi.hardHidden,
     JSON.stringify(robustUi));
   // all three tool panels are mutually exclusive — opening one closes the
   // others — but the subject selection itself stays active throughout
-  // (set a roi first: the auto-refine segment above cleared the subject)
+  // (set a roi first for a deterministic selection to observe)
   await page.evaluate(() => window.__inspector.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }));
   await new Promise((r) => setTimeout(r, 300));
   const roiBeforeExcl = await page.evaluate(() => JSON.stringify(window.__inspector.state.roi));
@@ -1868,7 +1887,7 @@ try {
   const lumBefore = await maskLum();
   await page.click('#inspRobustTools button[data-rtool="box"]');
   await page.click('#inspRobustIncludeSeg button[data-rinclude="0"]');
-  const brushAfterBox = await page.evaluate(() => document.getElementById('inspBrushWrap').hidden);
+  const brushAfterBox = await page.evaluate(() => document.getElementById('inspRobustBrushWrap').hidden);
   check('robustness box tool hides the brush sliders', brushAfterBox === true);
   const ovBox = await (await page.$('#inspOverlay')).boundingBox();
   await page.mouse.move(ovBox.x + ovBox.width * 0.35, ovBox.y + ovBox.height * 0.35);

@@ -187,8 +187,14 @@ export class InspectorUI {
       segBefore: $('inspSegBefore'),
       segAfter: $('inspSegAfter'),
       segRun: $('inspSegRun'),
-      autoRefineOnSelect: $('inspAutoRefineOnSelect'),
       subjectTools: $('inspSubjectTools'),
+      refineTools: $('inspRefineTools'),
+      refineBrushWrap: $('inspRefineBrushWrap'),
+      refineBrushSize: $('inspRefineBrushSize'),
+      refineBrushSizeLabel: $('inspRefineBrushSizeLabel'),
+      robustBrushWrap: $('inspRobustBrushWrap'),
+      robustBrushSize: $('inspRobustBrushSize'),
+      robustBrushSizeLabel: $('inspRobustBrushSizeLabel'),
       robustTools: $('inspRobustTools'),
       robustIncludeSeg: $('inspRobustIncludeSeg'),
       brushWrap: $('inspBrushWrap'),
@@ -237,10 +243,10 @@ export class InspectorUI {
       renderedInfo: '',
       refineInfo: null, // manual refinement progress/result (survives re-renders)
       // Refinement panel expanded (persisted, default closed): panel-open IS
-      // refinement mode — option changes/subject changes auto-rerun, and a
-      // click inside the subject seeds a run. Collapsing disables the
-      // panel-open automation (the autoRefineOnSelect checkbox remains a
-      // standing opt-in — see _subjectSelectionFinished).
+      // refinement mode — opening and slider changes auto-rerun, a Box click
+      // inside the subject seeds a run, and the panel's own tools edit the
+      // subject selection for the (manual) Refine selection button. Subject
+      // changes themselves never auto-run.
       refinePanelOpen: (() => {
         try { return localStorage.getItem('bpw.refinePanelOpen') === '1'; } catch { return false; }
       })(),
@@ -314,12 +320,6 @@ export class InspectorUI {
             showBand: !!saved.showBand,
           };
         } catch { return dflt; }
-      })(),
-      // "refine automatically when selection changes" (panel checkbox, persisted):
-      // finishing a selection (box/lasso/paint/SlimSAM) runs the refinement on
-      // it and then clears the subject/mask. Default off.
-      autoRefineOnSelect: (() => {
-        try { return localStorage.getItem('bpw.autoRefineOnSelect') === '1'; } catch { return false; }
       })(),
       cropMerge: false, // "Crop to subject": merge only the subject area (needs a box)
     };
@@ -746,22 +746,24 @@ export class InspectorUI {
     el.segRun?.addEventListener('click', () => {
       if (!this.refining) this._runRefinement(null, { coalesceAuto: false });
     }, { signal });
-    el.autoRefineOnSelect?.addEventListener('change', () => {
-      this.state.autoRefineOnSelect = !!el.autoRefineOnSelect.checked;
-      try { localStorage.setItem('bpw.autoRefineOnSelect', this.state.autoRefineOnSelect ? '1' : '0'); } catch { /* ignore */ }
-    }, { signal });
-    // subject selection tools (segmented toolbar): Box / Lasso / SlimSAM /
-    // Paint / Erase. Non-box tools own the pointer (no click-to-seed), but do
-    // not collapse the refinement panel.
+    // subject selection tools (Select panel AND Refinement panel clones —
+    // shared subjectTool state, synced by refreshToolbar): Box / Lasso /
+    // SlimSAM / Paint / Erase for the one shared subject selection.
     el.subjectTools?.querySelectorAll('button[data-tool]').forEach((b) => {
       b.addEventListener('click', () => this.setSubjectTool(b.dataset.tool), { signal });
     });
-    // brush size slider (persisted; cursor redraws live)
+    el.refineTools?.querySelectorAll('button[data-tool]').forEach((b) => {
+      b.addEventListener('click', () => this.setSubjectTool(b.dataset.tool), { signal });
+    });
+    // brush size sliders (one per panel, all linked to state.brush.size,
+    // persisted; cursor redraws live) + robustness hardness
     const brushInput = (elm, apply) => elm?.addEventListener('input', () => {
       apply(Number(elm.value));
       this._brushChanged();
     }, { signal });
     brushInput(el.brushSize, (v) => { this.state.brush.size = v / 100; });
+    brushInput(el.refineBrushSize, (v) => { this.state.brush.size = v / 100; });
+    brushInput(el.robustBrushSize, (v) => { this.state.brush.size = v / 100; });
     brushInput(el.brushHard, (v) => { this.state.brush.hardness = v / 100; });
     this._syncBrushControls();
     // robustness editing tools (only visible in the Robustness tab)
@@ -828,7 +830,7 @@ export class InspectorUI {
       // override instead of the subject (box/lasso/SlimSAM/paint, include/
       // exclude target from the toolbar toggle; Shift/Alt have no effect here)
       const robust = inside ? this._robustCtl() : null;
-      const select = inside ? this._selectCtl() : null;
+      const select = inside ? this._subjectEditCtl() : null;
       if (robust && robust.tool === 'paint') {
         const started = this._beginRobustStroke(u, v);
         drag = { startX: pos.x, startY: pos.y, inside, robustBrush: started, modOp };
@@ -844,12 +846,13 @@ export class InspectorUI {
         drag = { startX: pos.x, startY: pos.y, inside: true, lasso: true, modOp };
         this._lassoPoints = [{ u, v }];
       } else {
-        // Generic press: a subject Box/SlimSAM drag only while the Select
-        // panel is open; a Refine-panel click-to-seed press (clicks only,
-        // drags inert); otherwise ('none') clicks/drags do nothing at all.
+        // Generic press: a subject Box/SlimSAM drag while a subject-editing
+        // panel (Select or Refinement) is open — in Refinement a plain Box
+        // CLICK additionally seeds a run (see pointerup); otherwise
+        // ('none') clicks/drags do nothing at all.
         drag = {
           startX: pos.x, startY: pos.y, isRoi: false, liveRect: null, inside, modOp,
-          toolMode: select ? 'select' : this.state.refinePanelOpen ? 'refine' : 'none',
+          toolMode: select ? 'subject' : 'none',
         };
       }
       e.preventDefault();
@@ -885,16 +888,11 @@ export class InspectorUI {
         if (robust) {
           if (robust.tool === 'paint') this.drawOverlay(); // robust brush cursor follows
           else if (robust.tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v);
-        } else if (this._selectCtl() && (tool === 'paint' || tool === 'erase')) this.drawOverlay(); // brush cursor follows
-        else if (this._selectCtl() && tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v); // hover preview
+        } else if (this._subjectEditCtl() && (tool === 'paint' || tool === 'erase')) this.drawOverlay(); // brush cursor follows
+        else if (this._subjectEditCtl() && tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v); // hover preview
         return;
       }
       if (drag.toolMode === 'none') return; // no panel owns the pointer: drags do nothing
-      if (drag.toolMode === 'refine') {
-        // click-to-seed only: track click-vs-drag, never a live subject rect
-        if (Math.hypot(pos.x - drag.startX, pos.y - drag.startY) >= 4) drag.isRoi = true;
-        return;
-      }
       if (!drag.isRoi) {
         if (Math.hypot(pos.x - drag.startX, pos.y - drag.startY) < 4) return;
         drag.isRoi = true;
@@ -944,14 +942,11 @@ export class InspectorUI {
         }
         drag = { inside: drag.inside }; // plain click: fall through to click actions (double-click zoom reset / refine / SlimSAM)
       }
-      const upPos = this.overlayPos(e);
-      const wasDrag = drag.isRoi
-        || (drag.toolMode === 'refine' && Math.hypot(upPos.x - drag.startX, upPos.y - drag.startY) >= 4);
+      const wasDrag = drag.isRoi;
       const live = drag.liveRect;
       const inside = drag.inside;
       const modOp = drag.modOp ?? 'replace';
       const robustBox = drag.robustBox;
-      const wasRefinePress = drag.toolMode === 'refine';
       drag = null;
       this.drawOverlay();
       if (wasDrag) {
@@ -959,12 +954,12 @@ export class InspectorUI {
           if (live && !roiIsDegenerate(live)) this._applyRobustRect(live);
           return;
         }
-        if (wasRefinePress || !this._selectCtl()) return; // drags edit the subject only via the Select panel
+        if (!this._subjectEditCtl()) return; // drags edit the subject only via Select/Refinement tools
         // finished a subject-area drag; ignore degenerate rects (>4 px but still tiny).
         // Shift/Alt at drag start made it an add/subtract edit instead of a new box.
         if (live && !roiIsDegenerate(live)) {
           if (modOp === 'add' || modOp === 'subtract') this._applyBoxOp(live, modOp);
-          else { this.setRoi(live); this._subjectSelectionFinished(); }
+          else this.setRoi(live);
         }
         return;
       }
@@ -977,7 +972,7 @@ export class InspectorUI {
         // just a second refinement on the same spot (either still running —
         // the refining guard swallows it — or a harmless no-op); zoom reset
         // stays available by collapsing the panel / switching tool
-        if (!this._refineClickActive() && !this._robustCtl() && this._selectCtl()) this.setZoom(1);
+        if (!this._refineClickActive() && !this._robustCtl() && this._subjectEditCtl()) this.setZoom(1);
         return;
       }
       const rect = this.fittedRect();
@@ -996,7 +991,7 @@ export class InspectorUI {
         }
         return;
       }
-      if (this._selectCtl()?.tool === 'slimsam') {
+      if (this._subjectEditCtl()?.tool === 'slimsam') {
         // apply the fresh hover preview instantly when it matches the click (replace only;
         // add/subtract go through segmentAt's combine path)
         if (modOp === 'replace' && this._segPreviewSeg && this._segPreviewPos
@@ -1006,7 +1001,6 @@ export class InspectorUI {
           this.applySubjectMask(seg);
           this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
           this.refreshStatsText();
-          this._subjectSelectionFinished();
           return;
         }
         this.segmentAt(u, v, modOp);
@@ -1404,8 +1398,9 @@ export class InspectorUI {
           // include/exclude toggle is the sign; 'e' is a no-op here)
           const t = { b: 'box', l: 'lasso', s: 'slimsam', p: 'paint' }[e.key];
           if (t) this.setRobustTool(t);
-        } else if (this.state.selectPanelOpen) {
-          // subject tools (Select panel expanded): Box / Lasso / SlimSAM / Paint / Erase
+        } else if (this.state.selectPanelOpen || this.state.refinePanelOpen) {
+          // subject tools (Select or Refinement panel expanded — shared
+          // tool state): Box / Lasso / SlimSAM / Paint / Erase
           this.setSubjectTool({ b: 'box', l: 'lasso', s: 'slimsam', p: 'paint', e: 'erase' }[e.key]);
         }
         // all panels those shortcuts belong to are collapsed: keys do nothing
@@ -1746,7 +1741,8 @@ export class InspectorUI {
     this.state.roiTouched = true; // user edit: block late AF-area results
     this._tintCache.delete(seg);  // rebuild the overlay tint lazily (seg may have been mutated in place)
     this._alphaCache = null;  // subject changed: rebuild the band α grid lazily
-    this.scheduleAutoRefine(); // subject changed while the panel is open: re-run (no-op when collapsed)
+    // NOTE: no auto-refine on subject change — refinement runs manually
+    // (Refinement panel tools + Refine selection button / Box click-seed).
     if (seg.bbox) this.state.roi = { ...seg.bbox };
     this.el.clearRoi.hidden = !this.state.roi;
     this._subjectVersion++; // mask identity/content changed (paint edits mutate in place)
@@ -1758,11 +1754,17 @@ export class InspectorUI {
     return true;
   }
 
-  /** Click-to-seed refinement is active while the Refinement panel is open
-   *  (mutual exclusivity means no Select tool competes for the click; the
-   *  retained subject tool is irrelevant). */
+  /** Click-to-seed refinement: Refinement panel open with its Box tool —
+   *  a plain click inside the subject seeds a biased run (drags draw a new
+   *  subject box instead, like the Select panel's Box). */
   _refineClickActive() {
-    return this.state.refinePanelOpen;
+    return this.state.refinePanelOpen && this.state.subjectTool === 'box';
+  }
+
+  /** "Refine selection" button state: greyed out while a refinement is
+   *  running or when there is no selection to refine. */
+  _syncRunButton() {
+    if (this.el.segRun) this.el.segRun.disabled = this.refining || !this.currentSubject();
   }
 
   /** Reflect state.refinePanelOpen in the panel DOM (class + toggle glyph/aria). */
@@ -1776,11 +1778,9 @@ export class InspectorUI {
   /**
    * Expand/collapse the refinement panel (persisted). Expanded = refinement
    * mode: opening runs the refinement on the current subject right away.
-   * Collapsing disables click-to-seed and the panel-open auto-reruns (the
-   * auto-refine-on-selection checkbox is a standing opt-in — see
-   * _subjectSelectionFinished), drops any queued auto-run, and leaves a
-   * Before preview back to the refined grids. The subject selection itself
-   * is untouched either way.
+   * Collapsing disables click-to-seed and the panel-open auto-reruns, drops
+   * any queued auto-run, and leaves a Before preview back to the refined
+   * grids. The subject selection itself is untouched either way.
    */
   setRefinePanelOpen(open) {
     open = !!open;
@@ -1795,7 +1795,6 @@ export class InspectorUI {
     } else {
       if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
       this._segAutoPending = false;
-      this._finishAutoPending = false;
       if (this._refineBefore) this._restoreRefinedState(true); // back to the refined grids (+ Merged patch)
     }
     this.refreshStatsText();
@@ -1832,35 +1831,6 @@ export class InspectorUI {
     }, delay);
   }
 
-  /**
-   * A subject selection just finished (box drag released, lasso closed,
-   * paint/erase stroke ended, SlimSAM click applied). With the panel's
-   * "refine automatically when selection changes" checkbox on, run the
-   * refinement on it now and clear the subject/mask afterwards.
-   */
-  _subjectSelectionFinished() {
-    // Standing opt-in: panels are mutually exclusive, so a selection can
-    // only finish while the Refinement panel is CLOSED (Select open) —
-    // gating on panel-open would make the checkbox unreachable. The
-    // checkbox itself (set in the Refinement panel, persisted) is the
-    // gate; panel-open automation stays panel-gated (scheduleAutoRefine).
-    if (!this.state.autoRefineOnSelect || this.aborted) return;
-    void this._autoRefineOnFinish();
-  }
-
-  async _autoRefineOnFinish() {
-    if (!this.state.autoRefineOnSelect || this.aborted) return;
-    if (this.refining) { this._finishAutoPending = true; return; }
-    // supersede any debounced panel auto-run queued by the same edit
-    if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
-    this._segAutoPending = false;
-    if (!this.currentSubject()) return;
-    const version = this._subjectVersion;
-    await this._runRefinement(null, { coalesceAuto: false });
-    // clear only if the subject was not changed underneath us meanwhile
-    if (this._subjectVersion === version && this.currentSubject()) this.clearSubject();
-  }
-
   /** Push state.segRefine into the slider elements + value labels. */
   _syncSegRefineControls() {
     const el = this.el, s = this.state.segRefine;
@@ -1869,7 +1839,6 @@ export class InspectorUI {
     if (el.segBand && Number(el.segBand.value) !== s.band) el.segBand.value = s.band;
     if (el.segSigma && Number(el.segSigma.value) !== s.sigma) el.segSigma.value = s.sigma;
     if (el.segShowBand) el.segShowBand.checked = s.showBand;
-    if (el.autoRefineOnSelect) el.autoRefineOnSelect.checked = !!this.state.autoRefineOnSelect;
     if (el.segStrengthLabel) el.segStrengthLabel.textContent = `×${s.strength.toFixed(1)}`;
     if (el.segRadiusLabel) el.segRadiusLabel.textContent = `${s.radius}px`;
     if (el.segBandLabel) el.segBandLabel.textContent = `±${s.band}`;
@@ -2074,11 +2043,13 @@ export class InspectorUI {
     this.drawOverlay();
   }
 
-  /** Active subject-selection context, or null (Select panel collapsed:
-   *  the pointer does not edit the subject at all). */
-  _selectCtl() {
-    if (!this.state.selectPanelOpen) return null;
-    return { tool: this.state.subjectTool };
+  /** Active subject-editing context, or null: the Select panel (its tools)
+   *  OR the Refinement panel (its cloned tools) — both edit the one shared
+   *  subject selection, gated by mutual exclusivity so exactly one context
+   *  is ever live. Null while Robustness is open or all panels collapsed. */
+  _subjectEditCtl() {
+    if (!this.state.selectPanelOpen && !this.state.refinePanelOpen) return null;
+    return { tool: this.state.subjectTool, viaRefine: this.state.refinePanelOpen };
   }
 
   /** Reflect state.selectPanelOpen in the panel DOM (class + toggle glyph/aria). */
@@ -2121,9 +2092,17 @@ export class InspectorUI {
 
   _syncBrushControls() {
     const el = this.el, b = this.state.brush;
-    if (el.brushSize && Math.abs(Number(el.brushSize.value) - b.size * 100) > 1e-9) el.brushSize.value = b.size * 100;
+    // brush size is linked across panels: every panel's slider mirrors the
+    // one shared state.brush.size (updating any slider updates all)
+    for (const [slider, label] of [
+      [el.brushSize, el.brushSizeLabel],
+      [el.refineBrushSize, el.refineBrushSizeLabel],
+      [el.robustBrushSize, el.robustBrushSizeLabel],
+    ]) {
+      if (slider && Math.abs(Number(slider.value) - b.size * 100) > 1e-9) slider.value = b.size * 100;
+      if (label) label.textContent = `${(b.size * 100).toFixed(1)}%`;
+    }
     if (el.brushHard && Math.round(Number(el.brushHard.value)) !== Math.round(b.hardness * 100)) el.brushHard.value = Math.round(b.hardness * 100);
-    if (el.brushSizeLabel) el.brushSizeLabel.textContent = `${(b.size * 100).toFixed(1)}%`;
     if (el.brushHardLabel) el.brushHardLabel.textContent = `${Math.round(b.hardness * 100)}%`;
   }
 
@@ -2244,7 +2223,6 @@ export class InspectorUI {
     this.applySubjectMask(seg);
     this.state.refineInfo = `${label}: coverage ${(seg.coverage * 100).toFixed(1)}%`;
     this.refreshStatsText();
-    this._subjectSelectionFinished(); // brush/lasso/box-op/SlimSAM-combine edits land here
     return true;
   }
 
@@ -2345,7 +2323,7 @@ export class InspectorUI {
   /** SlimSAM hover preview is showing for whichever tool owns it right now. */
   _segPreviewActive() {
     if (this._robustCtl()) return this.state.robustTool === 'slimsam';
-    return !!this._selectCtl() && this.state.subjectTool === 'slimsam';
+    return !!this._subjectEditCtl() && this.state.subjectTool === 'slimsam';
   }
 
   /** Reflect state.robustPanelOpen in the panel DOM (class + toggle glyph/aria). */
@@ -2771,7 +2749,6 @@ export class InspectorUI {
         this.applySubjectMask(seg);
         this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
         this.refreshStatsText();
-        this._subjectSelectionFinished();
       } else {
         const base = this._editableMaskBase(op);
         if (!base) return;
@@ -2817,7 +2794,8 @@ export class InspectorUI {
     this.drawOverlay();
     this.scheduleRender();
     this.updateMergeBar();
-    this.scheduleAutoRefine(); // subject changed while the panel is open: re-run (no-op when collapsed)
+    this._syncRunButton(); // Refine selection greys out without a selection
+    // no auto-refine on subject change (manual Refine selection button)
   }
 
   rowClicked(idx, cmd, shift) {
@@ -3044,14 +3022,10 @@ export class InspectorUI {
       this.refreshStatsText();
     } finally {
       this.refining = false;
-      if (this.el.segRun) this.el.segRun.disabled = false;
+      this._syncRunButton();
       if (this._segAutoPending) {
         this._segAutoPending = false;
         this.scheduleAutoRefine(100); // settings changed mid-run: settle with a fresh run (no-op when collapsed)
-      }
-      if (this._finishAutoPending) {
-        this._finishAutoPending = false;
-        void this._autoRefineOnFinish(); // a selection finished mid-run: refine it now
       }
     }
   }
@@ -3143,25 +3117,33 @@ export class InspectorUI {
     el.subjectTools?.querySelectorAll('button[data-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tool === this.state.subjectTool);
     });
+    el.refineTools?.querySelectorAll('button[data-tool]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tool === this.state.subjectTool);
+    });
     el.robustTools?.querySelectorAll('button[data-rtool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.rtool === this.state.robustTool);
     });
     el.robustIncludeSeg?.querySelectorAll('button[data-rinclude]').forEach((b) => {
       b.classList.toggle('active', (b.dataset.rinclude === '1') === this.state.robustInclude);
     });
-    const brushTool = !!this._selectCtl()
+    const brushTool = !!this._subjectEditCtl()
       && (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase');
     const robustActive = this.state.robustPanelOpen && ROBUST_EDIT_MODES.includes(mode);
     const robustBrush = robustActive && this.state.robustTool === 'paint';
-    if (el.brushWrap) el.brushWrap.hidden = !(brushTool || robustBrush);
+    // per-panel brush-size sliders (linked state): each shows only while
+    // its own panel's brush tool is the active one
+    if (el.brushWrap) el.brushWrap.hidden = !(this.state.selectPanelOpen && brushTool);
+    if (el.refineBrushWrap) el.refineBrushWrap.hidden = !(this.state.refinePanelOpen && brushTool);
+    if (el.robustBrushWrap) el.robustBrushWrap.hidden = !robustBrush;
     if (el.brushHardWrap) el.brushHardWrap.hidden = !robustBrush;
+    this._syncRunButton();
     this._syncBrushControls();
     // Cursor: hide the native cursor only while a brush cursor circle will
     // be drawn; crosshair (CSS default) while any panel's tools own the
     // pointer (Robustness editing / Select / Refinement click-to-seed);
     // the DEFAULT cursor when all three panels are collapsed.
     const brushCursorShown = this._robustCtl() ? robustBrush : brushTool;
-    const anyToolPanel = !!this._robustCtl() || !!this._selectCtl() || this.state.refinePanelOpen;
+    const anyToolPanel = !!this._robustCtl() || !!this._subjectEditCtl() || this.state.refinePanelOpen;
     if (el.overlay) el.overlay.style.cursor = brushCursorShown ? 'none' : anyToolPanel ? '' : 'default';
     if (el.maskColor && el.maskColor.value !== this.state.maskColor) el.maskColor.value = this.state.maskColor;
   }
@@ -3476,7 +3458,7 @@ export class InspectorUI {
     }
 
     // brush stroke preview + circular brush cursor (radius = brush size)
-    if (!this._robustCtl() && this._selectCtl() && (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase')) {
+    if (!this._robustCtl() && this._subjectEditCtl() && (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase')) {
       const rOutCss = (this.state.brush.size * rect.w) / 2;
       const st = this._brushStroke;
       if (st?.points?.length) {
@@ -3553,7 +3535,7 @@ export class InspectorUI {
     // selection-modifier badge (+ green / − red) southeast of the cursor
     // while Shift/Alt is held (subject tools only; click-to-seed and the
     // robustness tools have no modifiers)
-    if (this._cursor && this._cursorMod && !this._robustCtl() && this._selectCtl() && !this._refineClickActive()) {
+    if (this._cursor && this._cursorMod && !this._robustCtl() && this._subjectEditCtl() && !this._refineClickActive()) {
       const brush = this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase';
       const rCss = brush ? (this.state.brush.size * rect.w) / 2 : 0;
       const dx = brush ? rCss * 0.75 : 10;
@@ -4065,6 +4047,7 @@ export class InspectorUI {
   // also maintains the Make-reference button state.
 
   refreshStatsText() {
+    this._syncRunButton(); // Refine selection greys out without a selection / while running
     const s = this.state;
     const f = this.session.frame(s.selectedIdx);
     // "Make reference" acts on the selected frame — enabled unless it already is the reference
@@ -4103,8 +4086,8 @@ export class InspectorUI {
             ? `ROBUSTNESS SLIMSAM: click to set the segmented object ${robustTarget} on this frame`
             : `ROBUSTNESS BOX: drag a rectangle to set it ${robustTarget} on this frame`)
       : this._refineClickActive()
-      ? 'REFINE MODE (panel open): auto-refines the current subject (mask/box) on open + any change; click inside to bias the seed'
-      : !s.selectPanelOpen
+      ? 'REFINE MODE (panel open): drag = draw the subject area here; click inside it to seed a run, or press Refine selection for the whole selection'
+      : !this._subjectEditCtl()
         ? 'no panel open: expand Select to edit the subject, Robustness to paint weights, or Refinement to refine'
         : s.subjectTool === 'slimsam'
         ? 'SLIMSAM: click = segment the object there as the subject (Shift adds · Alt subtracts)'
@@ -4116,9 +4099,11 @@ export class InspectorUI {
               ? 'ERASE: drag to remove from the subject mask (Shift paints)'
               : 'drag = subject area (Shift/Alt+drag add/subtract a box)';
     const refineText = s.refineInfo ? ` · ${s.refineInfo}` : '';
-    const dblReset = !!this._selectCtl() && !robustCtx && !this._refineClickActive();
+    const dblReset = !!this._subjectEditCtl() && !robustCtx && !this._refineClickActive();
+    const actionsShown = s.refinePanelOpen && !robustCtx && !this._refineClickActive()
+      ? `${actions} · then press Refine selection` : actions;
     this.infoText = [s.renderedInfo, medoidText].filter(Boolean).join('')
       + refineText
-      + `  — ↑/↓ frame · ←/→ mode · space = check · r = make reference · ${actions} · wheel = zoom${dblReset ? ', double-click reset' : ''}`;
+      + `  — ↑/↓ frame · ←/→ mode · space = check · r = make reference · ${actionsShown} · wheel = zoom${dblReset ? ', double-click reset' : ''}`;
   }
 }

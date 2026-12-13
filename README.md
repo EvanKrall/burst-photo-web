@@ -528,14 +528,18 @@ alignment grids. The session then renders, on demand and per selected frame:
   stays alive so you can go back to scoring and re-merge with a different
   frame selection.
 
-**Manual refinement** ("Refine alignment" toolbar toggle): segment-aware
-re-alignment of the *current subject* — segmentation and refinement are
-separate steps, so the subject is whatever is currently set (the SlimSAM
-mask, a lasso/painted mask, or a dragged/AF box), and refinement never
-changes it. The refinement runs **automatically** — on entering the mode
-and again (debounced) whenever the settings or the subject change — with
-the selected frame solved first so the preview updates immediately, and
-*all frames* on by default. The subject's motion mode is chosen by
+**Manual refinement** (the collapsible **Refinement panel** in the sidebar):
+segment-aware re-alignment of the *current subject* — segmentation and
+refinement are separate steps, so the subject is whatever is currently set
+(the SlimSAM mask, a lasso/painted mask, or a dragged/AF box), and refinement
+never changes it. The panel carries its own clone of the selection tools
+(Box/Lasso/SlimSAM/Paint/Erase, editing that same shared subject) and a
+**Refine selection** button that refines the whole selected area on demand
+(greyed out when there is no selection; a Box click inside the selection
+instead seeds a biased run). Entering the panel and slider changes also
+re-run automatically (debounced), with the selected frame solved first so
+the preview updates immediately, and *all frames* on by default. Finishing
+a selection no longer triggers a run by itself. The subject's motion mode is chosen by
 multi-hypothesis scoring (the core-median fit, texture-confident
 seed-search votes from strong core tiles, and — if you click inside the
 subject — that tile's seed as a preferred hypothesis; each hypothesis is

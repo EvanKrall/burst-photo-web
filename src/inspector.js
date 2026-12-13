@@ -3120,17 +3120,7 @@ export class InspectorUI {
     const h = Math.round(full.h);
     holder.style.width = `${w}px`;
     holder.style.height = `${h}px`;
-    // checkerboard layer tracks the image box exactly (wrap-content px;
-    // it lives in the scroll content, so it pans with the image and is
-    // clipped to the image bounds; its CSS tile keeps 24px squares)
-    if (this.el.checkerboard) {
-      const fr = this.fittedRect();
-      const cb = this.el.checkerboard;
-      cb.style.left = `${Math.round(fr.x)}px`;
-      cb.style.top = `${Math.round(fr.y)}px`;
-      cb.style.width = `${Math.round(fr.w)}px`;
-      cb.style.height = `${Math.round(fr.h)}px`;
-    }
+
     const canvas = this.el.canvas;
     const crop = this._renderedCrop;
     if (crop) {
@@ -3193,6 +3183,26 @@ export class InspectorUI {
     if (this.el.zoomBadge.style.right !== badgeRight) this.el.zoomBadge.style.right = badgeRight;
     const badgeBottom = `${wrap.offsetHeight - wrap.clientHeight + 10}px`;
     if (this.el.zoomBadge.style.bottom !== badgeBottom) this.el.zoomBadge.style.bottom = badgeBottom;
+    // Checkerboard layer is viewport-fixed (pattern locked to the window
+    // under zoom/scroll); clip-path restricts it to the image rect in
+    // viewport coords, synced here (positionOverlay runs on every scroll,
+    // zoom and fit) so it only ever paints inside the image bounds.
+    if (this.el.checkerboard) {
+      const cb = this.el.checkerboard;
+      const fr = this.currentBitmap ? this.fittedRect() : null;
+      if (fr && fr.w > 0 && fr.h > 0) {
+        const wr = wrap.getBoundingClientRect();
+        const left = wr.left + fr.x - wrap.scrollLeft;
+        const top = wr.top + fr.y - wrap.scrollTop;
+        const vw = cb.clientWidth || window.innerWidth;
+        const vh = cb.clientHeight || window.innerHeight;
+        const inset = `${Math.max(0, top)}px ${Math.max(0, vw - (left + fr.w))}px ${Math.max(0, vh - (top + fr.h))}px ${Math.max(0, left)}px`;
+        const clip = `inset(${inset})`;
+        if (cb.style.clipPath !== clip) cb.style.clipPath = clip;
+      } else if (cb.style.clipPath) {
+        cb.style.clipPath = 'inset(0px 0px 100% 0px)';
+      }
+    }
   }
 
   /** Pre-rendered tint canvas for a mask object (cached per object + color). */

@@ -170,12 +170,12 @@
     #inspColHead button.active::after { content: " ▲"; font-size: 0.55rem; }
     #inspFrameList { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0.25rem 0.4rem 0.5rem; }
     /* grey checkerboard behind the image (robustness opacity mask shows
-       through it): an absolutely-positioned layer in the scroll content,
-       sized to the image box by applyCanvasSize — 24px squares (48px conic
-       tile) stay fixed-size under zoom, and it only ever paints inside the
-       image bounds */
+       through it): a viewport-FIXED layer (pattern phase/size locked to the
+       window under zoom/scroll) clipped by clip-path to the image rect
+       (synced in positionOverlay), so it only paints inside the image
+       bounds — and being clipped there it can never cover the UI */
     #inspCheckerboard {
-      position: absolute; display: none; pointer-events: none;
+      position: fixed; inset: 0; z-index: 0; display: none; pointer-events: none;
       background: repeating-conic-gradient(#c9c9c9 0% 25%, #8f8f8f 25% 50%) 0 0 / 48px 48px;
     }
     #inspImageWrap.checkerboard #inspCheckerboard { display: block; }

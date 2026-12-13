@@ -1878,24 +1878,50 @@ try {
     const wrap = insp.el.imageWrap;
     const fitted = insp.fittedRect();
     const cb = document.getElementById('inspCheckerboard');
+    const wr = wrap.getBoundingClientRect();
+    const nums = (cb.style.clipPath.match(/-?[\d.]+/g) || []).map(Number);
     return {
       boardOn: wrap.classList.contains('checkerboard'),
       centerA: alpha(0.5, 0.5), cornerA: alpha(0.08, 0.08),
       robustPanelOpen: insp.state.robustPanelOpen,
-      cbStyle: { left: cb.style.left, top: cb.style.top, width: cb.style.width, height: cb.style.height },
+      clip: nums.length === 4 ? { top: nums[0], right: nums[1], bottom: nums[2], left: nums[3] } : null,
+      expect: {
+        left: wr.left + fitted.x - wrap.scrollLeft,
+        top: wr.top + fitted.y - wrap.scrollTop,
+        right: cb.clientWidth - (wr.left + fitted.x - wrap.scrollLeft + fitted.w),
+        bottom: cb.clientHeight - (wr.top + fitted.y - wrap.scrollTop + fitted.h),
+      },
       cbTile: getComputedStyle(cb).backgroundSize,
-      fitted: { x: Math.round(fitted.x), y: Math.round(fitted.y), w: Math.round(fitted.w), h: Math.round(fitted.h) },
     };
   });
-  check('alignment view opacity = effective robustness (include-painted center opaque, computed corner opaque); checkerboard clipped to image bounds at fixed pitch',
+  const clipOk = checkerState.clip && Math.abs(checkerState.clip.left - checkerState.expect.left) < 1.5
+    && Math.abs(checkerState.clip.top - checkerState.expect.top) < 1.5
+    && Math.abs(checkerState.clip.right - checkerState.expect.right) < 1.5
+    && Math.abs(checkerState.clip.bottom - checkerState.expect.bottom) < 1.5;
+  check('alignment view opacity = effective robustness (include-painted center opaque, computed corner opaque); checkerboard window-fixed, clipped to image bounds at fixed pitch',
     checkerState.boardOn === true && checkerState.centerA === 255 && checkerState.cornerA === 255
-    && checkerState.robustPanelOpen === false
-    && checkerState.cbStyle.left === `${checkerState.fitted.x}px`
-    && checkerState.cbStyle.top === `${checkerState.fitted.y}px`
-    && checkerState.cbStyle.width === `${checkerState.fitted.w}px`
-    && checkerState.cbStyle.height === `${checkerState.fitted.h}px`
+    && checkerState.robustPanelOpen === false && clipOk
     && checkerState.cbTile === '48px 48px',
     JSON.stringify(checkerState));
+  // the pattern itself is window-fixed: scrolling moves only the clip window
+  await page.evaluate(() => window.__inspector.setZoom(2.5));
+  await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
+  const scrollCheck = await page.evaluate(async () => {
+    const insp = window.__inspector;
+    const wrap = insp.el.imageWrap;
+    const cb = document.getElementById('inspCheckerboard');
+    const leftInset = () => Number((cb.style.clipPath.match(/-?[\d.]+/g) || [])[3]);
+    const before = leftInset();
+    wrap.scrollLeft += 60;
+    wrap.dispatchEvent(new Event('scroll', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 300));
+    return { before, after: leftInset(), tile: getComputedStyle(cb).backgroundSize };
+  });
+  check('checkerboard clip tracks image bounds on scroll while tile stays window-fixed',
+    scrollCheck.after < scrollCheck.before - 40 && scrollCheck.tile === '48px 48px',
+    JSON.stringify(scrollCheck));
+  await page.evaluate(() => window.__inspector.setZoom(1));
+  await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
   // painting exclude in the Warped tab pokes a transparent hole in the photo
   await page.evaluate(() => {
     window.__inspector.setRobustPanelOpen(true);

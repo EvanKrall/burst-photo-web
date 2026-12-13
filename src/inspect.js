@@ -53,7 +53,7 @@ const WORKGROUP = 8;
 // which the overview planes average away).
 const SR_DIAG_HIRES_MAX_PX = 4_000_000;
 
-// Segment-aware manual alignment refinement (inspector "Refine alignment" mode):
+// Segment-aware manual alignment refinement (inspector refinement panel):
 // the click seeds a data-driven flow on the clicked tile, then the CURRENT
 // SUBJECT (mask or box — set independently via Mask subject / dragging a box)
 // is re-solved coherently: per-tile level-0 cost surfaces around the current
@@ -544,7 +544,7 @@ export class InspectionSession {
 
   // ------------------------------------------------- manual alignment refinement
   // Segment-aware refinement of one frame's alignment grid, driven from the
-  // inspector's "Refine alignment" mode. Segmentation and refinement are
+  // inspector's refinement panel. Segmentation and refinement are
   // separate steps: the caller passes the CURRENT subject (mask or box); the
   // click only seeds a data-driven flow on the clicked tile. The subject's
   // tiles (+ edge band) are then re-solved coherently with the bimodal

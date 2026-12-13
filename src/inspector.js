@@ -153,7 +153,8 @@ export class InspectorUI {
       mergeText: $('inspMergeText'),
       makeRef: $('inspMakeRef'),
       mergedMode: $('inspMergedMode'),
-      refine: $('inspRefine'),
+      refinePanel: $('inspRefinePanel'),
+      refinePanelToggle: $('inspRefinePanelToggle'),
       refineAllWrap: $('inspRefineAllWrap'),
       refineAll: $('inspRefineAll'),
       segRefineWrap: $('inspSegRefineWrap'),
@@ -214,11 +215,19 @@ export class InspectorUI {
       zoom: Number.isFinite(initialZoom) ? clamp(initialZoom, 1, 64) : 1,
       renderedInfo: '',
       refineInfo: null, // manual refinement progress/result (survives re-renders)
-      refineMode: false, // "Refine alignment" toggle: clicks re-align the subject
-      // Subject selection tool (toolbar): 'box' (drag rect; plain click does nothing),
-      // 'lasso' (freehand outline → mask), 'slimsam' (click-to-segment point),
-      // 'paint'/'erase' (brush-edit the subject mask). Non-box tools are
-      // exclusive with refineMode (except box, which coexists as before).
+      // Refinement panel expanded (persisted, default closed): panel-open IS
+      // refinement mode — option changes/subject changes auto-rerun, and with
+      // the Box tool a click inside the subject seeds a run. Collapsing
+      // disables all refinement automation (incl. autoRefineOnSelect, whose
+      // checkbox state is kept untouched).
+      refinePanelOpen: (() => {
+        try { return localStorage.getItem('bpw.refinePanelOpen') === '1'; } catch { return false; }
+      })(),
+      // Subject selection tool (toolbar): 'box' (drag rect; plain click seeds
+      // a refinement while the panel is open), 'lasso' (freehand outline →
+      // mask), 'slimsam' (click-to-segment point), 'paint'/'erase'
+      // (brush-edit the subject mask). Non-box tools own the pointer, so
+      // click-to-seed only applies to Box.
       subjectTool: 'box',
       // Brush parameter (persisted): size = diameter as a fraction of the
       // frame width (hard-edged dabs; the mask is binary)
@@ -600,20 +609,11 @@ export class InspectorUI {
       this.drawOverlay();
     }, { signal });
 
-    // manual refinement mode: clicks on the preview (in ANY view mode) segment-refine
-    // the CURRENT SUBJECT (mask or box, set independently — segmentation is a separate
-    // step), seeded at the clicked tile
-    el.refine.addEventListener('click', () => {
-      this.state.refineMode = !this.state.refineMode;
-      if (this.state.refineMode && this.state.subjectTool !== 'box') this.state.subjectTool = 'box'; // editing tools are exclusive with refinement
-      el.refine.classList.toggle('active', this.state.refineMode);
-      this.refreshToolbar(); // shows/hides the all-frames scope checkbox with the mode
-      this.refreshStatsBar();
-      if (this.state.refineMode) this.scheduleAutoRefine(50); // entering the tool refines immediately
-      else {
-        if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
-        if (this._refineBefore) this._restoreRefinedState(true); // leaving the tool: back to the refined grids (+ Merged patch)
-      }
+    // refinement panel expand/collapse (persisted): expanded = refinement
+    // mode on (auto-reruns + Box-tool click-to-seed); collapsed disables all
+    // refinement automation
+    el.refinePanelToggle?.addEventListener('click', () => {
+      this.setRefinePanelOpen(!this.state.refinePanelOpen);
     }, { signal });
     // segment-refinement sliders (persisted; band changes redraw the overlay)
     const segInput = (elm, apply) => elm?.addEventListener('input', () => {
@@ -633,7 +633,7 @@ export class InspectorUI {
     el.segBefore?.addEventListener('click', () => { this.setRefineBeforeView(true); }, { signal });
     el.segAfter?.addEventListener('click', () => { this.setRefineBeforeView(false); }, { signal });
     // panel Run button: discrete (never coalesced) auto-seeded run on the
-    // current subject, independent of the click-to-seed refinement mode
+    // current subject (only reachable while the panel is expanded)
     el.segRun?.addEventListener('click', () => {
       if (!this.refining) this._runRefinement(null, { coalesceAuto: false });
     }, { signal });
@@ -642,8 +642,8 @@ export class InspectorUI {
       try { localStorage.setItem('bpw.autoRefineOnSelect', this.state.autoRefineOnSelect ? '1' : '0'); } catch { /* ignore */ }
     }, { signal });
     // subject selection tools (segmented toolbar): Box / Lasso / SlimSAM /
-    // Paint / Erase. Non-box tools turn refinement mode off (editing the
-    // subject and refining it are separate steps, in either order).
+    // Paint / Erase. Non-box tools own the pointer (no click-to-seed), but do
+    // not collapse the refinement panel.
     el.subjectTools?.querySelectorAll('button[data-tool]').forEach((b) => {
       b.addEventListener('click', () => this.setSubjectTool(b.dataset.tool), { signal });
     });
@@ -805,10 +805,11 @@ export class InspectorUI {
       const isDoubleClick = now - lastClickTime < 400;
       lastClickTime = now;
       if (isDoubleClick) {
-        // in refine mode the double-click is just a second refinement on the same spot
-        // (either still running — the refining guard swallows it — or a harmless no-op);
-        // zoom reset stays available by toggling the mode off
-        if (!this.state.refineMode) this.setZoom(1);
+        // with click-to-seed active (panel open + Box tool) the double-click is
+        // just a second refinement on the same spot (either still running —
+        // the refining guard swallows it — or a harmless no-op); zoom reset
+        // stays available by collapsing the panel / switching tool
+        if (!this._refineClickActive()) this.setZoom(1);
         return;
       }
       const rect = this.fittedRect();
@@ -830,7 +831,7 @@ export class InspectorUI {
         this.segmentAt(u, v, modOp);
         return;
       }
-      if (this.state.refineMode) {
+      if (this._refineClickActive()) {
         this.refineAt(u, v);
         return;
       }
@@ -1389,10 +1390,8 @@ export class InspectorUI {
         b.hidden = !this.state.debugViews;
       }
     }
-    this.el.refine.hidden = lkr;   // manual refinement edits the block grids
+    if (lkr && this.state.refinePanelOpen) this.setRefinePanelOpen(false); // manual refinement edits the block grids LKR does not use
     if (lkr) {
-      this.state.refineMode = false;
-      this.el.refine.classList.remove('active');
       if (!this.modesForAlgorithm('lkr').includes(this.state.mode)) this.setMode('lkr-alignment');
       // the solver views describe the LAST merge's frames: if the selected frame
       // was excluded from it, move the selection to a frame that participated
@@ -1502,7 +1501,7 @@ export class InspectorUI {
     this.state.roiTouched = true; // user edit: block late AF-area results
     this._tintCache.delete(seg);  // rebuild the overlay tint lazily (seg may have been mutated in place)
     this._alphaCache = null;  // subject changed: rebuild the band α grid lazily
-    if (this.state.refineMode) this.scheduleAutoRefine(); // subject changed under the tool: re-run
+    this.scheduleAutoRefine(); // subject changed while the panel is open: re-run (no-op when collapsed)
     if (seg.bbox) this.state.roi = { ...seg.bbox };
     this.el.clearRoi.hidden = !this.state.roi;
     this._subjectVersion++; // mask identity/content changed (paint edits mutate in place)
@@ -1514,10 +1513,49 @@ export class InspectorUI {
     return true;
   }
 
+  /** Click-to-seed refinement is active: panel expanded with the Box tool. */
+  _refineClickActive() {
+    return this.state.refinePanelOpen && this.state.subjectTool === 'box';
+  }
+
+  /** Reflect state.refinePanelOpen in the panel DOM (class + toggle glyph/aria). */
+  _syncRefinePanel() {
+    const open = !!this.state.refinePanelOpen;
+    if (this.el.refinePanel) this.el.refinePanel.classList.toggle('collapsed', !open);
+    if (this.el.refinePanelToggle) {
+      this.el.refinePanelToggle.setAttribute('aria-expanded', String(open));
+      this.el.refinePanelToggle.textContent = open ? '▾' : '▸';
+    }
+  }
+
+  /**
+   * Expand/collapse the refinement panel (persisted). Expanded = refinement
+   * mode: opening runs the refinement on the current subject right away.
+   * Collapsing disables all refinement automation (click-to-seed, auto-reruns,
+   * and the auto-refine-on-selection checkbox — whose state is kept), drops
+   * any queued auto-run, and leaves a Before preview back to the refined grids.
+   */
+  setRefinePanelOpen(open) {
+    open = !!open;
+    if (open === this.state.refinePanelOpen) { this._syncRefinePanel(); return; }
+    this.state.refinePanelOpen = open;
+    try { localStorage.setItem('bpw.refinePanelOpen', open ? '1' : '0'); } catch { /* ignore */ }
+    this._syncRefinePanel();
+    if (open) {
+      this.scheduleAutoRefine(50); // opening the panel refines immediately
+    } else {
+      if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
+      this._segAutoPending = false;
+      this._finishAutoPending = false;
+      if (this._refineBefore) this._restoreRefinedState(true); // back to the refined grids (+ Merged patch)
+    }
+    this.refreshStatsBar();
+  }
+
   /**
    * Persist seg-refine params + refresh labels/cache after a slider change.
    * Settings changes re-run the refinement automatically (debounced) while
-   * the tool is active; pass rerun=false for display-only changes (the band
+   * the panel is open; pass rerun=false for display-only changes (the band
    * highlight toggle).
    */
   _segRefineChanged(rerun = true) {
@@ -1525,19 +1563,21 @@ export class InspectorUI {
     this._syncSegRefineControls();
     this._alphaCache = null; // band/α depends on these params
     this.drawOverlay();
-    if (rerun && this.state.refineMode) this.scheduleAutoRefine();
+    if (rerun) this.scheduleAutoRefine();
   }
 
   /**
    * Schedule an automatic (click-free, multi-hypothesis-seeded) refinement
-   * run, debounced so slider drags settle first. If a run is in flight, the
-   * request is remembered and re-scheduled when it finishes.
+   * run, debounced so slider drags settle first. Only runs while the panel
+   * is expanded. If a run is in flight, the request is remembered and
+   * re-scheduled when it finishes.
    */
   scheduleAutoRefine(delay = 350) {
+    if (!this.state.refinePanelOpen) return;
     if (this._segAutoTimer) clearTimeout(this._segAutoTimer);
     this._segAutoTimer = setTimeout(() => {
       this._segAutoTimer = null;
-      if (!this.state.refineMode || this.aborted) return;
+      if (!this.state.refinePanelOpen || this.aborted) return;
       if (this.refining) { this._segAutoPending = true; return; }
       this._runRefinement(null);
     }, delay);
@@ -1550,14 +1590,15 @@ export class InspectorUI {
    * refinement on it now and clear the subject/mask afterwards.
    */
   _subjectSelectionFinished() {
-    if (!this.state.autoRefineOnSelect || this.aborted) return;
+    // ignored while the panel is collapsed (checkbox state kept as-is)
+    if (!this.state.autoRefineOnSelect || !this.state.refinePanelOpen || this.aborted) return;
     void this._autoRefineOnFinish();
   }
 
   async _autoRefineOnFinish() {
-    if (!this.state.autoRefineOnSelect || this.aborted) return;
+    if (!this.state.autoRefineOnSelect || !this.state.refinePanelOpen || this.aborted) return;
     if (this.refining) { this._finishAutoPending = true; return; }
-    // supersede any debounced refineMode auto-run queued by the same edit
+    // supersede any debounced panel auto-run queued by the same edit
     if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
     this._segAutoPending = false;
     if (!this.currentSubject()) return;
@@ -1766,19 +1807,15 @@ export class InspectorUI {
 
   /**
    * Select a subject tool ('box'|'lasso'|'slimsam'|'paint'|'erase'). Non-box
-   * tools are exclusive with refinement mode (entering one exits it, incl.
-   * restoring the after-grids if a before-preview was showing).
+   * tools own the pointer (click-to-seed needs Box) but leave the refinement
+   * panel as-is; editing the subject starts from the refined (after) grids
+   * if a before-preview was showing.
    */
   setSubjectTool(tool) {
     if (!['box', 'lasso', 'slimsam', 'paint', 'erase'].includes(tool)) return;
     this.state.subjectTool = tool;
     if (tool !== 'slimsam') this._clearSegPreview(); // hover preview belongs to the SlimSAM tool
-    if (tool !== 'box' && this.state.refineMode) {
-      this.state.refineMode = false;
-      this.el.refine?.classList.toggle('active', false);
-      if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
-      if (this._refineBefore) this._restoreRefinedState(true);
-    }
+    if (tool !== 'box' && this._refineBefore) this._restoreRefinedState(true);
     this.refreshToolbar();
     this.refreshStatsBar();
     this.drawOverlay();
@@ -2242,7 +2279,7 @@ export class InspectorUI {
     this.drawOverlay();
     this.scheduleRender();
     this.updateMergeBar();
-    if (this.state.refineMode) this.scheduleAutoRefine(); // subject changed under the tool: re-run
+    this.scheduleAutoRefine(); // subject changed while the panel is open: re-run (no-op when collapsed)
   }
 
   rowClicked(idx, cmd, shift) {
@@ -2270,7 +2307,7 @@ export class InspectorUI {
     this.refreshSelection();
     this.scheduleRender();
     // single-frame scope: a newly selected frame gets its automatic refinement
-    if (this.state.refineMode && !this.el.refineAll.checked) this.scheduleAutoRefine();
+    if (!this.el.refineAll.checked) this.scheduleAutoRefine();
   }
 
   toggleIncluded(idx) {
@@ -2310,14 +2347,14 @@ export class InspectorUI {
     this.state.lastClicked = next;
     this.refreshSelection();
     this.scheduleRender();
-    if (this.state.refineMode && !this.el.refineAll.checked) this.scheduleAutoRefine();
+    if (!this.el.refineAll.checked) this.scheduleAutoRefine();
     return true;
   }
 
   // ------------------------------------------------- manual alignment refinement
 
   /**
-   * Refinement-mode click on the preview (any view mode): segment-refine the
+   * Panel-open Box-tool click on the preview (any view mode): segment-refine the
    * CURRENT SUBJECT (mask or box — segmentation is a separate step; the click
    * only seeds the solve inside the subject). The click maps through the image
    * (not the rendered view), so it lands on the same tile in every mode and at
@@ -2328,7 +2365,7 @@ export class InspectorUI {
    * Afterwards a background region update of the Merged view is requested
    * (immediately when that tab is up, deferred until it is opened otherwise).
    */
-  /** Refinement-mode click: seed tile for the shared refinement run. */
+  /** Panel-open Box-tool click: seed tile for the shared refinement run. */
   refineAt(u, v) {
     if (this.refining) return; // one refinement at a time
     const scene = this.sceneTile(clamp(u, 0, 1), clamp(v, 0, 1));
@@ -2338,8 +2375,8 @@ export class InspectorUI {
   /**
    * Shared refinement run. clickTile = {tileX,tileY} for a manual click (its
    * seed becomes a preferred hypothesis) or null for an automatic run
-   * (multi-hypothesis auto-seed; triggered on entering the tool and on any
-   * settings/subject change). The selected frame is refined first so the
+   * (multi-hypothesis auto-seed; triggered on opening the panel and on any
+   * settings/subject change while it is open). The selected frame is refined first so the
    * preview updates before the remaining frames follow.
    */
   async _runRefinement(clickTile, { coalesceAuto = true } = {}) {
@@ -2379,7 +2416,6 @@ export class InspectorUI {
     const snapshots = new Map();
     for (const t of targets) snapshots.set(t, this._captureFrameSnap(t));
     this.refining = true;
-    this.el.refine.disabled = true;
     if (this.el.segRun) this.el.segRun.disabled = true;
     const run = ++this._refineRun;
     // refinement progress/result lives in its own info slot: the render pump owns
@@ -2470,11 +2506,10 @@ export class InspectorUI {
       this.refreshStatsBar();
     } finally {
       this.refining = false;
-      this.el.refine.disabled = false;
       if (this.el.segRun) this.el.segRun.disabled = false;
       if (this._segAutoPending) {
         this._segAutoPending = false;
-        if (this.state.refineMode) this.scheduleAutoRefine(100); // settings changed mid-run: settle with a fresh run
+        this.scheduleAutoRefine(100); // settings changed mid-run: settle with a fresh run (no-op when collapsed)
       }
       if (this._finishAutoPending) {
         this._finishAutoPending = false;
@@ -2546,13 +2581,12 @@ export class InspectorUI {
     el.alignControls.hidden = !MODE_IS_ALIGNMENT(mode);
     el.diffControls.hidden = mode !== 'difference';
     el.srControls.hidden = !(SR_MODES.includes(mode) && mode !== 'srflow');
-    el.refine.hidden = this.state.algorithm === 'lkr';   // no block grids to refine
     el.alignScaleLabel.hidden = this.state.alignShared;
     el.alignScale.hidden = this.state.alignShared;
     el.alignScaleLabel.textContent = `±${Math.round(this.state.alignManualScale)} px`;
     // the refinement panel (sliders, all-frames scope, Run/Undo/Before-After)
-    // lives under the frame list and is always visible; the top-bar Refine
-    // toggle only controls click-to-seed mode
+    // lives collapsibly under the frame list; expanded = refinement mode on
+    this._syncRefinePanel();
     this._syncSegRefineControls();
     this._refreshUndoButton();
     // subject tools segmented control + brush sliders + native cursor visibility
@@ -2913,8 +2947,8 @@ export class InspectorUI {
     }
 
     // selection-modifier badge (+ green / − red) southeast of the cursor
-    // while Shift/Alt is held (subject tools only; refine mode has no modifiers)
-    if (this._cursor && this._cursorMod && !this.state.refineMode) {
+    // while Shift/Alt is held (subject tools only; click-to-seed has no modifiers)
+    if (this._cursor && this._cursorMod && !this._refineClickActive()) {
       const brush = this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase';
       const rCss = brush ? (this.state.brush.size * rect.w) / 2 : 0;
       const dx = brush ? rCss * 0.75 : 10;
@@ -3407,8 +3441,8 @@ export class InspectorUI {
     const calibrating = s.mode === 'difference' && s.diffShared && s.matchExposure && !this.session.calibrated;
     const calibText = calibrating ? ` · measuring shared scale… ${this.session.calibrationProgress}/${this.session.comparisonFrames().length}` : '';
     this.el.statsLine.textContent = stats + calibText;
-    const actions = s.refineMode
-      ? 'REFINE MODE: auto-refines the current subject (mask/box) on entry + any change; click inside to bias the seed'
+    const actions = this._refineClickActive()
+      ? 'REFINE MODE (panel open): auto-refines the current subject (mask/box) on open + any change; click inside to bias the seed'
       : s.subjectTool === 'slimsam'
         ? 'SLIMSAM: click = segment the object there as the subject (Shift adds · Alt subtracts)'
         : s.subjectTool === 'lasso'

@@ -251,6 +251,13 @@ try {
     auto.reuse && auto.warpStages >= 1 && auto.alignStages === 0, JSON.stringify(auto));
   check('auto-merge returns to the inspector with the Merged view + Download DNG',
     auto.actionLabel === 'Download DNG' && auto.action === 'download' && auto.rows === 4, JSON.stringify(auto));
+  // refinement panel starts collapsed (persisted bpw.refinePanelOpen unset -> closed)
+  const panelDefault = await page.evaluate(() => ({
+    collapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
+    expanded: document.getElementById('inspRefinePanelToggle').getAttribute('aria-expanded'),
+  }));
+  check('refinement panel starts collapsed by default',
+    panelDefault.collapsed && panelDefault.expanded === 'false', JSON.stringify(panelDefault));
 
   // after the run the settings panel has auto-collapsed and the single bottom-right
   // button offers the download (settings still match the merge); touching a setting
@@ -1434,7 +1441,7 @@ try {
   await page.evaluate(() => window.__inspector.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }));
   await new Promise((r) => setTimeout(r, 200));
 
-  // ---- manual alignment refinement ("Refine alignment" mode) ----
+  // ---- manual alignment refinement (panel expanded = refinement mode) ----
   // The subject frame's moved block is misaligned after the pyramid search (its (8,6)
   // l0-px displacement exceeds the per-level search reach), which is exactly what the
   // manual refinement fixes: clicking the block's center (inside the default
@@ -1457,14 +1464,15 @@ try {
   check('subject frame selected for refinement (block misaligned by the pyramid search)',
     texelsBefore.selected === 'd_subject.dng' && texelsBefore.center[0] <= 6,
     JSON.stringify(texelsBefore));
-  await page.click('#inspRefine');
+  await page.click('#inspRefinePanelToggle'); // expand the panel = refinement mode on
   const refineToggled = await page.evaluate(() => ({
-    active: document.getElementById('inspRefine').classList.contains('active'),
+    expanded: document.getElementById('inspRefinePanelToggle').getAttribute('aria-expanded') === 'true'
+      && !document.getElementById('inspRefinePanel').classList.contains('collapsed'),
     hint: document.getElementById('inspInfoLine').textContent.includes('REFINE MODE'),
   }));
-  check('Refine alignment toggle activates refinement mode', refineToggled.active && refineToggled.hint);
+  check('expanding the refinement panel activates refinement mode', refineToggled.expanded && refineToggled.hint);
 
-  // entering the tool auto-refines (all frames default; multi-hypothesis seed —
+  // opening the panel auto-refines (all frames default; multi-hypothesis seed —
   // the voted mode must beat the median hypothesis on this locked-to-wrong block)
   await page.waitForFunction(() =>
     document.getElementById('inspInfoLine').textContent.includes('refine done'), { timeout: 60000 });
@@ -1474,7 +1482,7 @@ try {
     const w = insp.session.tileInfo.w;
     return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]];
   });
-  check('entering the tool auto-refines without a click (voted seed wins)',
+  check('opening the panel auto-refines without a click (voted seed wins)',
     autoCenter.join(',') === '8,6', JSON.stringify(autoCenter));
 
   // Before/After toggle: preview the pre-refinement grids, then back
@@ -1518,12 +1526,12 @@ try {
     const t = (x, y) => [f.texels[(y * w + x) * 2], f.texels[(y * w + x) * 2 + 1]];
     return {
       info: document.getElementById('inspInfoLine').textContent,
-      btnBusy: document.getElementById('inspRefine').disabled,
+      btnBusy: document.getElementById('inspSegRun').disabled,
       interior: { center: t(3, 3), nw: t(2, 2), se: t(4, 4), sw: t(2, 4), ne: t(4, 2), n: t(3, 2), w: t(2, 3) },
       staticTiles: { corner: t(0, 0), left: t(0, 3), right: t(6, 3), top: t(3, 0), bottom: t(3, 6) },
     };
   });
-  check('refinement finishes and re-enables the toggle',
+  check('refinement finishes and re-enables the Run button',
     /refine done/.test(refineResult.info) && !refineResult.btnBusy, refineResult.info.slice(0, 130));
   check('refinement re-aligns the moved block\'s tiles to the true displacement (8, 6) l0-px',
     Object.values(refineResult.interior).every(([dx, dy]) => dx === 8 && dy === 6),
@@ -1548,30 +1556,33 @@ try {
   await new Promise((r) => setTimeout(r, 500));
   const refReject = await page.evaluate(() => ({
     info: document.getElementById('inspInfoLine').textContent,
-    busy: document.getElementById('inspRefine').disabled,
+    busy: document.getElementById('inspSegRun').disabled,
   }));
   check('refining on the reference frame is rejected with a hint',
     /is the reference/.test(refReject.info) && !refReject.busy, refReject.info.slice(0, 120));
 
   // ---- "all frames" refinement ----
-  // (refinement mode is still on from the single-frame test) the checkbox must follow
-  // the toggle in both directions
-  await page.click('#inspRefine'); // off
+  // (the panel is still expanded from the single-frame test) collapsing it
+  // disables refinement mode; expanding re-enables it; the all-frames
+  // checkbox itself just lives in the panel body
+  await page.click('#inspRefinePanelToggle'); // collapse
   await new Promise((r) => setTimeout(r, 150));
-  const allFramesOffState = await page.evaluate(() => ({
-    hidden: document.getElementById('inspRefineAllWrap').hidden,
-    active: document.getElementById('inspRefine').classList.contains('active'),
+  const panelOffState = await page.evaluate(() => ({
+    expanded: document.getElementById('inspRefinePanelToggle').getAttribute('aria-expanded'),
+    collapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
+    wrapHidden: document.getElementById('inspRefineAllWrap').hidden,
   }));
-  await page.click('#inspRefine'); // on
+  await page.click('#inspRefinePanelToggle'); // expand
   await new Promise((r) => setTimeout(r, 150));
-  const allFramesOnState = await page.evaluate(() => ({
-    hidden: document.getElementById('inspRefineAllWrap').hidden,
-    active: document.getElementById('inspRefine').classList.contains('active'),
+  const panelOnState = await page.evaluate(() => ({
+    expanded: document.getElementById('inspRefinePanelToggle').getAttribute('aria-expanded'),
+    collapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
+    wrapHidden: document.getElementById('inspRefineAllWrap').hidden,
   }));
-  check('all-frames checkbox lives in the always-visible refinement panel (toggle only flips its active state)',
-    allFramesOffState.hidden === false && !allFramesOffState.active
-    && allFramesOnState.hidden === false && allFramesOnState.active,
-    JSON.stringify({ off: allFramesOffState, on: allFramesOnState }));
+  check('collapsing the refinement panel disables refinement mode; expanding re-enables it',
+    panelOffState.expanded === 'false' && panelOffState.collapsed && panelOffState.wrapHidden === false
+    && panelOnState.expanded === 'true' && !panelOnState.collapsed && panelOnState.wrapHidden === false,
+    JSON.stringify({ off: panelOffState, on: panelOnState }));
   await page.evaluate(() => { document.getElementById('inspRefineAll').checked = true; });
 
   // select the subject frame again and refine ALL frames from the same clicked tile:
@@ -1645,7 +1656,47 @@ try {
     { timeout: 120000 });
   check('panel Run refinement button runs on the current subject', true);
 
-  await page.click('#inspRefine'); // leave refinement mode for the rest of the run
+  // ---- collapsed panel: auto-refine-on-selection is ignored, state kept ----
+  // finish a lasso selection with the panel collapsed: no run, subject kept;
+  // the checkbox stays checked and takes effect again once reopened
+  const undoDepthBefore = await page.evaluate(() => window.__inspector._refineUndo.length);
+  await page.click('#inspRefinePanelToggle'); // collapse
+  await page.evaluate(() => {
+    const cb = document.getElementById('inspAutoRefineOnSelect');
+    cb.checked = true;
+    cb.dispatchEvent(new Event('change', { bubbles: true }));
+    window.__inspector._finishLasso(
+      [{ u: 0.3, v: 0.3 }, { u: 0.7, v: 0.3 }, { u: 0.7, v: 0.7 }, { u: 0.3, v: 0.7 }], 'replace');
+  });
+  await new Promise((r) => setTimeout(r, 800));
+  const collapsedAuto = await page.evaluate(() => ({
+    source: window.__inspector.state.subjectSource,
+    hasMask: window.__inspector.session.subjectMask !== null,
+    checked: document.getElementById('inspAutoRefineOnSelect').checked,
+    stateKept: window.__inspector.state.autoRefineOnSelect,
+    // a refinement run would push an Undo entry + report 'refine done'
+    // (finishing the lasso itself only writes the coverage info line)
+    undoDepth: window.__inspector._refineUndo.length,
+    ranRefinement: (window.__inspector.state.refineInfo || '').includes('refine done'),
+  }));
+  check('collapsed panel ignores auto-refine-on-selection-change (checkbox state kept, subject untouched)',
+    collapsedAuto.source === 'mask' && collapsedAuto.hasMask
+    && collapsedAuto.checked && collapsedAuto.stateKept
+    && collapsedAuto.undoDepth === undoDepthBefore && !collapsedAuto.ranRefinement,
+    JSON.stringify(collapsedAuto));
+  await page.click('#inspRefinePanelToggle'); // reopen: the kept checkbox takes effect again
+  await page.evaluate(() => {
+    window.__inspector._finishLasso(
+      [{ u: 0.3, v: 0.3 }, { u: 0.7, v: 0.3 }, { u: 0.7, v: 0.7 }, { u: 0.3, v: 0.7 }], 'replace');
+  });
+  await page.waitForFunction(() =>
+    window.__inspector.state.subjectSource === 'none'
+    && window.__inspector.session.subjectMask === null
+    && document.getElementById('inspInfoLine').textContent.includes('refine done (all'),
+    { timeout: 120000 });
+  check('reopened panel honors the kept auto-refine checkbox (refines, then clears)', true);
+
+  await page.click('#inspRefinePanelToggle'); // collapse for the rest of the run
   await new Promise((r) => setTimeout(r, 200));
 
   // merge the remaining 3 frames → back into the inspector with a "Merged" view
@@ -2005,21 +2056,22 @@ try {
   // ---- re-merge with the LK-Reloaded algorithm (2×) through the UI ----
   // The approach computes its own affine alignment + robust weights inside the
   // solver, so the grid-dependent inspector views (Alignment, Robustness) are
-  // removed and manual refinement is hidden while it is selected.
+  // removed and the refinement panel is collapsed while it is selected.
   await expandPanel();
+  await page.evaluate(() => window.__inspector.setRefinePanelOpen(true)); // open first: LKR must force it closed
   await page.select('#mergeAlgorithm', 'lk2');
   const lkrUi = await page.evaluate(() => {
     const btn = (m) => document.querySelector(`#inspModes button[data-mode="${m}"]`);
     return {
       alignmentHidden: btn('alignment').hidden,
       maskHidden: btn('mask').hidden,
-      refineHidden: document.getElementById('inspRefine').hidden,
+      refinePanelCollapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
       dctPriorHidden: document.getElementById('lkrPriorWrap').hidden,
       activeMode: window.__inspector.state.mode,
     };
   });
-  check('LK-Reloaded removes the grid-dependent inspector views (Alignment, Robustness) + manual refinement, shows DCT prior',
-    lkrUi.alignmentHidden && lkrUi.maskHidden && lkrUi.refineHidden && !lkrUi.dctPriorHidden
+  check('LK-Reloaded removes the grid-dependent inspector views (Alignment, Robustness), collapses the refinement panel, shows DCT prior',
+    lkrUi.alignmentHidden && lkrUi.maskHidden && lkrUi.refinePanelCollapsed && !lkrUi.dctPriorHidden
     && !['alignment', 'mask'].includes(lkrUi.activeMode), JSON.stringify(lkrUi));
   await page.click('#actionBtn');
   await page.waitForFunction(() =>
@@ -2102,11 +2154,11 @@ try {
   const restored = await page.evaluate(() => ({
     alignmentHidden: document.querySelector('#inspModes button[data-mode="alignment"]').hidden,
     maskHidden: document.querySelector('#inspModes button[data-mode="mask"]').hidden,
-    refineHidden: document.getElementById('inspRefine').hidden,
+    refinePanelCollapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
     dctPriorHidden: document.getElementById('lkrPriorWrap').hidden,
   }));
-  check('restoring a grid-based merge algorithm brings the removed tabs back (and hides DCT prior)',
-    !restored.alignmentHidden && !restored.maskHidden && !restored.refineHidden && restored.dctPriorHidden,
+  check('restoring a grid-based merge algorithm brings the removed tabs back (panel stays collapsed, DCT prior hidden)',
+    !restored.alignmentHidden && !restored.maskHidden && restored.refinePanelCollapsed && restored.dctPriorHidden,
     JSON.stringify(restored));
 
   // ---- custom plan (advanced selects): SR-LK float alignment + frequency
@@ -2234,7 +2286,7 @@ try {
   const mergedBefore = await mergedRegionSum();
   check('pass 2: merged result exists (4 frames, pre-refinement)', mergedBefore && mergedBefore.center > 0);
 
-  // refine the subject frame from the Original tab → the update must defer
+  // refine the subject frame from the Original tab (panel-open auto-run) → the update must defer
   await page.click('#inspModes button[data-mode="original"]');
   await new Promise((r) => setTimeout(r, 600));
   await page.evaluate(() => {
@@ -2243,12 +2295,10 @@ try {
     row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
   await new Promise((r) => setTimeout(r, 500));
-  await page.click('#inspRefine');
-  const overlayBox2 = await (await page.$('#inspOverlay')).boundingBox();
-  const cx2 = overlayBox2.x + overlayBox2.width / 2, cy2 = overlayBox2.y + overlayBox2.height / 2;
-  await page.mouse.move(cx2, cy2);
-  await page.mouse.down();
-  await page.mouse.up();
+  await page.click('#inspRefinePanelToggle'); // expand = refinement mode (panel was collapsed)
+  // opening the panel auto-runs the refinement on the current subject; that run
+  // fixes the block and queues the deferred Merged-view update (mode here is
+  // Original, so the info line carries the deferred-update note)
   await page.waitForFunction(() =>
     document.getElementById('inspInfoLine').textContent.includes('the Merged view will update when you open it'),
     { timeout: 120000 });
@@ -2355,6 +2405,11 @@ try {
     await loadBurst(true, portraitFiles);
     await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 60000 });
     await page.waitForFunction(() => window.__inspector?.session?.width === 128, { timeout: 60000 });
+    // the panel was left expanded in pass 2: that state persists across the reload
+    const panelPersisted = await page.evaluate(() =>
+      document.getElementById('inspRefinePanelToggle').getAttribute('aria-expanded') === 'true'
+      && !document.getElementById('inspRefinePanel').classList.contains('collapsed'));
+    check('refinement panel expanded state persists across reload', panelPersisted);
     const portraitGeom = await page.evaluate(() => ({
       w: window.__inspector.session.width,
       h: window.__inspector.session.height,

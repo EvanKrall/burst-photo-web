@@ -1986,6 +1986,40 @@ try {
   await page.evaluate(() => window.__inspector.setZoom(1));
   await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
   await page.evaluate(() => window.__inspector.setRobustPanelOpen(false));
+  // zooming must not lose transparency: at cropped zoom a wheel burst shows
+  // the low-res fit preview — its alpha must carry the robustness holes too
+  await page.evaluate(() => window.__inspector.setZoom(2.5));
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy
+    && !!window.__inspector._renderedCrop,
+    { timeout: 60000 });
+  const previewState = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const ov = document.getElementById('inspOverlay');
+    const r = ov.getBoundingClientRect();
+    ov.dispatchEvent(new WheelEvent('wheel', {
+      bubbles: true, cancelable: true, ctrlKey: true, deltaY: -200,
+      clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+    }));
+    const pc = document.getElementById('inspPreviewCanvas');
+    const ctx = pc.getContext('2d');
+    const alpha = (fx, fy) => ctx.getImageData(Math.round(fx * pc.width), Math.round(fy * pc.height), 1, 1).data[3];
+    return {
+      display: pc.style.display,
+      canvasHidden: insp.el.canvas.style.visibility === 'hidden',
+      holderTransform: document.getElementById('inspCanvasHolder').style.transform,
+      centerA: alpha(0.5, 0.5), cornerA: alpha(0.08, 0.08),
+      zoomDuring: insp.state.zoom,
+    };
+  });
+  check('zoom preview carries robustness transparency (hole transparent, corner opaque)',
+    previewState.display === 'block' && previewState.canvasHidden && previewState.holderTransform !== ''
+    && previewState.centerA === 0 && previewState.cornerA === 255,
+    JSON.stringify(previewState));
+  await page.waitForFunction(() => window.__inspector.state.zoom > 2.6, { timeout: 60000 });
+  await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
+  await page.evaluate(() => window.__inspector.setZoom(1));
+  await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
   await page.evaluate(() => window.__inspector.setMode('reference'));
   await page.waitForFunction(() =>
     window.__inspector._renderedMode === 'reference' && !window.__inspector.renderBusy,

@@ -998,6 +998,7 @@ export class InspectorUI {
     const isSafari = /Safari\/\d/.test(navigator.userAgent) && !/Chrome|Chromium|CriOS|Edg\//.test(navigator.userAgent);
     let gestureActive = false; // a Safari gesture* pinch is in flight (see below)
     let previewAnchor = null; // {vx, vy} viewport-px pinch/cursor point of the active preview
+    let zoomPreviewGen = 0; // bumped per preview start/clear; invalidates pending async preview upgrades
     // ---- shared zoom preview (gesture pinch + wheel zoom) ----
     // Both preview via a compositor CSS transform of the holder about the
     // cursor/pinch point (no layout, no renders start), and commit the real
@@ -1010,6 +1011,7 @@ export class InspectorUI {
     // each change at the prospective geometry, so edges leaving/entering the
     // viewport appear/disappear live.
     const clearZoomPreview = () => {
+      zoomPreviewGen++;
       previewAnchor = null;
       el.holder.style.transform = '';
       el.overlay.style.transform = '';
@@ -1047,6 +1049,7 @@ export class InspectorUI {
     // few-MP putImageData) so scaling down doesn't reveal black holder area
     // beyond the crop window. On a cache miss the crop canvas previews as-is.
     const startZoomPreview = (e) => {
+      const gen = ++zoomPreviewGen;
       const r = el.imageWrap.getBoundingClientRect();
       const vx = e.clientX - r.left, vy = e.clientY - r.top;
       const cx = vx + el.imageWrap.scrollLeft - el.holder.offsetLeft;
@@ -1061,11 +1064,35 @@ export class InspectorUI {
           const full = this.fullCssSize();
           pc.width = bitmap.width;
           pc.height = bitmap.height;
-          pc.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+          const pctx = pc.getContext('2d');
+          const putPreview = (rgba) => pctx.putImageData(new ImageData(rgba, bitmap.width, bitmap.height), 0, 0);
+          // Opacity tabs (Original/Warped are the modes with a cached fit
+          // bitmap): modulate the low-res preview's alpha like the committed
+          // render, or the transparency holes vanish for the whole preview.
+          // Sync via the session's mask peek (the just-shown render populated
+          // it); on a cache miss show opaque now and upgrade in place when
+          // the mask arrives, if this preview is still the active one.
+          const wantsOpacity = OPACITY_MODES.includes(this.state.mode) && this.state.algorithm !== 'lkr';
+          let peeked = null;
+          if (wantsOpacity) {
+            try {
+              peeked = this.session.peekMask?.(this.state.selectedIdx,
+                this.state.algorithm, this.state.noiseReduction) ?? null;
+            } catch { peeked = null; }
+          }
+          putPreview(peeked ? this._opacityRgbaWithMask(bitmap, null, peeked) : bitmap.rgba);
           pc.style.width = `${Math.round(full.w)}px`;
           pc.style.height = `${Math.round(full.h)}px`;
           pc.style.display = 'block';
           el.canvas.style.visibility = 'hidden';
+          if (wantsOpacity && !peeked) {
+            this._applyRobustnessOpacity(bitmap, null, this.state.selectedIdx)
+              .then((upgraded) => {
+                if (upgraded !== bitmap.rgba && zoomPreviewGen === gen
+                  && pc.style.display === 'block' && !this.aborted) putPreview(upgraded);
+              })
+              .catch(() => {});
+          }
         }
       }
     };
@@ -3585,12 +3612,9 @@ export class InspectorUI {
    * applies (LK-Reloaded trust is closed-loop; mask unavailable).
    * Crop renders cover a normalized sub-rect of the frame.
    */
-  async _applyRobustnessOpacity(bitmap, crop, idx) {
-    if (this.state.algorithm === 'lkr') return bitmap.rgba;
-    let m = null;
-    try {
-      m = await this.session.maskFor(idx, { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction });
-    } catch { return bitmap.rgba; }
+  /** Synchronous core of _applyRobustnessOpacity (mask object already in
+   *  hand — e.g. peeked from the session cache for the zoom preview). */
+  _opacityRgbaWithMask(bitmap, crop, m) {
     if (!m?.rgba || !m.width || !m.height) return bitmap.rgba;
     const { width: w, height: h } = bitmap;
     const mw = m.width, mh = m.height;
@@ -3603,6 +3627,15 @@ export class InspectorUI {
       rgba[i * 4 + 3] = Math.round(Math.min(1, Math.max(0, sampled[i])) * 255);
     }
     return rgba;
+  }
+
+  async _applyRobustnessOpacity(bitmap, crop, idx) {
+    if (this.state.algorithm === 'lkr') return bitmap.rgba;
+    let m = null;
+    try {
+      m = await this.session.maskFor(idx, { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction });
+    } catch { return bitmap.rgba; }
+    return this._opacityRgbaWithMask(bitmap, crop, m);
   }
 
   async pumpRenders() {

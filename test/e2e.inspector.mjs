@@ -2020,6 +2020,66 @@ try {
   await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
   await page.evaluate(() => window.__inspector.setZoom(1));
   await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
+  // during a gesture preview the holder is CSS-transformed, which would
+  // scale the checkerboard with it — the preview counter-scales the tile
+  // so the grid revealed by the preview's transparent pixels stays
+  // window-fixed (and doesn't jump at commit)
+  await page.evaluate(() => window.__inspector.setZoom(2.5));
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy
+    && !!window.__inspector._renderedCrop,
+    { timeout: 60000 });
+  const geomGesture = await viewGeom();
+  const gestureRowXs = [];
+  for (let dx = -48; dx <= 48; dx += 4) gestureRowXs.push([geomGesture.centerX + dx, geomGesture.centerY]);
+  const lightDark = (px) => (px[0] >= 172 ? 1 : 0);
+  const gestureRowBefore = await shotPixels(gestureRowXs);
+  const gestureDuring = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const ov = document.getElementById('inspOverlay');
+    const r = ov.getBoundingClientRect();
+    const fire = (type, scale) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      if (scale !== undefined) ev.scale = scale;
+      Object.assign(ev, { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 });
+      ov.dispatchEvent(ev);
+    };
+    fire('gesturestart');
+    fire('gesturechange', 1.4);
+    const holder = document.getElementById('inspCanvasHolder');
+    return {
+      transform: holder.style.transform,
+      bgSize: holder.style.backgroundSize,
+      zoom: insp.state.zoom,
+      previewDisplay: document.getElementById('inspPreviewCanvas').style.display,
+    };
+  });
+  const gestureRowDuring = await shotPixels(gestureRowXs);
+  let gestureMismatches = -1;
+  if (gestureRowBefore && gestureRowDuring) {
+    gestureMismatches = 0;
+    for (let i = 0; i < gestureRowBefore.length; i++) {
+      if (!isCheckerGrey(gestureRowDuring[i]) || lightDark(gestureRowDuring[i]) !== lightDark(gestureRowBefore[i])) {
+        gestureMismatches++;
+      }
+    }
+  }
+  check('checkerboard stays window-fixed during the zoom gesture preview (counter-scaled tile)',
+    gestureDuring.transform.startsWith('scale(1.4') && gestureDuring.zoom === 2.5
+    && gestureDuring.previewDisplay === 'block'
+    && gestureMismatches >= 0 && gestureMismatches <= 3,
+    `during=${JSON.stringify(gestureDuring)} mismatches=${gestureMismatches}/${gestureRowXs.length}`);
+  await page.evaluate(() => {
+    const ov = document.getElementById('inspOverlay');
+    const r = ov.getBoundingClientRect();
+    const ev = new Event('gestureend', { bubbles: true, cancelable: true });
+    Object.assign(ev, { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 });
+    ov.dispatchEvent(ev);
+  });
+  await page.waitForFunction(() => window.__inspector.state.zoom > 3.4 && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  await page.evaluate(() => window.__inspector.setZoom(1));
+  await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
   await page.evaluate(() => window.__inspector.setMode('reference'));
   await page.waitForFunction(() =>
     window.__inspector._renderedMode === 'reference' && !window.__inspector.renderBusy,

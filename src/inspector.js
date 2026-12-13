@@ -1014,6 +1014,8 @@ export class InspectorUI {
       zoomPreviewGen++;
       previewAnchor = null;
       el.holder.style.transform = '';
+      el.holder.style.backgroundSize = '';
+      el.holder.style.backgroundPosition = '';
       el.overlay.style.transform = '';
       el.previewCanvas.style.display = 'none';
       el.canvas.style.visibility = '';
@@ -1024,6 +1026,20 @@ export class InspectorUI {
       if (baseZoom == null || prospective == null) return;
       const ratio = prospective / baseZoom;
       el.holder.style.transform = `scale(${ratio})`;
+      // The holder transform defeats background-attachment:fixed window-
+      // locking (the pattern re-anchors to the holder box and scales with
+      // it). Counter-scale the checker tile (48/ratio) and shift its phase
+      // so a tile origin lands on a viewport multiple of 48: the grid the
+      // transparent preview pixels reveal stays window-fixed throughout
+      // the gesture and doesn't jump at commit. (Fractional tiles AA their
+      // boundaries slightly — verified in Chrome.)
+      if (previewAnchor && el.imageWrap.classList.contains('checkerboard')) {
+        const { cx, cy, hx, hy } = previewAnchor;
+        const kx = Math.round((hx + cx) / 48), ky = Math.round((hy + cy) / 48);
+        el.holder.style.backgroundSize = `${48 / ratio}px ${48 / ratio}px`;
+        el.holder.style.backgroundPosition =
+          `${cx + (kx * 48 - (hx + cx)) / ratio}px ${cy + (ky * 48 - (hy + cy)) / ratio}px`;
+      }
       // overlay: redraw strokes at the prospective geometry (see above)
       if (previewAnchor) {
         const wrap = el.imageWrap;
@@ -1055,7 +1071,14 @@ export class InspectorUI {
       const cx = vx + el.imageWrap.scrollLeft - el.holder.offsetLeft;
       const cy = vy + el.imageWrap.scrollTop - el.holder.offsetTop;
       el.holder.style.transformOrigin = `${cx}px ${cy}px`;
-      previewAnchor = { vx, vy };
+      // cx/cy = anchor in holder-local px; hx/hy = holder's untransformed
+      // top-left in browser-viewport px (anchor viewport px = hx+cx) — the
+      // counter-scaled checker phase in applyZoomPreview needs both.
+      previewAnchor = {
+        vx, vy, cx, cy,
+        hx: r.left + el.holder.offsetLeft - el.imageWrap.scrollLeft,
+        hy: r.top + el.holder.offsetTop - el.imageWrap.scrollTop,
+      };
       if (this._renderedCrop) {
         const bitmap = this.session.cachedFitBitmap(this.state.mode, this.state.selectedIdx,
           this.currentRenderParams().subject);
@@ -1357,7 +1380,11 @@ export class InspectorUI {
     if (this.paneObserver) this.paneObserver.disconnect();
     this.listeners?.abort(); // removes every DOM listener bound in bindEvents
     // clear any in-flight gesture preview (the DOM elements outlive this view)
-    if (this.el.holder) this.el.holder.style.transform = '';
+    if (this.el.holder) {
+      this.el.holder.style.transform = '';
+      this.el.holder.style.backgroundSize = '';
+      this.el.holder.style.backgroundPosition = '';
+    }
     if (this.el.overlay) this.el.overlay.style.transform = '';
     if (this.el.previewCanvas) {
       this.el.previewCanvas.style.display = 'none';

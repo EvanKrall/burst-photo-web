@@ -167,6 +167,7 @@ export class InspectorUI {
       robustPanel: $('inspRobustPanel'),
       robustPanelHead: $('inspRobustPanelHead'),
       robustPanelToggle: $('inspRobustPanelToggle'),
+      checkerboard: $('inspCheckerboard'),
       refineAllWrap: $('inspRefineAllWrap'),
       refineAll: $('inspRefineAll'),
       segRefineWrap: $('inspSegRefineWrap'),
@@ -3072,14 +3073,16 @@ export class InspectorUI {
     const h = Math.round(full.h);
     holder.style.width = `${w}px`;
     holder.style.height = `${h}px`;
-    // checkerboard background tracks the image box exactly (wrap-content px;
-    // scroll-attached, so it moves with the image when panning and is
-    // clipped to the image bounds; the 24px squares stay fixed-size)
-    const wrapBg = this.el.imageWrap;
-    if (wrapBg) {
+    // checkerboard layer tracks the image box exactly (wrap-content px;
+    // it lives in the scroll content, so it pans with the image and is
+    // clipped to the image bounds; its CSS tile keeps 24px squares)
+    if (this.el.checkerboard) {
       const fr = this.fittedRect();
-      wrapBg.style.backgroundSize = `${Math.round(fr.w)}px ${Math.round(fr.h)}px`;
-      wrapBg.style.backgroundPosition = `${Math.round(fr.x)}px ${Math.round(fr.y)}px`;
+      const cb = this.el.checkerboard;
+      cb.style.left = `${Math.round(fr.x)}px`;
+      cb.style.top = `${Math.round(fr.y)}px`;
+      cb.style.width = `${Math.round(fr.w)}px`;
+      cb.style.height = `${Math.round(fr.h)}px`;
     }
     const canvas = this.el.canvas;
     const crop = this._renderedCrop;

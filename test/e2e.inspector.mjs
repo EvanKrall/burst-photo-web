@@ -1877,19 +1877,24 @@ try {
     const alpha = (fx, fy) => ctx.getImageData(Math.round(fx * c.width), Math.round(fy * c.height), 1, 1).data[3];
     const wrap = insp.el.imageWrap;
     const fitted = insp.fittedRect();
+    const cb = document.getElementById('inspCheckerboard');
     return {
       boardOn: wrap.classList.contains('checkerboard'),
       centerA: alpha(0.5, 0.5), cornerA: alpha(0.08, 0.08),
       robustPanelOpen: insp.state.robustPanelOpen,
-      bgPos: wrap.style.backgroundPosition, bgSize: wrap.style.backgroundSize,
+      cbStyle: { left: cb.style.left, top: cb.style.top, width: cb.style.width, height: cb.style.height },
+      cbTile: getComputedStyle(cb).backgroundSize,
       fitted: { x: Math.round(fitted.x), y: Math.round(fitted.y), w: Math.round(fitted.w), h: Math.round(fitted.h) },
     };
   });
-  check('alignment view opacity = effective robustness (include-painted center opaque, computed corner opaque); checkerboard clipped to image bounds',
+  check('alignment view opacity = effective robustness (include-painted center opaque, computed corner opaque); checkerboard clipped to image bounds at fixed pitch',
     checkerState.boardOn === true && checkerState.centerA === 255 && checkerState.cornerA === 255
     && checkerState.robustPanelOpen === false
-    && checkerState.bgPos === `${checkerState.fitted.x}px ${checkerState.fitted.y}px`
-    && checkerState.bgSize === `${checkerState.fitted.w}px ${checkerState.fitted.h}px`,
+    && checkerState.cbStyle.left === `${checkerState.fitted.x}px`
+    && checkerState.cbStyle.top === `${checkerState.fitted.y}px`
+    && checkerState.cbStyle.width === `${checkerState.fitted.w}px`
+    && checkerState.cbStyle.height === `${checkerState.fitted.h}px`
+    && checkerState.cbTile === '48px 48px',
     JSON.stringify(checkerState));
   // painting exclude in the Warped tab pokes a transparent hole in the photo
   await page.evaluate(() => {

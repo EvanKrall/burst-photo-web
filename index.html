@@ -170,13 +170,15 @@
     #inspColHead button.active::after { content: " ▲"; font-size: 0.55rem; }
     #inspFrameList { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0.25rem 0.4rem 0.5rem; }
     /* grey checkerboard behind the image (robustness opacity mask shows
-       through it): a background layer on the wrap sized/positioned to the
-       image box by applyCanvasSize — scroll-attached, so it tracks the
-       image bounds (and only ever paints inside them) while the 24px
-       squares stay fixed-size under zoom */
-    #inspImageWrap.checkerboard {
-      background-image: repeating-conic-gradient(#c9c9c9 0% 25%, #8f8f8f 25% 50%);
+       through it): an absolutely-positioned layer in the scroll content,
+       sized to the image box by applyCanvasSize — 24px squares (48px conic
+       tile) stay fixed-size under zoom, and it only ever paints inside the
+       image bounds */
+    #inspCheckerboard {
+      position: absolute; display: none; pointer-events: none;
+      background: repeating-conic-gradient(#c9c9c9 0% 25%, #8f8f8f 25% 50%) 0 0 / 48px 48px;
     }
+    #inspImageWrap.checkerboard #inspCheckerboard { display: block; }
     /* collapsible tool panels under the frame list (robustness, refinement): sliders stacked, actions row */
     #inspRefinePanel, #inspRobustPanel {
       flex: none; border-top: 1px solid #22272e; background: #101317;
@@ -586,6 +588,7 @@
             </div>
           </div>
           <div id="inspImageWrap">
+            <div id="inspCheckerboard"></div>
             <div id="inspCanvasHolder">
               <canvas id="inspCanvas"></canvas>
               <canvas id="inspPreviewCanvas"></canvas>

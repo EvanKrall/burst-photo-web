@@ -170,16 +170,18 @@
     #inspColHead button.active::after { content: " ▲"; font-size: 0.55rem; }
     #inspFrameList { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0.25rem 0.4rem 0.5rem; }
     /* grey checkerboard behind the image (robustness opacity mask shows
-       through it): a viewport-FIXED layer (pattern phase/size locked to the
-       window under zoom/scroll) clipped by clip-path to the image rect
-       (synced in positionOverlay), so it only paints inside the image
-       bounds — and being clipped there it can never cover the UI */
-    #inspCheckerboard {
-      position: fixed; inset: 0; z-index: 0; display: none; pointer-events: none;
-      clip-path: inset(0 0 100% 0); /* hidden until positionOverlay syncs the image rect */
+       through it), composited entirely by the browser: the pattern is the
+       canvas HOLDER's background with background-attachment: fixed, so its
+       phase/pitch (48px tile = 24px squares) stay locked to the WINDOW
+       under zoom/scroll, while the holder's own box clips it to the image
+       bounds and the scroller clips scroll content to its client rect —
+       it can never paint over scrollbars or surrounding UI, and there is
+       no JS-synced clip-path (the fractional insets of that approach left
+       a 1px seam on the image's left/top edges). */
+    #inspImageWrap.checkerboard #inspCanvasHolder {
       background: repeating-conic-gradient(#c9c9c9 0% 25%, #8f8f8f 25% 50%) 0 0 / 48px 48px;
+      background-attachment: fixed;
     }
-    #inspImageWrap.checkerboard #inspCheckerboard { display: block; }
     /* collapsible tool panels under the frame list (robustness, refinement): sliders stacked, actions row */
     #inspRefinePanel, #inspRobustPanel {
       flex: none; border-top: 1px solid #22272e; background: #101317;
@@ -589,7 +591,6 @@
             </div>
           </div>
           <div id="inspImageWrap">
-            <div id="inspCheckerboard"></div>
             <div id="inspCanvasHolder">
               <canvas id="inspCanvas"></canvas>
               <canvas id="inspPreviewCanvas"></canvas>

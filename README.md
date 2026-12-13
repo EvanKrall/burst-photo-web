@@ -508,8 +508,10 @@ alignment grids. The session then renders, on demand and per selected frame:
   blends into the view and into subsequent merges (LK-Reloaded excepted). Overrides live on
   the frame records, so they survive reference changes within the loaded burst. The
   Alignment/Difference/Original/Warped tabs additionally interpret the effective robustness
-  mask as opacity over a grey checkerboard clipped to the image bounds: discarded or
-  painted-exclude areas become transparent holes, trusted areas stay opaque. (The
+  mask as opacity over a window-fixed grey checkerboard (the canvas holder's
+  `background-attachment: fixed` background — the browser clips it to the image bounds and
+  the viewport): discarded or painted-exclude areas become transparent holes, trusted areas
+  stay opaque. (The
   Robustness tab itself shows the mask as brightness, opaque, as before.)
 - **Original / Warped / Reference** — developed RGB previews of each frame
   (the original optionally shifted through the anchor's tile so it stays

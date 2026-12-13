@@ -168,7 +168,6 @@ export class InspectorUI {
       robustPanel: $('inspRobustPanel'),
       robustPanelHead: $('inspRobustPanelHead'),
       robustPanelToggle: $('inspRobustPanelToggle'),
-      checkerboard: $('inspCheckerboard'),
       refineAllWrap: $('inspRefineAllWrap'),
       refineAll: $('inspRefineAll'),
       segRefineWrap: $('inspSegRefineWrap'),
@@ -3183,32 +3182,10 @@ export class InspectorUI {
     if (this.el.zoomBadge.style.right !== badgeRight) this.el.zoomBadge.style.right = badgeRight;
     const badgeBottom = `${wrap.offsetHeight - wrap.clientHeight + 10}px`;
     if (this.el.zoomBadge.style.bottom !== badgeBottom) this.el.zoomBadge.style.bottom = badgeBottom;
-    // Checkerboard layer is viewport-fixed (pattern locked to the window
-    // under zoom/scroll); clip-path restricts it to the image rect in
-    // viewport coords, synced here (positionOverlay runs on every scroll,
-    // zoom and fit) so it only ever paints inside the image bounds.
-    if (this.el.checkerboard) {
-      const cb = this.el.checkerboard;
-      const fr = this.currentBitmap ? this.fittedRect() : null;
-      if (fr && fr.w > 0 && fr.h > 0) {
-        const wr = wrap.getBoundingClientRect();
-        const imgL = wr.left + fr.x - wrap.scrollLeft;
-        const imgT = wr.top + fr.y - wrap.scrollTop;
-        // intersect the image rect with the WRAP's viewport rect: at
-        // zoom/scroll the image extends behind the sidebar/toolbar, and the
-        // clip must never reach the surrounding UI
-        const cl = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-        const cL = cl(imgL, wr.left, wr.right), cT = cl(imgT, wr.top, wr.bottom);
-        const cR = cl(imgL + fr.w, wr.left, wr.right), cB = cl(imgT + fr.h, wr.top, wr.bottom);
-        const vw = cb.clientWidth || window.innerWidth;
-        const vh = cb.clientHeight || window.innerHeight;
-        const inset = `${cT}px ${Math.max(0, vw - cR)}px ${Math.max(0, vh - cB)}px ${cL}px`;
-        const clip = `inset(${inset})`;
-        if (cb.style.clipPath !== clip) cb.style.clipPath = clip;
-      } else if (cb.style.clipPath) {
-        cb.style.clipPath = 'inset(0px 0px 100% 0px)';
-      }
-    }
+    // No checkerboard sync here: the pattern is the holder's
+    // background-attachment:fixed background (see index.html) — the browser
+    // keeps its phase window-locked and clips it to the holder/scroller,
+    // so no manual clip-path tracking (and no 1px seams) are needed.
   }
 
   /** Pre-rendered tint canvas for a mask object (cached per object + color). */

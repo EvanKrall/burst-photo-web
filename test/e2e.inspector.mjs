@@ -1875,63 +1875,43 @@ try {
     const c = insp.el.canvas;
     const ctx = c.getContext('2d');
     const alpha = (fx, fy) => ctx.getImageData(Math.round(fx * c.width), Math.round(fy * c.height), 1, 1).data[3];
-    const wrap = insp.el.imageWrap;
-    const fitted = insp.fittedRect();
-    const cb = document.getElementById('inspCheckerboard');
-    const wr = wrap.getBoundingClientRect();
-    const nums = (cb.style.clipPath.match(/-?[\d.]+/g) || []).map(Number);
+    const holderStyle = getComputedStyle(insp.el.holder);
     return {
-      boardOn: wrap.classList.contains('checkerboard'),
+      boardOn: insp.el.imageWrap.classList.contains('checkerboard'),
       centerA: alpha(0.5, 0.5), cornerA: alpha(0.08, 0.08),
       robustPanelOpen: insp.state.robustPanelOpen,
-      clip: nums.length === 4 ? { top: nums[0], right: nums[1], bottom: nums[2], left: nums[3] } : null,
-      expect: (() => {
-        const cl = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-        const imgL = wr.left + fitted.x - wrap.scrollLeft, imgT = wr.top + fitted.y - wrap.scrollTop;
-        return {
-          left: cl(imgL, wr.left, wr.right),
-          top: cl(imgT, wr.top, wr.bottom),
-          right: cb.clientWidth - cl(imgL + fitted.w, wr.left, wr.right),
-          bottom: cb.clientHeight - cl(imgT + fitted.h, wr.top, wr.bottom),
-        };
-      })(),
-      cbTile: getComputedStyle(cb).backgroundSize,
+      separateLayer: document.getElementById('inspCheckerboard') !== null,
+      holderBgAttachment: holderStyle.backgroundAttachment,
+      holderBgSize: holderStyle.backgroundSize,
     };
   });
-  const clipOk = checkerState.clip && Math.abs(checkerState.clip.left - checkerState.expect.left) < 1.5
-    && Math.abs(checkerState.clip.top - checkerState.expect.top) < 1.5
-    && Math.abs(checkerState.clip.right - checkerState.expect.right) < 1.5
-    && Math.abs(checkerState.clip.bottom - checkerState.expect.bottom) < 1.5;
-  check('alignment view opacity = effective robustness (include-painted center opaque, computed corner opaque); checkerboard window-fixed, clipped to image bounds at fixed pitch',
+  check('alignment view opacity = effective robustness (include-painted center opaque, computed corner opaque); checkerboard is the holder background (fixed attachment, no separate layer)',
     checkerState.boardOn === true && checkerState.centerA === 255 && checkerState.cornerA === 255
-    && checkerState.robustPanelOpen === false && clipOk
-    && checkerState.cbTile === '48px 48px',
+    && checkerState.robustPanelOpen === false && checkerState.separateLayer === false
+    && checkerState.holderBgAttachment === 'fixed' && checkerState.holderBgSize === '48px 48px',
     JSON.stringify(checkerState));
-  // at deep zoom the image extends beyond the wrap on every side: the clip
-  // must intersect with the wrap rect (never reaching sidebar/toolbar)
-  await page.evaluate(() => window.__inspector.setZoom(2.5));
-  await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
-  const clipZoomed = await page.evaluate(() => {
-    const insp = window.__inspector;
-    const wrap = insp.el.imageWrap;
-    const cb = document.getElementById('inspCheckerboard');
-    const wr = wrap.getBoundingClientRect();
-    const nums = (cb.style.clipPath.match(/-?[\d.]+/g) || []).map(Number);
-    return {
-      clip: nums.length === 4 ? { top: nums[0], right: nums[1], bottom: nums[2], left: nums[3] } : null,
-      wrapRect: { left: wr.left, top: wr.top, right: wr.right, bottom: wr.bottom },
-      vw: cb.clientWidth, vh: cb.clientHeight,
-      tile: getComputedStyle(cb).backgroundSize,
-    };
-  });
-  check('checkerboard clip intersects the wrap rect at deep zoom (never over UI), tile window-fixed',
-    clipZoomed.clip
-    && Math.abs(clipZoomed.clip.left - clipZoomed.wrapRect.left) < 1.5
-    && Math.abs(clipZoomed.clip.top - clipZoomed.wrapRect.top) < 1.5
-    && Math.abs(clipZoomed.clip.right - (clipZoomed.vw - clipZoomed.wrapRect.right)) < 1.5
-    && Math.abs(clipZoomed.clip.bottom - (clipZoomed.vh - clipZoomed.wrapRect.bottom)) < 1.5
-    && clipZoomed.tile === '48px 48px',
-    JSON.stringify(clipZoomed));
+  // Screenshot pixel sampler (CSS viewport coords): the checkerboard is a
+  // paint-time background, so only a real screenshot can observe it.
+  const shotPixels = async (ptsCss) => {
+    const shot = await page.screenshot({ type: 'png' });
+    const b64 = Buffer.from(shot).toString('base64');
+    return page.evaluate(async (b64, pts) => {
+      const img = new Image();
+      const ok = await new Promise((res) => {
+        img.onload = () => res(true); img.onerror = () => res(false);
+        img.src = 'data:image/png;base64,' + b64;
+      });
+      if (!ok) return null;
+      const cv = document.createElement('canvas'); cv.width = img.width; cv.height = img.height;
+      const ctx = cv.getContext('2d'); ctx.drawImage(img, 0, 0);
+      const dpr = img.width / window.innerWidth;
+      return pts.map(([x, y]) => {
+        const d = ctx.getImageData(Math.round(x * dpr), Math.round(y * dpr), 1, 1).data;
+        return [d[0], d[1], d[2]];
+      });
+    }, b64, ptsCss);
+  };
+  const isCheckerGrey = (px) => px && px[0] === px[1] && px[1] === px[2] && px[0] > 120 && px[0] < 220;
   await page.evaluate(() => window.__inspector.setZoom(1));
   await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
   // painting exclude in the Warped tab pokes a transparent hole in the photo
@@ -1953,6 +1933,58 @@ try {
   check('exclude painted in Warped pokes a transparent hole (checkerboard shows through)',
     warpedHole.centerA === 0 && warpedHole.cornerA === 255,
     JSON.stringify(warpedHole));
+  // the hole must show the browser-composited checkerboard: grey inside the
+  // image bounds, wrap-black in the fit margin, sidebar colour outside the wrap
+  const viewGeom = () => page.evaluate(() => {
+    const insp = window.__inspector;
+    const wrap = insp.el.imageWrap;
+    const fitted = insp.fittedRect();
+    const wr = wrap.getBoundingClientRect();
+    const imgL = wr.left + fitted.x - wrap.scrollLeft;
+    const imgT = wr.top + fitted.y - wrap.scrollTop;
+    return {
+      imgL, imgT, imgR: imgL + fitted.w, imgB: imgT + fitted.h,
+      wrapL: wr.left, wrapT: wr.top,
+      centerX: imgL + fitted.w / 2, centerY: imgT + fitted.h / 2,
+    };
+  });
+  const geomFit = await viewGeom();
+  const fitPixels = await shotPixels([
+    [geomFit.centerX, geomFit.centerY],
+    [geomFit.wrapL + Math.max(4, (geomFit.imgL - geomFit.wrapL) / 2), geomFit.centerY],
+    [geomFit.wrapL - 24, geomFit.centerY],
+  ]);
+  check('checkerboard shows in the hole only inside the image bounds (margin black, sidebar untouched)',
+    isCheckerGrey(fitPixels[0])
+    && fitPixels[1][0] === 0 && fitPixels[1][1] === 0 && fitPixels[1][2] === 0
+    && !isCheckerGrey(fitPixels[2]),
+    `hole=${JSON.stringify(fitPixels[0])} margin=${JSON.stringify(fitPixels[1])} sidebar=${JSON.stringify(fitPixels[2])}`);
+  // window-fixed: at deep zoom (hole covering the viewport centre), scrolling
+  // the wrap must not move the pattern at fixed viewport coordinates
+  await page.evaluate(() => window.__inspector.setZoom(2.5));
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  const geomZoom = await viewGeom();
+  const rowXs = [];
+  for (let dx = -48; dx <= 48; dx += 4) rowXs.push([geomZoom.centerX + dx, geomZoom.centerY]);
+  const rowBefore = await shotPixels(rowXs);
+  await page.evaluate(async () => {
+    const wrap = window.__inspector.el.imageWrap;
+    wrap.scrollLeft += 29;
+    wrap.scrollTop += 11;
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+  await new Promise((r) => setTimeout(r, 350));
+  const rowAfter = await shotPixels(rowXs);
+  const rowSame = rowBefore && rowAfter
+    && rowBefore.every((px, i) => isCheckerGrey(px) && isCheckerGrey(rowAfter[i])
+      && px[0] === rowAfter[i][0] && px[1] === rowAfter[i][1] && px[2] === rowAfter[i][2]);
+  check('checkerboard pattern is window-fixed under scroll (same grey at same viewport coords)',
+    rowSame === true,
+    `before=${JSON.stringify(rowBefore && rowBefore.slice(0, 6))} after=${JSON.stringify(rowAfter && rowAfter.slice(0, 6))}`);
+  await page.evaluate(() => window.__inspector.setZoom(1));
+  await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
   await page.evaluate(() => window.__inspector.setRobustPanelOpen(false));
   await page.evaluate(() => window.__inspector.setMode('reference'));
   await page.waitForFunction(() =>

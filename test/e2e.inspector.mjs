@@ -302,14 +302,36 @@ try {
     mergeText: document.getElementById('inspMergeText').textContent,
     actionLabel: document.getElementById('actionBtn').textContent,
     actionDisabled: document.getElementById('actionBtn').disabled,
-    stats: document.getElementById('inspStatsLine').textContent,
+    stats: window.__inspector.statsText,
   }));
   check('inspector shown with one row per frame', insp.rows === 4, `${insp.rows} rows`);
   check('reference row marked', insp.refBadge === 1);
   check('default mode is Alignment', insp.activeMode === 'alignment', insp.activeMode);
   check('merge enabled for all frames', !insp.actionDisabled && insp.actionLabel === 'Merge 4 of 4 images',
     `${insp.actionLabel} — ${insp.mergeText}`);
-  check('stats line names the selected frame', /frame 0/.test(insp.stats), insp.stats.slice(0, 60));
+  check('stats text names the selected frame (stats bar UI removed, text kept internally)', /frame 0/.test(insp.stats), insp.stats.slice(0, 60));
+  const uiChrome = await page.evaluate(() => ({
+    statsBarGone: document.getElementById('inspStatsBar') === null,
+    afIcon: document.getElementById('inspSetAfRoi')?.querySelector('svg') !== null,
+    clearIcon: document.getElementById('inspClearRoi')?.querySelector('svg') !== null,
+    colorPopoverHidden: document.getElementById('inspColorPopover')?.hidden,
+    settingsIcon: document.getElementById('inspColorSettings')?.querySelector('svg') !== null,
+  }));
+  check('stats bar removed; AF/clear/settings buttons are Lucide icons; color popover starts hidden',
+    uiChrome.statsBarGone && uiChrome.afIcon && uiChrome.clearIcon && uiChrome.settingsIcon
+    && uiChrome.colorPopoverHidden === true,
+    JSON.stringify(uiChrome));
+  await page.click('#inspColorSettings');
+  const popOpen = await page.evaluate(() => ({
+    hidden: document.getElementById('inspColorPopover').hidden,
+    expanded: document.getElementById('inspColorSettings').getAttribute('aria-expanded'),
+    hasMaskSelect: !!document.getElementById('inspMaskColor'),
+  }));
+  check('settings button opens the box/mask color popover',
+    popOpen.hidden === false && popOpen.expanded === 'true' && popOpen.hasMaskSelect);
+  await page.click('#inspModes button[data-mode="alignment"]'); // outside click closes
+  const popClosed = await page.evaluate(() => document.getElementById('inspColorPopover').hidden);
+  check('outside click closes the color popover', popClosed === true);
 
   // AF-area detection (lazy WASM exiftool on the reference frame) must resolve and report
   // a definite outcome — the synthetic DNGs carry no AF metadata, so the fallback must be
@@ -565,7 +587,7 @@ try {
   await new Promise((r) => setTimeout(r, 1500));
   await page.click('#inspModes button[data-mode="alignment"]');
   await new Promise((r) => setTimeout(r, 800));
-  const infoAfterModes = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
+  const infoAfterModes = await page.evaluate(() => window.__inspector.infoText);
   check('render info present after mode switches', infoAfterModes.length > 20, infoAfterModes.slice(0, 90));
 
   // Robustness (mask) tab: per-algorithm weight view driven through the real UI — the
@@ -577,16 +599,16 @@ try {
     await new Promise((r) => setTimeout(r, 1200));
     out.fast = await page.evaluate(() => ({
       active: document.querySelector('#inspModes button[data-mode="mask"]').classList.contains('active'),
-      info: document.getElementById('inspInfoLine').textContent,
+      info: window.__inspector.infoText,
       pixelated: document.getElementById('inspCanvasHolder').classList.contains('pixelated'),
     }));
     await expandPanel();
     await page.select('#mergeAlgorithm', 'hq');
     await new Promise((r) => setTimeout(r, 1200));
-    out.hq = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
+    out.hq = await page.evaluate(() => window.__inspector.infoText);
     await page.select('#mergeAlgorithm', 'sr2');
     await new Promise((r) => setTimeout(r, 2500));
-    out.sr = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
+    out.sr = await page.evaluate(() => window.__inspector.infoText);
     await page.select('#mergeAlgorithm', 'fast'); // restore for the rest of the run
     return out;
   })();
@@ -803,7 +825,7 @@ try {
   await new Promise((r) => setTimeout(r, 400));
   await page.keyboard.press('ArrowDown');
   await new Promise((r) => setTimeout(r, 400));
-  const statsAfterDown = await page.evaluate(() => document.getElementById('inspStatsLine').textContent);
+  const statsAfterDown = await page.evaluate(() => window.__inspector.statsText);
   check('arrow-down selects the next frame', /frame 2/.test(statsAfterDown), statsAfterDown.slice(0, 60));
 
   // image-area interactions: wheel zoom, drag = subject area, esc = clear ROI
@@ -1399,7 +1421,7 @@ try {
   await page.waitForFunction(() =>
     window.__inspector._renderedMode === 'edgeprior' && !window.__inspector.renderBusy, { timeout: 30000 });
   const edgeInfoNone = await page.evaluate(() =>
-    document.getElementById('inspInfoLine').textContent);
+    window.__inspector.infoText);
   check('Edge prior tab without a map explains how to compute one',
     edgeInfoNone.includes('no edge map'), edgeInfoNone.slice(0, 120));
   await page.evaluate(() => {
@@ -1414,7 +1436,7 @@ try {
     window.__inspector.scheduleRender();
   });
   await page.waitForFunction(() =>
-    document.getElementById('inspInfoLine').textContent.includes('SlimSAM'), { timeout: 30000 });
+    window.__inspector.infoText.includes('SlimSAM'), { timeout: 30000 });
   const edgePixels = await page.evaluate(() => {
     const c = window.__inspector.el.canvas;
     const ctx = c.getContext('2d');
@@ -1506,14 +1528,14 @@ try {
   const refineToggled = await page.evaluate(() => ({
     expanded: document.getElementById('inspRefinePanelHead').getAttribute('aria-expanded') === 'true'
       && !document.getElementById('inspRefinePanel').classList.contains('collapsed'),
-    hint: document.getElementById('inspInfoLine').textContent.includes('REFINE MODE'),
+    hint: window.__inspector.infoText.includes('REFINE MODE'),
   }));
   check('expanding the refinement panel activates refinement mode', refineToggled.expanded && refineToggled.hint);
 
   // opening the panel auto-refines (all frames default; multi-hypothesis seed —
   // the voted mode must beat the median hypothesis on this locked-to-wrong block)
   await page.waitForFunction(() =>
-    document.getElementById('inspInfoLine').textContent.includes('refine done'), { timeout: 60000 });
+    window.__inspector.infoText.includes('refine done'), { timeout: 60000 });
   const autoCenter = await page.evaluate(() => {
     const insp = window.__inspector;
     const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
@@ -1556,14 +1578,14 @@ try {
   await page.mouse.down();
   await page.mouse.up();
   await page.waitForFunction(() =>
-    document.getElementById('inspInfoLine').textContent.includes('refine done'), { timeout: 60000 });
+    window.__inspector.infoText.includes('refine done'), { timeout: 60000 });
   const refineResult = await page.evaluate(() => {
     const insp = window.__inspector;
     const f = insp.session.frame(insp.state.selectedIdx);
     const w = insp.session.tileInfo.w;
     const t = (x, y) => [f.texels[(y * w + x) * 2], f.texels[(y * w + x) * 2 + 1]];
     return {
-      info: document.getElementById('inspInfoLine').textContent,
+      info: window.__inspector.infoText,
       btnBusy: document.getElementById('inspSegRun').disabled,
       interior: { center: t(3, 3), nw: t(2, 2), se: t(4, 4), sw: t(2, 4), ne: t(4, 2), n: t(3, 2), w: t(2, 3) },
       staticTiles: { corner: t(0, 0), left: t(0, 3), right: t(6, 3), top: t(3, 0), bottom: t(3, 6) },
@@ -1593,7 +1615,7 @@ try {
   await page.mouse.up();
   await new Promise((r) => setTimeout(r, 500));
   const refReject = await page.evaluate(() => ({
-    info: document.getElementById('inspInfoLine').textContent,
+    info: window.__inspector.infoText,
     busy: document.getElementById('inspSegRun').disabled,
   }));
   check('refining on the reference frame is rejected with a hint',
@@ -1637,8 +1659,8 @@ try {
   await page.mouse.down();
   await page.mouse.up();
   await page.waitForFunction(() =>
-    document.getElementById('inspInfoLine').textContent.includes('refine done (all'), { timeout: 120000 });
-  const allFramesInfo = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
+    window.__inspector.infoText.includes('refine done (all'), { timeout: 120000 });
+  const allFramesInfo = await page.evaluate(() => window.__inspector.infoText);
   const visited = Number((allFramesInfo.match(/(\d+) tiles visited/) || [])[1]);
   check('all-frames refinement ran on every comparison frame',
     visited >= 90 && visited < 200, allFramesInfo.slice(allFramesInfo.indexOf('refine done')).slice(0, 170));
@@ -1672,7 +1694,7 @@ try {
   await page.waitForFunction(() =>
     window.__inspector.state.subjectSource === 'none'
     && window.__inspector.session.subjectMask === null
-    && document.getElementById('inspInfoLine').textContent.includes('refine done (all'),
+    && window.__inspector.infoText.includes('refine done (all'),
     { timeout: 120000 });
   const autoState = await page.evaluate(() => ({
     roi: window.__inspector.state.roi,
@@ -1690,7 +1712,7 @@ try {
   });
   await page.click('#inspSegRun');
   await page.waitForFunction(() =>
-    document.getElementById('inspInfoLine').textContent.includes('refine done (all'),
+    window.__inspector.infoText.includes('refine done (all'),
     { timeout: 120000 });
   check('panel Run refinement button runs on the current subject', true);
 
@@ -1730,7 +1752,7 @@ try {
   await page.waitForFunction(() =>
     window.__inspector.state.subjectSource === 'none'
     && window.__inspector.session.subjectMask === null
-    && document.getElementById('inspInfoLine').textContent.includes('refine done (all'),
+    && window.__inspector.infoText.includes('refine done (all'),
     { timeout: 120000 });
   check('reopened panel honors the kept auto-refine checkbox (refines, then clears)', true);
 
@@ -1867,7 +1889,7 @@ try {
       canvasW: c.width,
       canvasH: c.height,
       cssW: c.clientWidth,
-      info: document.getElementById('inspInfoLine').textContent,
+      info: window.__inspector.infoText,
     };
   });
   check('Merged view renders non-black output', mergedView.lit > 0.1,
@@ -2000,7 +2022,7 @@ try {
   check('super-res download is a linear-DNG file named for the zoom',
     srLog.downloadName.endsWith('_superres2x_web.dng'), srLog.downloadName);
   // the inspector's merged view must develop the linear DNG through flashraw
-  const srView = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
+  const srView = await page.evaluate(() => window.__inspector.infoText);
   check('super-res merged view renders developed linear RGB',
     srView.includes('linear RGB — no demosaic needed'), srView.slice(0, 110));
   const fpSr = await mergedFingerprint();
@@ -2039,7 +2061,7 @@ try {
   for (const [mode, label] of [['contribution', 'per-frame numerator'], ['weights', 'per-frame denominator'], ['sumweights', 'total denominator'], ['srflow', 'refined LK flow']]) {
     await page.click(`#inspModes button[data-mode="${mode}"]`);
     await page.waitForFunction(() => !document.getElementById('inspSpinner').hidden === false
-      && document.getElementById('inspInfoLine').textContent.length > 40, { timeout: 30000 });
+      && window.__inspector.infoText.length > 40, { timeout: 30000 });
     const view = await page.evaluate(async () => {
       const session = window.__inspector.session;
       const rendered = await session.renderFrame(window.__inspector.state.selectedIdx, {
@@ -2221,7 +2243,7 @@ try {
     /σ=[\d.]+, a=[\d.e+-]+, b=[\d.e+-]+/.test(lkrLog.noise || ''), lkrLog.noise || '(missing)');
   check('LK-Reloaded download is a linear-DNG file named for the scale',
     lkrLog.downloadName.endsWith('_lkreloaded2x_web.dng'), lkrLog.downloadName);
-  const lkrView = await page.evaluate(() => document.getElementById('inspInfoLine').textContent);
+  const lkrView = await page.evaluate(() => window.__inspector.infoText);
   check('LK-Reloaded merged view renders developed linear RGB',
     lkrView.includes('linear RGB — no demosaic needed'), lkrView.slice(0, 110));
   const fpLkr = await mergedFingerprint();
@@ -2241,7 +2263,7 @@ try {
   for (const [mode, label] of [['lkr-alignment', 'solver motion field'], ['lkr-weights', 'solver robustness weights']]) {
     await page.click(`#inspModes button[data-mode="${mode}"]`);
     await page.waitForFunction(() => !document.getElementById('inspSpinner').hidden === false
-      && document.getElementById('inspInfoLine').textContent.includes('LK-Reloaded'), { timeout: 30000 });
+      && window.__inspector.infoText.includes('LK-Reloaded'), { timeout: 30000 });
     const view = await page.evaluate(async () => {
       const session = window.__inspector.session;
       const rendered = await session.renderFrame(window.__inspector.state.selectedIdx, {
@@ -2252,7 +2274,7 @@ try {
       for (let i = 0; i < rendered.bitmap.rgba.length; i += 4) {
         if (rendered.bitmap.rgba[i] + rendered.bitmap.rgba[i + 1] + rendered.bitmap.rgba[i + 2] > 24) nonBlack++;
       }
-      return { ratio: nonBlack / (rendered.bitmap.rgba.length / 4), info: document.getElementById('inspInfoLine').textContent };
+      return { ratio: nonBlack / (rendered.bitmap.rgba.length / 4), info: window.__inspector.infoText };
     });
     check(`LK-Reloaded inspector view renders (${label})`, view.ratio > 0.01, `${(view.ratio * 100).toFixed(0)}% non-black — ${view.info.slice(0, 90)}`);
   }
@@ -2423,7 +2445,7 @@ try {
   // fixes the block and queues the deferred Merged-view update (mode here is
   // Original, so the info line carries the deferred-update note)
   await page.waitForFunction(() =>
-    document.getElementById('inspInfoLine').textContent.includes('the Merged view will update when you open it'),
+    window.__inspector.infoText.includes('the Merged view will update when you open it'),
     { timeout: 120000 });
   const mergedMid = await mergedRegionSum();
   check('pass 2: Merged view untouched while the update is deferred',
@@ -2434,7 +2456,7 @@ try {
   // changes (the refined frame now contributes correctly), the corner is untouched
   await page.click('#inspMergedMode');
   await page.waitForFunction(() =>
-    document.getElementById('inspInfoLine').textContent.includes('Merged view updated'), { timeout: 120000 });
+    window.__inspector.infoText.includes('Merged view updated'), { timeout: 120000 });
   await new Promise((r) => setTimeout(r, 800)); // let the follow-up render land
   const mergedAfter = await mergedRegionSum();
   check('pass 2: Merged view updated in the refined region (block changed, corner untouched)',
@@ -2466,7 +2488,7 @@ try {
   await page.waitForFunction(() => {
     const b = document.getElementById('inspMergedMode');
     return b && !b.hidden && b.classList.contains('active') && !document.getElementById('inspectorPane').hidden
-      && document.getElementById('inspInfoLine').textContent.includes('CROP');
+      && window.__inspector.infoText.includes('CROP');
   }, { timeout: 60000 });
   const cropMerge = await page.evaluate(() => {
     const m = window.__inspector.mergedResult;
@@ -2475,7 +2497,7 @@ try {
       crop: m.crop, width: m.width, height: m.height,
       downloadName: window.__inspector.mergedResult?.downloadName,
       dngLog: line,
-      info: document.getElementById('inspInfoLine').textContent,
+      info: window.__inspector.infoText,
     };
   });
   check('crop merge: payload carries the sensor-px crop rect',
@@ -2580,8 +2602,8 @@ try {
   if (pageErrors.length) console.log('page errors:', pageErrors.slice(0, 6).join('\n  '));
   try {
     const state = await page.evaluate(() => ({
-      stats: document.getElementById('inspStatsLine')?.textContent,
-      info: document.getElementById('inspInfoLine')?.textContent,
+      stats: window.__inspector?.statsText,
+      info: window.__inspector?.infoText,
       diffCells: [...document.querySelectorAll('.insp-row')].map((r) => r.querySelector('.insp-diff')?.textContent),
     }));
     console.log('page state:', JSON.stringify(state, null, 1).slice(0, 800));

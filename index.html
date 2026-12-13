@@ -117,7 +117,7 @@
       background: #0c0e11; border: 1px solid #22272e; border-radius: 12px; overflow: hidden;
     }
     #inspToolbar {
-      display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;
+      display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; position: relative;
       padding: 0.5rem 0.75rem; background: #181d24; border-bottom: 1px solid #22272e;
     }
     .seg { display: inline-flex; border: 1px solid #3a4149; border-radius: 8px; overflow: hidden; }
@@ -133,7 +133,15 @@
     .insp-ctl { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: #8a929c; }
     .insp-ctl input[type="range"] { width: 110px; }
     .insp-ctl input[type="checkbox"] { accent-color: #4a9eff; }
-    #inspSetAfRoi, #inspClearRoi, #inspSegUndo { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
+    #inspSetAfRoi, #inspClearRoi, #inspSegUndo, #inspColorSettings { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
+    #inspSetAfRoi svg, #inspClearRoi svg, #inspColorSettings svg { display: block; }
+    #inspColorPopover {
+      position: absolute; top: calc(100% + 4px); right: 8px; z-index: 50;
+      display: flex; flex-direction: column; gap: 6px;
+      background: #161b22; border: 1px solid #2b333d; border-radius: 8px;
+      padding: 8px 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+    }
+    #inspColorPopover[hidden] { display: none; }
     #inspSegUndo:disabled, #inspSegBeforeAfterSeg button:disabled { opacity: 0.4; cursor: default; }
     #inspRoiColor, #inspMaskColor { font-size: 0.75rem; }
     #inspMain { flex: 1; display: flex; min-height: 0; position: relative; }
@@ -236,9 +244,6 @@
       color: #8a929c; font-size: 0.8rem; background: rgba(0,0,0,0.6); padding: 4px 10px;
       border-radius: 6px; pointer-events: none;
     }
-    #inspStatsBar { padding: 0.35rem 0.75rem; border-top: 1px solid #22272e; font-size: 0.72rem; }
-    #inspStatsLine { font-weight: 500; }
-    #inspInfoLine { color: #8a929c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #inspMergeBar {
       display: flex; align-items: center; gap: 1rem; padding: 0.45rem 0.75rem;
       border-top: 1px solid #22272e; background: #181d24;
@@ -491,33 +496,36 @@
               <span id="inspBrushHardLabel"></span>
             </span>
           </span>
-          <button id="inspSetAfRoi" hidden title="Use the autofocus area read from the reference frame's maker notes as the subject area">Set subject from autofocus point</button>
-          <button id="inspClearRoi" hidden>Clear subject</button>
-          <label class="insp-ctl" title="Subject box color">box
-            <select id="inspRoiColor">
-              <option>white</option>
-              <option>black</option>
-              <option>red</option>
-              <option>green</option>
-              <option>blue</option>
-              <option>cyan</option>
-              <option>magenta</option>
-              <option>yellow</option>
-            </select>
-          </label>
-          <label class="insp-ctl" title="Subject mask tint color — “hide” hides only the tint (scoring still uses the mask)">mask
-            <select id="inspMaskColor">
-              <option>white</option>
-              <option>black</option>
-              <option selected>red</option>
-              <option>green</option>
-              <option>blue</option>
-              <option>cyan</option>
-              <option>magenta</option>
-              <option>yellow</option>
-              <option>hide</option>
-            </select>
-          </label>
+          <button id="inspSetAfRoi" hidden aria-label="Set subject from autofocus point" title="Set subject from autofocus point — use the autofocus area read from the reference frame's maker notes as the subject area"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></svg></button>
+          <button id="inspClearRoi" hidden aria-label="Clear subject" title="Clear subject"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 21h1"/><path d="M14 3h1"/><path d="M19 3a2 2 0 0 1 2 2"/><path d="M21 14v1"/><path d="M21 19a2 2 0 0 1-2 2"/><path d="M21 9v1"/><path d="M3 14v1"/><path d="M3 9v1"/><path d="M5 21a2 2 0 0 1-2-2"/><path d="M5 3a2 2 0 0 0-2 2"/><path d="m9 15 6-6"/><path d="M9 21h1"/><path d="M9 3h1"/><path d="m9 9 6 6"/></svg></button>
+          <button id="inspColorSettings" aria-label="Box and mask colors" aria-expanded="false" title="Box and mask colors"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
+          <span id="inspColorPopover" hidden>
+            <label class="insp-ctl" title="Subject box color">box
+              <select id="inspRoiColor">
+                <option>white</option>
+                <option>black</option>
+                <option>red</option>
+                <option>green</option>
+                <option>blue</option>
+                <option>cyan</option>
+                <option>magenta</option>
+                <option>yellow</option>
+              </select>
+            </label>
+            <label class="insp-ctl" title="Subject mask tint color — “hide” hides only the tint (scoring still uses the mask)">mask
+              <select id="inspMaskColor">
+                <option>white</option>
+                <option>black</option>
+                <option selected>red</option>
+                <option>green</option>
+                <option>blue</option>
+                <option>cyan</option>
+                <option>magenta</option>
+                <option>yellow</option>
+                <option>hide</option>
+              </select>
+            </label>
+          </span>
         </div>
         <div id="inspMain">
           <div id="inspSidebar">
@@ -570,10 +578,6 @@
           </div>
           <div id="inspOverlayClip"><canvas id="inspOverlay"></canvas></div>
           <div id="inspZoomBadge" hidden></div>
-        </div>
-        <div id="inspStatsBar">
-          <div id="inspStatsLine"></div>
-          <div id="inspInfoLine"></div>
         </div>
         <div id="inspMergeBar">
           <span id="inspMergeText"></span>

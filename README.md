@@ -351,7 +351,8 @@ B/L/S/P/E) picks the editing tool: SlimSAM previews its mask as you hover
 reference frame, so warped/reference views are exact), Lasso
 fills a dragged freehand outline into a mask, and Paint/Erase brush-edit
 the subject mask directly (size = hard-edged brush diameter as % of
-frame width, shown as a circular cursor) — most-
+frame width, shown as a circular cursor; a hardness slider applies
+only to robustness painting, below) — most-
 recent-wins in all directions, with *Clear subject* (Esc) turning it off. `test/tools/reference_bench.mjs --afroi`
 reproduces this on a real burst
 (global trial, AF trial, and full center/pick/extra inspections).
@@ -500,9 +501,12 @@ alignment grids. The session then renders, on demand and per selected frame:
   the channel-summed squared color distance, one weight applied to every
   channel) with the tile-flow motion prior and 5×5 erosion (gray).
   Black = discarded, white = fully trusted; the
-  frame list shows the same masks as thumbnails, and the info line reports
-  the mean weight. The view mirrors the *Merge algorithm* / *Noise
-  reduction* selects live.
+  frame list shows the same masks as thumbnails. The view mirrors the *Merge algorithm* / *Noise
+  reduction* selects live. In this tab the Box/Lasso/SlimSAM/Paint tools edit the displayed
+  frame's robustness instead: with the Include/Exclude toggle they paint white (force weight 1)
+  or black (force 0) — the brush has a hardness slider softening the edge — and the override
+  blends into the view and into subsequent merges (LK-Reloaded excepted). Overrides live on
+  the frame records, so they survive reference changes within the loaded burst.
 - **Original / Warped / Reference** — developed RGB previews of each frame
   (the original optionally shifted through the anchor's tile so it stays
   registered).
@@ -543,7 +547,7 @@ between the grids before and after the most recent refinement without
 discarding either — the Merged view patches in just the changed region
 to follow the toggle. A click outside the subject (beyond the band) is a no-op with a
 hint. Changes feed straight into the session's grids (the next merge
-reuses them), refresh all scores, and are reported in the info line. The
+reuses them) and refresh all scores. The
 reference frame needs no refinement (its alignment is zero by
 definition). With the **all frames** checkbox (shown while the mode is
 on), every comparison frame refines independently (each with its own

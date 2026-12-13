@@ -110,7 +110,7 @@ try {
       lk: lines.filter((l) => l.includes('LK flow median')),
       ref: (lines.find((l) => /reference/i.test(l) && /DSC|frame/i.test(l)) || '').trim(),
       downloadName: window.__inspector.mergedResult?.downloadName,
-      view: document.getElementById('inspInfoLine').textContent,
+      view: window.__inspector.infoText,
     };
   });
   console.log(`merge finished in ${elapsed} s`);

@@ -139,6 +139,8 @@ export class InspectorUI {
       clearRoi: $('inspClearRoi'),
       crop: $('inspCrop'),
       roiColor: $('inspRoiColor'),
+      colorSettings: $('inspColorSettings'),
+      colorPopover: $('inspColorPopover'),
       colHead: $('inspColHead'),
       frameList: $('inspFrameList'),
       imageWrap: $('inspImageWrap'),
@@ -149,8 +151,6 @@ export class InspectorUI {
       overlayClip: $('inspOverlayClip'),
       zoomBadge: $('inspZoomBadge'),
       spinner: $('inspSpinner'),
-      statsLine: $('inspStatsLine'),
-      infoLine: $('inspInfoLine'),
       mergeText: $('inspMergeText'),
       makeRef: $('inspMakeRef'),
       mergedMode: $('inspMergedMode'),
@@ -645,6 +645,28 @@ export class InspectorUI {
       try { localStorage.setItem('bpw.subjectBoxColor', el.roiColor.value); } catch { /* ignore */ }
       this.drawOverlay();
     }, { signal });
+    // box/mask color menus live in the settings popover (gear button);
+    // outside-click or Escape closes it
+    const setColorPopoverOpen = (open) => {
+      if (!el.colorPopover) return;
+      el.colorPopover.hidden = !open;
+      el.colorSettings?.setAttribute('aria-expanded', String(open));
+    };
+    el.colorSettings?.addEventListener('click', () => {
+      setColorPopoverOpen(el.colorPopover?.hidden === true);
+    }, { signal });
+    document.addEventListener('pointerdown', (e) => {
+      if (el.colorPopover && !el.colorPopover.hidden
+        && !el.colorPopover.contains(e.target) && !el.colorSettings?.contains(e.target)) {
+        setColorPopoverOpen(false);
+      }
+    }, { signal });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && el.colorPopover && !el.colorPopover.hidden) {
+        setColorPopoverOpen(false);
+        e.stopImmediatePropagation(); // don't also clear the subject (main key handler below)
+      }
+    }, { signal });
 
     // refinement panel expand/collapse (persisted): expanded = refinement
     // mode on (auto-reruns + Box-tool click-to-seed); collapsed disables all
@@ -915,7 +937,7 @@ export class InspectorUI {
           this._clearSegPreview();
           this.applySubjectMask(seg);
           this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
-          this.refreshStatsBar();
+          this.refreshStatsText();
           this._subjectSelectionFinished();
           return;
         }
@@ -1608,7 +1630,7 @@ export class InspectorUI {
     this.drawOverlay();
     this.scheduleRender();
     this.updateMergeBar();
-    this.refreshStatsBar();
+    this.refreshStatsText();
     return true;
   }
 
@@ -1646,7 +1668,7 @@ export class InspectorUI {
       this._finishAutoPending = false;
       if (this._refineBefore) this._restoreRefinedState(true); // back to the refined grids (+ Merged patch)
     }
-    this.refreshStatsBar();
+    this.refreshStatsText();
   }
 
   /**
@@ -1874,7 +1896,7 @@ export class InspectorUI {
         this.refreshScores();
         this.lastQueuedKey = null;
         this.scheduleRender();
-        this.refreshStatsBar();
+        this.refreshStatsText();
         // the Merged view follows the swap too, patched in the changed region only
         this.queueMergedRegionUpdate(entry.rect);
       } finally {
@@ -1914,7 +1936,7 @@ export class InspectorUI {
     if (tool !== 'slimsam') this._clearSegPreview(); // hover preview belongs to the SlimSAM tool
     if (tool !== 'box' && this._refineBefore) this._restoreRefinedState(true);
     this.refreshToolbar();
-    this.refreshStatsBar();
+    this.refreshStatsText();
     this.drawOverlay();
   }
 
@@ -2012,7 +2034,7 @@ export class InspectorUI {
     }
     if (op === 'subtract') {
       this.state.refineInfo = 'nothing to subtract from — set a subject mask/box first.';
-      this.refreshStatsBar();
+      this.refreshStatsText();
       return null;
     }
     return this._blankMask();
@@ -2044,12 +2066,12 @@ export class InspectorUI {
       this._alphaCache = null;
       this.setRoi(null);
       this.state.refineInfo = emptyLabel;
-      this.refreshStatsBar();
+      this.refreshStatsText();
       return false;
     }
     this.applySubjectMask(seg);
     this.state.refineInfo = `${label}: coverage ${(seg.coverage * 100).toFixed(1)}%`;
-    this.refreshStatsBar();
+    this.refreshStatsText();
     this._subjectSelectionFinished(); // brush/lasso/box-op/SlimSAM-combine edits land here
     return true;
   }
@@ -2087,7 +2109,7 @@ export class InspectorUI {
     let seg = this.session.subjectMask;
     if (erase && !seg) {
       this.state.refineInfo = 'eraser: no subject mask to erase — paint, lasso, or segment one first.';
-      this.refreshStatsBar();
+      this.refreshStatsText();
       return false;
     }
     if (!seg) seg = this._blankMask();
@@ -2170,7 +2192,7 @@ export class InspectorUI {
     this.session.invalidateRobustness?.(idx);
     this.lastThumbKey = null; // frame-list mask thumbnails re-derive from the cache
     this.state.refineInfo = `${label} on frame ${String(idx).padStart(2, '0')} — applies to the Robustness view and the next merge`;
-    this.refreshStatsBar();
+    this.refreshStatsText();
     this.scheduleRender();
     this.drawOverlay();
   }
@@ -2205,7 +2227,7 @@ export class InspectorUI {
     for (const v of tmp.mask) covered += v;
     if (covered < 4) {
       this.state.refineInfo = 'robustness lasso too small — ignored.';
-      this.refreshStatsBar();
+      this.refreshStatsText();
       return false;
     }
     return this._applyRobustCoverage(ctl.idx, tmp.mask, tmp.width, tmp.height,
@@ -2270,7 +2292,7 @@ export class InspectorUI {
       const ctl = this._robustCtl();
       if (!seg || !ctl) {
         this.state.refineInfo = 'segmentation failed — robustness unchanged';
-        this.refreshStatsBar();
+        this.refreshStatsText();
         return;
       }
       this._applyRobustCoverage(ctl.idx, seg.mask ?? seg.data, seg.width, seg.height, 'SlimSAM segment painted');
@@ -2278,7 +2300,7 @@ export class InspectorUI {
       console.warn('robustness segmentation failed:', err);
       if (!this.aborted && runId === this._segmentRun) {
         this.state.refineInfo = 'segmentation failed — robustness unchanged';
-        this.refreshStatsBar();
+        this.refreshStatsText();
       }
     } finally {
       if (runId === this._segmentRun) {
@@ -2294,7 +2316,7 @@ export class InspectorUI {
     this.state.robustTool = tool;
     if (tool !== 'slimsam') this._clearSegPreview();
     this.refreshToolbar();
-    this.refreshStatsBar();
+    this.refreshStatsText();
     this.drawOverlay();
   }
 
@@ -2318,7 +2340,7 @@ export class InspectorUI {
       seg.device = 'lasso';
       if (this._recomputeMaskStats(seg) < 4) {
         this.state.refineInfo = 'lasso too small — ignored.';
-        this.refreshStatsBar();
+        this.refreshStatsText();
         return false;
       }
       seg.score = null;
@@ -2452,7 +2474,7 @@ export class InspectorUI {
     if (!rect || !this.mergedResult || !this.onRemerge) return;
     if (this.state.mode === 'merged') {
       this.state.refineInfo = 'updating the Merged view in the refined region…';
-      this.refreshStatsBar();
+      this.refreshStatsText();
       this.onRemerge(rect);
     } else {
       this.pendingRemerge = unionSensorRect(this.pendingRemerge, rect);
@@ -2476,7 +2498,7 @@ export class InspectorUI {
     this.refreshScores();
     this.lastQueuedKey = null;
     this.scheduleRender();
-    this.refreshStatsBar();
+    this.refreshStatsText();
     if (entry.rect) this.queueMergedRegionUpdate(entry.rect);
   }
 
@@ -2499,13 +2521,13 @@ export class InspectorUI {
       if (this.aborted || runId !== this._segmentRun) return;
       if (!seg) {
         this.state.refineInfo = 'segmentation failed — keeping the current subject';
-        this.refreshStatsBar();
+        this.refreshStatsText();
         return;
       }
       if (op === 'replace') {
         this.applySubjectMask(seg);
         this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
-        this.refreshStatsBar();
+        this.refreshStatsText();
         this._subjectSelectionFinished();
       } else {
         const base = this._editableMaskBase(op);
@@ -2519,7 +2541,7 @@ export class InspectorUI {
       console.warn('click-to-segment failed:', err);
       if (!this.aborted && runId === this._segmentRun) {
         this.state.refineInfo = 'segmentation failed — keeping the current subject';
-        this.refreshStatsBar();
+        this.refreshStatsText();
       }
     } finally {
       if (runId === this._segmentRun) {
@@ -2662,7 +2684,7 @@ export class InspectorUI {
     if (!allFrames && !selectedIsComparison) {
       if (clickTile) {
         this.state.refineInfo = `frame ${String(idx).padStart(2, '0')} is the reference — its alignment is zero by definition; select a comparison frame.`;
-        this.refreshStatsBar();
+        this.refreshStatsText();
       }
       return;
     }
@@ -2670,7 +2692,7 @@ export class InspectorUI {
     if (!subject) {
       if (clickTile) {
         this.state.refineInfo = 'no subject set — draw a box or use Lasso/SlimSAM/Paint first (refinement re-aligns the current subject).';
-        this.refreshStatsBar();
+        this.refreshStatsText();
       }
       return;
     }
@@ -2693,7 +2715,7 @@ export class InspectorUI {
     const run = ++this._refineRun;
     // refinement progress/result lives in its own info slot: the render pump owns
     // renderedInfo and would overwrite it as soon as the post-refine re-render lands
-    const setInfo = (s) => { this.state.refineInfo = s; this.refreshStatsBar(); };
+    const setInfo = (s) => { this.state.refineInfo = s; this.refreshStatsText(); };
     setInfo(clickTile
       ? (allFrames
         ? `refining ${subject.label} in all ${targets.length} comparison frames from tile (${scene.tileX}, ${scene.tileY})…`
@@ -2776,7 +2798,7 @@ export class InspectorUI {
     } catch (err) {
       console.error('alignment refinement failed:', err);
       this.state.refineInfo = `refine failed: ${err.message}`;
-      this.refreshStatsBar();
+      this.refreshStatsText();
     } finally {
       this.refining = false;
       if (this.el.segRun) this.el.segRun.disabled = false;
@@ -2838,7 +2860,7 @@ export class InspectorUI {
     }
     if (this.state.refineInfo) {
       this.state.refineInfo += ' · Merged view updated in the refined region';
-      this.refreshStatsBar();
+      this.refreshStatsText();
     }
     this.lastQueuedKey = null; // data changed, render params did not — force the re-render
     this.scheduleRender();
@@ -3443,7 +3465,7 @@ export class InspectorUI {
       if (this.renderQueue.length > 64) this.renderQueue.shift();
     }
     this.pumpRenders();
-    this.refreshStatsBar();
+    this.refreshStatsText();
   }
 
   async pumpRenders() {
@@ -3525,11 +3547,11 @@ export class InspectorUI {
         if (crop || restoredView) this.scheduleRender();
       }
       this.drawOverlay();
-      this.refreshStatsBar();
+      this.refreshStatsText();
     } catch (err) {
       console.error('inspector render failed:', err);
       this.state.renderedInfo = `render failed: ${err.message}`;
-      this.refreshStatsBar();
+      this.refreshStatsText();
     } finally {
       this.renderBusy = false;
       this.el.spinner.hidden = true;
@@ -3733,9 +3755,12 @@ export class InspectorUI {
     this.scheduleRender();
   }
 
-  // -------------------------------------------------------------- stats bar
+  // -------------------------------------------------------------- stats text
+  // The stats bar UI was removed; the composed strings are kept on the
+  // instance (statsText/infoText) for tests and diagnostics. This method
+  // also maintains the Make-reference button state.
 
-  refreshStatsBar() {
+  refreshStatsText() {
     const s = this.state;
     const f = this.session.frame(s.selectedIdx);
     // "Make reference" acts on the selected frame — enabled unless it already is the reference
@@ -3762,7 +3787,7 @@ export class InspectorUI {
     }
     const calibrating = s.mode === 'difference' && s.diffShared && s.matchExposure && !this.session.calibrated;
     const calibText = calibrating ? ` · measuring shared scale… ${this.session.calibrationProgress}/${this.session.comparisonFrames().length}` : '';
-    this.el.statsLine.textContent = stats + calibText;
+    this.statsText = stats + calibText;
     const robustTarget = s.robustInclude ? 'include (white)' : 'exclude (black)';
     const actions = s.mode === 'mask'
       ? (s.robustTool === 'paint'
@@ -3784,7 +3809,7 @@ export class InspectorUI {
               ? 'ERASE: drag to remove from the subject mask (Shift paints)'
               : 'drag = subject area (Shift/Alt+drag add/subtract a box)';
     const refineText = s.refineInfo ? ` · ${s.refineInfo}` : '';
-    this.el.infoLine.textContent = [s.renderedInfo, medoidText].filter(Boolean).join('')
+    this.infoText = [s.renderedInfo, medoidText].filter(Boolean).join('')
       + refineText
       + `  — ↑/↓ frame · ←/→ mode · space = check · r = make reference · ${actions} · wheel = zoom, double-click reset`;
   }

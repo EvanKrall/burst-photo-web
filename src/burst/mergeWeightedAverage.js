@@ -29,6 +29,7 @@ import {
 import {
   buildSpatialRefState, computeSpatialWeight, buildFrequencyMaskState,
   computeFrequencyMismatch, buildSrMaskRefState, computeSrTrust, spatialRobustnessFromNR,
+  uploadRobustnessPlanes, applyRobustnessBlend,
 } from './trust.js';
 import { ITERATION_SHIFTS } from './setup.js';
 import { placeF32, convertToRGBA } from './trust.js';
@@ -234,6 +235,14 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
       rob.buf.destroy();
       weightPlane = upsampleBilinear(gpu, guideScalar, W, H);
       enclosed.push(guideScalar);
+    }
+
+    // user-painted robustness override (sensor-resolution weight plane;
+    // applies to every trust kind, including 'none')
+    const robustUp = uploadRobustnessPlanes(gpu, options.robustnessOverrides?.[f] ?? null, W, H, `robust-${f}`);
+    if (robustUp) {
+      applyRobustnessBlend(gpu, weightPlane, robustUp);
+      robustUp.destroy();
     }
 
     accumulateW(aligned, weightPlane);

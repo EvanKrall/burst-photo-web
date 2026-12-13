@@ -1752,6 +1752,125 @@ try {
       }
     }
 
+    // ---- T23: robustness override blending kernels ----
+    const t23 = {};
+    {
+      const { uploadRobustnessPlanes, applyRobustnessBlend, applyRobustnessBlendVec4, applyRobustnessMismatch } = await import('/src/burst/trust.js');
+      const { Plane } = await import('/src/burst/planes.js');
+      const { blendRobustnessWeight } = await import('/src/robustness.js');
+      const TW = 8, TH = 4, TN = TW * TH;
+      const mkOv = () => ({
+        strength: Float32Array.from({ length: TN }, (_, i) => [0, 0.5, 1, 0.25][i % 4]),
+        value: Float32Array.from({ length: TN }, (_, i) => [1, 0, 0.5, 0.75][i % 4]),
+        width: TW, height: TH, version: 0, painted: true, rect: null,
+      });
+      const sOf = (i) => [0, 0.5, 1, 0.25][i % 4];
+      const vOf = (i) => [1, 0, 0.5, 0.75][i % 4];
+      // scalar blend, full + windowed
+      {
+        const w0 = Float32Array.from({ length: TN }, (_, i) => (i % 7) / 6 * 0.8 + 0.1);
+        const plane = new Plane(gpu.storageFromData('t23-w', w0), TW, TH);
+        const up = uploadRobustnessPlanes(gpu, mkOv(), TW, TH, 't23');
+        applyRobustnessBlend(gpu, plane, up);
+        up.destroy();
+        const got = new Float32Array(await gpu.readBack(plane.buf, TN * 4));
+        plane.buf.destroy();
+        t23.scalarMaxDelta = Math.max(...got.map((g, i) => Math.abs(g - blendRobustnessWeight(w0[i], sOf(i), vOf(i)))));
+      }
+      {
+        const w0 = Float32Array.from({ length: TN }, (_, i) => (i % 7) / 6 * 0.8 + 0.1);
+        const plane = new Plane(gpu.storageFromData('t23-w2', w0), TW, TH);
+        const up = uploadRobustnessPlanes(gpu, mkOv(), TW, TH, 't23w');
+        applyRobustnessBlend(gpu, plane, up, { x0: 2, y0: 1, x1: 5, y1: 3 });
+        up.destroy();
+        const got = new Float32Array(await gpu.readBack(plane.buf, TN * 4));
+        plane.buf.destroy();
+        let outsideOk = true;
+        for (let y = 0; y < TH; y++) for (let x = 0; x < TW; x++) {
+          const inside = x >= 2 && x < 5 && y >= 1 && y < 3;
+          const i = y * TW + x;
+          if (!inside && got[i] !== w0[i]) outsideOk = false;
+          if (inside && Math.abs(got[i] - blendRobustnessWeight(w0[i], sOf(i), vOf(i))) > 1e-6) outsideOk = false;
+        }
+        t23.windowOk = outsideOk;
+      }
+      // vec4 blend (SR robustness plane shape)
+      {
+        const w0 = Float32Array.from({ length: TN }, (_, i) => (i % 5) / 4);
+        const data = new Float32Array(TN * 4);
+        for (let i = 0; i < TN; i++) { data[i * 4] = data[i * 4 + 1] = data[i * 4 + 2] = w0[i]; data[i * 4 + 3] = 7; }
+        const plane = new Plane(gpu.storageFromData('t23-rob', data), TW, TH, 'vec4f');
+        const up = uploadRobustnessPlanes(gpu, mkOv(), TW, TH, 't23v');
+        applyRobustnessBlendVec4(gpu, plane, up);
+        up.destroy();
+        const got = new Float32Array(await gpu.readBack(plane.buf, TN * 16));
+        plane.buf.destroy();
+        let maxDelta = 0, wOk = true;
+        for (let i = 0; i < TN; i++) {
+          const want = blendRobustnessWeight(w0[i], sOf(i), vOf(i));
+          maxDelta = Math.max(maxDelta, Math.abs(got[i * 4] - want), Math.abs(got[i * 4 + 1] - want), Math.abs(got[i * 4 + 2] - want));
+          if (got[i * 4 + 3] !== 7) wOk = false;
+        }
+        t23.vec4MaxDelta = maxDelta;
+        t23.vec4PreservesW = wOk;
+      }
+      // mismatch transform (frequency trust)
+      {
+        const m0 = Float32Array.from({ length: TN }, (_, i) => [0.1, 0.12, 0.25, 0.35][i % 4]);
+        const plane = new Plane(gpu.storageFromData('t23-mm', m0), TW, TH);
+        const up = uploadRobustnessPlanes(gpu, mkOv(), TW, TH, 't23m');
+        applyRobustnessMismatch(gpu, plane, up);
+        up.destroy();
+        const got = new Float32Array(await gpu.readBack(plane.buf, TN * 4));
+        plane.buf.destroy();
+        let maxDelta = 0;
+        for (let i = 0; i < TN; i++) {
+          const w = Math.min(1, Math.max(0, 1 - 10 * (m0[i] - 0.2)));
+          const w2 = (1 - sOf(i)) * w + sOf(i) * vOf(i);
+          maxDelta = Math.max(maxDelta, Math.abs(got[i] - (0.2 + (1 - w2) / 10)));
+        }
+        t23.mismatchMaxDelta = maxDelta;
+      }
+      // Operator-level: solid-color frames make overrides observable.
+      // WA + trust 'none': exclude comp everywhere -> ref-only center.
+      // Spatial pairwise: comp differs everywhere (computed weight ~0);
+      // include comp everywhere -> averaged center.
+      {
+        const { mergeBurst } = await import('/src/burst/orchestrator.js');
+        const SW = 64, SH = 48;
+        const solid = (sig) => {
+          const data = new Uint16Array(SW * SH);
+          for (let i = 0; i < data.length; i++) data[i] = 64 + sig;
+          return {
+            width: SW, height: SH, data, mosaic: 2, blackLevel: [64, 64, 64, 64],
+            whiteLevel: 65535, cfa: [0, 1, 1, 2], whiteBalance: [1, 1, 1, 1],
+            colorMatrix: [1, 0, 0, 0, 1, 0, 0, 0, 1], orientation: 1, linear: false,
+          };
+        };
+        const framesS = [solid(200), solid(800)];
+        const centerPx = (pixels) => pixels[(SH >> 1) * SW + (SW >> 1)];
+        const fullOv = (v) => ({
+          strength: new Float32Array(SW * SH).fill(1),
+          value: new Float32Array(SW * SH).fill(v),
+          width: SW, height: SH, version: 0, painted: true, rect: null,
+        });
+        const waPlan = { algorithm: 'custom', align: 'pyramid', trust: 'none', merge: 'weighted-average', output: 'mosaic', zoom: 1 };
+        const waBase = await mergeBurst(gpu, framesS, waPlan,
+          { tileSize: 32, searchDistance: 64, noiseReduction: 13, robustnessOverrides: [null, null] }, null);
+        const waExcl = await mergeBurst(gpu, framesS, waPlan,
+          { tileSize: 32, searchDistance: 64, noiseReduction: 13, robustnessOverrides: [null, fullOv(0)] }, null);
+        t23.waBaseCenter = centerPx(waBase.pixels);
+        t23.waExcludeCenter = centerPx(waExcl.pixels);
+        const spPlan = { algorithm: 'fast', align: 'pyramid', trust: 'spatial', merge: 'spatial-pairwise', output: 'mosaic', zoom: 1 };
+        const spBase = await mergeBurst(gpu, framesS, spPlan,
+          { tileSize: 32, searchDistance: 64, noiseReduction: 13, robustnessOverrides: [null, null] }, null);
+        const spIncl = await mergeBurst(gpu, framesS, spPlan,
+          { tileSize: 32, searchDistance: 64, noiseReduction: 13, robustnessOverrides: [null, fullOv(1)] }, null);
+        t23.spBaseCenter = centerPx(spBase.pixels);
+        t23.spIncludeCenter = centerPx(spIncl.pixels);
+      }
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -1777,6 +1896,7 @@ try {
       t20,
       t21,
       t22,
+      t23,
     };
   });
 
@@ -2120,6 +2240,24 @@ try {
         && out.t22.af8Center > 70 && out.t22.af8Center < 190 && out.t22.af8Right > out.t22.af8Center + 40,
         `left=${out.t22.af8Left} center=${out.t22.af8Center} right=${out.t22.af8Right}`);
       console.log('T22 details:', JSON.stringify(out.t22));
+    }
+    if (out.t23) {
+      check('T23 robustness blend (scalar): GPU matches CPU blend bit-exactly',
+        out.t23.scalarMaxDelta < 1e-6, `maxDelta=${out.t23.scalarMaxDelta}`);
+      check('T23 robustness blend (scalar window): only the window changes',
+        out.t23.windowOk === true);
+      check('T23 robustness blend (vec4): xyz blended, w preserved',
+        out.t23.vec4MaxDelta < 1e-6 && out.t23.vec4PreservesW === true,
+        `maxDelta=${out.t23.vec4MaxDelta} wPreserved=${out.t23.vec4PreservesW}`);
+      check('T23 robustness mismatch transform: reproduces blended weight under the ramp',
+        out.t23.mismatchMaxDelta < 1e-6, `maxDelta=${out.t23.mismatchMaxDelta}`);
+      check('T23 merge override (weighted-average, trust none): exclude -> ref-only center',
+        out.t23.waExcludeCenter < 350 && out.t23.waBaseCenter > 450,
+        `base=${out.t23.waBaseCenter} exclude=${out.t23.waExcludeCenter}`);
+      check('T23 merge override (spatial): include forces differing comp into the average',
+        out.t23.spIncludeCenter > out.t23.spBaseCenter + 150 && out.t23.spBaseCenter < 350,
+        `base=${out.t23.spBaseCenter} include=${out.t23.spIncludeCenter}`);
+      console.log('T23 details:', JSON.stringify(out.t23));
     }
   }
 } catch (err) {

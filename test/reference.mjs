@@ -14,6 +14,7 @@ import {
   tileEdgeWeights, combineEdgeMaps, tileCenterFractions, gridGeomFrom,
 } from '../src/segment_prior.js';
 import { depthToEdgeMap } from '../src/depth.js';
+import { createRobustnessOverride, robustnessPlaneDims, stampRobustnessDab, applyRobustnessCoverage, sampleRobustness, blendRobustnessWeight, applyRobustnessToWeights } from '../src/robustness.js';
 
 let failures = 0;
 const check = (label, ok, detail = '') => {
@@ -712,6 +713,79 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
   for (let x = 0; x < w; x++) bestN = Math.max(bestN, emN.edge[w + x]);
   check('depth edge: blur suppresses plateau speckle vs the step', emN.edge[w + 1] < bestN * 0.5,
     `interior=${emN.edge[w + 1].toFixed(3)} step=${bestN.toFixed(2)}`);
+}
+
+// ---- robustness overrides (src/robustness.js): dab falloff, paint-over
+// compositing, coverage application, resampling, weight blending ----
+{
+  const dims = robustnessPlaneDims(2000, 1000);
+  check('robustness plane dims: long side 1024', dims.width === 1024 && dims.height === 512, JSON.stringify(dims));
+  check('robustness plane dims: portrait', (() => { const d = robustnessPlaneDims(1000, 2000); return d.width === 512 && d.height === 1024; })());
+
+  // hard dab (hardness 1): center area full strength/value, outside untouched
+  const ov = createRobustnessOverride(64, 64);
+  stampRobustnessDab(ov, 0.5, 0.5, 0.25, 1, 1); // diameter 16 plane px
+  const at = (x, y) => ov.strength[y * 64 + x];
+  check('robustness dab (hard): center full include', at(32, 32) === 1 && ov.value[32 * 64 + 32] === 1);
+  check('robustness dab (hard): kills outside radius', at(32, 23) === 0 && at(10, 10) === 0);
+  check('robustness dab marks painted', ov.painted === true);
+
+  // soft dab (hardness 0): center still 1, edge near rOut ~0
+  const ov2 = createRobustnessOverride(64, 64);
+  stampRobustnessDab(ov2, 0.5, 0.5, 0.25, 0, 0);
+  const s2 = (x, y) => ov2.strength[y * 64 + x];
+  check('robustness dab (soft): center full exclude', s2(32, 32) > 0.95 && ov2.value[32 * 64 + 32] === 0,
+    `s=${s2(32, 32).toFixed(3)}`);
+  check('robustness dab (soft): falloff between center and rim', s2(32, 28) > 0.3 && s2(32, 28) < 0.95 && s2(32, 24) < 0.05,
+    `s(32,28)=${s2(32, 28).toFixed(2)} s(32,24)=${s2(32, 24).toFixed(2)}`);
+
+  // paint-over: exclude soft edge over an include center blends (no hard cut)
+  stampRobustnessDab(ov, 0.5, 0.5, 0.25, 0, 0);
+  check('robustness paint-over: soft exclude over include blends value',
+    ov.value[32 * 64 + 32] < 0.05 && ov.value[32 * 64 + 27] > 0.3 && ov.value[32 * 64 + 27] < 0.95,
+    `center=${ov.value[32 * 64 + 32].toFixed(2)} edge=${ov.value[32 * 64 + 27].toFixed(2)}`);
+
+  // coverage: binary rect applies full target/strength inside, nothing outside
+  const ov3 = createRobustnessOverride(16, 16);
+  const cov = new Uint8Array(16 * 16);
+  for (let y = 4; y < 8; y++) for (let x = 4; x < 8; x++) cov[y * 16 + x] = 1;
+  applyRobustnessCoverage(ov3, cov, 16, 16, 0);
+  check('robustness coverage: rect fully excluded, outside untouched',
+    ov3.strength[5 * 16 + 5] === 1 && ov3.value[5 * 16 + 5] === 0 && ov3.strength[0] === 0);
+
+  // resampling: 2x downscale of a half-painted plane keeps the boundary
+  const half = createRobustnessOverride(8, 8);
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) { half.strength[y * 8 + x] = 1; half.value[y * 8 + x] = x < 4 ? 1 : 0; }
+  half.painted = true;
+  const small = sampleRobustness(half, 4, 4);
+  check('robustness resample: left include, right exclude preserved',
+    small.value[0] === 1 && small.value[3] === 0 && small.strength[0] === 1 && small.strength[3] === 1,
+    `v=${[...small.value.slice(0, 4)]}`);
+  // rect sub-region sampling (crop merges): left half only -> all include
+  const cropped = sampleRobustness({ ...half, rect: { x0: 0, y0: 0, x1: 0.5, y1: 1 } }, 4, 4);
+  check('robustness resample with crop rect samples the sub-region',
+    cropped.value.every((v) => v === 1));
+
+  // premultiplied resampling: unpainted texels (value 0) must not drag the
+  // sampled value down at a painted region's edge (dark-halo bug): upscale a
+  // plane whose left half is fully include-painted, right half unpainted.
+  const edge = createRobustnessOverride(8, 8);
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 4; x++) { edge.strength[y * 8 + x] = 1; edge.value[y * 8 + x] = 1; }
+  edge.painted = true;
+  const up = sampleRobustness(edge, 16, 16);
+  const upAt = (x, y) => up.value[y * 16 + x];
+  check('robustness resample is premultiplied (no dark halo at include edge)',
+    Math.abs(upAt(7, 8) - 1) < 1e-6 && up.strength[8 * 16 + 7] > 0.7 && up.strength[8 * 16 + 7] < 0.8
+    && blendRobustnessWeight(1, up.strength[8 * 16 + 7], upAt(7, 8)) === 1,
+    `v=${upAt(7, 8).toFixed(3)} s=${up.strength[8 * 16 + 7].toFixed(3)}`);
+
+  // weight blending math
+  check('robustness blend: unpainted is identity', blendRobustnessWeight(0.7, 0, 0) === 0.7);
+  check('robustness blend: full include/exclude', blendRobustnessWeight(0.2, 1, 1) === 1 && blendRobustnessWeight(0.8, 1, 0) === 0);
+  check('robustness blend: half strength', Math.abs(blendRobustnessWeight(0.2, 0.5, 1) - 0.6) < 1e-9);
+  const ws = new Float32Array([0.2, 0.8]);
+  applyRobustnessToWeights(ws, half, 2, 1);
+  check('robustness apply to weights array', ws[0] === 1 && ws[1] === 0, `${ws[0]},${ws[1]}`);
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

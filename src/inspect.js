@@ -37,6 +37,7 @@ import {
   srDiagRGBBitmap, srFlowBitmap, srFlowWhite,
 } from './viz.js';
 import { developBayer } from './raw.js';
+import { applyRobustnessToWeights } from './robustness.js';
 import {
   SEG_PRIOR_CAP_FRAC, gridGeomFrom, subjectCoverageGrid, priorAlphaGrid,
   fitMotionModel, evalMotionModel, localMedianPrediction, relaxRegion,
@@ -1465,7 +1466,25 @@ export class InspectionSession {
   // paper's monochrome robustness R̂ (channel-summed color distance) after motion
   // prior + erosion (gray).
 
-  maskKey(algorithm, noiseReduction, idx) { return `${algorithm}|${noiseReduction}|${idx}`; }
+  // (version segment = the frame's robustness-override edit counter, so a
+  // painted edit naturally misses the cache; idx stays last for the
+  // endsWith(|idx) invalidation used by refinement)
+  maskKey(algorithm, noiseReduction, idx) {
+    const v = this.framesIn?.[idx]?.robustnessOverride?.version ?? 0;
+    return `${algorithm}|${noiseReduction}|r${v}|${idx}`;
+  }
+
+  /** Drop cached robustness masks for one frame (override edited). */
+  invalidateRobustness(idx) {
+    for (const key of [...this.maskCache.keys()]) {
+      if (key.endsWith(`|${idx}`)) this.maskCache.delete(key);
+    }
+  }
+
+  /** The frame's painted robustness override (framesIn records), or null. */
+  robustnessOverrideFor(idx) {
+    return this.framesIn?.[idx]?.robustnessOverride ?? null;
+  }
 
   /** Cached mask entry or null (used by the frame-list thumbnails, which render synchronously). */
   peekMask(idx, algorithm, noiseReduction) {
@@ -1534,7 +1553,9 @@ export class InspectionSession {
     const f32 = new Float32Array(await this.gpu.readBack(weight.buf, weight.size));
     const wW = weight.w, wH = weight.h;
     weight.buf.destroy();
-    return { ...InspectionSession.grayMaskBitmap(f32, wW, wH), kind: 'gray', noiseSd: st.noiseSd, robustness };
+    const ov = this.robustnessOverrideFor(idx);
+    applyRobustnessToWeights(f32, ov, wW, wH);
+    return { ...InspectionSession.grayMaskBitmap(f32, wW, wH), kind: 'gray', noiseSd: st.noiseSd, robustness, robustEdited: !!ov?.painted };
   }
 
   // ---- frequency (higher quality) pipeline: canvas → RMS → abs-diff → mismatch ----
@@ -1569,7 +1590,9 @@ export class InspectionSession {
     // the keep/discard weight merge_frequency_domain derives from the normalized mismatch
     const weights = new Float32Array(f32.length);
     for (let i = 0; i < f32.length; i++) weights[i] = frequencyMismatchWeight(f32[i]);
-    return { ...InspectionSession.grayMaskBitmap(weights, st.nTilesX, st.nTilesY), kind: 'tile', meanMismatch };
+    const ov = this.robustnessOverrideFor(idx);
+    applyRobustnessToWeights(weights, ov, st.nTilesX, st.nTilesY);
+    return { ...InspectionSession.grayMaskBitmap(weights, st.nTilesX, st.nTilesY), kind: 'tile', meanMismatch, robustEdited: !!ov?.painted };
   }
 
   // ---- super-resolution: guide → noise fit → LK flow → motion prior → R̂ → erosion ----
@@ -1631,16 +1654,20 @@ export class InspectionSession {
 
     // monochrome R̂ (sr_robust broadcasts one weight into .xyz) → gray bitmap
     const count = st.gw * st.gh;
+    const weights = new Float32Array(count);
+    for (let i = 0; i < count; i++) weights[i] = InspectionSession.clamp01(f32[i * 4]);
+    const ov = this.robustnessOverrideFor(idx);
+    applyRobustnessToWeights(weights, ov, st.gw, st.gh);
     const rgba = new Uint8ClampedArray(count * 4);
     let sum = 0;
     for (let i = 0; i < count; i++) {
-      const w = InspectionSession.clamp01(f32[i * 4]);
+      const w = weights[i];
       const v = Math.round(w * 255);
       rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = v;
       rgba[i * 4 + 3] = 255;
       sum += w;
     }
-    return { rgba, width: st.gw, height: st.gh, kind: 'gray', mean: sum / count };
+    return { rgba, width: st.gw, height: st.gh, kind: 'gray', mean: sum / count, robustEdited: !!ov?.painted };
   }
 
   // ---------------------------------------------------------------------- rendering
@@ -2220,7 +2247,7 @@ export class InspectionSession {
           }));
         }
         const m = await this.maskFor(idx, { algorithm, noiseReduction });
-        const mean = ` · mean weight ${m.mean.toFixed(3)}`;
+        const mean = ` · mean weight ${m.mean.toFixed(3)}${m.robustEdited ? ' · painted robustness override applied' : ''}`;
         const info = algorithm === 'hq'
           ? `frequency merge mismatch weight per ${2 * TILE_MERGE}-sensor-px tile · clamp(1 − 10·(mismatch − 0.2)), interior mean → 0.12 · black = tile discarded${mean}`
           : algorithm === 'sr'

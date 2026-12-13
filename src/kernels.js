@@ -4834,4 +4834,60 @@ fn warp_float_packed(@builtin(global_invocation_id) gid3: vec3<u32>) {
     wf_out[y * wf_p.in_w + x] = wf_sample(f32(x) + fl.x, f32(y) + fl.y);
 }
 
+// ---- robustness override blending (src/robustness.js) ---------------------
+// w' = mix(w, v, s) in place, with an optional block window (blk_* in plane
+// texels, the usual convention). strength/value planes are pre-resampled to
+// the weight plane's dims by the host.
+
+struct RobOvParams { w: i32, h: i32, blk_x0: i32, blk_y0: i32, blk_x1: i32, blk_y1: i32, };
+@group(0) @binding(0) var<storage, read_write> robov_weight:   array<f32>;
+@group(0) @binding(1) var<storage, read>       robov_strength: array<f32>;
+@group(0) @binding(2) var<storage, read>       robov_value:    array<f32>;
+@group(0) @binding(3) var<uniform>             robov_p:        RobOvParams;
+
+@compute @workgroup_size(8, 8)
+fn robustness_blend(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x) + robov_p.blk_x0;
+    let y = i32(gid3.y) + robov_p.blk_y0;
+    if (x >= robov_p.blk_x1 || y >= robov_p.blk_y1) { return; }
+    let i = y * robov_p.w + x;
+    robov_weight[i] = mix(robov_weight[i], robov_value[i], clamp(robov_strength[i], 0.0, 1.0));
+}
+
+// Same blend on the SR robustness vec4 plane (weight broadcast in .xyz;
+// .w preserved).
+
+struct RbvParams { n: u32, _p0: u32, _p1: u32, _p2: u32, };
+@group(0) @binding(0) var<storage, read_write> rbv_rob:      array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       rbv_strength: array<f32>;
+@group(0) @binding(2) var<storage, read>       rbv_value:    array<f32>;
+@group(0) @binding(3) var<uniform>             rbv_p:        RbvParams;
+
+@compute @workgroup_size(256)
+fn robustness_blend_vec4(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = gid3.x;
+    if (i >= rbv_p.n) { return; }
+    let w = mix(rbv_rob[i].x, rbv_value[i], clamp(rbv_strength[i], 0.0, 1.0));
+    rbv_rob[i] = vec4<f32>(w, w, w, rbv_rob[i].w);
+}
+
+// Frequency-domain merge derives its per-tile weight from the mismatch
+// plane in-kernel (clamp(1-10(m-0.2))); blend in weight space and store the
+// mismatch that reproduces the blended weight under the same ramp.
+
+struct RbmParams { n: u32, _p0: u32, _p1: u32, _p2: u32, };
+@group(0) @binding(0) var<storage, read_write> rbm_mismatch: array<f32>;
+@group(0) @binding(1) var<storage, read>       rbm_strength: array<f32>;
+@group(0) @binding(2) var<storage, read>       rbm_value:    array<f32>;
+@group(0) @binding(3) var<uniform>             rbm_p:        RbmParams;
+
+@compute @workgroup_size(256)
+fn robustness_mismatch(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = gid3.x;
+    if (i >= rbm_p.n) { return; }
+    let w = clamp(1.0 - 10.0 * (rbm_mismatch[i] - 0.2), 0.0, 1.0);
+    let w2 = mix(w, rbm_value[i], clamp(rbm_strength[i], 0.0, 1.0));
+    rbm_mismatch[i] = 0.2 + (1.0 - w2) / 10.0;
+}
+
 `;

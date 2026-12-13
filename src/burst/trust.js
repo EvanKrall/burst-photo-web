@@ -21,6 +21,71 @@ import { packUniforms } from '../gpu.js';
 import { Plane, groups, prepareFrame, blurPlane, avgPool, cropRectFn, sumToScalar, blkParams } from './planes.js';
 import { TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup, alignmentGridGeometry } from './setup.js';
 import { buildLKGradHess } from './align.js';
+import { sampleRobustness } from '../robustness.js';
+
+// ---- robustness overrides (src/robustness.js) ------------------------------
+// User-painted per-frame weight corrections: effective weight = mix(w, v, s)
+// with the override planes resampled to the weight plane's dims. Resampled
+// planes are cached per override object (WeakMap — overrides live on frame
+// records), keyed by dims+rect+version so edits invalidate naturally.
+
+const robustnessPlaneCache = new WeakMap();
+
+export function robustnessPlanesFor(ov, outW, outH) {
+  if (!ov?.painted) return null;
+  let byDims = robustnessPlaneCache.get(ov);
+  if (!byDims) { byDims = new Map(); robustnessPlaneCache.set(ov, byDims); }
+  const r = ov.rect;
+  const key = `${outW}x${outH}|${ov.version}|${r ? [r.x0, r.y0, r.x1, r.y1].join(',') : ''}`;
+  let hit = byDims.get(key);
+  if (!hit) {
+    hit = sampleRobustness(ov, outW, outH);
+    if (byDims.size >= 8) byDims.clear();
+    byDims.set(key, hit);
+  }
+  return hit;
+}
+
+/** Upload resampled strength/value planes for one weight plane; null = no override. */
+export function uploadRobustnessPlanes(gpu, ov, outW, outH, label = 'robustness') {
+  const planes = robustnessPlanesFor(ov, outW, outH);
+  if (!planes) return null;
+  const strengthBuf = gpu.storageFromData(`${label}-s`, planes.strength);
+  const valueBuf = gpu.storageFromData(`${label}-v`, planes.value);
+  return { strengthBuf, valueBuf, destroy() { strengthBuf.destroy(); valueBuf.destroy(); } };
+}
+
+/** Blend a scalar f32 weight plane in place (optional texel window). */
+export function applyRobustnessBlend(gpu, weightPlane, uploaded, win = null) {
+  if (!uploaded) return;
+  const w = win ?? { x0: 0, y0: 0, x1: weightPlane.w, y1: weightPlane.h };
+  if (w.x1 <= w.x0 || w.y1 <= w.y0) return;
+  gpu.dispatch('robustness_blend',
+    [{ buffer: weightPlane.buf }, { buffer: uploaded.strengthBuf }, { buffer: uploaded.valueBuf },
+     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+       [weightPlane.w, weightPlane.h, w.x0, w.y0, w.x1, w.y1]) }],
+    groups(w.x1 - w.x0, w.y1 - w.y0));
+}
+
+/** Blend the SR robustness vec4 plane (weight in .xyz) in place. */
+export function applyRobustnessBlendVec4(gpu, robPlane, uploaded) {
+  if (!uploaded) return;
+  const n = robPlane.w * robPlane.h;
+  gpu.dispatch('robustness_blend_vec4',
+    [{ buffer: robPlane.buf }, { buffer: uploaded.strengthBuf }, { buffer: uploaded.valueBuf },
+     { buffer: packUniforms(['u32', 'u32', 'u32', 'u32'], [n, 0, 0, 0]) }],
+    [Math.ceil(n / 256), 1, 1]);
+}
+
+/** Blend per-tile weights inside a frequency mismatch plane (in place). */
+export function applyRobustnessMismatch(gpu, mismatchPlane, uploaded) {
+  if (!uploaded) return;
+  const n = mismatchPlane.w * mismatchPlane.h;
+  gpu.dispatch('robustness_mismatch',
+    [{ buffer: mismatchPlane.buf }, { buffer: uploaded.strengthBuf }, { buffer: uploaded.valueBuf },
+     { buffer: packUniforms(['u32', 'u32', 'u32', 'u32'], [n, 0, 0, 0]) }],
+    [Math.ceil(n / 256), 1, 1]);
+}
 
 // ---- spatial trust ----------------------------------------------------------
 

@@ -54,7 +54,7 @@ import {
 import { TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup } from './burst/setup.js';
 import {
   placeF32, convertToRGBA, calculateRms, calculateAbsDiff, calculateMismatch, normalizeMismatch,
-  computeFrequencyMismatch,
+  computeFrequencyMismatch, uploadRobustnessPlanes, applyRobustnessMismatch,
 } from './burst/trust.js';
 
 // TILE_MERGE / deriveFrequencySetup live in src/burst/setup.js (phase 1) and
@@ -256,6 +256,15 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
       compCanvas.buf.destroy();
 
       const mismatch = await computeFrequencyMismatch(gpu, refRGBA, compRGBA, rms, nTiles, shift);
+      // user-painted robustness override: blended in weight space and stored
+      // back as the mismatch reproducing it under the kernel's ramp (canvas
+      // placement shifts per iteration are sub-tile; overrides resample to
+      // the tile grid in normalized frame fractions)
+      const robustUp = uploadRobustnessPlanes(gpu, options.robustnessOverrides?.[f] ?? null, mismatch.w, mismatch.h, `robust-${f}`);
+      if (robustUp) {
+        applyRobustnessMismatch(gpu, mismatch, robustUp);
+        robustUp.destroy();
+      }
       accumulate(gpu, totalMismatch, mismatch, nImages); // total += mismatch / n_images
 
       const compFT = forwardFft(gpu, compRGBA, nTiles);

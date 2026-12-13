@@ -788,6 +788,22 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     } else if (!quiet) log('Crop covers the whole frame — merging in full.');
   }
 
+  // Per-slot robustness overrides (painted in the inspector's Robustness
+  // tab, stored on the frame records): aligned with the merge order below
+  // (reference slot 0 unused). On a crop merge the override planes still
+  // cover the full frame — carry the crop rect (normalized) so resampling
+  // samples the cropped sub-region.
+  const robustnessOverrides = ordered.map((ci, slot) => {
+    const ov = loadedFrames[ci]?.robustnessOverride;
+    if (!ov || slot === 0) return null;
+    return crop
+      ? { ...ov, rect: { x0: crop.x0 / crop.fullWidth, y0: crop.y0 / crop.fullHeight, x1: crop.x1 / crop.fullWidth, y1: crop.y1 / crop.fullHeight } }
+      : ov;
+  });
+  if (!quiet && robustnessOverrides.some(Boolean)) {
+    log(`Robustness overrides painted on ${robustnessOverrides.filter(Boolean).length} frame(s) — applied to the computed weights.`);
+  }
+
   const algoSel = algorithmSetting();
   const algorithm = overrides?.algorithm ?? algoSel.algorithm;
   const zoom = overrides?.zoom ?? algoSel.zoom;
@@ -810,6 +826,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // dispatched only inside the rect; pixels there are bit-identical to a
     // full merge. Null (user merges) = full frame, exactly as before.
     blockRect: blockRect ?? null,
+    robustnessOverrides,
   };
   // validate the reuse offer (grid presence is guaranteed — the inspection aligned
   // every frame — but stay defensive)

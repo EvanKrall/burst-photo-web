@@ -26,7 +26,7 @@ import {
 } from './burst/planes.js';
 import { deriveAlignmentSetup, alignmentGridGeometry } from './burst/setup.js';
 import { buildPyramid, alignTextureEx, alignTexture, warpWithGrid, warpPlane } from './burst/align.js';
-import { colorDifference, buildSpatialRefState, computeSpatialWeight, spatialRobustnessFromNR } from './burst/trust.js';
+import { colorDifference, buildSpatialRefState, computeSpatialWeight, spatialRobustnessFromNR, uploadRobustnessPlanes, applyRobustnessBlend } from './burst/trust.js';
 
 // Plane/stage helpers and the alignment-setup derivation now live in
 // src/burst/{planes,setup}.js (REFACTOR-COMPOSABLE-MERGE.md phase 1) and are
@@ -123,6 +123,23 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
 
     // robust spatial merge (port of robust_merge): per-cell trust weight
     const { weight } = computeSpatialWeight(gpu, spatialRef, aligned, noiseReduction, blk);
+
+    // user-painted robustness override: blend the computed weights toward
+    // the painted values over the same cell window the weight was computed
+    // in (incl. the +1-cell halo, mirroring computeSpatialWeight's winB)
+    const robustUp = uploadRobustnessPlanes(gpu, options.robustnessOverrides?.[f] ?? null, weight.w, weight.h, `robust-${f}`);
+    if (robustUp) {
+      let cellWin = null;
+      if (blk) {
+        const winB = { x0: blk.x0, y0: blk.y0, x1: Math.min(W, blk.x1 + mosaic), y1: Math.min(H, blk.y1 + mosaic) };
+        cellWin = {
+          x0: Math.floor(winB.x0 / mosaic), y0: Math.floor(winB.y0 / mosaic),
+          x1: Math.ceil(winB.x1 / mosaic), y1: Math.ceil(winB.y1 / mosaic),
+        };
+      }
+      applyRobustnessBlend(gpu, weight, robustUp, cellWin);
+      robustUp.destroy();
+    }
 
     const weightUp = upsampleBilinear(gpu, weight, W, H, blk);
     const merged = addWeighted(gpu, refCropped, aligned, weightUp, blk);

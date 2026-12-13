@@ -1737,6 +1737,91 @@ try {
   await page.click('#inspRefinePanelToggle'); // collapse for the rest of the run
   await new Promise((r) => setTimeout(r, 200));
 
+  // ---- robustness editing (Robustness tab): paint include/exclude weights ----
+  // The selected frame is d_subject; its spatial weights are ~1 everywhere
+  // after refinement. Exclude-box over the center must blacken the mask
+  // there; an include paint dab must bring it back white. (Reset zoom first:
+  // earlier zoom tests leave the view at 2.5× scrolled, where overlay
+  // fractions map to the visible crop rather than the full frame.)
+  await page.evaluate(() => { window.__inspector.setZoom(1); window.__inspector.setMode('mask'); });
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'mask' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  const robustUi = await page.evaluate(() => ({
+    subjectHidden: document.getElementById('inspSubjectTools').hidden,
+    toolsHidden: document.getElementById('inspRobustTools').hidden,
+    includeHidden: document.getElementById('inspRobustIncludeSeg').hidden,
+    brushHidden: document.getElementById('inspBrushWrap').hidden,
+    hardHidden: document.getElementById('inspBrushHardWrap').hidden,
+  }));
+  check('Robustness tab swaps subject tools for robustness tools + include/exclude (paint default: brush + hardness visible)',
+    robustUi.subjectHidden && !robustUi.toolsHidden && !robustUi.includeHidden
+    && !robustUi.brushHidden && !robustUi.hardHidden,
+    JSON.stringify(robustUi));
+  const maskLum = () => page.evaluate(() => {
+    const c = window.__inspector.el.canvas;
+    const ctx = c.getContext('2d');
+    const lum = (fx, fy) => ctx.getImageData(Math.round(fx * c.width), Math.round(fy * c.height), 1, 1).data[0];
+    return { center: lum(0.5, 0.5), corner: lum(0.08, 0.08) };
+  });
+  const waitLum = async (pred) => {
+    const t0 = Date.now();
+    let v = await maskLum();
+    while (!pred(v) && Date.now() - t0 < 30000) {
+      await new Promise((r) => setTimeout(r, 300));
+      v = await maskLum();
+    }
+    return v;
+  };
+  const lumBefore = await maskLum();
+  await page.click('#inspRobustTools button[data-rtool="box"]');
+  await page.click('#inspRobustIncludeSeg button[data-rinclude="0"]');
+  const brushAfterBox = await page.evaluate(() => document.getElementById('inspBrushWrap').hidden);
+  check('robustness box tool hides the brush sliders', brushAfterBox === true);
+  const ovBox = await (await page.$('#inspOverlay')).boundingBox();
+  await page.mouse.move(ovBox.x + ovBox.width * 0.35, ovBox.y + ovBox.height * 0.35);
+  await page.mouse.down();
+  await page.mouse.move(ovBox.x + ovBox.width * 0.65, ovBox.y + ovBox.height * 0.65, { steps: 6 });
+  await page.mouse.up();
+  const lumExcluded = await waitLum((v) => v.center < 60);
+  check('robustness exclude box blacks out the painted region (corner unchanged)',
+    lumExcluded.center < 60 && lumExcluded.corner > 120,
+    `before=${JSON.stringify(lumBefore)} after=${JSON.stringify(lumExcluded)}`);
+  await page.click('#inspRobustIncludeSeg button[data-rinclude="1"]');
+  await page.click('#inspRobustTools button[data-rtool="paint"]');
+  const ovBox2 = await (await page.$('#inspOverlay')).boundingBox(); // seg-button clicks may scroll the stage; re-measure
+  await page.mouse.move(ovBox2.x + ovBox2.width * 0.44, ovBox2.y + ovBox2.height * 0.5);
+  await page.mouse.down();
+  await page.mouse.move(ovBox2.x + ovBox2.width * 0.56, ovBox2.y + ovBox2.height * 0.5, { steps: 4 });
+  await page.mouse.up();
+  const lumIncluded = await waitLum((v) => v.center > 170);
+  const ovState = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const ov = insp.session.framesIn[3].robustnessOverride;
+    let bbox = null;
+    if (ov) {
+      let minX = 1e9, minY = 1e9, maxX = -1, maxY = -1;
+      for (let y = 0; y < ov.height; y++) for (let x = 0; x < ov.width; x++) {
+        if (ov.strength[y * ov.width + x] > 0) {
+          minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+          minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+        }
+      }
+      if (maxX >= 0) bbox = { x0: minX / ov.width, y0: minY / ov.height, x1: (maxX + 1) / ov.width, y1: (maxY + 1) / ov.height };
+    }
+    return {
+      painted: !!ov?.painted, version: ov?.version ?? 0,
+      centerStrength: ov ? ov.strength[Math.floor(ov.height / 2) * ov.width + Math.floor(ov.width / 2)] : 0,
+      centerValue: ov ? ov.value[Math.floor(ov.height / 2) * ov.width + Math.floor(ov.width / 2)] : null,
+      bbox, selectedIdx: insp.state.selectedIdx,
+    };
+  });
+  check('robustness include paint restores white; override stored on the frame record',
+    lumIncluded.center > 170 && ovState.painted && ovState.version >= 2
+    && ovState.centerStrength > 0.9 && ovState.centerValue > 0.9,
+    `lum=${JSON.stringify(lumIncluded)} ov=${JSON.stringify(ovState)}`);
+  await page.evaluate(() => window.__inspector.setMode('alignment'));
+
   // merge the remaining 3 frames → back into the inspector with a "Merged" view
   await page.click('#actionBtn');
   // the inspection session's alignment grids must actually be reused: the per-frame

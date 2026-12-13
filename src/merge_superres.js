@@ -73,6 +73,7 @@ import { buildLKGradHess, intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlow
 import {
   SR_ROBUSTNESS, GAT_LUT_BINS, calibrateGatGains, srGuidePlane, fitSrNoiseModel,
   buildSrRefStats, buildSrKernelCovariance, computeSrTrust,
+  uploadRobustnessPlanes, applyRobustnessBlendVec4,
 } from './burst/trust.js';
 
 export { srGuideBlock, calibrateGatGains };
@@ -462,6 +463,12 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
 
     // motion prior + monochrome robustness + erosion (shared trust provider)
     const robEroded = computeSrTrust(gpu, srTrustRef, compPadded, flow, { W, H, mosaic, cfa });
+    // user-painted robustness override (guide resolution, after erosion)
+    const robustUp = uploadRobustnessPlanes(gpu, options.robustnessOverrides?.[f] ?? null, gw, gh, `robust-${f}`);
+    if (robustUp) {
+      applyRobustnessBlendVec4(gpu, robEroded, robustUp);
+      robustUp.destroy();
+    }
     await device.queue.onSubmittedWorkDone();
     const tRob = performance.now();
 

@@ -34,6 +34,7 @@ import { developBayer } from './raw.js';
 import { prepareSegmentation, decodeSegmentation } from './segment.js';
 import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions } from './segment_prior.js';
 import { fixedAfBox } from './af_area.js';
+import { createRobustnessOverride, robustnessPlaneDims, stampRobustnessDab, applyRobustnessCoverage } from './robustness.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
 // View modes that visualize the block-matching alignment grids (the alignment
@@ -174,9 +175,14 @@ export class InspectorUI {
       segRun: $('inspSegRun'),
       autoRefineOnSelect: $('inspAutoRefineOnSelect'),
       subjectTools: $('inspSubjectTools'),
+      robustTools: $('inspRobustTools'),
+      robustIncludeSeg: $('inspRobustIncludeSeg'),
       brushWrap: $('inspBrushWrap'),
       brushSize: $('inspBrushSize'),
       brushSizeLabel: $('inspBrushSizeLabel'),
+      brushHardWrap: $('inspBrushHardWrap'),
+      brushHard: $('inspBrushHard'),
+      brushHardLabel: $('inspBrushHardLabel'),
       maskColor: $('inspMaskColor'),
     };
     // fresh view: no merged result yet (the Merged tab is revealed by setMerged; the DOM
@@ -230,15 +236,25 @@ export class InspectorUI {
       // (brush-edit the subject mask). Non-box tools own the pointer, so
       // click-to-seed only applies to Box.
       subjectTool: 'box',
-      // Brush parameter (persisted): size = diameter as a fraction of the
-      // frame width (hard-edged dabs; the mask is binary)
+      // Robustness editing (Robustness tab only): tool + include/exclude
+      // target for the currently displayed comparison frame. Overrides are
+      // stored on the frame records (src/robustness.js), not in this state.
+      robustTool: 'paint',
+      robustInclude: true, // true = paint white (force weight 1), false = black (force 0)
+      // Brush parameters (persisted): size = diameter as a fraction of the
+      // frame width. Subject-mask dabs are hard-edged (the mask is binary);
+      // hardness (inner full-strength radius fraction) applies only to
+      // robustness painting, where the override is a float blend.
       brush: (() => {
-        const dflt = { size: 0.03 };
+        const dflt = { size: 0.03, hardness: 0.8 };
         try {
           const saved = JSON.parse(localStorage.getItem('bpw.brush') ?? 'null');
           if (!saved || typeof saved !== 'object') return dflt;
           const num = (v, lo, hi, d) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
-          return { size: num(saved.size, 0.004, 0.16, dflt.size) };
+          return {
+            size: num(saved.size, 0.004, 0.16, dflt.size),
+            hardness: num(saved.hardness, 0, 1, dflt.hardness),
+          };
         } catch { return dflt; }
       })(),
       // mask tint color (or 'hide'); visibility only — mask scoring unaffected.
@@ -295,6 +311,7 @@ export class InspectorUI {
     this._cursor = null; // last pointer position over the image {u,v} fractions (brush cursor)
     this._cursorMod = null; // selection modifier at the cursor: 'add' (Shift) | 'subtract' (Alt) | null
     this._brushStroke = null; // in-progress paint/erase stroke {erase, alpha, mw, mh, seg, points, lastU, lastV}
+    this._robustStroke = null; // in-progress robustness paint stroke {idx, target, ov (working copy), points, lastU, lastV}
     this._lassoPoints = null; // in-progress lasso outline [{u,v}...]
     this._segAutoTimer = null; // debounce timer for automatic refinement re-runs
     this._segAutoPending = false; // a settings change arrived mid-run: re-run when it settles
@@ -673,7 +690,15 @@ export class InspectorUI {
       this._brushChanged();
     }, { signal });
     brushInput(el.brushSize, (v) => { this.state.brush.size = v / 100; });
+    brushInput(el.brushHard, (v) => { this.state.brush.hardness = v / 100; });
     this._syncBrushControls();
+    // robustness editing tools (only visible in the Robustness tab)
+    el.robustTools?.querySelectorAll('button[data-rtool]').forEach((b) => {
+      b.addEventListener('click', () => this.setRobustTool(b.dataset.rtool), { signal });
+    });
+    el.robustIncludeSeg?.querySelectorAll('button[data-rinclude]').forEach((b) => {
+      b.addEventListener('click', () => this.setRobustInclude(b.dataset.rinclude === '1'), { signal });
+    });
     // mask tint color ('hide' hides only the tint; scoring keeps using the mask)
     if (el.maskColor) el.maskColor.value = this.state.maskColor;
     el.maskColor?.addEventListener('change', () => {
@@ -727,7 +752,19 @@ export class InspectorUI {
       // Erase subtracts, Box/Lasso/SlimSAM replace)
       const modOp = e.altKey ? 'subtract' : e.shiftKey ? 'add'
         : tool === 'paint' ? 'add' : tool === 'erase' ? 'subtract' : 'replace';
-      if (inside && (tool === 'paint' || tool === 'erase')) {
+      // Robustness tab: the pointer edits the displayed frame's robustness
+      // override instead of the subject (box/lasso/SlimSAM/paint, include/
+      // exclude target from the toolbar toggle; Shift/Alt have no effect here)
+      const robust = inside ? this._robustCtl() : null;
+      if (robust && robust.tool === 'paint') {
+        const started = this._beginRobustStroke(u, v);
+        drag = { startX: pos.x, startY: pos.y, inside, robustBrush: started, modOp };
+      } else if (robust && robust.tool === 'lasso') {
+        drag = { startX: pos.x, startY: pos.y, inside: true, robustLasso: true, modOp };
+        this._lassoPoints = [{ u, v }];
+      } else if (robust) {
+        drag = { startX: pos.x, startY: pos.y, isRoi: false, liveRect: null, inside, modOp, robustBox: robust.tool === 'box' };
+      } else if (inside && (tool === 'paint' || tool === 'erase')) {
         const started = this._beginBrushStroke(u, v, modOp === 'subtract');
         drag = { startX: pos.x, startY: pos.y, inside, brush: started, modOp };
       } else if (inside && tool === 'lasso') {
@@ -745,12 +782,17 @@ export class InspectorUI {
       this._cursor = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? { u, v } : null;
       this._cursorMod = e.altKey ? 'subtract' : e.shiftKey ? 'add' : null;
       const tool = this.state.subjectTool;
+      if (drag?.robustBrush) {
+        this._moveRobustStroke(u, v);
+        this.drawOverlay();
+        return;
+      }
       if (drag?.brush) {
         this._moveBrushStroke(u, v);
         this.drawOverlay();
         return;
       }
-      if (drag?.lasso) {
+      if (drag?.lasso || drag?.robustLasso) {
         const pts = this._lassoPoints;
         if (pts && this._cursor) {
           const last = pts[pts.length - 1];
@@ -760,7 +802,11 @@ export class InspectorUI {
         return;
       }
       if (!drag) {
-        if (tool === 'paint' || tool === 'erase') this.drawOverlay(); // brush cursor follows
+        const robust = this._robustCtl();
+        if (robust) {
+          if (robust.tool === 'paint') this.drawOverlay(); // robust brush cursor follows
+          else if (robust.tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v);
+        } else if (tool === 'paint' || tool === 'erase') this.drawOverlay(); // brush cursor follows
         else if (tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v); // hover preview
         return;
       }
@@ -782,24 +828,31 @@ export class InspectorUI {
     overlay.addEventListener('pointerleave', () => {
       this._cursor = null;
       this._cursorMod = null;
-      if (this.state.subjectTool === 'slimsam') { this._clearSegPreview(); this.drawOverlay(); }
-      else if (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase') this.drawOverlay();
+      if (this._segPreviewActive() || this.state.subjectTool === 'slimsam') { this._clearSegPreview(); this.drawOverlay(); }
+      else if (this.state.robustTool === 'paint' || this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase') this.drawOverlay();
     }, { signal });
     overlay.addEventListener('pointerup', (e) => {
       if (!drag) return;
+      if (drag.robustBrush) {
+        drag = null;
+        this._endRobustStroke(true);
+        this.drawOverlay();
+        return;
+      }
       if (drag.brush) {
         drag = null;
         this._endBrushStroke(true);
         this.drawOverlay();
         return;
       }
-      if (drag.lasso) {
+      if (drag.lasso || drag.robustLasso) {
         const pts = this._lassoPoints;
         const lassoOp = drag.modOp ?? 'replace';
+        const robustLasso = !!drag.robustLasso;
         this._lassoPoints = null;
         if (pts && pts.length > 2) {
           drag = null;
-          this._finishLasso(pts, lassoOp);
+          if (robustLasso) this._finishRobustLasso(pts); else this._finishLasso(pts, lassoOp);
           this.drawOverlay();
           return;
         }
@@ -809,9 +862,14 @@ export class InspectorUI {
       const live = drag.liveRect;
       const inside = drag.inside;
       const modOp = drag.modOp ?? 'replace';
+      const robustBox = drag.robustBox;
       drag = null;
       this.drawOverlay();
       if (wasDrag) {
+        if (robustBox) {
+          if (live && !roiIsDegenerate(live)) this._applyRobustRect(live);
+          return;
+        }
         // finished a subject-area drag; ignore degenerate rects (>4 px but still tiny).
         // Shift/Alt at drag start made it an add/subtract edit instead of a new box.
         if (live && !roiIsDegenerate(live)) {
@@ -829,12 +887,25 @@ export class InspectorUI {
         // just a second refinement on the same spot (either still running —
         // the refining guard swallows it — or a harmless no-op); zoom reset
         // stays available by collapsing the panel / switching tool
-        if (!this._refineClickActive()) this.setZoom(1);
+        if (!this._refineClickActive() && !this._robustCtl()) this.setZoom(1);
         return;
       }
       const rect = this.fittedRect();
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
+      const robust = this._robustCtl();
+      if (robust && robust.tool === 'slimsam') {
+        // apply the fresh hover preview instantly when it matches the click
+        if (this._segPreviewSeg && this._segPreviewPos
+          && Math.hypot(u - this._segPreviewPos.u, v - this._segPreviewPos.v) < 0.01) {
+          const seg = this._segPreviewSeg;
+          this._clearSegPreview();
+          this._applyRobustCoverage(robust.idx, seg.mask ?? seg.data, seg.width, seg.height, 'SlimSAM segment painted');
+        } else {
+          this._segmentAtRobust(u, v);
+        }
+        return;
+      }
       if (this.state.subjectTool === 'slimsam') {
         // apply the fresh hover preview instantly when it matches the click (replace only;
         // add/subtract go through segmentAt's combine path)
@@ -859,6 +930,7 @@ export class InspectorUI {
     }, { signal });
     overlay.addEventListener('pointercancel', () => {
       drag = null;
+      this._endRobustStroke(false); // discard in-progress robustness stroke
       this._endBrushStroke(false); // discard the in-progress stroke
       this._lassoPoints = null;
       this._cursor = null;
@@ -1187,8 +1259,15 @@ export class InspectorUI {
           this.setMode(btn.dataset.mode);
         }
       } else if (e.key === 'b' || e.key === 'l' || e.key === 's' || e.key === 'p' || e.key === 'e') {
-        // subject tools: Box / Lasso / SlimSAM / Paint / Erase
-        this.setSubjectTool({ b: 'box', l: 'lasso', s: 'slimsam', p: 'paint', e: 'erase' }[e.key]);
+        if (this.state.mode === 'mask') {
+          // robustness tools: Box / Lasso / SlimSAM / Paint (no eraser — the
+          // include/exclude toggle is the sign; 'e' is a no-op here)
+          const t = { b: 'box', l: 'lasso', s: 'slimsam', p: 'paint' }[e.key];
+          if (t) this.setRobustTool(t);
+        } else {
+          // subject tools: Box / Lasso / SlimSAM / Paint / Erase
+          this.setSubjectTool({ b: 'box', l: 'lasso', s: 'slimsam', p: 'paint', e: 'erase' }[e.key]);
+        }
       } else if (e.key === ' ') {
         e.preventDefault();
         this.toggleIncluded(this.state.selectedIdx);
@@ -1849,7 +1928,9 @@ export class InspectorUI {
   _syncBrushControls() {
     const el = this.el, b = this.state.brush;
     if (el.brushSize && Math.abs(Number(el.brushSize.value) - b.size * 100) > 1e-9) el.brushSize.value = b.size * 100;
+    if (el.brushHard && Math.round(Number(el.brushHard.value)) !== Math.round(b.hardness * 100)) el.brushHard.value = Math.round(b.hardness * 100);
     if (el.brushSizeLabel) el.brushSizeLabel.textContent = `${(b.size * 100).toFixed(1)}%`;
+    if (el.brushHardLabel) el.brushHardLabel.textContent = `${Math.round(b.hardness * 100)}%`;
   }
 
   /** Blank manual mask at segmentation resolution (long side 1024). */
@@ -2049,6 +2130,180 @@ export class InspectorUI {
       'mask erased completely — subject cleared.');
   }
 
+  // ---------------------------------------------------------- robustness editing
+  // In the Robustness tab the pointer edits the SELECTED comparison frame's
+  // robustness override (src/robustness.js, stored on its frame record):
+  // include paints white (force weight 1), exclude paints black (force 0),
+  // with the brush hardness falloff blending at soft edges. The override
+  // blends into the Robustness view here and into every merge (except
+  // LK-Reloaded, whose trust is closed-loop in its solver).
+
+  /** Active robustness-editing context, or null (not Robustness tab / reference frame). */
+  _robustCtl() {
+    if (this.state.mode !== 'mask') return null;
+    const f = this.session.frame?.(this.state.selectedIdx);
+    if (!f || f.isRef) return null;
+    return { idx: this.state.selectedIdx, tool: this.state.robustTool, target: this.state.robustInclude ? 1 : 0 };
+  }
+
+  /** SlimSAM hover preview is showing for whichever tool owns it right now. */
+  _segPreviewActive() {
+    if (this.state.mode === 'mask') return this.state.robustTool === 'slimsam' && !!this._robustCtl();
+    return this.state.subjectTool === 'slimsam';
+  }
+
+  /** The frame record's robustness override (created + stored when asked). */
+  _robustOverrideFor(idx, create = false) {
+    const rec = this.session.framesIn?.[idx];
+    if (!rec) return null;
+    if (!rec.robustnessOverride && create) {
+      const d = robustnessPlaneDims(this.session.width, this.session.height);
+      rec.robustnessOverride = createRobustnessOverride(d.width, d.height);
+    }
+    return rec.robustnessOverride ?? null;
+  }
+
+  /** Commit bookkeeping shared by every robustness edit. */
+  _commitRobustEdit(idx, label) {
+    const ov = this.session.framesIn?.[idx]?.robustnessOverride;
+    if (ov) ov.version++;
+    this.session.invalidateRobustness?.(idx);
+    this.lastThumbKey = null; // frame-list mask thumbnails re-derive from the cache
+    this.state.refineInfo = `${label} on frame ${String(idx).padStart(2, '0')} — applies to the Robustness view and the next merge`;
+    this.refreshStatsBar();
+    this.scheduleRender();
+    this.drawOverlay();
+  }
+
+  /** Paint a coverage plane (alpha meaning) into frame idx's override at the include/exclude target. */
+  _applyRobustCoverage(idx, coverage, covW, covH, label) {
+    const rec = this.session.framesIn?.[idx];
+    if (!rec || !coverage) return false;
+    const ov = this._robustOverrideFor(idx, true);
+    applyRobustnessCoverage(ov, coverage, covW, covH, this.state.robustInclude ? 1 : 0);
+    this._commitRobustEdit(idx, label);
+    return true;
+  }
+
+  _applyRobustRect(rect) {
+    const ctl = this._robustCtl();
+    if (!ctl) return;
+    const ov = this._robustOverrideFor(ctl.idx, true);
+    const tmp = { mask: new Uint8Array(ov.width * ov.height), width: ov.width, height: ov.height };
+    this._fillMaskRect(tmp, rect, 1);
+    this._applyRobustCoverage(ctl.idx, tmp.mask, tmp.width, tmp.height,
+      `robustness box ${this.state.robustInclude ? 'include' : 'exclude'}`);
+  }
+
+  _finishRobustLasso(points) {
+    const ctl = this._robustCtl();
+    if (!ctl || !points || points.length < 3) return false;
+    const ov = this._robustOverrideFor(ctl.idx, true);
+    const tmp = { mask: new Uint8Array(ov.width * ov.height), width: ov.width, height: ov.height };
+    this._rasterizePolygon(tmp.mask, ov.width, ov.height, points);
+    let covered = 0;
+    for (const v of tmp.mask) covered += v;
+    if (covered < 4) {
+      this.state.refineInfo = 'robustness lasso too small — ignored.';
+      this.refreshStatsBar();
+      return false;
+    }
+    return this._applyRobustCoverage(ctl.idx, tmp.mask, tmp.width, tmp.height,
+      `robustness lasso ${this.state.robustInclude ? 'include' : 'exclude'}`);
+  }
+
+  /** Begin a robustness paint stroke (working copy of the frame's planes). */
+  _beginRobustStroke(u, v) {
+    const ctl = this._robustCtl();
+    if (!ctl) return false;
+    const existing = this._robustOverrideFor(ctl.idx, true);
+    const ov = {
+      ...existing,
+      strength: Float32Array.from(existing.strength),
+      value: Float32Array.from(existing.value),
+    };
+    this._robustStroke = { idx: ctl.idx, target: ctl.target, ov, points: [{ u, v }], lastU: u, lastV: v };
+    stampRobustnessDab(ov, u, v, this.state.brush.size, this.state.brush.hardness, ctl.target);
+    return true;
+  }
+
+  _moveRobustStroke(u, v) {
+    const st = this._robustStroke;
+    if (!st) return;
+    const rOut = Math.max(0.5, (this.state.brush.size * st.ov.width) / 2);
+    const dist = Math.hypot((u - st.lastU) * st.ov.width, (v - st.lastV) * st.ov.height);
+    const steps = Math.max(1, Math.ceil(dist / Math.max(1, rOut * 0.25)));
+    for (let i = 1; i <= steps; i++) {
+      const uu = st.lastU + (u - st.lastU) * (i / steps);
+      const vv = st.lastV + (v - st.lastV) * (i / steps);
+      stampRobustnessDab(st.ov, uu, vv, this.state.brush.size, this.state.brush.hardness, st.target);
+      st.points.push({ u: uu, v: vv });
+    }
+    st.lastU = u; st.lastV = v;
+  }
+
+  /** Finish (apply=true) or discard (cancel) the robustness paint stroke. */
+  _endRobustStroke(apply = true) {
+    const st = this._robustStroke;
+    if (!st) return;
+    this._robustStroke = null;
+    if (!apply || !st.ov.painted) return;
+    const rec = this.session.framesIn?.[st.idx];
+    if (!rec) return;
+    rec.robustnessOverride = st.ov;
+    this._commitRobustEdit(st.idx, `robustness painted ${st.target ? 'include' : 'exclude'}`);
+  }
+
+  /** Robustness-mode SlimSAM click: segment on the reference frame, paint the segment at the target. */
+  async _segmentAtRobust(u, v) {
+    if (this._segmenting || this.aborted) return;
+    this._clearSegPreview();
+    this._segmenting = true;
+    const runId = (this._segmentRun = (this._segmentRun ?? 0) + 1);
+    this.el.spinner.textContent = 'segmenting for robustness…';
+    this.el.spinner.hidden = false;
+    try {
+      const handle = await this._segmentationHandle();
+      const box = fixedAfBox({ x0: u, y0: v, x1: u, y1: v });
+      const seg = handle ? await this._decodePromptLocked(handle, { cx: u, cy: v, box }) : null;
+      if (this.aborted || runId !== this._segmentRun) return;
+      const ctl = this._robustCtl();
+      if (!seg || !ctl) {
+        this.state.refineInfo = 'segmentation failed — robustness unchanged';
+        this.refreshStatsBar();
+        return;
+      }
+      this._applyRobustCoverage(ctl.idx, seg.mask ?? seg.data, seg.width, seg.height, 'SlimSAM segment painted');
+    } catch (err) {
+      console.warn('robustness segmentation failed:', err);
+      if (!this.aborted && runId === this._segmentRun) {
+        this.state.refineInfo = 'segmentation failed — robustness unchanged';
+        this.refreshStatsBar();
+      }
+    } finally {
+      if (runId === this._segmentRun) {
+        this._segmenting = false;
+        this.el.spinner.hidden = true;
+        this.el.spinner.textContent = 'rendering…';
+      }
+    }
+  }
+
+  setRobustTool(tool) {
+    if (!['box', 'lasso', 'slimsam', 'paint'].includes(tool)) return;
+    this.state.robustTool = tool;
+    if (tool !== 'slimsam') this._clearSegPreview();
+    this.refreshToolbar();
+    this.refreshStatsBar();
+    this.drawOverlay();
+  }
+
+  setRobustInclude(include) {
+    this.state.robustInclude = !!include;
+    this.refreshToolbar();
+    this.drawOverlay();
+  }
+
   /**
    * Finish a lasso outline (frame fractions, auto-closed). op: 'replace'
    * makes a new mask subject; 'add' unions the outline into the current
@@ -2134,7 +2389,7 @@ export class InspectorUI {
     if (this._segPreviewBusy || this.aborted) return;
     this._segPreviewBusy = true;
     try {
-      while (this._segPreviewWant && this.state.subjectTool === 'slimsam' && !this.aborted) {
+      while (this._segPreviewWant && this._segPreviewActive() && !this.aborted) {
         const myToken = this._segPreviewToken;
         const want = this._segPreviewWant;
         this._segPreviewWant = null;
@@ -2148,11 +2403,11 @@ export class InspectorUI {
         }
         const handle = await this._segmentationHandle();
         if (!this._segHandle) { this.el.spinner.hidden = true; this.el.spinner.textContent = 'rendering…'; }
-        if (!handle || this.aborted || this.state.subjectTool !== 'slimsam') break;
+        if (!handle || this.aborted || !this._segPreviewActive()) break;
         if (myToken !== this._segPreviewToken) continue; // cleared/changed while encoding
         const box = fixedAfBox({ x0: want.u, y0: want.v, x1: want.u, y1: want.v });
         const seg = await this._decodePromptLocked(handle, { cx: want.u, cy: want.v, box });
-        if (this.aborted || this.state.subjectTool !== 'slimsam') break;
+        if (this.aborted || !this._segPreviewActive()) break;
         if (myToken !== this._segPreviewToken) continue; // superseded: loop picks up the newest want (or exits)
         if (seg) {
           this._segPreviewSeg = seg;
@@ -2607,14 +2862,29 @@ export class InspectorUI {
     this._syncRefinePanel();
     this._syncSegRefineControls();
     this._refreshUndoButton();
-    // subject tools segmented control + brush sliders + native cursor visibility
+    // subject tools segmented control + brush sliders + native cursor visibility.
+    // In the Robustness tab the subject tools give way to the robustness tools
+    // (+ include/exclude toggle); the brush size slider serves whichever brush
+    // is active, hardness only the robustness brush.
+    const maskMode = mode === 'mask';
+    if (el.subjectTools) el.subjectTools.hidden = maskMode;
+    if (el.robustTools) el.robustTools.hidden = !maskMode;
+    if (el.robustIncludeSeg) el.robustIncludeSeg.hidden = !maskMode;
     el.subjectTools?.querySelectorAll('button[data-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tool === this.state.subjectTool);
     });
-    const brushTool = this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase';
-    if (el.brushWrap) el.brushWrap.hidden = !brushTool;
+    el.robustTools?.querySelectorAll('button[data-rtool]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.rtool === this.state.robustTool);
+    });
+    el.robustIncludeSeg?.querySelectorAll('button[data-rinclude]').forEach((b) => {
+      b.classList.toggle('active', (b.dataset.rinclude === '1') === this.state.robustInclude);
+    });
+    const brushTool = !maskMode && (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase');
+    const robustBrush = maskMode && this.state.robustTool === 'paint';
+    if (el.brushWrap) el.brushWrap.hidden = !(brushTool || robustBrush);
+    if (el.brushHardWrap) el.brushHardWrap.hidden = !robustBrush;
     this._syncBrushControls();
-    if (el.overlay) el.overlay.style.cursor = brushTool ? 'none' : '';
+    if (el.overlay) el.overlay.style.cursor = (brushTool || robustBrush) ? 'none' : '';
     if (el.maskColor && el.maskColor.value !== this.state.maskColor) el.maskColor.value = this.state.maskColor;
   }
 
@@ -2845,7 +3115,7 @@ export class InspectorUI {
 
     // SlimSAM hover preview (SlimSAM tool only): the mask the next click
     // would apply, lighter than the applied tint + dashed bbox
-    if (this.state.subjectTool === 'slimsam' && this._segPreviewSeg && !liveRect) {
+    if (this._segPreviewActive() && this._segPreviewSeg && !liveRect) {
       const tint = this._tintCanvasFor(this._segPreviewSeg);
       if (tint) {
         ctx.save();
@@ -2923,7 +3193,7 @@ export class InspectorUI {
     }
 
     // brush stroke preview + circular brush cursor (radius = brush size)
-    if (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase') {
+    if (this.state.mode !== 'mask' && (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase')) {
       const rOutCss = (this.state.brush.size * rect.w) / 2;
       const st = this._brushStroke;
       if (st?.points?.length) {
@@ -2964,9 +3234,43 @@ export class InspectorUI {
       }
     }
 
+    // robustness paint stroke preview + two-circle cursor (outer = brush
+    // size, inner = full-strength radius from hardness) in the target color
+    if (this.state.mode === 'mask' && this.state.robustTool === 'paint' && this._robustCtl()) {
+      const rOutCss = (this.state.brush.size * rect.w) / 2;
+      const rInCss = rOutCss * this.state.brush.hardness;
+      const st = this._robustStroke;
+      if (st?.points?.length) {
+        ctx.beginPath();
+        st.points.forEach((p, i) => {
+          const x = rect.x + p.u * rect.w, y = rect.y + p.v * rect.h;
+          if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+        });
+        ctx.lineWidth = Math.max(1, rOutCss * 2);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = st.target ? 'rgba(255, 255, 255, 0.45)' : 'rgba(0, 0, 0, 0.5)';
+        ctx.stroke();
+      }
+      if (this._cursor && !liveRect) {
+        const cx = rect.x + this._cursor.u * rect.w;
+        const cy = rect.y + this._cursor.v * rect.h;
+        const circle = (r) => { ctx.beginPath(); ctx.arc(cx, cy, Math.max(0.5, r), 0, 2 * Math.PI); ctx.stroke(); };
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+        circle(rOutCss);
+        if (rInCss > 0.5) circle(rInCss);
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+        circle(rOutCss);
+        if (rInCss > 0.5) circle(rInCss);
+      }
+    }
+
     // selection-modifier badge (+ green / − red) southeast of the cursor
-    // while Shift/Alt is held (subject tools only; click-to-seed has no modifiers)
-    if (this._cursor && this._cursorMod && !this._refineClickActive()) {
+    // while Shift/Alt is held (subject tools only; click-to-seed and the
+    // robustness tools have no modifiers)
+    if (this._cursor && this._cursorMod && this.state.mode !== 'mask' && !this._refineClickActive()) {
       const brush = this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase';
       const rCss = brush ? (this.state.brush.size * rect.w) / 2 : 0;
       const dx = brush ? rCss * 0.75 : 10;
@@ -3459,7 +3763,16 @@ export class InspectorUI {
     const calibrating = s.mode === 'difference' && s.diffShared && s.matchExposure && !this.session.calibrated;
     const calibText = calibrating ? ` · measuring shared scale… ${this.session.calibrationProgress}/${this.session.comparisonFrames().length}` : '';
     this.el.statsLine.textContent = stats + calibText;
-    const actions = this._refineClickActive()
+    const robustTarget = s.robustInclude ? 'include (white)' : 'exclude (black)';
+    const actions = s.mode === 'mask'
+      ? (s.robustTool === 'paint'
+        ? `ROBUSTNESS PAINT: drag to paint ${robustTarget} weights on this frame (hardness = soft edge) — applies to merges`
+        : s.robustTool === 'lasso'
+          ? `ROBUSTNESS LASSO: drag an outline to set it ${robustTarget} on this frame`
+          : s.robustTool === 'slimsam'
+            ? `ROBUSTNESS SLIMSAM: click to set the segmented object ${robustTarget} on this frame`
+            : `ROBUSTNESS BOX: drag a rectangle to set it ${robustTarget} on this frame`)
+      : this._refineClickActive()
       ? 'REFINE MODE (panel open): auto-refines the current subject (mask/box) on open + any change; click inside to bias the seed'
       : s.subjectTool === 'slimsam'
         ? 'SLIMSAM: click = segment the object there as the subject (Shift adds · Alt subtracts)'

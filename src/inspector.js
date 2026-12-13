@@ -41,9 +41,10 @@ const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'referen
 // apply there (the Reference tab shows a different frame; Merged is
 // burst-level/cropped; SR-diagnostic and LKR tabs are solver planes).
 const ROBUST_EDIT_MODES = ['alignment', 'difference', 'mask', 'original', 'warped'];
-// Tabs showing the refinement data as an opacity mask over a fixed
-// checkerboard (Alignment through Warped; not Reference/Merged).
-const CHECKER_MODES = ROBUST_EDIT_MODES;
+// Tabs showing the effective robustness mask as OPACITY over the fixed
+// checkerboard (Alignment/Difference/Original/Warped). The Robustness tab
+// itself is excluded: there the mask is shown as brightness, opaque.
+const OPACITY_MODES = ['alignment', 'difference', 'original', 'warped'];
 // View modes that visualize the block-matching alignment grids (the alignment
 // field) or the selected merge algorithm's per-frame robustness weights.
 // LK-Reloaded computes its own affine alignment and robust weights inside the
@@ -2990,7 +2991,7 @@ export class InspectorUI {
     // size slider (toolbar) serves whichever brush is active; hardness
     // (robustness panel) only the robustness brush.
     this._syncRobustPanel();
-    el.imageWrap?.classList.toggle('checkerboard', CHECKER_MODES.includes(mode));
+    el.imageWrap?.classList.toggle('checkerboard', OPACITY_MODES.includes(mode));
     el.subjectTools?.querySelectorAll('button[data-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tool === this.state.subjectTool);
     });
@@ -3645,11 +3646,12 @@ export class InspectorUI {
       this.currentBitmap = bitmap;
       this.state.renderedInfo = info;
       const ctx = this.el.canvas.getContext('2d');
-      // Alignment→Warped tabs: the effective robustness mask as opacity
-      // over the fixed checkerboard (copy, so cached bitmaps keep their
-      // alpha). Computed BEFORE resizing the canvas (which clears it), so
-      // the previous frame stays up during the async mask fetch.
-      const rgba = CHECKER_MODES.includes(req.params.mode)
+      // Opacity tabs (not Robustness/Reference/Merged): the effective
+      // robustness mask as opacity over the fixed checkerboard (copy, so
+      // cached bitmaps keep their alpha). Computed BEFORE resizing the
+      // canvas (which clears it), so the previous frame stays up during
+      // the async mask fetch.
+      const rgba = OPACITY_MODES.includes(req.params.mode)
         ? await this._applyRobustnessOpacity(bitmap, crop, req.idx)
         : bitmap.rgba;
       this.el.canvas.width = bitmap.width;

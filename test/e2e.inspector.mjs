@@ -1826,9 +1826,9 @@ try {
   await page.mouse.down();
   await page.mouse.move(ovBox.x + ovBox.width * 0.65, ovBox.y + ovBox.height * 0.65, { steps: 6 });
   await page.mouse.up();
-  const lumExcluded = await waitLum((v) => v.center < 60 && v.centerA === 0 && v.cornerA === 255);
-  check('robustness exclude box blacks out the painted region (excluded center transparent, corner opaque)',
-    lumExcluded.center < 60 && lumExcluded.centerA === 0 && lumExcluded.cornerA === 255,
+  const lumExcluded = await waitLum((v) => v.center < 60 && v.centerA === 255 && v.cornerA === 255);
+  check('robustness exclude box blacks out the painted region in the Robustness tab (brightness, opaque)',
+    lumExcluded.center < 60 && lumExcluded.centerA === 255 && lumExcluded.cornerA === 255,
     `before=${JSON.stringify(lumBefore)} after=${JSON.stringify(lumExcluded)}`);
   await page.click('#inspRobustIncludeSeg button[data-rinclude="1"]');
   await page.click('#inspRobustTools button[data-rtool="paint"]');

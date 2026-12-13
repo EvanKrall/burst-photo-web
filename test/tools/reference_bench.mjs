@@ -160,7 +160,7 @@ try {
     if (afroi) {
       const { detectAfAreaRoi } = await import('/src/af_area.js');
       const cBuf = await fetch(`/nef/${names[centerIdx]}`).then((r) => r.arrayBuffer());
-      afRoi = await detectAfAreaRoi(names[centerIdx], new Blob([cBuf]));
+      afRoi = await detectAfAreaRoi(names[centerIdx], new Blob([cBuf]), frames[centerIdx].sensorOrientation ?? 1);
       if (afRoi && afExpand > 0) {
         // fixed-size box (afExpand of frame per dimension) centered on the AF
         // point — app parity (fixedAfBox in af_area.js); recorded AF box size

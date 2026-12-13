@@ -201,7 +201,7 @@ try {
   // inject the synthetic burst through the file input (with auto-download off —
   // the default-on setting would otherwise save DNGs to ~/Downloads here); a fresh
   // page.goto each call also resets all app state and the log between passes
-  const loadBurst = async (inspectFirstOn = false) => {
+  const loadBurst = async (inspectFirstOn = false, files = dngBase64) => {
     await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
     await page.evaluate((files, inspectFirstOn) => {
       document.getElementById('autoDownload').checked = false;
@@ -216,7 +216,7 @@ try {
       const input = document.getElementById('fileInput');
       input.files = dt.files;
       input.dispatchEvent(new Event('change', { bubbles: true }));
-    }, dngBase64, inspectFirstOn);
+    }, files, inspectFirstOn);
   };
 
   // the settings panel auto-collapses once processing a stack finishes; reopen it
@@ -2318,6 +2318,82 @@ try {
   check('crop merge: Merged view labels the crop',
     cropMerge.info.includes('· CROP 128×128 of 256×256 at (x 64, y 64)'),
     cropMerge.info.slice(0, 110));
+
+  // ---- pass 3: portrait burst (EXIF orientation 8 on landscape sensor frames) ----
+  // Stored 256x128 with Orientation 8 (raw IFD + IFD0, as camera DNGs carry it;
+  // flashraw resolves a DNG's orientation from IFD0). decodeRaw must rotate the
+  // mosaic: session geometry portrait, Original view portrait and upright.
+  {
+    const PW = 256, PH = 128;
+    const mkPortraitPixels = (dx = 0, dy = 0) => {
+      const pixels = new Uint16Array(PW * PH);
+      for (let y = 0; y < PH; y++) {
+        for (let x = 0; x < PW; x++) {
+          const cell = (y % 2) * 2 + (x % 2);
+          const xs = Math.min(Math.max(x - dx, 0), PW - 1), ys = Math.min(Math.max(y - dy, 0), PH - 1);
+          pixels[y * PW + x] = BLACK[cell] + texture(xs, ys);
+        }
+      }
+      return pixels;
+    };
+    const patchIfd0Orientation = (bytes, code) => {
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const ifdOff = dv.getUint32(4, true);
+      const n = dv.getUint16(ifdOff, true);
+      for (let i = 0; i < n; i++) {
+        const e = ifdOff + 2 + i * 12;
+        if (dv.getUint16(e, true) === 274) { dv.setUint16(e + 8, code, true); return; }
+      }
+      throw new Error('IFD0 Orientation tag not found');
+    };
+    const portraitFiles = {};
+    for (const [name, px] of [['p_ref.dng', mkPortraitPixels()], ['q_shifted.dng', mkPortraitPixels(4, 2)], ['r_identical.dng', mkPortraitPixels()]]) {
+      const bytes = await writeDNG(px, { ...dngOptions, width: PW, height: PH, orientation: 8 }, { thumbnail: null });
+      patchIfd0Orientation(bytes, 8);
+      portraitFiles[name] = Buffer.from(bytes).toString('base64');
+    }
+    await loadBurst(true, portraitFiles);
+    await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 60000 });
+    await page.waitForFunction(() => window.__inspector?.session?.width === 128, { timeout: 60000 });
+    const portraitGeom = await page.evaluate(() => ({
+      w: window.__inspector.session.width,
+      h: window.__inspector.session.height,
+      orientation: window.__inspector.session.framesIn[0].orientation,
+      sensorOrientation: window.__inspector.session.framesIn[0].sensorOrientation,
+    }));
+    check('portrait burst: decode rotates the mosaic to display orientation (128x256, orientation 1 / sensor 8)',
+      portraitGeom.w === 128 && portraitGeom.h === 256
+      && portraitGeom.orientation === 1 && portraitGeom.sensorOrientation === 8,
+      JSON.stringify(portraitGeom));
+    await page.evaluate(() => window.__inspector.setMode('original'));
+    await page.waitForFunction(() =>
+      window.__inspector._renderedMode === 'original' && !window.__inspector.renderBusy,
+      { timeout: 60000 });
+    const portraitCanvas = await page.evaluate(() => {
+      const c = window.__inspector.el.canvas;
+      const ctx = c.getContext('2d');
+      const bw = Math.max(2, Math.round(c.width * 0.08)), bh = Math.max(2, Math.round(c.height * 0.08));
+      const mean = (x0, y0) => {
+        const d = ctx.getImageData(x0, y0, bw, bh).data;
+        let s = 0;
+        for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2];
+        return s / (bw * bh);
+      };
+      const ix = Math.round(c.width * 0.04), iy = Math.round(c.height * 0.04);
+      return {
+        w: c.width, h: c.height,
+        TL: mean(ix, iy), TR: mean(c.width - ix - bw, iy),
+        BL: mean(ix, c.height - iy - bh), BR: mean(c.width - ix - bw, c.height - iy - bh),
+      };
+    });
+    // sensor gradient (bright toward +x/+y) rotated 270 CW: TR brightest, BL darkest
+    check('portrait burst: Original view is a portrait, upright bitmap',
+      portraitCanvas.h > portraitCanvas.w
+      && portraitCanvas.TR > portraitCanvas.TL
+      && portraitCanvas.TL > portraitCanvas.BR
+      && portraitCanvas.BR > portraitCanvas.BL,
+      JSON.stringify(portraitCanvas));
+  }
 
   check('no page errors during e2e run', pageErrors.length === 0,
     pageErrors.slice(0, 3).join(' | '));

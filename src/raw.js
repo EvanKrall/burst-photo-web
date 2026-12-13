@@ -22,6 +22,21 @@ import { writeDNG } from './dng_writer.js';
 //   const frame = await remote.decode({ backend: "cpu", output: "raw-u16", crop: "active" });
 //   await remote.close();                                // FrameFields + standalone `data` (transferred, zeroCopy n/a)
 //
+// Orientation: flashraw's raw-u16 output is sensor-order, and its rgba8 output
+// applies the orientation for native camera files — but our own develop path
+// (developBayer → writeDNG → developPreview) re-encodes through a temp DNG
+// whose IFD0 thumbnail orientation is 1, and flashraw resolves a DNG's
+// orientation from IFD0, ignoring the raw IFD's tag. Developed views therefore
+// came back in sensor order (portrait shots displayed sideways). The fix is at
+// decode time: finalizeFrame rotates the mosaic itself (pixels, CFA pattern
+// and per-position black levels) by the EXIF orientation, so the frame record
+// IS display-oriented (orientation: 1, original in sensorOrientation) and every
+// downstream consumer — alignment, inspector geometry, segmentation probes,
+// developed photo views, the written DNG — sees one consistent frame. The
+// helpers below are the single definition of the orientation transforms;
+// transformOrientationBox converts sensor-normalized rects (e.g. AF areas read
+// from maker notes) into the rotated frame's normalized coordinates.
+//
 // Key semantics (DecodeOptions.crop docs):
 //   - `crop: "active"` → frame is the DNG ActiveArea; `frame.origin` is its position in the
 //     sensor buffer; `cfa` is anchored at the frame origin, while `blackLevel` keeps buffer
@@ -199,27 +214,44 @@ function finalizeFrame(frame, meta, name) {
     console.warn(`[raw.js] ${name}: incomplete decode:`, frame.warnings?.map((w) => w.message).join('; '));
   }
 
-  const blackLevel = extractBlackLevels(frame.blackLevel, frame.origin, name, mosaic);
+  let blackLevel = extractBlackLevels(frame.blackLevel, frame.origin, name, mosaic);
   const whiteLevel = Math.max(...(frame.whiteLevel?.length ? frame.whiteLevel : [65535]));
   const whiteBalance = frame.whiteBalance ?? meta.whiteBalance ?? null;
   const whiteBalanceApplied = Boolean(frame.whiteBalanceApplied ?? meta.whiteBalanceApplied ?? false);
-  const cfa = cfaToNumbers(frame.cfa, name, mosaic);
+  let cfa = cfaToNumbers(frame.cfa, name, mosaic);
   const colorMatrix = pickColorMatrix(frame.colorMatrices ?? meta.colorMatrices, name);
+
+  // Rotate the mosaic into display orientation (see the header note): pixels,
+  // CFA cell pattern and per-position black levels all permute with the same
+  // transform, so the record's width/height swap for the axis-swapping codes.
+  const sensorOrientation =
+    Number.isInteger(meta.orientation) && meta.orientation >= 1 && meta.orientation <= 8
+      ? meta.orientation : 1;
+  let pixels = data, dispWidth = width, dispHeight = height;
+  if (sensorOrientation !== 1) {
+    const rotated = rotateMosaicData(data, width, height, sensorOrientation);
+    pixels = rotated.data;
+    dispWidth = rotated.width;
+    dispHeight = rotated.height;
+    cfa = transformMosaicPattern(cfa, width, height, mosaic, sensorOrientation);
+    blackLevel = transformMosaicPattern(blackLevel, width, height, mosaic, sensorOrientation);
+  }
 
   return {
     name,
-    width,
-    height,
-    data,                 // Uint16Array, W*H CFA mosaic (active area, raw black-offset values)
+    width: dispWidth,
+    height: dispHeight,
+    data: pixels,         // Uint16Array, W*H CFA mosaic (active area, raw black-offset values), display-oriented
     mosaic,               // 2 (Bayer) | 6 (X-Trans) — repeat-cell width of the CFA
-    blackLevel,           // number[mosaic²], plane-anchored (pre-rotated by frame.origin)
+    blackLevel,           // number[mosaic²], plane-anchored (pre-rotated by frame.origin, then by the orientation)
     whiteLevel,
     cfa,                  // number[mosaic²] row-major, 0=R 1=G 2=B
     colorMatrix,          // number[9] | null  (XYZ→camera, illuminant D65 preferred)
     whiteBalance,         // [R, G, B, G2] as-shot multipliers normalized to G=1, or null
     whiteBalanceApplied,  // true when samples are ALREADY white-balanced (sNEF, Sony
                           // lossless YCbCr): never apply WB gains to these
-    orientation: meta.orientation ?? 1,
+    orientation: 1,        // pixels are already display-oriented (see sensorOrientation)
+    sensorOrientation,     // EXIF orientation the pixels were rotated by at decode (1 = none)
     make: meta.camera?.make ?? null,
     model: meta.camera?.model ?? null,
     // EXIF-relevant capture parameters of this frame (null when unknown)
@@ -275,6 +307,137 @@ export async function developPreview(dngBytes, { demosaic = 'half-size' } = {}) 
   } finally {
     raw.close();
   }
+}
+
+// ---- EXIF orientation -----------------------------------------------------
+
+// Destination -> source pixel mapping for each EXIF orientation code (the
+// transform to APPLY to the stored image to display it). Codes 5-8 swap the
+// axes. (x, y) is a destination pixel; W, H are the SOURCE dimensions.
+function orientationSrcXY(x, y, W, H, orientation) {
+  switch (orientation) {
+    case 2: return [W - 1 - x, y];            // mirror horizontal
+    case 3: return [W - 1 - x, H - 1 - y];    // rotate 180
+    case 4: return [x, H - 1 - y];            // mirror vertical
+    case 5: return [y, x];                    // transpose
+    case 6: return [y, H - 1 - x];            // rotate 90 CW
+    case 7: return [W - 1 - y, H - 1 - x];    // transverse (anti-diagonal flip)
+    case 8: return [W - 1 - y, x];            // rotate 270 CW (90 CCW)
+    default: return [x, y];
+  }
+}
+
+/**
+ * Rotate/flip a W×H pixel buffer by an EXIF orientation code so it is
+ * display-oriented. Returns { data, width, height } (the input buffer and
+ * dims unchanged for orientation 1 or an invalid code).
+ */
+export function rotateMosaicData(data, width, height, orientation) {
+  if (!Number.isInteger(orientation) || orientation < 2 || orientation > 8) {
+    return { data, width, height };
+  }
+  const W = width, H = height;
+  const swap = orientation >= 5;
+  const outW = swap ? H : W, outH = swap ? W : H;
+  const out = new Uint16Array(W * H);
+  switch (orientation) {
+    case 2: // mirror horizontal: reverse each row
+      for (let y = 0; y < H; y++) {
+        const row = y * W, orow = y * outW;
+        for (let x = 0; x < W; x++) out[orow + x] = data[row + (W - 1 - x)];
+      }
+      break;
+    case 3: // rotate 180: reverse row order and each row
+      for (let y = 0; y < H; y++) {
+        const row = y * W, orow = (H - 1 - y) * outW;
+        for (let x = 0; x < W; x++) out[orow + x] = data[row + (W - 1 - x)];
+      }
+      break;
+    case 4: // mirror vertical: reverse row order (bulk row copies)
+      for (let y = 0; y < H; y++) out.set(data.subarray(y * W, (y + 1) * W), (H - 1 - y) * outW);
+      break;
+    case 5: // transpose: dest(x, y) = src(y, x)
+      for (let y = 0; y < H; y++) {
+        const row = y * W;
+        for (let x = 0; x < W; x++) out[x * outW + y] = data[row + x];
+      }
+      break;
+    case 6: // rotate 90 CW: dest(x, y) = src(y, H-1-x)
+      for (let y = 0; y < outH; y++) {
+        const orow = y * outW;
+        for (let x = 0; x < outW; x++) out[orow + x] = data[(H - 1 - x) * W + y];
+      }
+      break;
+    case 7: // transverse: dest(x, y) = src(W-1-y, H-1-x)
+      for (let y = 0; y < outH; y++) {
+        const orow = y * outW, sx = W - 1 - y;
+        for (let x = 0; x < outW; x++) out[orow + x] = data[(H - 1 - x) * W + sx];
+      }
+      break;
+    case 8: // rotate 270 CW: dest(x, y) = src(W-1-y, x)
+      for (let y = 0; y < outH; y++) {
+        const orow = y * outW, sx = W - 1 - y;
+        for (let x = 0; x < outW; x++) out[orow + x] = data[x * W + sx];
+      }
+      break;
+  }
+  return { data: out, width: outW, height: outH };
+}
+
+/**
+ * Permute a mosaic² pattern (CFA colors or per-position black levels,
+ * row-major) by an orientation transform applied to a width×height source.
+ * The pattern stays mosaic-periodic under every orientation (90° rotations
+ * swap the axes; flips keep them), and destination cell (x % m, y % m) takes
+ * the value of the source cell the destination pixel samples — evaluated for
+ * the pattern block at the destination origin, where the source coordinates
+ * still see the true W/H (their parities matter for the cell phase).
+ */
+export function transformMosaicPattern(values, width, height, mosaic, orientation) {
+  if (!Number.isInteger(orientation) || orientation < 2 || orientation > 8) return [...values];
+  const m = mosaic;
+  const out = new Array(m * m);
+  for (let y = 0; y < m; y++) {
+    for (let x = 0; x < m; x++) {
+      const [sx, sy] = orientationSrcXY(x, y, width, height, orientation);
+      out[y * m + x] = values[(((sy % m) + m) % m) * m + (((sx % m) + m) % m)];
+    }
+  }
+  return out;
+}
+
+/** Sensor-normalized point (u, v) → display-normalized point under an orientation. */
+export function transformOrientationPoint(u, v, orientation) {
+  switch (orientation) {
+    case 2: return [1 - u, v];
+    case 3: return [1 - u, 1 - v];
+    case 4: return [u, 1 - v];
+    case 5: return [v, u];
+    case 6: return [1 - v, u];
+    case 7: return [1 - v, 1 - u];
+    case 8: return [v, 1 - u];
+    default: return [u, v];
+  }
+}
+
+/**
+ * Sensor-normalized rect {x0,y0,x1,y1} → display-normalized rect under an
+ * orientation (e.g. an AF area read from maker notes in stored-image
+ * coordinates, expressed in the rotated frame's coordinates).
+ */
+export function transformOrientationBox(roi, orientation) {
+  if (!roi || !Number.isInteger(orientation) || orientation < 2 || orientation > 8) return roi;
+  const corners = [
+    transformOrientationPoint(roi.x0, roi.y0, orientation),
+    transformOrientationPoint(roi.x1, roi.y0, orientation),
+    transformOrientationPoint(roi.x0, roi.y1, orientation),
+    transformOrientationPoint(roi.x1, roi.y1, orientation),
+  ];
+  const xs = corners.map((c) => c[0]), ys = corners.map((c) => c[1]);
+  return {
+    x0: Math.min(...xs), y0: Math.min(...ys),
+    x1: Math.max(...xs), y1: Math.max(...ys),
+  };
 }
 
 // ---- crop ----------------------------------------------------------------

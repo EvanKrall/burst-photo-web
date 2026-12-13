@@ -29,6 +29,11 @@
 // selection semantics need per-body verification first. Other makes either
 // lack these tags or need extra work — the caller falls back to the default
 // subject area.
+//
+// All coordinates above are in STORED (sensor) image space. decodeRaw rotates
+// the mosaic into display orientation, so detectAfAreaRoi takes the frame's
+// sensorOrientation and returns the roi transformed into the decoded frame's
+// normalized coordinates (transformOrientationBox in src/raw.js).
 
 let modPromise = null;
 function loadExiftool() {
@@ -242,10 +247,14 @@ export function afRoiFromTags(tags) {
  * Detect the AF area of one RAW file.
  * @param {string} name file name (extension drives exiftool's format detection)
  * @param {Blob|File} file the RAW file
+ * @param {number} [orientation=1] the frame's sensorOrientation (EXIF code the
+ *   decode rotated by): the returned fractions are in the DECODED frame's
+ *   coordinates, i.e. the sensor-order roi transformed by that orientation.
  * @returns {Promise<{x0:number,y0:number,x1:number,y1:number}|null>} AF area as
- *   fractions of the frame (top-left origin), or null when unavailable/undecodable.
+ *   fractions of the (display-oriented) frame (top-left origin), or null when
+ *   unavailable/undecodable.
  */
-export async function detectAfAreaRoi(name, file) {
+export async function detectAfAreaRoi(name, file, orientation = 1) {
   const { parseMetadata } = await loadExiftool();
   const result = await parseMetadata(
     { name, data: new Uint8Array(await file.arrayBuffer()) },
@@ -272,5 +281,9 @@ export async function detectAfAreaRoi(name, file) {
     },
   );
   if (!result.success || !Array.isArray(result.data) || !result.data.length) return null;
-  return afRoiFromTags(result.data[0]);
+  const roi = afRoiFromTags(result.data[0]);
+  if (!roi || orientation === 1) return roi;
+  // maker-note coordinates are sensor-order; the decoded frame is display-order
+  const { transformOrientationBox } = await import('./raw.js');
+  return transformOrientationBox(roi, orientation);
 }

@@ -456,7 +456,9 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
   const afFor = (idx) => {
     if (!afCache.has(idx)) {
       const f = loadedFrames[idx].file;
-      afCache.set(idx, detectAfAreaRoi(f.name, f)
+      // maker-note fractions are sensor-order; the decoded frame is rotated to
+      // display orientation, so hand over the orientation it was rotated by
+      afCache.set(idx, detectAfAreaRoi(f.name, f, loadedFrames[idx].sensorOrientation ?? 1)
         .then((roi) => ({ roi, error: null }))
         .catch((err) => ({ roi: null, error: err?.message || String(err) })));
     }

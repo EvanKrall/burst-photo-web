@@ -250,7 +250,10 @@ async function developThumbnail(pixels, meta, profile = null) {
   // wrong for m=6: 25 → 26, and a 26-px pool block shifts the CFA phase every block,
   // scrambling the pooled mosaic's colors.
   const target = meta.linear || mosaic !== 2 ? THUMB_MAX_PX : 2 * THUMB_MAX_PX;
-  const f = Math.max(mosaic, Math.ceil(meta.width / target));
+  // Long side drives the factor: frames are display-oriented at decode, so a
+  // portrait frame's long side is its height (width-based sizing would embed
+  // an over-spec >256px thumbnail).
+  const f = Math.max(mosaic, Math.ceil(Math.max(meta.width, meta.height) / target));
   const factor = f + ((mosaic - (f % mosaic)) % mosaic);
   const sw = Math.max(2, Math.floor(meta.width / factor));
   const sh = Math.max(2, Math.floor(meta.height / factor));

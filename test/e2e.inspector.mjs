@@ -316,11 +316,18 @@ try {
     clearIcon: document.getElementById('inspClearRoi')?.querySelector('svg') !== null,
     colorPopoverHidden: document.getElementById('inspColorPopover')?.hidden,
     settingsIcon: document.getElementById('inspColorSettings')?.querySelector('svg') !== null,
+    selectCollapsed: document.getElementById('inspSelectPanel')?.classList.contains('collapsed'),
+    toolsInSelect: !!document.getElementById('inspSubjectTools')?.closest('#inspSelectPanel'),
+    afInSelect: !!document.getElementById('inspSetAfRoi')?.closest('#inspSelectPanel'),
+    gearInSelect: !!document.getElementById('inspColorSettings')?.closest('#inspSelectPanel'),
+    brushInSelect: !!document.getElementById('inspBrushWrap')?.closest('#inspSelectPanel'),
   }));
-  check('stats bar removed; AF/clear/settings buttons are Lucide icons; color popover starts hidden',
+  check('stats bar removed; AF/clear/settings buttons are Lucide icons in the (default-collapsed) Select panel; color popover starts hidden',
     uiChrome.statsBarGone && uiChrome.afIcon && uiChrome.clearIcon && uiChrome.settingsIcon
-    && uiChrome.colorPopoverHidden === true,
+    && uiChrome.colorPopoverHidden === true && uiChrome.selectCollapsed === true
+    && uiChrome.toolsInSelect && uiChrome.afInSelect && uiChrome.gearInSelect && uiChrome.brushInSelect,
     JSON.stringify(uiChrome));
+  await page.click('#inspSelectPanelHead'); // expand Select (persisted open for the rest of the run)
   await page.click('#inspColorSettings');
   const popOpen = await page.evaluate(() => ({
     hidden: document.getElementById('inspColorPopover').hidden,
@@ -332,6 +339,40 @@ try {
   await page.click('#inspModes button[data-mode="alignment"]'); // outside click closes
   const popClosed = await page.evaluate(() => document.getElementById('inspColorPopover').hidden);
   check('outside click closes the color popover', popClosed === true);
+
+  // with all three tool panels collapsed the pointer is inert: a drag edits
+  // no subject, tool shortcuts do nothing, and the cursor is the default
+  await page.evaluate(() => {
+    const insp = window.__inspector;
+    insp.setRobustPanelOpen(false);
+    insp.setRefinePanelOpen(false);
+    insp.setSelectPanelOpen(false);
+  });
+  await page.waitForFunction(() => window.__inspector.el.overlay.style.cursor === 'default',
+    { timeout: 10000 });
+  const inertBefore = await page.evaluate(() => ({
+    roi: { ...window.__inspector.state.roi },
+    tool: window.__inspector.state.subjectTool,
+  }));
+  const ovBoxInert = await (await page.$('#inspOverlay')).boundingBox();
+  await page.mouse.move(ovBoxInert.x + ovBoxInert.width * 0.4, ovBoxInert.y + ovBoxInert.height * 0.4);
+  await page.mouse.down();
+  await page.mouse.move(ovBoxInert.x + ovBoxInert.width * 0.6, ovBoxInert.y + ovBoxInert.height * 0.6, { steps: 5 });
+  await page.mouse.up();
+  await page.keyboard.press('l'); // subject-tool shortcut: inert while Select is collapsed
+  const inertState = await page.evaluate(() => ({
+    roi: window.__inspector.state.roi,
+    tool: window.__inspector.state.subjectTool,
+    cursor: window.__inspector.el.overlay.style.cursor,
+    selectOpen: window.__inspector.state.selectPanelOpen,
+    persisted: localStorage.getItem('bpw.selectPanelOpen'),
+  }));
+  check('all panels collapsed: drag + tool shortcut do nothing, default cursor, select collapse persisted',
+    JSON.stringify(inertState.roi) === JSON.stringify(inertBefore.roi)
+    && inertState.tool === inertBefore.tool
+    && inertState.cursor === 'default' && inertState.selectOpen === false && inertState.persisted === '0',
+    JSON.stringify({ inertBefore, inertState }));
+  await page.evaluate(() => window.__inspector.setSelectPanelOpen(true)); // reopen for the drag tests below
 
   // AF-area detection (lazy WASM exiftool on the reference frame) must resolve and report
   // a definite outcome — the synthetic DNGs carry no AF metadata, so the fallback must be
@@ -1776,29 +1817,33 @@ try {
     { timeout: 60000 });
   const robustUi = await page.evaluate(() => ({
     subjectHidden: document.getElementById('inspSubjectTools').hidden,
+    selectCollapsed: document.getElementById('inspSelectPanel').classList.contains('collapsed'),
     panelCollapsed: document.getElementById('inspRobustPanel').classList.contains('collapsed'),
     toolsHidden: document.getElementById('inspRobustTools').hidden,
     includeHidden: document.getElementById('inspRobustIncludeSeg').hidden,
     brushHidden: document.getElementById('inspBrushWrap').hidden,
     hardHidden: document.getElementById('inspBrushHardWrap').hidden,
   }));
-  check('expanded Robustness panel shows robustness tools + include/exclude (subject tools remain in toolbar; paint default: brush + hardness visible)',
-    robustUi.subjectHidden === false && !robustUi.panelCollapsed && !robustUi.toolsHidden && !robustUi.includeHidden
+  check('expanded Robustness panel shows robustness tools + include/exclude (subject tools stay in the independent Select panel; paint default: brush + hardness visible)',
+    robustUi.subjectHidden === false && robustUi.selectCollapsed === false && !robustUi.panelCollapsed && !robustUi.toolsHidden && !robustUi.includeHidden
     && !robustUi.brushHidden && !robustUi.hardHidden,
     JSON.stringify(robustUi));
-  // tool panels are exclusive: opening one collapses the other
+  // Refinement↔Robustness panels are exclusive; Select is independent of both
   await page.evaluate(() => window.__inspector.setRefinePanelOpen(true));
   const excl1 = await page.evaluate(() => ({
     robust: window.__inspector.state.robustPanelOpen,
     refine: window.__inspector.state.refinePanelOpen,
+    select: window.__inspector.state.selectPanelOpen,
   }));
   await page.evaluate(() => window.__inspector.setRobustPanelOpen(true));
   const excl2 = await page.evaluate(() => ({
     robust: window.__inspector.state.robustPanelOpen,
     refine: window.__inspector.state.refinePanelOpen,
+    select: window.__inspector.state.selectPanelOpen,
   }));
-  check('tool panels are exclusive (opening one collapses the other)',
-    excl1.robust === false && excl1.refine === true && excl2.robust === true && excl2.refine === false,
+  check('Refinement↔Robustness panels are exclusive; Select stays open independently',
+    excl1.robust === false && excl1.refine === true && excl1.select === true
+    && excl2.robust === true && excl2.refine === false && excl2.select === true,
     JSON.stringify({ excl1, excl2 }));
   const maskLum = () => page.evaluate(() => {
     const c = window.__inspector.el.canvas;
@@ -1864,7 +1909,7 @@ try {
     && ovState.centerStrength > 0.9 && ovState.centerValue > 0.9,
     `lum=${JSON.stringify(lumIncluded)} ov=${JSON.stringify(ovState)}`);
   await page.evaluate(() => {
-    window.__inspector.setRobustPanelOpen(false); // collapsed: subject tools own the pointer again
+    window.__inspector.setRobustPanelOpen(false); // collapsed: the (open) Select tools own the pointer again
     window.__inspector.setMode('alignment');
   });
   await page.waitForFunction(() =>

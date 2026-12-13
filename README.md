@@ -505,7 +505,11 @@ alignment grids. The session then renders, on demand and per selected frame:
   reduction* selects live. The collapsible **Robustness panel** (sidebar, any frame tab) edits the displayed
   frame's robustness instead: its Box/Lasso/SlimSAM/Paint tools with the Include/Exclude toggle paint white (force weight 1)
   or black (force 0) — the brush has a hardness slider softening the edge — and the override
-  blends into the view and into subsequent merges (LK-Reloaded excepted). Overrides live on
+  blends into the view and into subsequent merges (LK-Reloaded excepted). The collapsible
+  **Select panel** (sidebar, above Robustness) holds the subject tools (Box/Lasso/SlimSAM/
+  Paint/Erase, the AF-point and clear buttons, brush size, and the box/mask color gear):
+  while collapsed they are disabled — with all three panels collapsed, image clicks/drags
+  do nothing and the cursor is the default. Overrides live on
   the frame records, so they survive reference changes within the loaded burst. The
   Alignment/Difference/Original/Warped tabs additionally interpret the effective robustness
   mask as opacity over a window-fixed grey checkerboard (the canvas holder's
@@ -616,7 +620,7 @@ Olympus/OM (`AFSelectedArea` in `AFFrameSize` coordinates) and Canon
 verified on EOS RP/R5 samples) are likewise handled and verified against
 sample files (`test/tools/af_check.mjs`); Pentax AF geometry (binary AFInfo
 tables) is not yet decoded.
-Other makes fall back to the centered half of the frame. The toolbar's *Set subject from autofocus point* button (next to
+Other makes fall back to the centered half of the frame. The Select panel's *Set subject from autofocus point* button (next to
 *Clear subject*) re-applies the detected area at any time and re-places the
 anchor at the area's center.
 

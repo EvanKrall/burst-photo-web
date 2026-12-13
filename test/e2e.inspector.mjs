@@ -2059,6 +2059,77 @@ try {
     lumIncluded.center > 170 && ovState.painted && ovState.version >= 2
     && ovState.centerStrength > 0.9 && ovState.centerValue > 0.9,
     `lum=${JSON.stringify(lumIncluded)} ov=${JSON.stringify(ovState)}`);
+
+  // Alt inverts the robustness target; the +/- badge by the cursor shows
+  // the EFFECTIVE target (+ green = include, − red = exclude)
+  await page.click('#inspRobustTools button[data-rtool="box"]');
+  await page.click('#inspRobustIncludeSeg button[data-rinclude="1"]');
+  const badgePx = () => page.evaluate(() => {
+    const insp = window.__inspector;
+    const c = insp.el.overlay;
+    const ctx = c.getContext('2d');
+    const dpr = c.width / c.clientWidth;
+    const wrap = insp.el.imageWrap;
+    const rect = insp.fittedRect();
+    const px = Math.round((rect.x - wrap.scrollLeft + rect.w / 2 + 10) * dpr);
+    const py = Math.round((rect.y - wrap.scrollTop + rect.h / 2 + 12) * dpr);
+    // scan the badge disc (the exact center is the white +/- glyph): count
+    // green-dominant vs red-dominant fill pixels
+    let green = 0, red = 0;
+    for (let dy = -7; dy <= 7; dy++) {
+      for (let dx = -7; dx <= 7; dx++) {
+        if (dx * dx + dy * dy > 49) continue;
+        const d = ctx.getImageData(px + dx, py + dy, 1, 1).data;
+        if (d[3] < 200) continue;
+        if (d[1] > d[0] + 40) green++;
+        else if (d[0] > d[1] + 40) red++;
+      }
+    }
+    return {
+      green, red,
+      target: insp._robustCtl()?.target ?? null,
+      alt: insp._robustAlt,
+      infoInverted: insp.infoText.includes('Alt-inverted'),
+    };
+  });
+  const ovBoxAlt = await (await page.$('#inspOverlay')).boundingBox();
+  await page.mouse.move(ovBoxAlt.x + ovBoxAlt.width * 0.5, ovBoxAlt.y + ovBoxAlt.height * 0.5);
+  await new Promise((r) => setTimeout(r, 300));
+  const badgeInclude = await badgePx();
+  check('robustness badge shows + (green) for include',
+    badgeInclude.target === 1 && badgeInclude.green > 20 && badgeInclude.red < 5,
+    JSON.stringify(badgeInclude));
+  await page.keyboard.down('Alt');
+  await new Promise((r) => setTimeout(r, 300));
+  const badgeInverted = await badgePx();
+  check('holding Alt flips the badge to − (red), inverts the target, and updates the stats text',
+    badgeInverted.alt === true && badgeInverted.target === 0
+    && badgeInverted.red > 20 && badgeInverted.green < 5 && badgeInverted.infoInverted,
+    JSON.stringify(badgeInverted));
+  // box drag while Alt is held: base Include inverted -> paints exclude (black)
+  await page.mouse.move(ovBoxAlt.x + ovBoxAlt.width * 0.35, ovBoxAlt.y + ovBoxAlt.height * 0.35);
+  await page.mouse.down();
+  await page.mouse.move(ovBoxAlt.x + ovBoxAlt.width * 0.65, ovBoxAlt.y + ovBoxAlt.height * 0.65, { steps: 6 });
+  await page.mouse.up();
+  const lumAltExcluded = await waitLum((v) => v.center < 60 && v.centerA === 255);
+  check('Alt+box with Include selected paints exclude (inverted target)',
+    lumAltExcluded.center < 60, JSON.stringify(lumAltExcluded));
+  await page.keyboard.up('Alt');
+  await page.mouse.move(ovBoxAlt.x + ovBoxAlt.width * 0.5, ovBoxAlt.y + ovBoxAlt.height * 0.5);
+  await new Promise((r) => setTimeout(r, 300));
+  const badgeRestored = await badgePx();
+  check('badge returns to + (green) after Alt is released',
+    badgeRestored.target === 1 && badgeRestored.green > 20 && badgeRestored.red < 5,
+    JSON.stringify(badgeRestored));
+  // restore white with a plain Include box for the segments below
+  await page.mouse.move(ovBoxAlt.x + ovBoxAlt.width * 0.35, ovBoxAlt.y + ovBoxAlt.height * 0.35);
+  await page.mouse.down();
+  await page.mouse.move(ovBoxAlt.x + ovBoxAlt.width * 0.65, ovBoxAlt.y + ovBoxAlt.height * 0.65, { steps: 6 });
+  await page.mouse.up();
+  const lumAltRestored = await waitLum((v) => v.center > 170 && v.centerA === 255);
+  check('plain Include box after the Alt test restores white',
+    lumAltRestored.center > 170, JSON.stringify(lumAltRestored));
+
   await page.evaluate(() => {
     window.__inspector.setRobustPanelOpen(false); // collapsed: no panel owns the pointer (Select was closed by exclusivity)
     window.__inspector.setMode('alignment');

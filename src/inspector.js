@@ -340,6 +340,7 @@ export class InspectorUI {
     this._alphaCache = null; // cached subject-α grid for the band overlay
     this._cursor = null; // last pointer position over the image {u,v} fractions (brush cursor)
     this._cursorMod = null; // selection modifier at the cursor: 'add' (Shift) | 'subtract' (Alt) | null
+    this._robustAlt = false; // Alt currently held: inverts the robustness include/exclude target (see _robustCtl)
     this._brushStroke = null; // in-progress paint/erase stroke {erase, alpha, mw, mh, seg, points, lastU, lastV}
     this._robustStroke = null; // in-progress robustness paint stroke {idx, target, ov (working copy), points, lastU, lastV}
     this._lassoPoints = null; // in-progress lasso outline [{u,v}...]
@@ -827,8 +828,10 @@ export class InspectorUI {
       const modOp = e.altKey ? 'subtract' : e.shiftKey ? 'add'
         : tool === 'paint' ? 'add' : tool === 'erase' ? 'subtract' : 'replace';
       // Robustness tab: the pointer edits the displayed frame's robustness
-      // override instead of the subject (box/lasso/SlimSAM/paint, include/
-      // exclude target from the toolbar toggle; Shift/Alt have no effect here)
+      // override instead of the subject (box/lasso/SlimSAM/paint; target =
+      // Include/Exclude toggle, inverted while Alt is held — sync the flag
+      // from this event so synthetic/stale key state can't diverge)
+      this._robustAlt = e.altKey;
       const robust = inside ? this._robustCtl() : null;
       const select = inside ? this._subjectEditCtl() : null;
       if (robust && robust.tool === 'paint') {
@@ -863,6 +866,7 @@ export class InspectorUI {
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
       this._cursor = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? { u, v } : null;
       this._cursorMod = e.altKey ? 'subtract' : e.shiftKey ? 'add' : null;
+      this._robustAlt = e.altKey; // Alt inverts the robustness target (see _robustCtl)
       const tool = this.state.subjectTool;
       if (drag?.robustBrush) {
         this._moveRobustStroke(u, v);
@@ -886,8 +890,8 @@ export class InspectorUI {
       if (!drag) {
         const robust = this._robustCtl();
         if (robust) {
-          if (robust.tool === 'paint') this.drawOverlay(); // robust brush cursor follows
-          else if (robust.tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v);
+          if (robust.tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v);
+          else this.drawOverlay(); // robust brush cursor / +/- badge follows
         } else if (this._subjectEditCtl() && (tool === 'paint' || tool === 'erase')) this.drawOverlay(); // brush cursor follows
         else if (this._subjectEditCtl() && tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v); // hover preview
         return;
@@ -900,14 +904,24 @@ export class InspectorUI {
       drag.liveRect = this.clampToRect(rect, drag.startX, drag.startY, pos.x, pos.y);
       this.drawOverlay(drag.liveRect);
     }, { signal });
-    // modifier press/release redraws the +/- cursor badge even without motion
+    // modifier press/release redraws the +/- cursor badge even without motion;
+    // Alt also flips the robustness target live (badge + stats text follow)
     const modKey = (e) => {
       if (e.key !== 'Shift' && e.key !== 'Alt') return;
       this._cursorMod = e.altKey ? 'subtract' : e.shiftKey ? 'add' : null;
+      if (e.key === 'Alt') {
+        this._robustAlt = e.altKey;
+        this.refreshStatsText();
+      }
       this.drawOverlay();
     };
     window.addEventListener('keydown', modKey, { signal });
     window.addEventListener('keyup', modKey, { signal });
+    window.addEventListener('blur', () => {
+      this._robustAlt = false;
+      this._cursorMod = null;
+      this.drawOverlay();
+    }, { signal });
     overlay.addEventListener('pointerleave', () => {
       this._cursor = null;
       this._cursorMod = null;
@@ -994,7 +1008,7 @@ export class InspectorUI {
           && Math.hypot(u - this._segPreviewPos.u, v - this._segPreviewPos.v) < 0.01) {
           const seg = this._segPreviewSeg;
           this._clearSegPreview();
-          this._applyRobustCoverage(robust.idx, seg.mask ?? seg.data, seg.width, seg.height, 'SlimSAM segment painted');
+          this._applyRobustCoverage(robust.idx, seg.mask ?? seg.data, seg.width, seg.height, 'SlimSAM segment painted', robust.target);
         } else {
           this._segmentAtRobust(u, v);
         }
@@ -2429,12 +2443,17 @@ export class InspectorUI {
   // solver). Collapsing the panel returns the pointer to the Select tools
   // (if that panel is open) — with all three panels collapsed it does nothing.
 
-  /** Active robustness-editing context, or null (panel closed / non-frame tab / reference frame). */
+  /** Active robustness-editing context, or null (panel closed / non-frame tab / reference frame).
+   *  target is the EFFECTIVE include(1)/exclude(0): the Include/Exclude
+   *  toggle, inverted while Alt is held (_robustAlt, synced from key and
+   *  pointer events). Paint strokes capture it at stroke begin; box/lasso/
+   *  SlimSAM read it at commit time. */
   _robustCtl() {
     if (!this.state.robustPanelOpen || !ROBUST_EDIT_MODES.includes(this.state.mode)) return null;
     const f = this.session.frame?.(this.state.selectedIdx);
     if (!f || f.isRef) return null;
-    return { idx: this.state.selectedIdx, tool: this.state.robustTool, target: this.state.robustInclude ? 1 : 0 };
+    const base = this.state.robustInclude ? 1 : 0;
+    return { idx: this.state.selectedIdx, tool: this.state.robustTool, target: this._robustAlt ? 1 - base : base };
   }
 
   /** SlimSAM hover preview is showing for whichever tool owns it right now. */
@@ -2509,11 +2528,12 @@ export class InspectorUI {
   }
 
   /** Paint a coverage plane (alpha meaning) into frame idx's override at the include/exclude target. */
-  _applyRobustCoverage(idx, coverage, covW, covH, label) {
+  _applyRobustCoverage(idx, coverage, covW, covH, label, target = null) {
     const rec = this.session.framesIn?.[idx];
     if (!rec || !coverage) return false;
     const ov = this._robustOverrideFor(idx, true);
-    applyRobustnessCoverage(ov, coverage, covW, covH, this.state.robustInclude ? 1 : 0);
+    const effective = target ?? this._robustCtl()?.target ?? (this.state.robustInclude ? 1 : 0);
+    applyRobustnessCoverage(ov, coverage, covW, covH, effective);
     // painted region (for the Merged-view region update): bounds of coverage > 0
     let bx0 = 1, by0 = 1, bx1 = 0, by1 = 0;
     for (let y = 0; y < covH; y++) {
@@ -2539,7 +2559,7 @@ export class InspectorUI {
     const tmp = { mask: new Uint8Array(ov.width * ov.height), width: ov.width, height: ov.height };
     this._fillMaskRect(tmp, rect, 1);
     this._applyRobustCoverage(ctl.idx, tmp.mask, tmp.width, tmp.height,
-      `robustness box ${this.state.robustInclude ? 'include' : 'exclude'}`);
+      `robustness box ${ctl.target === 1 ? 'include' : 'exclude'}`, ctl.target);
   }
 
   _finishRobustLasso(points) {
@@ -2556,7 +2576,7 @@ export class InspectorUI {
       return false;
     }
     return this._applyRobustCoverage(ctl.idx, tmp.mask, tmp.width, tmp.height,
-      `robustness lasso ${this.state.robustInclude ? 'include' : 'exclude'}`);
+      `robustness lasso ${ctl.target === 1 ? 'include' : 'exclude'}`, ctl.target);
   }
 
   /** Begin a robustness paint stroke (working copy of the frame's planes). */
@@ -2633,7 +2653,7 @@ export class InspectorUI {
         this.refreshStatsText();
         return;
       }
-      this._applyRobustCoverage(ctl.idx, seg.mask ?? seg.data, seg.width, seg.height, 'SlimSAM segment painted');
+      this._applyRobustCoverage(ctl.idx, seg.mask ?? seg.data, seg.width, seg.height, 'SlimSAM segment painted', ctl.target);
     } catch (err) {
       console.warn('robustness segmentation failed:', err);
       if (!this.aborted && runId === this._segmentRun) {
@@ -3676,11 +3696,13 @@ export class InspectorUI {
       }
     }
 
-    // selection-modifier badge (+ green / − red) southeast of the cursor
-    // while Shift/Alt is held (subject tools only; click-to-seed and the
-    // robustness tools have no modifiers)
-    if (this._cursor && this._cursorMod && !this._robustCtl() && this._subjectEditCtl() && !this._refineClickActive()) {
-      const brush = this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase';
+    // +/- badges southeast of the cursor:
+    // - subject tools: while Shift/Alt is held (+ add / − subtract; not
+    //   during click-to-seed, whose clicks have no modifiers)
+    // - robustness tools: ALWAYS while editing (+ = include / − = exclude,
+    //   the effective target incl. Alt inversion; during a paint stroke
+    //   the stroke's captured target, which is what will actually apply)
+    const drawModBadge = (isPlus, brush) => {
       const rCss = brush ? (this.state.brush.size * rect.w) / 2 : 0;
       const dx = brush ? rCss * 0.75 : 10;
       const dy = brush ? rCss * 0.75 : 12;
@@ -3688,7 +3710,7 @@ export class InspectorUI {
       const py = rect.y + this._cursor.v * rect.h + dy;
       ctx.beginPath();
       ctx.arc(px, py, 7.5, 0, 2 * Math.PI);
-      ctx.fillStyle = this._cursorMod === 'add' ? 'rgba(46, 160, 80, 0.95)' : 'rgba(210, 80, 60, 0.95)';
+      ctx.fillStyle = isPlus ? 'rgba(46, 160, 80, 0.95)' : 'rgba(210, 80, 60, 0.95)';
       ctx.fill();
       ctx.lineWidth = 1.25;
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
@@ -3697,7 +3719,16 @@ export class InspectorUI {
       ctx.font = '700 11px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(this._cursorMod === 'add' ? '+' : '−', px, py + 0.5);
+      ctx.fillText(isPlus ? '+' : '−', px, py + 0.5);
+    };
+    const robustCtlNow = this._robustCtl();
+    if (this._cursor && this._cursorMod && !robustCtlNow && this._subjectEditCtl() && !this._refineClickActive()) {
+      drawModBadge(this._cursorMod === 'add',
+        this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase');
+    }
+    if (this._cursor && robustCtlNow) {
+      const target = this._robustStroke?.target ?? robustCtlNow.target;
+      drawModBadge(target === 1, this.state.robustTool === 'paint');
     }
   }
 
@@ -4219,7 +4250,8 @@ export class InspectorUI {
     const calibrating = s.mode === 'difference' && s.diffShared && s.matchExposure && !this.session.calibrated;
     const calibText = calibrating ? ` · measuring shared scale… ${this.session.calibrationProgress}/${this.session.comparisonFrames().length}` : '';
     this.statsText = stats + calibText;
-    const robustTarget = s.robustInclude ? 'include (white)' : 'exclude (black)';
+    const robustCtlNow = this._robustCtl();
+    const robustTarget = `${(robustCtlNow ? robustCtlNow.target === 1 : s.robustInclude) ? 'include (white)' : 'exclude (black)'}${this._robustAlt && robustCtlNow ? ' (Alt-inverted)' : ''} (Alt flips)`;
     const robustCtx = s.robustPanelOpen && ROBUST_EDIT_MODES.includes(s.mode);
     const actions = robustCtx
       ? (s.robustTool === 'paint'

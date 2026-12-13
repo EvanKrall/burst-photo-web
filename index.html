@@ -169,13 +169,13 @@
     #inspColHead button.active { color: #4a9eff; font-weight: 600; }
     #inspColHead button.active::after { content: " ▲"; font-size: 0.55rem; }
     #inspFrameList { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0.25rem 0.4rem 0.5rem; }
-    /* fixed grey checkerboard behind the image (refinement opacity mask shows
-       through it): a viewport-fixed background layer on the wrap, so it never
-       zooms/scrolls with the image and paints only within the image area */
+    /* grey checkerboard behind the image (robustness opacity mask shows
+       through it): a background layer on the wrap sized/positioned to the
+       image box by applyCanvasSize — scroll-attached, so it tracks the
+       image bounds (and only ever paints inside them) while the 24px
+       squares stay fixed-size under zoom */
     #inspImageWrap.checkerboard {
       background-image: repeating-conic-gradient(#c9c9c9 0% 25%, #8f8f8f 25% 50%);
-      background-size: 24px 24px;
-      background-attachment: fixed;
     }
     /* collapsible tool panels under the frame list (robustness, refinement): sliders stacked, actions row */
     #inspRefinePanel, #inspRobustPanel {

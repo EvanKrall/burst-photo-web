@@ -34,7 +34,7 @@ import { developBayer } from './raw.js';
 import { prepareSegmentation, decodeSegmentation } from './segment.js';
 import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions } from './segment_prior.js';
 import { fixedAfBox } from './af_area.js';
-import { createRobustnessOverride, robustnessPlaneDims, stampRobustnessDab, applyRobustnessCoverage } from './robustness.js';
+import { createRobustnessOverride, robustnessPlaneDims, stampRobustnessDab, applyRobustnessCoverage, sampleFloatPlane } from './robustness.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
 // Tabs showing the SELECTED frame in frame coordinates — robustness edits
@@ -311,8 +311,6 @@ export class InspectorUI {
     };
     this.refining = false; // a segment refinement is running (button disabled meanwhile)
     this._refineUndo = []; // stack of {frames: before-snapshots, after: after-snapshots, rect, auto} for Undo / Before-After
-    this._refineDataVersion = 0; // bumped on every undo-stack mutation (refinement opacity-mask cache key)
-    this._refineMaskCache = null; // {key, tiles, w, h} per-frame refined-tile union (checkerboard views)
     this._refineBefore = false; // true while the preview shows the top entry's BEFORE grids
     this._beforeBusy = false; // a before/after swap is in flight
     this._segHandle = null; // cached SlimSAM encode of the reference frame (click-to-segment)
@@ -360,6 +358,11 @@ export class InspectorUI {
     this.thumbs = new Map(); // idx -> ImageBitmap-ish {rgba, width, height}
     this.afRoi = null; // AF-area-derived subject area from the reference frame (via main.js)
 
+    // tool panels are exclusive: if both were persisted open, refinement wins
+    if (this.state.refinePanelOpen && this.state.robustPanelOpen) {
+      this.state.robustPanelOpen = false;
+      try { localStorage.setItem('bpw.robustPanelOpen', '0'); } catch { /* ignore */ }
+    }
     this.buildFrameList();
     this.bindEvents();
     this.refreshToolbar();
@@ -1682,6 +1685,7 @@ export class InspectorUI {
     this.state.refinePanelOpen = open;
     try { localStorage.setItem('bpw.refinePanelOpen', open ? '1' : '0'); } catch { /* ignore */ }
     this._syncRefinePanel();
+    if (open && this.state.robustPanelOpen) this.setRobustPanelOpen(false); // one tool panel at a time
     if (open) {
       this.scheduleAutoRefine(50); // opening the panel refines immediately
     } else {
@@ -2212,6 +2216,7 @@ export class InspectorUI {
     this.state.robustPanelOpen = open;
     try { localStorage.setItem('bpw.robustPanelOpen', open ? '1' : '0'); } catch { /* ignore */ }
     this._syncRobustPanel();
+    if (open && this.state.refinePanelOpen) this.setRefinePanelOpen(false); // one tool panel at a time
     if (!open) this._clearSegPreview(); // a robustness SlimSAM preview ends with the panel
     this.refreshToolbar();
     this.refreshStatsText();
@@ -2531,7 +2536,6 @@ export class InspectorUI {
     if (this.refining || this._beforeBusy) return;
     const entry = this._refineUndo.pop();
     if (!entry) return;
-    this._refineDataVersion++; // refined-tile union changed (checkerboard opacity mask)
     // undoing while previewing BEFORE: the grids already show entry.frames,
     // so popping the entry is the whole undo (the after state is discarded)
     const wasBefore = this._refineBefore;
@@ -2833,7 +2837,6 @@ export class InspectorUI {
           this._refineUndo.push({ frames: updatedFrames, after: captureAfter(updatedFrames), rect: union, auto: !clickTile && coalesceAuto });
           if (this._refineUndo.length > 8) this._refineUndo.shift();
         }
-        this._refineDataVersion++; // refined-tile union changed (checkerboard opacity mask)
         this._refreshUndoButton();
       }
       this.lastThumbKey = null;
@@ -3069,6 +3072,15 @@ export class InspectorUI {
     const h = Math.round(full.h);
     holder.style.width = `${w}px`;
     holder.style.height = `${h}px`;
+    // checkerboard background tracks the image box exactly (wrap-content px;
+    // scroll-attached, so it moves with the image when panning and is
+    // clipped to the image bounds; the 24px squares stay fixed-size)
+    const wrapBg = this.el.imageWrap;
+    if (wrapBg) {
+      const fr = this.fittedRect();
+      wrapBg.style.backgroundSize = `${Math.round(fr.w)}px ${Math.round(fr.h)}px`;
+      wrapBg.style.backgroundPosition = `${Math.round(fr.x)}px ${Math.round(fr.y)}px`;
+    }
     const canvas = this.el.canvas;
     const crop = this._renderedCrop;
     if (crop) {
@@ -3522,56 +3534,30 @@ export class InspectorUI {
   }
 
   /**
-   * Union of tiles changed by manual refinement for one frame (before/after
-   * texel diff over the Undo stack), cached per stack version. Null when no
-   * refinement ever touched the frame (checkerboard views stay opaque).
-   */
-  _refinedTileMask(idx) {
-    const key = `${idx}:${this._refineDataVersion}`;
-    if (this._refineMaskCache?.key === key) return this._refineMaskCache.tiles ? this._refineMaskCache : null;
-    const ti = this.session.tileInfo;
-    const n = ti.w * ti.h;
-    const tiles = new Uint8Array(n);
-    let any = false;
-    for (const e of this._refineUndo) {
-      const before = e.frames.get(idx)?.texels;
-      const after = e.after?.get(idx)?.texels;
-      if (!before || !after) continue;
-      for (let t = 0; t < n; t++) {
-        if (tiles[t]) continue;
-        const i = t * 2;
-        if (before[i] !== after[i] || before[i + 1] !== after[i + 1]) { tiles[t] = 1; any = true; }
-      }
-    }
-    const res = any ? { key, tiles, w: ti.w, h: ti.h } : { key, tiles: null };
-    this._refineMaskCache = res;
-    return res.tiles ? res : null;
-  }
-
-  /**
-   * Copy of bitmap.rgba with alpha from the refined-tile mask (255 on
-   * refined tiles, 0 elsewhere — the fixed checkerboard shows through).
-   * Returns the original buffer when no refinement touched this frame.
+   * Copy of bitmap.rgba with alpha from the frame's effective robustness
+   * mask (computed weights blended with any painted override — the same
+   * plane the Robustness tab shows): alpha = weight, so painted-exclude
+   * areas become transparent holes over the fixed checkerboard and
+   * discarded tiles fade to it. Returns the original buffer when no mask
+   * applies (LK-Reloaded trust is closed-loop; mask unavailable).
    * Crop renders cover a normalized sub-rect of the frame.
    */
-  _applyRefinementOpacity(bitmap, crop, idx) {
-    const mask = this._refinedTileMask(idx);
-    if (!mask) return bitmap.rgba;
+  async _applyRobustnessOpacity(bitmap, crop, idx) {
+    if (this.state.algorithm === 'lkr') return bitmap.rgba;
+    let m = null;
+    try {
+      m = await this.session.maskFor(idx, { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction });
+    } catch { return bitmap.rgba; }
+    if (!m?.rgba || !m.width || !m.height) return bitmap.rgba;
     const { width: w, height: h } = bitmap;
+    const mw = m.width, mh = m.height;
+    const weights = new Float32Array(mw * mh);
+    for (let i = 0; i < weights.length; i++) weights[i] = m.rgba[i * 4] / 255;
+    const rect = crop ? { x0: crop.x, y0: crop.y, x1: crop.x + crop.w, y1: crop.y + crop.h } : null;
+    const sampled = sampleFloatPlane(weights, mw, mh, w, h, rect);
     const rgba = new Uint8ClampedArray(bitmap.rgba);
-    const colTile = new Int32Array(w), rowTile = new Int32Array(h);
-    for (let x = 0; x < w; x++) {
-      const fx = crop ? crop.x + ((x + 0.5) / w) * crop.w : (x + 0.5) / w;
-      colTile[x] = this.sceneTile(fx, 0).tileX;
-    }
-    for (let y = 0; y < h; y++) {
-      const fy = crop ? crop.y + ((y + 0.5) / h) * crop.h : (y + 0.5) / h;
-      rowTile[y] = this.sceneTile(0, fy).tileY;
-    }
-    for (let y = 0; y < h; y++) {
-      const rowOff = rowTile[y] * mask.w;
-      let i = y * w * 4 + 3;
-      for (let x = 0; x < w; x++, i += 4) rgba[i] = mask.tiles[rowOff + colTile[x]] ? 255 : 0;
+    for (let i = 0; i < sampled.length; i++) {
+      rgba[i * 4 + 3] = Math.round(Math.min(1, Math.max(0, sampled[i])) * 255);
     }
     return rgba;
   }
@@ -3610,13 +3596,15 @@ export class InspectorUI {
       this.currentBitmap = bitmap;
       this.state.renderedInfo = info;
       const ctx = this.el.canvas.getContext('2d');
+      // Alignment→Warped tabs: the effective robustness mask as opacity
+      // over the fixed checkerboard (copy, so cached bitmaps keep their
+      // alpha). Computed BEFORE resizing the canvas (which clears it), so
+      // the previous frame stays up during the async mask fetch.
+      const rgba = CHECKER_MODES.includes(req.params.mode)
+        ? await this._applyRobustnessOpacity(bitmap, crop, req.idx)
+        : bitmap.rgba;
       this.el.canvas.width = bitmap.width;
       this.el.canvas.height = bitmap.height;
-      // Alignment→Warped tabs: refinement data as an opacity mask over the
-      // fixed checkerboard (copy, so cached bitmaps keep their alpha)
-      const rgba = CHECKER_MODES.includes(req.params.mode)
-        ? this._applyRefinementOpacity(bitmap, crop, req.idx)
-        : bitmap.rgba;
       ctx.putImageData(new ImageData(rgba, bitmap.width, bitmap.height), 0, 0);
       // the alignment view now renders the warp's bilinear field at display resolution —
       // CSS smoothing is what matches it; only the mask view stays a blocky per-cell grid

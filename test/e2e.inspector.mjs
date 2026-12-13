@@ -1786,6 +1786,20 @@ try {
     robustUi.subjectHidden === false && !robustUi.panelCollapsed && !robustUi.toolsHidden && !robustUi.includeHidden
     && !robustUi.brushHidden && !robustUi.hardHidden,
     JSON.stringify(robustUi));
+  // tool panels are exclusive: opening one collapses the other
+  await page.evaluate(() => window.__inspector.setRefinePanelOpen(true));
+  const excl1 = await page.evaluate(() => ({
+    robust: window.__inspector.state.robustPanelOpen,
+    refine: window.__inspector.state.refinePanelOpen,
+  }));
+  await page.evaluate(() => window.__inspector.setRobustPanelOpen(true));
+  const excl2 = await page.evaluate(() => ({
+    robust: window.__inspector.state.robustPanelOpen,
+    refine: window.__inspector.state.refinePanelOpen,
+  }));
+  check('tool panels are exclusive (opening one collapses the other)',
+    excl1.robust === false && excl1.refine === true && excl2.robust === true && excl2.refine === false,
+    JSON.stringify({ excl1, excl2 }));
   const maskLum = () => page.evaluate(() => {
     const c = window.__inspector.el.canvas;
     const ctx = c.getContext('2d');
@@ -1812,9 +1826,9 @@ try {
   await page.mouse.down();
   await page.mouse.move(ovBox.x + ovBox.width * 0.65, ovBox.y + ovBox.height * 0.65, { steps: 6 });
   await page.mouse.up();
-  const lumExcluded = await waitLum((v) => v.center < 60);
-  check('robustness exclude box blacks out the painted region (unrefined corner transparent over checkerboard)',
-    lumExcluded.center < 60 && lumExcluded.centerA === 255 && lumExcluded.cornerA === 0,
+  const lumExcluded = await waitLum((v) => v.center < 60 && v.centerA === 0 && v.cornerA === 255);
+  check('robustness exclude box blacks out the painted region (excluded center transparent, corner opaque)',
+    lumExcluded.center < 60 && lumExcluded.centerA === 0 && lumExcluded.cornerA === 255,
     `before=${JSON.stringify(lumBefore)} after=${JSON.stringify(lumExcluded)}`);
   await page.click('#inspRobustIncludeSeg button[data-rinclude="1"]');
   await page.click('#inspRobustTools button[data-rtool="paint"]');
@@ -1861,16 +1875,42 @@ try {
     const c = insp.el.canvas;
     const ctx = c.getContext('2d');
     const alpha = (fx, fy) => ctx.getImageData(Math.round(fx * c.width), Math.round(fy * c.height), 1, 1).data[3];
+    const wrap = insp.el.imageWrap;
+    const fitted = insp.fittedRect();
     return {
-      boardOn: document.getElementById('inspImageWrap').classList.contains('checkerboard'),
+      boardOn: wrap.classList.contains('checkerboard'),
       centerA: alpha(0.5, 0.5), cornerA: alpha(0.08, 0.08),
       robustPanelOpen: insp.state.robustPanelOpen,
+      bgPos: wrap.style.backgroundPosition, bgSize: wrap.style.backgroundSize,
+      fitted: { x: Math.round(fitted.x), y: Math.round(fitted.y), w: Math.round(fitted.w), h: Math.round(fitted.h) },
     };
   });
-  check('alignment view shows refined tiles opaque over the fixed checkerboard (unrefined transparent)',
-    checkerState.boardOn === true && checkerState.centerA === 255 && checkerState.cornerA === 0
-    && checkerState.robustPanelOpen === false,
+  check('alignment view opacity = effective robustness (include-painted center opaque, computed corner opaque); checkerboard clipped to image bounds',
+    checkerState.boardOn === true && checkerState.centerA === 255 && checkerState.cornerA === 255
+    && checkerState.robustPanelOpen === false
+    && checkerState.bgPos === `${checkerState.fitted.x}px ${checkerState.fitted.y}px`
+    && checkerState.bgSize === `${checkerState.fitted.w}px ${checkerState.fitted.h}px`,
     JSON.stringify(checkerState));
+  // painting exclude in the Warped tab pokes a transparent hole in the photo
+  await page.evaluate(() => {
+    window.__inspector.setRobustPanelOpen(true);
+    window.__inspector.setMode('warped');
+  });
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  await page.click('#inspRobustTools button[data-rtool="box"]');
+  await page.click('#inspRobustIncludeSeg button[data-rinclude="0"]');
+  const ovBox3 = await (await page.$('#inspOverlay')).boundingBox();
+  await page.mouse.move(ovBox3.x + ovBox3.width * 0.4, ovBox3.y + ovBox3.height * 0.4);
+  await page.mouse.down();
+  await page.mouse.move(ovBox3.x + ovBox3.width * 0.6, ovBox3.y + ovBox3.height * 0.6, { steps: 5 });
+  await page.mouse.up();
+  const warpedHole = await waitLum((v) => v.centerA === 0 && v.cornerA === 255);
+  check('exclude painted in Warped pokes a transparent hole (checkerboard shows through)',
+    warpedHole.centerA === 0 && warpedHole.cornerA === 255,
+    JSON.stringify(warpedHole));
+  await page.evaluate(() => window.__inspector.setRobustPanelOpen(false));
   await page.evaluate(() => window.__inspector.setMode('reference'));
   await page.waitForFunction(() =>
     window.__inspector._renderedMode === 'reference' && !window.__inspector.renderBusy,

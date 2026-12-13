@@ -328,15 +328,15 @@ try {
   // (the reference row shows "–" by design — it has no alignment field to score)
   await page.waitForFunction(() => {
     const rows = [...document.querySelectorAll('.insp-row')].filter((r) => !r.querySelector('.insp-refbadge'));
-    return rows.every((r) => r.children[3].textContent !== '–');
+    return rows.every((r) => r.querySelector('.insp-diff').textContent !== '–');
   }, { timeout: 60000 });
 
   const scores = await page.evaluate(() => {
     const rows = [...document.querySelectorAll('.insp-row')];
     return rows.map((r) => ({
       name: r.querySelector('.insp-file').textContent,
-      diff: parseFloat(r.children[3].textContent),
-      align: parseFloat(r.children[4].textContent),
+      diff: parseFloat(r.querySelector('.insp-diff').textContent),
+      align: parseFloat(r.querySelector('.insp-align').textContent),
       included: r.querySelector('.insp-check').classList.contains('included'),
     }));
   });
@@ -364,6 +364,44 @@ try {
   const activeHeader = await page.evaluate(() =>
     document.querySelector('#inspColHead button.active')?.dataset.sort);
   check('sort header marks the active column', activeHeader === '2', `active=${activeHeader}`);
+
+  // sharpness is its own sortable column (like diff/align): inject distinct
+  // load-time ranking records (the synthetic burst's own scores are ~1.00),
+  // rebuild the rows, and verify the column values + descending sort
+  // (reference pinned first, sharpest next) + the filename no longer carries
+  // the sharp suffix
+  await page.evaluate(() => {
+    const insp = window.__inspector;
+    const ratios = [0.9, 1.2, 1.05, 1.1]; // a_ref, b_shifted, c_identical (ref), d_subject
+    insp.session.framesIn.forEach((fr, i) => {
+      fr.sharpness = { idx: i, logScore: 2 * Math.log(ratios[i]), ratio: ratios[i], combined: 0, medianLambda: 0 };
+    });
+    insp.buildFrameList();
+    insp.refreshScores();
+  });
+  await new Promise((r) => setTimeout(r, 300));
+  const sharpCells = await page.evaluate(() => {
+    const byFile = {};
+    for (const r of document.querySelectorAll('.insp-row')) {
+      byFile[r.querySelector('.insp-file').textContent] = r.querySelector('.insp-sharp').textContent;
+    }
+    return byFile;
+  });
+  check('sharpness shows in its own column (×ratio), not in the filename',
+    sharpCells['a_ref.dng'] === '×0.90' && sharpCells['b_shifted.dng'] === '×1.20'
+    && sharpCells['d_subject.dng'] === '×1.10',
+    JSON.stringify(sharpCells));
+  await page.click('#inspColHead button[data-sort="3"]');
+  const sharpOrder = await page.evaluate(() =>
+    [...document.querySelectorAll('.insp-row .insp-file')].map((e) => e.textContent));
+  check('sharp-sort: reference pinned first, then sharpest-first',
+    JSON.stringify(sharpOrder) === JSON.stringify(['c_identical.dng', 'b_shifted.dng', 'd_subject.dng', 'a_ref.dng']),
+    sharpOrder.join(', '));
+  const sharpActiveHeader = await page.evaluate(() =>
+    document.querySelector('#inspColHead button.active')?.dataset.sort);
+  check('sharp-sort header marks the sharp column active', sharpActiveHeader === '3', `active=${sharpActiveHeader}`);
+  await page.click('#inspColHead button[data-sort="2"]'); // restore align order for the steps below
+  await new Promise((r) => setTimeout(r, 300));
 
   // shift-click range selection must follow the display order, not the capture order: with
   // a_ref (display pos 1) as anchor, shift-clicking the last row selects exactly the three
@@ -2258,7 +2296,7 @@ try {
   // wait for the calibration pass so the refinement doesn't queue behind it
   await page.waitForFunction(() => {
     const rows = [...document.querySelectorAll('.insp-row')].filter((r) => !r.querySelector('.insp-refbadge'));
-    return rows.every((r) => r.children[3].textContent !== '–');
+    return rows.every((r) => r.querySelector('.insp-diff').textContent !== '–');
   }, { timeout: 60000 });
 
   await page.click('#actionBtn'); // all 4 frames, subject block still misaligned
@@ -2459,7 +2497,7 @@ try {
     const state = await page.evaluate(() => ({
       stats: document.getElementById('inspStatsLine')?.textContent,
       info: document.getElementById('inspInfoLine')?.textContent,
-      diffCells: [...document.querySelectorAll('.insp-row')].map((r) => r.children[3].textContent),
+      diffCells: [...document.querySelectorAll('.insp-row')].map((r) => r.querySelector('.insp-diff')?.textContent),
     }));
     console.log('page state:', JSON.stringify(state, null, 1).slice(0, 800));
   } catch {}

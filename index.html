@@ -141,7 +141,7 @@
       background: #111418; border-right: 1px solid #22272e;
     }
     /* sortable table header — column boxes match .insp-row's (14px check, 44px thumb,
-       flex meta, two 40px right-aligned score cells, 6px gaps, 0.4rem+4px side padding) */
+       flex meta, three 40px right-aligned score cells, 6px gaps, 0.4rem+4px side padding) */
     #inspColHead {
       display: flex; align-items: center; gap: 6px;
       padding: 0.3rem calc(0.4rem + 4px) 0.3rem;
@@ -513,6 +513,7 @@
               <span class="h-sp h-check"></span><span class="h-sp h-thumb"></span>
               <button data-sort="0" class="active" title="Capture order">frame</button>
               <span class="h-fill"></span>
+              <button data-sort="3" title="Sharpness vs the burst median (√λmin gradient amplitude ×: higher = sharper)">sharp</button>
               <button data-sort="1" title="Mean difference to the reference inside the subject area (lower = more similar)">diff</button>
               <button data-sort="2" title="Variation of the alignment field inside the subject area (lower = cleaner mapping)">align</button>
             </div>

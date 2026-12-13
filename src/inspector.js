@@ -361,16 +361,22 @@ export class InspectorUI {
 
   /** Frame indices in current display order (capture order, or score-sorted, ref pinned top). */
   displayIndices() {
-    const scores = this.state.sortMode === 2 ? this.alignScores : this.diffScores;
+    // sortMode: 0 capture, 1 diff (asc), 2 align (asc), 3 sharp (desc — higher logScore = sharper)
+    const scores = this.state.sortMode === 3 ? this.sharpScores
+      : this.state.sortMode === 2 ? this.alignScores : this.diffScores;
     if (this.state.sortMode === 0 || !scores || !scores.size) {
       return this.session.frameList.map((f) => f.idx);
     }
+    const descending = this.state.sortMode === 3;
     const rank = (f) => (f.isRef ? 0 : scores.has(f.idx) ? 1 : 2);
     return [...this.session.frameList]
       .sort((a, b) => {
         const ra = rank(a), rb = rank(b);
         if (ra !== rb) return ra - rb;
-        if (ra === 1 && scores.get(a.idx) !== scores.get(b.idx)) return scores.get(a.idx) - scores.get(b.idx);
+        if (ra === 1 && scores.get(a.idx) !== scores.get(b.idx)) {
+          const d = scores.get(a.idx) - scores.get(b.idx);
+          return descending ? -d : d;
+        }
         return a.idx - b.idx;
       })
       .map((f) => f.idx);
@@ -386,6 +392,7 @@ export class InspectorUI {
     const list = this.el.frameList;
     list.textContent = '';
     this.rows.clear();
+    this.sharpScores = new Map(); // idx -> logScore (static load-time ranking; diff/align recompute per subject in refreshScores)
     // sharpest frame by the reference-selection metric (√λmin vs burst median,
     // attached to the frame records at load; absent for synthetic/test frames).
     // framesIn is in capture order: its position IS the capture idx. The badge
@@ -431,30 +438,42 @@ export class InspectorUI {
       }
       const file = document.createElement('div');
       file.className = 'insp-file';
-      // sharpness suffix only when the ranking actually scored this burst
-      // (logScore exactly 0 = fallback/identical frames — nothing to report).
-      // When the subject-area (AF rect) ranking ran, `sharpness` holds THOSE
-      // scores (sharpnessRoi marks them) — focus is depth-dependent, so they
-      // can disagree with the global ranking in the log.
+      file.textContent = f.name;
+      file.title = f.name;
+      meta.append(name, file);
+
+      // sharpness column: shown only when the ranking actually scored this
+      // burst (logScore exactly 0 = fallback/identical frames — nothing to
+      // report). When the subject-area (AF rect) ranking ran, `sharpness`
+      // holds THOSE scores (sharpnessRoi marks them) — focus is
+      // depth-dependent, so they can disagree with the global ranking in
+      // the log. Unlike diff/align these are the load-time ranking (the
+      // burst median reference), not recomputed per subject edit.
       const sharpRec = this.session.framesIn?.[f.idx];
       const sharp = sharpRec?.sharpness;
       const showSharp = sharp && Number.isFinite(sharp.ratio) && sharp.logScore !== 0;
-      file.textContent = showSharp ? `${f.name} · sharp ×${sharp.ratio.toFixed(2)}` : f.name;
-      file.title = showSharp
-        ? `${f.name} — sharpness ×${sharp.ratio.toFixed(2)} (√λmin gradient amplitude vs ${sharpRec.sharpnessRoi ? 'burst median in the subject area' : 'burst median'} = 1.00)`
-        : f.name;
-      meta.append(name, file);
+      const sharpScore = document.createElement('div');
+      sharpScore.className = 'insp-score insp-sharp none';
+      sharpScore.textContent = '–';
+      if (showSharp) {
+        sharpScore.textContent = `×${sharp.ratio.toFixed(2)}`;
+        sharpScore.classList.remove('none');
+        sharpScore.title = `Sharpness ×${sharp.ratio.toFixed(2)} (√λmin gradient amplitude vs ${sharpRec.sharpnessRoi ? 'burst median in the subject area' : 'burst median'} = 1.00; higher = sharper)`;
+        this.sharpScores.set(f.idx, sharp.logScore);
+      } else {
+        sharpScore.title = 'Sharpness ranking unavailable for this burst';
+      }
 
       const diffScore = document.createElement('div');
-      diffScore.className = 'insp-score none';
+      diffScore.className = 'insp-score insp-diff none';
       diffScore.title = 'Mean difference to the reference inside the subject area (lower = more similar)';
       const alignScore = document.createElement('div');
-      alignScore.className = 'insp-score none';
+      alignScore.className = 'insp-score insp-align none';
       alignScore.title = 'Variation of the alignment field inside the subject area, in level-0 pixels (lower = cleaner mapping)';
 
-      row.append(check, thumb, meta, diffScore, alignScore);
+      row.append(check, thumb, meta, sharpScore, diffScore, alignScore);
       list.appendChild(row);
-      this.rows.set(f.idx, { row, check, thumb, diffScore, alignScore });
+      this.rows.set(f.idx, { row, check, thumb, sharpScore, diffScore, alignScore });
     }
     this.refreshSelection();
     this.refreshIncluded();

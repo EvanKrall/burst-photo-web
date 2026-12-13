@@ -2274,6 +2274,7 @@ export class InspectorUI {
     this._syncRunButton();
     this.drawOverlay();
     this.refreshStatsText();
+    if (roi) this._refineAreaFinished();
   }
 
   _setRefineMask(seg) {
@@ -2282,6 +2283,17 @@ export class InspectorUI {
     this._syncRunButton();
     this.drawOverlay();
     this.refreshStatsText();
+    this._refineAreaFinished();
+  }
+
+  /** A refine-area edit just finished (box drag released, lasso closed,
+   *  paint stroke ended, SlimSAM applied): run refinement on the whole
+   *  refine area automatically. Mid-run finishes queue one follow-up run
+   *  via _segAutoPending (handled by scheduleAutoRefine at run end). */
+  _refineAreaFinished() {
+    if (!this.state.refinePanelOpen || this.aborted || !this._refineAreaSubject()) return;
+    if (this.refining) { this._segAutoPending = true; return; }
+    void this._runRefinement(null);
   }
 
   /** Refine-area analogue of _editableMaskBase. */
@@ -3490,17 +3502,13 @@ export class InspectorUI {
     // rectOverride is the prospective-zoom rect during gesture/wheel previews
     const rect = rectOverride || { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
 
-    // Displayed selection: while the Refinement panel is open that is the
-    // REFINE AREA (its mask tint / box below); the subject selection shows
-    // only as fallback context when no refine area exists yet. Otherwise
-    // the subject itself.
-    const rSel = this.state.refinePanelOpen ? this.state.refineSel : null;
-    const dispMaskSeg = rSel
-      ? (rSel.kind === 'mask' ? rSel.seg : null)
-      : (this.subjectIsMask() ? this.session.subjectMask : null);
-    const dispRoi = rSel
-      ? (rSel.kind === 'mask' ? rSel.seg.bbox : rSel.roi)
-      : this.state.roi;
+    // Displayed selection: ALWAYS the subject selection. The Refinement
+    // panel's committed refine area is deliberately NOT displayed as a
+    // selection (it is a temporary area, not the selection) — only the
+    // live in-progress previews below (drag liveRect, lasso outline,
+    // brush stroke, SlimSAM hover) show the area being drawn right now.
+    const dispMaskSeg = this.subjectIsMask() ? this.session.subjectMask : null;
+    const dispRoi = this.state.roi;
 
     // mask fill (when the displayed selection is a mask): translucent tint
     // over the segmented area, under the bbox stroke below
@@ -4222,7 +4230,7 @@ export class InspectorUI {
             ? `ROBUSTNESS SLIMSAM: click to set the segmented object ${robustTarget} on this frame`
             : `ROBUSTNESS BOX: drag a rectangle to set it ${robustTarget} on this frame`)
       : this._refineClickActive()
-      ? 'REFINE MODE (panel open): drag = draw the refine area here (subject selection untouched); click inside it to seed a run, or press Refine selection for the whole area'
+      ? 'REFINE MODE (panel open): drag/paint = draw the temporary refine area (subject selection untouched, area not shown once drawn); finishing it runs refinement automatically — click inside it to seed a run, or press Refine selection to re-run the whole area'
       : !this._subjectEditCtl()
         ? 'no panel open: expand Select to edit the subject, Robustness to paint weights, or Refinement to refine'
         : s.subjectTool === 'slimsam'

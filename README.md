@@ -532,14 +532,16 @@ alignment grids. The session then renders, on demand and per selected frame:
 segment-aware re-alignment of a *refine area* — deliberately separate from
 the subject selection (which it never modifies: scoring/crop keep using the
 subject). The panel carries its own clone of the selection tools
-(Box/Lasso/SlimSAM/Paint/Erase) that draw/edit that refine area, and a
-**Refine selection** button that refines the whole area on demand (greyed
-out when no refine area is drawn; a Box click inside the area instead seeds
+(Box/Lasso/SlimSAM/Paint/Erase) that draw/edit that temporary refine area
+— shown only while it is being drawn, never as a committed selection —
+and **finishing a selection runs refinement on it automatically**; the
+**Refine selection** button re-runs the whole area on demand (greyed out
+when no refine area is drawn; a Box click inside the area instead seeds
 a biased run, and with no refine area a Box click inside the subject seeds
 a run on the subject read-only). Slider changes also re-run automatically
 (debounced) on the current refine area, with the selected frame solved
 first so the preview updates immediately, and *all frames* on by default.
-Finishing a selection triggers no run by itself. The subject's motion mode is chosen by
+The subject's motion mode is chosen by
 multi-hypothesis scoring (the core-median fit, texture-confident
 seed-search votes from strong core tiles, and — if you click inside the
 subject — that tile's seed as a preferred hypothesis; each hypothesis is

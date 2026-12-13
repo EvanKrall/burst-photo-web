@@ -1574,9 +1574,10 @@ try {
   check('expanding the refinement panel activates refinement mode', refineToggled.expanded && refineToggled.hint);
 
   // opening the panel does NOT refine by itself: draw the refine area with
-  // the Refinement panel's own Box tool (subject selection untouched), then
-  // press Refine selection (all frames default; multi-hypothesis seed —
-  // the voted mode must beat the median hypothesis on this locked-to-wrong block)
+  // the Refinement panel's own Box tool (subject selection untouched) —
+  // finishing the drag runs refinement on it automatically (all frames
+  // default; multi-hypothesis seed — the voted mode must beat the median
+  // hypothesis on this locked-to-wrong block)
   const subjBeforeRefine = await page.evaluate(() => ({
     source: window.__inspector.state.subjectSource,
     roi: JSON.stringify(window.__inspector.state.roi),
@@ -1588,20 +1589,15 @@ try {
   await page.mouse.down();
   await page.mouse.move(ovBoxRefineArea.x + ovBoxRefineArea.width * 0.8, ovBoxRefineArea.y + ovBoxRefineArea.height * 0.8, { steps: 6 });
   await page.mouse.up();
-  await new Promise((r) => setTimeout(r, 400));
+  await page.waitForFunction(() =>
+    !window.__inspector.refining && window.__inspector.infoText.includes('refine done'),
+    { timeout: 60000 });
   const centerTileOf = () => page.evaluate(() => {
     const insp = window.__inspector;
     const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
     const w = insp.session.tileInfo.w;
     return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]];
   });
-  const stillWrong = await centerTileOf();
-  check('drawing a refine area does not refine by itself (block still misaligned)',
-    stillWrong[0] <= 6, JSON.stringify(stillWrong));
-  await page.click('#inspSegRun');
-  await page.waitForFunction(() =>
-    !window.__inspector.refining && window.__inspector.infoText.includes('refine done'),
-    { timeout: 60000 });
   const autoCenter = await centerTileOf();
   const subjAfterRefine = await page.evaluate(() => ({
     source: window.__inspector.state.subjectSource,
@@ -1609,7 +1605,7 @@ try {
     hasMask: window.__inspector.session.subjectMask !== null,
     refineKind: window.__inspector.state.refineSel?.kind ?? null,
   }));
-  check('Refine selection on the drawn area fixes the block (voted seed wins); subject selection unmodified',
+  check('finishing a refine-area box auto-refines it (voted seed wins); subject selection unmodified',
     autoCenter.join(',') === '8,6'
     && subjAfterRefine.source === subjBeforeRefine.source
     && subjAfterRefine.roi === subjBeforeRefine.roi
@@ -1754,10 +1750,15 @@ try {
     && allTexels['d_subject.dng'].corner.join(',') === '0,0',
     JSON.stringify(allTexels));
 
-  // ---- Refinement lasso defines the refine AREA (subject unmodified) ----
-  // (finishing a Refinement-panel selection does not auto-refine and does
-  // not touch the subject selection; Refine selection then refines the
-  // whole refine area)
+  // ---- Refinement lasso auto-refines its area; subject unmodified ----
+  // (undo everything first so the block is misaligned again: finishing the
+  // lasso must run refinement on the refine area by itself, without
+  // touching the subject selection, and the committed refine mask must
+  // NOT be displayed as a selection afterwards)
+  await page.evaluate(async () => {
+    const insp = window.__inspector;
+    while (insp._refineUndo.length) await insp.undoRefine();
+  });
   const subjBeforeLasso = await page.evaluate(() => ({
     source: window.__inspector.state.subjectSource,
     roi: JSON.stringify(window.__inspector.state.roi),
@@ -1768,23 +1769,39 @@ try {
     window.__inspector._finishLasso(
       [{ u: 0.3, v: 0.3 }, { u: 0.7, v: 0.3 }, { u: 0.7, v: 0.7 }, { u: 0.3, v: 0.7 }], 'replace', true);
   });
-  await new Promise((r) => setTimeout(r, 800));
-  const noAutoState = await page.evaluate(() => ({
-    source: window.__inspector.state.subjectSource,
-    roi: JSON.stringify(window.__inspector.state.roi),
-    hasMask: window.__inspector.session.subjectMask !== null,
-    refineKind: window.__inspector.state.refineSel?.kind ?? null,
-    undoDepth: window.__inspector._refineUndo.length,
-    runDisabled: document.getElementById('inspSegRun').disabled,
-    runLabel: document.getElementById('inspSegRun').textContent,
-  }));
-  check('finishing a Refinement lasso sets the refine area only (subject unmodified, no auto-refine)',
-    noAutoState.refineKind === 'mask'
-    && noAutoState.source === subjBeforeLasso.source && noAutoState.roi === subjBeforeLasso.roi
-    && noAutoState.hasMask === subjBeforeLasso.hasMask
-    && noAutoState.undoDepth === undoDepthBefore && noAutoState.runDisabled === false
-    && noAutoState.runLabel.includes('Refine selection'),
-    JSON.stringify({ subjBeforeLasso, undoDepthBefore, ...noAutoState }));
+  await page.waitForFunction(() =>
+    !window.__inspector.refining && window.__inspector.infoText.includes('refine done (all'),
+    { timeout: 120000 });
+  const autoLassoState = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
+    const w = insp.session.tileInfo.w;
+    const c = insp.el.overlay;
+    const ctx = c.getContext('2d');
+    const dpr = c.width / c.clientWidth;
+    const wrap = insp.el.imageWrap;
+    const rect = insp.fittedRect();
+    const cxPx = Math.round((rect.x - wrap.scrollLeft + rect.w / 2) * dpr);
+    const cyPx = Math.round((rect.y - wrap.scrollTop + rect.h / 2) * dpr);
+    return {
+      source: insp.state.subjectSource,
+      roi: JSON.stringify(insp.state.roi),
+      hasMask: insp.session.subjectMask !== null,
+      refineKind: insp.state.refineSel?.kind ?? null,
+      undoDepth: insp._refineUndo.length,
+      runDisabled: document.getElementById('inspSegRun').disabled,
+      center: [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]],
+      overlayCenterAlpha: ctx.getImageData(cxPx, cyPx, 1, 1).data[3],
+    };
+  });
+  check('finishing a Refinement lasso auto-refines the refine area (subject unmodified, committed area not displayed)',
+    autoLassoState.refineKind === 'mask'
+    && autoLassoState.source === subjBeforeLasso.source && autoLassoState.roi === subjBeforeLasso.roi
+    && autoLassoState.hasMask === subjBeforeLasso.hasMask
+    && autoLassoState.center.join(',') === '8,6'
+    && autoLassoState.overlayCenterAlpha === 0
+    && autoLassoState.undoDepth > undoDepthBefore && autoLassoState.runDisabled === false,
+    JSON.stringify({ subjBeforeLasso, undoDepthBefore, ...autoLassoState }));
   await page.click('#inspSegRun');
   await page.waitForFunction(() =>
     !window.__inspector.refining && window.__inspector.infoText.includes('refine done (all'),
@@ -1795,7 +1812,7 @@ try {
     hasMask: window.__inspector.session.subjectMask !== null,
     undoDisabled: document.getElementById('inspSegUndo').disabled,
   }));
-  check('Refine selection button refines the whole refine area; subject selection unmodified',
+  check('Refine selection button re-runs the whole refine area; subject selection unmodified',
     afterManualRun.source === subjBeforeLasso.source && afterManualRun.roi === subjBeforeLasso.roi
     && afterManualRun.hasMask === subjBeforeLasso.hasMask && afterManualRun.undoDisabled === false,
     JSON.stringify(afterManualRun));
@@ -1813,11 +1830,33 @@ try {
     JSON.stringify(greyed));
   await page.click('#inspRefineToolBox');
   const ovBoxRefine = await (await page.$('#inspOverlay')).boundingBox();
+  const dragEndX = ovBoxRefine.x + ovBoxRefine.width * 0.65;
+  const dragEndY = ovBoxRefine.y + ovBoxRefine.height * 0.65;
   await page.mouse.move(ovBoxRefine.x + ovBoxRefine.width * 0.35, ovBoxRefine.y + ovBoxRefine.height * 0.35);
   await page.mouse.down();
-  await page.mouse.move(ovBoxRefine.x + ovBoxRefine.width * 0.65, ovBoxRefine.y + ovBoxRefine.height * 0.65, { steps: 5 });
+  await page.mouse.move(dragEndX, dragEndY, { steps: 5 });
+  // while still dragging, the live temporary box IS drawn on the overlay
+  const midDragAlpha = await page.evaluate(({ x, y }) => {
+    const c = window.__inspector.el.overlay;
+    const ctx = c.getContext('2d');
+    const cr = c.getBoundingClientRect();
+    const dpr = c.width / cr.width;
+    const px = Math.round((x - cr.left) * dpr), py = Math.round((y - cr.top) * dpr);
+    let m = 0;
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        m = Math.max(m, ctx.getImageData(px + dx, py + dy, 1, 1).data[3]);
+      }
+    }
+    return m;
+  }, { x: dragEndX, y: dragEndY });
+  check('live refine-area box is displayed while dragging', midDragAlpha > 0,
+    `midDragAlpha=${midDragAlpha}`);
   await page.mouse.up();
-  await new Promise((r) => setTimeout(r, 400));
+  // finishing the drag auto-runs refinement on the drawn area
+  await page.waitForFunction(() =>
+    !window.__inspector.refining && window.__inspector.infoText.includes('refine done (all'),
+    { timeout: 120000 });
   const drawnState = await page.evaluate(() => ({
     source: window.__inspector.state.subjectSource,
     roi: JSON.stringify(window.__inspector.state.roi),
@@ -1830,11 +1869,54 @@ try {
     drawnState.refineKind === 'box' && drawnState.source === greyed.source && drawnState.roi === greyed.roi
     && drawnState.runDisabled === false && drawnState.refineBoxActive && drawnState.selectBoxActive,
     JSON.stringify(drawnState));
+  // ...but the committed refine box is NOT displayed as a selection afterwards:
+  // its edge has no stroke, while the subject box edge still does
+  const dispCheck = await page.evaluate(() => {
+    const insp = window.__inspector;
+    insp.drawOverlay();
+    const c = insp.el.overlay;
+    const ctx = c.getContext('2d');
+    const dpr = c.width / c.clientWidth;
+    const wrap = insp.el.imageWrap;
+    const rect = insp.fittedRect();
+    const alphaAtFrac = (fx, fy) => {
+      const px = Math.round((rect.x - wrap.scrollLeft + fx * rect.w) * dpr);
+      const py = Math.round((rect.y - wrap.scrollTop + fy * rect.h) * dpr);
+      let m = 0;
+      for (let dy = -3; dy <= 3; dy++) {
+        for (let dx = -3; dx <= 3; dx++) {
+          m = Math.max(m, ctx.getImageData(px + dx, py + dy, 1, 1).data[3]);
+        }
+      }
+      return m;
+    };
+    const rr = insp.state.refineSel.roi;
+    const sr = insp.state.roi;
+    // the view may be zoomed/scrolled here: sample whichever vertical edge
+    // (left or right) of each rect is actually on the overlay canvas
+    const edgeAlpha = (r) => {
+      for (const fx of [r.x0, r.x1]) {
+        const px = (rect.x - wrap.scrollLeft + fx * rect.w) * dpr;
+        if (px < 2 || px > c.width - 3) continue;
+        return alphaAtFrac(fx, (r.y0 + r.y1) / 2);
+      }
+      return -1;
+    };
+    return {
+      refineEdgeAlpha: edgeAlpha(rr),
+      subjectEdgeAlpha: edgeAlpha(sr),
+      refineRoi: rr, subjectRoi: sr,
+      scrollLeft: wrap.scrollLeft, rectW: rect.w, canvasW: c.width,
+    };
+  });
+  check('committed refine area is not displayed as a selection (subject box still shown)',
+    dispCheck.refineEdgeAlpha === 0 && dispCheck.subjectEdgeAlpha > 0,
+    JSON.stringify(dispCheck));
   await page.click('#inspSegRun');
   await page.waitForFunction(() =>
     !window.__inspector.refining && window.__inspector.infoText.includes('refine done (all'),
     { timeout: 120000 });
-  check('Refine selection button refines the box drawn with Refinement tools', true);
+  check('Refine selection button re-runs the box drawn with Refinement tools', true);
 
   // ---- brush-size sliders are linked across all three panels ----
   await page.evaluate(() => {
@@ -2793,7 +2875,7 @@ try {
   check('pass 2: merged result exists (4 frames, pre-refinement)', mergedBefore && mergedBefore.center > 0);
 
   // refine the subject frame from the Original tab: draw the refine area with
-  // the Refinement panel's Box tool and press Refine selection → the update must defer
+  // the Refinement panel's Box tool (finishing the drag auto-runs) → the update must defer
   await page.click('#inspModes button[data-mode="original"]');
   await new Promise((r) => setTimeout(r, 600));
   await page.evaluate(() => {
@@ -2809,8 +2891,8 @@ try {
   await page.mouse.down();
   await page.mouse.move(ovBoxRegion.x + ovBoxRegion.width * 0.8, ovBoxRegion.y + ovBoxRegion.height * 0.8, { steps: 6 });
   await page.mouse.up();
-  await page.click('#inspSegRun');
-  // that run fixes the block and queues the deferred Merged-view update (mode here is
+  // finishing the drag auto-runs refinement on the drawn area; that run
+  // fixes the block and queues the deferred Merged-view update (mode here is
   // Original, so the info line carries the deferred-update note)
   await page.waitForFunction(() =>
     window.__inspector.infoText.includes('the Merged view will update when you open it'),

@@ -507,9 +507,11 @@ alignment grids. The session then renders, on demand and per selected frame:
   or black (force 0) — the brush has a hardness slider softening the edge — and the override
   blends into the view and into subsequent merges (LK-Reloaded excepted). The collapsible
   **Select panel** (sidebar, above Robustness) holds the subject tools (Box/Lasso/SlimSAM/
-  Paint/Erase, the AF-point and clear buttons, brush size, and the box/mask color gear):
-  while collapsed they are disabled — with all three panels collapsed, image clicks/drags
-  do nothing and the cursor is the default. Overrides live on
+  Paint/Erase, the AF-point and clear buttons, brush size, and the box/mask color gear).
+  The three tool panels are mutually exclusive (exactly one panel's tools own the pointer
+  at a time; a collapsed panel's tools are disabled — with all three collapsed, image
+  clicks/drags do nothing and the cursor is the default), but the subject selection itself
+  stays active regardless of which panel is open. Overrides live on
   the frame records, so they survive reference changes within the loaded burst. The
   Alignment/Difference/Original/Warped tabs additionally interpret the effective robustness
   mask as opacity over a window-fixed grey checkerboard (the canvas holder's

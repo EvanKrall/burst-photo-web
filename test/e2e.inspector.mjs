@@ -1757,37 +1757,19 @@ try {
     { timeout: 120000 });
   check('panel Run refinement button runs on the current subject', true);
 
-  // ---- collapsed panel: auto-refine-on-selection is ignored, state kept ----
-  // finish a lasso selection with the panel collapsed: no run, subject kept;
-  // the checkbox stays checked and takes effect again once reopened
+  // ---- auto-refine checkbox is a standing opt-in across panel switches ----
+  // Panels are mutually exclusive, so a selection can only finish while the
+  // Refinement panel is closed (Select open): the checkbox (set here while
+  // collapsed, as persisted state) still triggers run-then-clear on finish.
   const undoDepthBefore = await page.evaluate(() => window.__inspector._refineUndo.length);
-  await page.click('#inspRefinePanelToggle'); // collapse
   await page.evaluate(() => {
+    const insp = window.__inspector;
+    insp.setRefinePanelOpen(false);
     const cb = document.getElementById('inspAutoRefineOnSelect');
     cb.checked = true;
     cb.dispatchEvent(new Event('change', { bubbles: true }));
-    window.__inspector._finishLasso(
-      [{ u: 0.3, v: 0.3 }, { u: 0.7, v: 0.3 }, { u: 0.7, v: 0.7 }, { u: 0.3, v: 0.7 }], 'replace');
-  });
-  await new Promise((r) => setTimeout(r, 800));
-  const collapsedAuto = await page.evaluate(() => ({
-    source: window.__inspector.state.subjectSource,
-    hasMask: window.__inspector.session.subjectMask !== null,
-    checked: document.getElementById('inspAutoRefineOnSelect').checked,
-    stateKept: window.__inspector.state.autoRefineOnSelect,
-    // a refinement run would push an Undo entry + report 'refine done'
-    // (finishing the lasso itself only writes the coverage info line)
-    undoDepth: window.__inspector._refineUndo.length,
-    ranRefinement: (window.__inspector.state.refineInfo || '').includes('refine done'),
-  }));
-  check('collapsed panel ignores auto-refine-on-selection-change (checkbox state kept, subject untouched)',
-    collapsedAuto.source === 'mask' && collapsedAuto.hasMask
-    && collapsedAuto.checked && collapsedAuto.stateKept
-    && collapsedAuto.undoDepth === undoDepthBefore && !collapsedAuto.ranRefinement,
-    JSON.stringify(collapsedAuto));
-  await page.click('#inspRefinePanelToggle'); // reopen: the kept checkbox takes effect again
-  await page.evaluate(() => {
-    window.__inspector._finishLasso(
+    insp.setSelectPanelOpen(true);
+    insp._finishLasso(
       [{ u: 0.3, v: 0.3 }, { u: 0.7, v: 0.3 }, { u: 0.7, v: 0.7 }, { u: 0.3, v: 0.7 }], 'replace');
   });
   await page.waitForFunction(() =>
@@ -1795,10 +1777,23 @@ try {
     && window.__inspector.session.subjectMask === null
     && window.__inspector.infoText.includes('refine done (all'),
     { timeout: 120000 });
-  check('reopened panel honors the kept auto-refine checkbox (refines, then clears)', true);
-
-  await page.click('#inspRefinePanelToggle'); // collapse for the rest of the run
-  await new Promise((r) => setTimeout(r, 200));
+  const standingOptIn = await page.evaluate(() => ({
+    refineOpen: window.__inspector.state.refinePanelOpen,
+    selectOpen: window.__inspector.state.selectPanelOpen,
+    undoDepth: window.__inspector._refineUndo.length,
+  }));
+  // (the waitForFunction above already proved the finish path ran: the
+  // subject is cleared only after _runRefinement completes; the grids were
+  // already refined by earlier runs, so this run may push no Undo entry)
+  check('selection finish honors the kept auto-refine checkbox with Refinement collapsed (refines, then clears)',
+    standingOptIn.refineOpen === false && standingOptIn.selectOpen === true
+    && standingOptIn.undoDepth >= undoDepthBefore,
+    JSON.stringify({ undoDepthBefore, ...standingOptIn }));
+  await page.evaluate(() => {
+    const cb = document.getElementById('inspAutoRefineOnSelect');
+    cb.checked = false;
+    cb.dispatchEvent(new Event('change', { bubbles: true }));
+  });
 
   // ---- robustness editing (Robustness tab): paint include/exclude weights ----
   // The selected frame is d_subject; its spatial weights are ~1 everywhere
@@ -1824,27 +1819,36 @@ try {
     brushHidden: document.getElementById('inspBrushWrap').hidden,
     hardHidden: document.getElementById('inspBrushHardWrap').hidden,
   }));
-  check('expanded Robustness panel shows robustness tools + include/exclude (subject tools stay in the independent Select panel; paint default: brush + hardness visible)',
-    robustUi.subjectHidden === false && robustUi.selectCollapsed === false && !robustUi.panelCollapsed && !robustUi.toolsHidden && !robustUi.includeHidden
+  check('expanded Robustness panel shows robustness tools + include/exclude (Select collapsed by exclusivity; paint default: brush + hardness visible)',
+    robustUi.subjectHidden === false && robustUi.selectCollapsed === true && !robustUi.panelCollapsed && !robustUi.toolsHidden && !robustUi.includeHidden
     && !robustUi.brushHidden && !robustUi.hardHidden,
     JSON.stringify(robustUi));
-  // Refinement↔Robustness panels are exclusive; Select is independent of both
+  // all three tool panels are mutually exclusive — opening one closes the
+  // others — but the subject selection itself stays active throughout
+  // (set a roi first: the auto-refine segment above cleared the subject)
+  await page.evaluate(() => window.__inspector.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }));
+  await new Promise((r) => setTimeout(r, 300));
+  const roiBeforeExcl = await page.evaluate(() => JSON.stringify(window.__inspector.state.roi));
+  const panelStates = () => page.evaluate(() => ({
+    robust: window.__inspector.state.robustPanelOpen,
+    refine: window.__inspector.state.refinePanelOpen,
+    select: window.__inspector.state.selectPanelOpen,
+    roi: JSON.stringify(window.__inspector.state.roi),
+    hasSubject: window.__inspector.currentSubject() != null,
+  }));
+  await page.evaluate(() => window.__inspector.setSelectPanelOpen(true));
+  const excl0 = await panelStates();
   await page.evaluate(() => window.__inspector.setRefinePanelOpen(true));
-  const excl1 = await page.evaluate(() => ({
-    robust: window.__inspector.state.robustPanelOpen,
-    refine: window.__inspector.state.refinePanelOpen,
-    select: window.__inspector.state.selectPanelOpen,
-  }));
+  const excl1 = await panelStates();
   await page.evaluate(() => window.__inspector.setRobustPanelOpen(true));
-  const excl2 = await page.evaluate(() => ({
-    robust: window.__inspector.state.robustPanelOpen,
-    refine: window.__inspector.state.refinePanelOpen,
-    select: window.__inspector.state.selectPanelOpen,
-  }));
-  check('Refinement↔Robustness panels are exclusive; Select stays open independently',
-    excl1.robust === false && excl1.refine === true && excl1.select === true
-    && excl2.robust === true && excl2.refine === false && excl2.select === true,
-    JSON.stringify({ excl1, excl2 }));
+  const excl2 = await panelStates();
+  check('tool panels are mutually exclusive (opening one closes the others); subject selection stays active',
+    excl0.select === true && excl0.robust === false && excl0.refine === false
+    && excl1.refine === true && excl1.robust === false && excl1.select === false
+    && excl2.robust === true && excl2.refine === false && excl2.select === false
+    && excl1.roi === roiBeforeExcl && excl2.roi === roiBeforeExcl
+    && excl1.hasSubject && excl2.hasSubject,
+    JSON.stringify({ excl0, excl1, excl2 }));
   const maskLum = () => page.evaluate(() => {
     const c = window.__inspector.el.canvas;
     const ctx = c.getContext('2d');
@@ -1909,7 +1913,7 @@ try {
     && ovState.centerStrength > 0.9 && ovState.centerValue > 0.9,
     `lum=${JSON.stringify(lumIncluded)} ov=${JSON.stringify(ovState)}`);
   await page.evaluate(() => {
-    window.__inspector.setRobustPanelOpen(false); // collapsed: the (open) Select tools own the pointer again
+    window.__inspector.setRobustPanelOpen(false); // collapsed: no panel owns the pointer (Select was closed by exclusivity)
     window.__inspector.setMode('alignment');
   });
   await page.waitForFunction(() =>

@@ -237,10 +237,10 @@ export class InspectorUI {
       renderedInfo: '',
       refineInfo: null, // manual refinement progress/result (survives re-renders)
       // Refinement panel expanded (persisted, default closed): panel-open IS
-      // refinement mode — option changes/subject changes auto-rerun, and with
-      // the Box tool a click inside the subject seeds a run. Collapsing
-      // disables all refinement automation (incl. autoRefineOnSelect, whose
-      // checkbox state is kept untouched).
+      // refinement mode — option changes/subject changes auto-rerun, and a
+      // click inside the subject seeds a run. Collapsing disables the
+      // panel-open automation (the autoRefineOnSelect checkbox remains a
+      // standing opt-in — see _subjectSelectionFinished).
       refinePanelOpen: (() => {
         try { return localStorage.getItem('bpw.refinePanelOpen') === '1'; } catch { return false; }
       })(),
@@ -253,9 +253,10 @@ export class InspectorUI {
       // Select panel expanded (persisted, default closed): expanded =
       // subject-selection tools own the pointer (box/lasso/SlimSAM/paint/
       // erase + AF/clear/colors in the panel); collapsed disables them
-      // entirely (no subject edits, no hover previews). Independent of the
-      // Refinement↔Robustness exclusivity: selection feeds refinement, and
-      // the panel's brush-size slider also serves the robustness brush.
+      // entirely (no subject edits, no hover previews). Mutually exclusive
+      // with Refinement/Robustness (exactly one panel's tools own the
+      // pointer); collapsing/closing it never clears the subject selection
+      // itself, which stays active for scoring/refinement/crop.
       selectPanelOpen: (() => {
         try { return localStorage.getItem('bpw.selectPanelOpen') === '1'; } catch { return false; }
       })(),
@@ -371,10 +372,19 @@ export class InspectorUI {
     this.thumbs = new Map(); // idx -> ImageBitmap-ish {rgba, width, height}
     this.afRoi = null; // AF-area-derived subject area from the reference frame (via main.js)
 
-    // tool panels are exclusive: if both were persisted open, refinement wins
-    if (this.state.refinePanelOpen && this.state.robustPanelOpen) {
-      this.state.robustPanelOpen = false;
-      try { localStorage.setItem('bpw.robustPanelOpen', '0'); } catch { /* ignore */ }
+    // tool panels are mutually exclusive: if several were persisted open,
+    // Refinement wins over Robustness wins over Select
+    {
+      const closePersisted = (key, lsKey) => {
+        this.state[key] = false;
+        try { localStorage.setItem(lsKey, '0'); } catch { /* ignore */ }
+      };
+      if (this.state.refinePanelOpen) {
+        if (this.state.robustPanelOpen) closePersisted('robustPanelOpen', 'bpw.robustPanelOpen');
+        if (this.state.selectPanelOpen) closePersisted('selectPanelOpen', 'bpw.selectPanelOpen');
+      } else if (this.state.robustPanelOpen && this.state.selectPanelOpen) {
+        closePersisted('selectPanelOpen', 'bpw.selectPanelOpen');
+      }
     }
     this.buildFrameList();
     this.bindEvents();
@@ -1748,9 +1758,11 @@ export class InspectorUI {
     return true;
   }
 
-  /** Click-to-seed refinement is active: panel expanded with the Box tool. */
+  /** Click-to-seed refinement is active while the Refinement panel is open
+   *  (mutual exclusivity means no Select tool competes for the click; the
+   *  retained subject tool is irrelevant). */
   _refineClickActive() {
-    return this.state.refinePanelOpen && this.state.subjectTool === 'box';
+    return this.state.refinePanelOpen;
   }
 
   /** Reflect state.refinePanelOpen in the panel DOM (class + toggle glyph/aria). */
@@ -1764,9 +1776,11 @@ export class InspectorUI {
   /**
    * Expand/collapse the refinement panel (persisted). Expanded = refinement
    * mode: opening runs the refinement on the current subject right away.
-   * Collapsing disables all refinement automation (click-to-seed, auto-reruns,
-   * and the auto-refine-on-selection checkbox — whose state is kept), drops
-   * any queued auto-run, and leaves a Before preview back to the refined grids.
+   * Collapsing disables click-to-seed and the panel-open auto-reruns (the
+   * auto-refine-on-selection checkbox is a standing opt-in — see
+   * _subjectSelectionFinished), drops any queued auto-run, and leaves a
+   * Before preview back to the refined grids. The subject selection itself
+   * is untouched either way.
    */
   setRefinePanelOpen(open) {
     open = !!open;
@@ -1774,7 +1788,8 @@ export class InspectorUI {
     this.state.refinePanelOpen = open;
     try { localStorage.setItem('bpw.refinePanelOpen', open ? '1' : '0'); } catch { /* ignore */ }
     this._syncRefinePanel();
-    if (open && this.state.robustPanelOpen) this.setRobustPanelOpen(false); // one tool panel at a time
+    if (open && this.state.robustPanelOpen) this.setRobustPanelOpen(false); // mutually exclusive tool panels
+    if (open && this.state.selectPanelOpen) this.setSelectPanelOpen(false);
     if (open) {
       this.scheduleAutoRefine(50); // opening the panel refines immediately
     } else {
@@ -1824,13 +1839,17 @@ export class InspectorUI {
    * refinement on it now and clear the subject/mask afterwards.
    */
   _subjectSelectionFinished() {
-    // ignored while the panel is collapsed (checkbox state kept as-is)
-    if (!this.state.autoRefineOnSelect || !this.state.refinePanelOpen || this.aborted) return;
+    // Standing opt-in: panels are mutually exclusive, so a selection can
+    // only finish while the Refinement panel is CLOSED (Select open) —
+    // gating on panel-open would make the checkbox unreachable. The
+    // checkbox itself (set in the Refinement panel, persisted) is the
+    // gate; panel-open automation stays panel-gated (scheduleAutoRefine).
+    if (!this.state.autoRefineOnSelect || this.aborted) return;
     void this._autoRefineOnFinish();
   }
 
   async _autoRefineOnFinish() {
-    if (!this.state.autoRefineOnSelect || !this.state.refinePanelOpen || this.aborted) return;
+    if (!this.state.autoRefineOnSelect || this.aborted) return;
     if (this.refining) { this._finishAutoPending = true; return; }
     // supersede any debounced panel auto-run queued by the same edit
     if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
@@ -2071,16 +2090,22 @@ export class InspectorUI {
   }
 
   /** Expand/collapse the Select panel (persisted; expanded = subject tools
-   *  own the pointer). Independent of Refinement/Robustness: it neither
-   *  closes nor is closed by them (Robustness still takes pointer
-   *  precedence while its panel is open; Refine click-to-seed needs the
-   *  retained Box tool). Collapsing drops any SlimSAM hover preview. */
+   *  own the pointer). Mutually exclusive with Refinement/Robustness:
+   *  opening it closes them (the subject SELECTION itself is untouched —
+   *  it stays active for scoring/refinement/crop while other panels are
+   *  open). Collapsing drops any SlimSAM hover preview. */
   setSelectPanelOpen(open) {
     open = !!open;
     if (open === this.state.selectPanelOpen) { this._syncSelectPanel(); return; }
     this.state.selectPanelOpen = open;
     try { localStorage.setItem('bpw.selectPanelOpen', open ? '1' : '0'); } catch { /* ignore */ }
     this._syncSelectPanel();
+    if (open) {
+      // mutually exclusive with the other tool panels: exactly one panel's
+      // tools own the pointer at a time (which tool is active stays unambiguous)
+      if (this.state.robustPanelOpen) this.setRobustPanelOpen(false);
+      if (this.state.refinePanelOpen) this.setRefinePanelOpen(false);
+    }
     if (!open) this._clearSegPreview();
     this.refreshToolbar();
     this.refreshStatsText();
@@ -2338,7 +2363,8 @@ export class InspectorUI {
     this.state.robustPanelOpen = open;
     try { localStorage.setItem('bpw.robustPanelOpen', open ? '1' : '0'); } catch { /* ignore */ }
     this._syncRobustPanel();
-    if (open && this.state.refinePanelOpen) this.setRefinePanelOpen(false); // one tool panel at a time
+    if (open && this.state.refinePanelOpen) this.setRefinePanelOpen(false); // mutually exclusive tool panels
+    if (open && this.state.selectPanelOpen) this.setSelectPanelOpen(false);
     if (!open) this._clearSegPreview(); // a robustness SlimSAM preview ends with the panel
     this.refreshToolbar();
     this.refreshStatsText();

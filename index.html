@@ -185,9 +185,10 @@
     /* collapsible tool panels under the frame list (select, robustness, refinement):
        sliders stacked, actions row. Expanded = that panel's tools own the
        pointer; collapsed = its tools are disabled (all three collapsed and
-       image clicks/drags do nothing). Refinement↔Robustness are exclusive;
-       Select is independent (selection feeds refinement; its brush-size
-       slider also serves the robustness brush). */
+       image clicks/drags do nothing). All three panels are mutually
+       exclusive — exactly one panel's tools own the pointer at a time —
+       but the subject SELECTION itself stays active regardless of which
+       panel is open (scoring/refinement/crop keep using it). */
     #inspSelectPanel, #inspRefinePanel, #inspRobustPanel {
       flex: none; border-top: 1px solid #22272e; background: #101317;
       padding: 0.5rem 0.6rem 0.6rem; display: flex; flex-direction: column; gap: 0.4rem;
@@ -595,7 +596,7 @@
               </span>
               <label class="insp-ctl" id="inspRefineAllWrap" title="Refine every comparison frame — each frame's solve runs independently against its own seed flow (selected frame first)">
                 <input type="checkbox" id="inspRefineAll" checked>all frames</label>
-              <label class="insp-ctl" title="When checked (and the panel is expanded), finishing a selection (box drag, lasso, paint/erase stroke, or SlimSAM click) immediately runs the refinement on it and then clears the subject/mask, ready for the next region. Ignored while the panel is collapsed; the checkbox state is kept">
+              <label class="insp-ctl" title="When checked, finishing a selection in the Select panel (box drag, lasso, paint/erase stroke, or SlimSAM click) immediately runs the refinement on it and then clears the subject/mask, ready for the next region. Standing opt-in: panels are mutually exclusive, so selections finish while this panel is closed — uncheck to turn it off">
                 <input type="checkbox" id="inspAutoRefineOnSelect">refine automatically when selection changes</label>
               <div class="insp-refine-actions">
                 <button id="inspSegRun" title="Run the segment-aware refinement on the current subject now (auto-seeded; selected frame first, then the rest when “all frames” is checked)">Run refinement</button>

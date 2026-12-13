@@ -610,7 +610,7 @@
               <label class="insp-ctl" id="inspRefineAllWrap" title="Refine every comparison frame — each frame's solve runs independently against its own seed flow (selected frame first)">
                 <input type="checkbox" id="inspRefineAll" checked>all frames</label>
               <div class="insp-refine-actions">
-                <button id="inspSegRun" title="Refine the whole selected area now (auto-seeded multi-hypothesis solve on the current subject; selected frame first, then the rest when “all frames” is checked) — greyed out when there is no selection (draw one with the tools above or in the Select panel)">Refine selection</button>
+                <button id="inspSegRun" title="Refine the whole area drawn with the tools above (auto-seeded multi-hypothesis solve; selected frame first, then the rest when “all frames” is checked) — greyed out when no refine area is drawn. The subject selection is never modified by refining">Refine selection</button>
                 <button id="inspSegUndo" disabled title="Undo the last refinement (restores the previous alignment grids)">Undo</button>
                 <span class="seg small" id="inspSegBeforeAfterSeg" title="Preview the alignment before or after the most recent refinement (the highlighted side is the one currently shown; the Merged view patches in the changed region to match — the refined grids are kept)">
                   <button id="inspSegBefore" disabled title="Show the alignment before the most recent refinement">Before</button><button id="inspSegAfter" class="active" disabled title="Show the alignment after the most recent refinement">After</button>

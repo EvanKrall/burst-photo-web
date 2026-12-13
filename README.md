@@ -529,17 +529,17 @@ alignment grids. The session then renders, on demand and per selected frame:
   frame selection.
 
 **Manual refinement** (the collapsible **Refinement panel** in the sidebar):
-segment-aware re-alignment of the *current subject* — segmentation and
-refinement are separate steps, so the subject is whatever is currently set
-(the SlimSAM mask, a lasso/painted mask, or a dragged/AF box), and refinement
-never changes it. The panel carries its own clone of the selection tools
-(Box/Lasso/SlimSAM/Paint/Erase, editing that same shared subject) and a
-**Refine selection** button that refines the whole selected area on demand
-(greyed out when there is no selection; a Box click inside the selection
-instead seeds a biased run). Entering the panel and slider changes also
-re-run automatically (debounced), with the selected frame solved first so
-the preview updates immediately, and *all frames* on by default. Finishing
-a selection no longer triggers a run by itself. The subject's motion mode is chosen by
+segment-aware re-alignment of a *refine area* — deliberately separate from
+the subject selection (which it never modifies: scoring/crop keep using the
+subject). The panel carries its own clone of the selection tools
+(Box/Lasso/SlimSAM/Paint/Erase) that draw/edit that refine area, and a
+**Refine selection** button that refines the whole area on demand (greyed
+out when no refine area is drawn; a Box click inside the area instead seeds
+a biased run, and with no refine area a Box click inside the subject seeds
+a run on the subject read-only). Slider changes also re-run automatically
+(debounced) on the current refine area, with the selected frame solved
+first so the preview updates immediately, and *all frames* on by default.
+Finishing a selection triggers no run by itself. The subject's motion mode is chosen by
 multi-hypothesis scoring (the core-median fit, texture-confident
 seed-search votes from strong core tiles, and — if you click inside the
 subject — that tile's seed as a preferred hypothesis; each hypothesis is

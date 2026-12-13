@@ -243,10 +243,10 @@ export class InspectorUI {
       renderedInfo: '',
       refineInfo: null, // manual refinement progress/result (survives re-renders)
       // Refinement panel expanded (persisted, default closed): panel-open IS
-      // refinement mode — opening and slider changes auto-rerun, a Box click
-      // inside the subject seeds a run, and the panel's own tools edit the
-      // subject selection for the (manual) Refine selection button. Subject
-      // changes themselves never auto-run.
+      // refinement mode — slider changes auto-rerun, a Box click inside the
+      // refine area seeds a run, and the panel's own tools edit the REFINE
+      // AREA (see refineSel below), never the subject selection.
+      refineSel: null, // the Refinement panel's own refine area: {kind:'box', roi} | {kind:'mask', seg} | null — deliberately separate from the subject selection (session.subjectMask/state.roi), which refine tools must not modify
       refinePanelOpen: (() => {
         try { return localStorage.getItem('bpw.refinePanelOpen') === '1'; } catch { return false; }
       })(),
@@ -840,10 +840,10 @@ export class InspectorUI {
       } else if (robust) {
         drag = { startX: pos.x, startY: pos.y, isRoi: false, liveRect: null, inside, modOp, robustBox: robust.tool === 'box' };
       } else if (select && (tool === 'paint' || tool === 'erase')) {
-        const started = this._beginBrushStroke(u, v, modOp === 'subtract');
+        const started = this._beginBrushStroke(u, v, modOp === 'subtract', !!select.viaRefine);
         drag = { startX: pos.x, startY: pos.y, inside, brush: started, modOp };
       } else if (select && tool === 'lasso') {
-        drag = { startX: pos.x, startY: pos.y, inside: true, lasso: true, modOp };
+        drag = { startX: pos.x, startY: pos.y, inside: true, lasso: true, viaRefine: !!select.viaRefine, modOp };
         this._lassoPoints = [{ u, v }];
       } else {
         // Generic press: a subject Box/SlimSAM drag while a subject-editing
@@ -933,10 +933,11 @@ export class InspectorUI {
         const pts = this._lassoPoints;
         const lassoOp = drag.modOp ?? 'replace';
         const robustLasso = !!drag.robustLasso;
+        const lassoRefine = !!drag.viaRefine;
         this._lassoPoints = null;
         if (pts && pts.length > 2) {
           drag = null;
-          if (robustLasso) this._finishRobustLasso(pts); else this._finishLasso(pts, lassoOp);
+          if (robustLasso) this._finishRobustLasso(pts); else this._finishLasso(pts, lassoOp, lassoRefine);
           this.drawOverlay();
           return;
         }
@@ -954,12 +955,20 @@ export class InspectorUI {
           if (live && !roiIsDegenerate(live)) this._applyRobustRect(live);
           return;
         }
-        if (!this._subjectEditCtl()) return; // drags edit the subject only via Select/Refinement tools
-        // finished a subject-area drag; ignore degenerate rects (>4 px but still tiny).
+        const ctl = this._subjectEditCtl();
+        if (!ctl) return; // drags edit a selection only via Select/Refinement tools
+        // finished a selection-area drag; ignore degenerate rects (>4 px but still tiny).
         // Shift/Alt at drag start made it an add/subtract edit instead of a new box.
+        // Via Refinement the edit lands on the refine AREA (subject untouched).
         if (live && !roiIsDegenerate(live)) {
-          if (modOp === 'add' || modOp === 'subtract') this._applyBoxOp(live, modOp);
-          else this.setRoi(live);
+          if (modOp === 'add' || modOp === 'subtract') {
+            if (ctl.viaRefine) this._refineBoxOp(live, modOp);
+            else this._applyBoxOp(live, modOp);
+          } else if (ctl.viaRefine) {
+            this._setRefineBox(live);
+          } else {
+            this.setRoi(live);
+          }
         }
         return;
       }
@@ -991,19 +1000,26 @@ export class InspectorUI {
         }
         return;
       }
-      if (this._subjectEditCtl()?.tool === 'slimsam') {
+      const editCtl = this._subjectEditCtl();
+      if (editCtl?.tool === 'slimsam') {
         // apply the fresh hover preview instantly when it matches the click (replace only;
-        // add/subtract go through segmentAt's combine path)
+        // add/subtract go through segmentAt's combine path). Via Refinement
+        // the segment becomes the refine area, not the subject mask.
         if (modOp === 'replace' && this._segPreviewSeg && this._segPreviewPos
           && Math.hypot(u - this._segPreviewPos.u, v - this._segPreviewPos.v) < 0.01) {
           const seg = this._segPreviewSeg;
           this._clearSegPreview();
-          this.applySubjectMask(seg);
-          this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
+          if (editCtl.viaRefine) {
+            this._setRefineMask(seg);
+            this.state.refineInfo = `refine area mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
+          } else {
+            this.applySubjectMask(seg);
+            this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
+          }
           this.refreshStatsText();
           return;
         }
-        this.segmentAt(u, v, modOp);
+        this.segmentAt(u, v, modOp, !!editCtl.viaRefine);
         return;
       }
       if (this._refineClickActive()) {
@@ -1761,10 +1777,20 @@ export class InspectorUI {
     return this.state.refinePanelOpen && this.state.subjectTool === 'box';
   }
 
+  /** The Refinement panel's refine area as a subject-shaped object for
+   *  refineSegmented ({kind:'mask',mask}|{kind:'box',roi}), or null. */
+  _refineAreaSubject() {
+    const r = this.state.refineSel;
+    if (!r) return null;
+    return r.kind === 'mask'
+      ? { kind: 'mask', mask: r.seg, label: 'refine area' }
+      : { kind: 'box', roi: { ...r.roi }, label: 'refine area' };
+  }
+
   /** "Refine selection" button state: greyed out while a refinement is
-   *  running or when there is no selection to refine. */
+   *  running or when there is no refine area to run on. */
   _syncRunButton() {
-    if (this.el.segRun) this.el.segRun.disabled = this.refining || !this.currentSubject();
+    if (this.el.segRun) this.el.segRun.disabled = this.refining || !this._refineAreaSubject();
   }
 
   /** Reflect state.refinePanelOpen in the panel DOM (class + toggle glyph/aria). */
@@ -1777,10 +1803,12 @@ export class InspectorUI {
 
   /**
    * Expand/collapse the refinement panel (persisted). Expanded = refinement
-   * mode: opening runs the refinement on the current subject right away.
-   * Collapsing disables click-to-seed and the panel-open auto-reruns, drops
-   * any queued auto-run, and leaves a Before preview back to the refined
-   * grids. The subject selection itself is untouched either way.
+   * mode: the panel's tools draw the refine area and runs are manual
+   * (Refine selection button / Box click-seed; slider changes still
+   * auto-rerun on the current refine area). Opening alone does not run.
+   * Collapsing disables click-to-seed and queued auto-runs, and leaves a
+   * Before preview back to the refined grids. Neither the subject
+   * selection nor the refine area is touched by panel switches.
    */
   setRefinePanelOpen(open) {
     open = !!open;
@@ -1790,9 +1818,7 @@ export class InspectorUI {
     this._syncRefinePanel();
     if (open && this.state.robustPanelOpen) this.setRobustPanelOpen(false); // mutually exclusive tool panels
     if (open && this.state.selectPanelOpen) this.setSelectPanelOpen(false);
-    if (open) {
-      this.scheduleAutoRefine(50); // opening the panel refines immediately
-    } else {
+    if (!open) {
       if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
       this._segAutoPending = false;
       if (this._refineBefore) this._restoreRefinedState(true); // back to the refined grids (+ Merged patch)
@@ -2043,10 +2069,11 @@ export class InspectorUI {
     this.drawOverlay();
   }
 
-  /** Active subject-editing context, or null: the Select panel (its tools)
-   *  OR the Refinement panel (its cloned tools) — both edit the one shared
-   *  subject selection, gated by mutual exclusivity so exactly one context
-   *  is ever live. Null while Robustness is open or all panels collapsed. */
+  /** Active selection-editing context, or null: the Select panel (tools
+   *  edit the subject selection) OR the Refinement panel (its cloned tools
+   *  edit the separate refine area — viaRefine distinguishes), gated by
+   *  mutual exclusivity so exactly one context is ever live. Null while
+   *  Robustness is open or all panels collapsed. */
   _subjectEditCtl() {
     if (!this.state.selectPanelOpen && !this.state.refinePanelOpen) return null;
     return { tool: this.state.subjectTool, viaRefine: this.state.refinePanelOpen };
@@ -2235,6 +2262,73 @@ export class InspectorUI {
     this._applyMaskEditResult(base, op === 'subtract' ? 'box subtracted from subject mask' : 'box added to subject mask');
   }
 
+  // ---- refine area (Refinement panel tools) ----
+  // The refine area is deliberately separate from the subject selection:
+  // these helpers mirror the subject edit helpers above but read/write
+  // state.refineSel ONLY, so painting/selecting in the Refinement panel
+  // never modifies the subject (scores/crop keep using the subject).
+
+  _setRefineBox(roi) {
+    this.state.refineSel = roi ? { kind: 'box', roi: { ...roi } } : null;
+    this._alphaCache = null;
+    this._syncRunButton();
+    this.drawOverlay();
+    this.refreshStatsText();
+  }
+
+  _setRefineMask(seg) {
+    this.state.refineSel = { kind: 'mask', seg };
+    this._alphaCache = null;
+    this._syncRunButton();
+    this.drawOverlay();
+    this.refreshStatsText();
+  }
+
+  /** Refine-area analogue of _editableMaskBase. */
+  _refineMaskBase(op) {
+    const r = this.state.refineSel;
+    if (r?.kind === 'mask') return r.seg;
+    if (r?.kind === 'box') {
+      const seg = this._blankMask();
+      this._fillMaskRect(seg, r.roi, 1);
+      this._recomputeMaskStats(seg);
+      return seg;
+    }
+    if (op === 'subtract') {
+      this.state.refineInfo = 'nothing to subtract from — draw a refine area first.';
+      this.refreshStatsText();
+      return null;
+    }
+    return this._blankMask();
+  }
+
+  /** Refine-area analogue of _applyMaskEditResult. */
+  _applyRefineMaskEditResult(seg, label, emptyLabel = 'refine area emptied.') {
+    const covered = this._recomputeMaskStats(seg);
+    if (!covered) {
+      this.state.refineSel = null;
+      this._alphaCache = null;
+      this.state.refineInfo = emptyLabel;
+      this._syncRunButton();
+      this.refreshStatsText();
+      this.drawOverlay();
+      return false;
+    }
+    this._setRefineMask(seg);
+    this.state.refineInfo = `${label}: coverage ${(seg.coverage * 100).toFixed(1)}%`;
+    this.refreshStatsText();
+    return true;
+  }
+
+  /** Apply a box-rectangle add/subtract edit to the refine area. */
+  _refineBoxOp(rect, op) {
+    const base = this._refineMaskBase(op);
+    if (!base) return;
+    this._fillMaskRect(base, rect, op === 'subtract' ? 0 : 1);
+    base.score = null;
+    this._applyRefineMaskEditResult(base, op === 'subtract' ? 'box subtracted from refine area' : 'box added to refine area');
+  }
+
   /** Scanline-fill a lasso outline (frame fractions, auto-closed) into a 0/1 plane. */
   _rasterizePolygon(data, mw, mh, points) {
     const px = points.map((p) => [p.u * mw, p.v * mh]);
@@ -2254,11 +2348,16 @@ export class InspectorUI {
     }
   }
 
-  /** Begin a paint/erase stroke at frame fraction (u,v); false when not applicable. */
-  _beginBrushStroke(u, v, erase) {
-    let seg = this.session.subjectMask;
+  /** Begin a paint/erase stroke at frame fraction (u,v); false when not
+   *  applicable. refine=true targets the Refinement panel's refine area
+   *  instead of the subject mask. */
+  _beginBrushStroke(u, v, erase, refine = false) {
+    const r = this.state.refineSel;
+    let seg = refine ? (r?.kind === 'mask' ? r.seg : null) : this.session.subjectMask;
     if (erase && !seg) {
-      this.state.refineInfo = 'eraser: no subject mask to erase — paint, lasso, or segment one first.';
+      this.state.refineInfo = refine
+        ? 'eraser: no refine-area mask to erase — paint, lasso, or segment one first.'
+        : 'eraser: no subject mask to erase — paint, lasso, or segment one first.';
       this.refreshStatsText();
       return false;
     }
@@ -2267,7 +2366,7 @@ export class InspectorUI {
     const src = seg.mask ?? seg.data;
     const alpha = new Float32Array(mw * mh);
     for (let i = 0; i < alpha.length; i++) alpha[i] = src[i] ? 1 : 0;
-    this._brushStroke = { erase, alpha, mw, mh, seg, points: [{ u, v }], lastU: u, lastV: v };
+    this._brushStroke = { erase, alpha, mw, mh, seg, refine, points: [{ u, v }], lastU: u, lastV: v };
     this._stampBrush(alpha, mw, mh, u, v, erase);
     return true;
   }
@@ -2297,9 +2396,15 @@ export class InspectorUI {
     const data = seg.mask ?? seg.data;
     for (let i = 0; i < data.length; i++) data[i] = st.alpha[i] >= 0.5 ? 1 : 0;
     seg.score = null; // hand-edited: any model score no longer describes it
-    this._applyMaskEditResult(seg,
-      `subject mask ${st.erase ? 'erased' : 'painted'}`,
-      'mask erased completely — subject cleared.');
+    if (st.refine) {
+      this._applyRefineMaskEditResult(seg,
+        `refine area ${st.erase ? 'erased' : 'painted'}`,
+        'refine area erased completely.');
+    } else {
+      this._applyMaskEditResult(seg,
+        `subject mask ${st.erase ? 'erased' : 'painted'}`,
+        'mask erased completely — subject cleared.');
+    }
   }
 
   // ---------------------------------------------------------- robustness editing
@@ -2552,7 +2657,7 @@ export class InspectorUI {
    * makes a new mask subject; 'add' unions the outline into the current
    * subject; 'subtract' cuts it out (Shift/Alt at drag start).
    */
-  _finishLasso(points, op = 'replace') {
+  _finishLasso(points, op = 'replace', refine = false) {
     this._lassoPoints = null;
     if (!points || points.length < 3) return false;
     if (op === 'replace') {
@@ -2565,16 +2670,20 @@ export class InspectorUI {
         return false;
       }
       seg.score = null;
-      return this._applyMaskEditResult(seg, 'lasso mask');
+      return refine
+        ? this._applyRefineMaskEditResult(seg, 'refine area lasso')
+        : this._applyMaskEditResult(seg, 'lasso mask');
     }
-    const base = this._editableMaskBase(op);
+    const base = refine ? this._refineMaskBase(op) : this._editableMaskBase(op);
     if (!base) return false;
     const poly = { mask: new Uint8Array(base.width * base.height), width: base.width, height: base.height };
     this._rasterizePolygon(poly.mask, poly.width, poly.height, points);
     this._combineMaskInto(base, poly, op);
     base.score = null;
-    return this._applyMaskEditResult(base,
-      op === 'subtract' ? 'lasso subtracted from subject mask' : 'lasso added to subject mask');
+    const what = refine ? 'refine area' : 'subject mask';
+    return refine
+      ? this._applyRefineMaskEditResult(base, op === 'subtract' ? `lasso subtracted from ${what}` : `lasso added to ${what}`)
+      : this._applyMaskEditResult(base, op === 'subtract' ? `lasso subtracted from ${what}` : `lasso added to ${what}`);
   }
 
   /** Cached SlimSAM image encode of the reference frame (one per session/ref). */
@@ -2670,7 +2779,9 @@ export class InspectorUI {
    * parameter), cached per subject/params/grid geometry.
    */
   _subjectAlphaGrid() {
-    const subject = this.currentSubject();
+    // band around the area actually being refined (refine area while the
+    // Refinement panel is open, else the subject)
+    const subject = (this.state.refinePanelOpen ? this._refineAreaSubject() : null) || this.currentSubject();
     if (!subject) return null;
     const ti = this.session.tileInfo;
     const subjKey = subject.kind === 'mask'
@@ -2728,7 +2839,7 @@ export class InspectorUI {
    * reference frame. op 'replace' (default) makes it the subject; 'add'
    * unions it into the current subject; 'subtract' cuts it out (Shift/Alt).
    */
-  async segmentAt(u, v, op = 'replace') {
+  async segmentAt(u, v, op = 'replace', refine = false) {
     if (this._segmenting || this.aborted) return;
     this._clearSegPreview(); // the click supersedes any hover preview
     this._segmenting = true;
@@ -2741,21 +2852,31 @@ export class InspectorUI {
       const seg = handle ? await this._decodePromptLocked(handle, { cx: u, cy: v, box }) : null;
       if (this.aborted || runId !== this._segmentRun) return;
       if (!seg) {
-        this.state.refineInfo = 'segmentation failed — keeping the current subject';
+        this.state.refineInfo = refine
+          ? 'segmentation failed — keeping the current refine area'
+          : 'segmentation failed — keeping the current subject';
         this.refreshStatsText();
         return;
       }
       if (op === 'replace') {
-        this.applySubjectMask(seg);
-        this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
+        if (refine) {
+          this._setRefineMask(seg);
+        } else {
+          this.applySubjectMask(seg);
+        }
+        this.state.refineInfo = refine
+          ? `refine area mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`
+          : `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
         this.refreshStatsText();
       } else {
-        const base = this._editableMaskBase(op);
+        const base = refine ? this._refineMaskBase(op) : this._editableMaskBase(op);
         if (!base) return;
         this._combineMaskInto(base, seg, op);
         base.score = null;
-        this._applyMaskEditResult(base,
-          op === 'subtract' ? 'segment subtracted from subject mask' : 'segment added to subject mask');
+        const what = refine ? 'refine area' : 'subject mask';
+        const label = op === 'subtract' ? `segment subtracted from ${what}` : `segment added to ${what}`;
+        if (refine) this._applyRefineMaskEditResult(base, label);
+        else this._applyMaskEditResult(base, label);
       }
     } catch (err) {
       console.warn('click-to-segment failed:', err);
@@ -2891,8 +3012,8 @@ export class InspectorUI {
   /**
    * Shared refinement run. clickTile = {tileX,tileY} for a manual click (its
    * seed becomes a preferred hypothesis) or null for an automatic run
-   * (multi-hypothesis auto-seed; triggered on opening the panel and on any
-   * settings/subject change while it is open). The selected frame is refined first so the
+   * (multi-hypothesis auto-seed; the Refine selection button / slider
+   * changes on the current refine area). The selected frame is refined first so the
    * preview updates before the remaining frames follow.
    */
   async _runRefinement(clickTile, { coalesceAuto = true } = {}) {
@@ -2909,10 +3030,13 @@ export class InspectorUI {
       }
       return;
     }
-    const subject = this.currentSubject();
+    // Runs target the Refinement panel's refine area; a click-seed with no
+    // refine area falls back to the subject selection (read-only — the
+    // subject itself is never modified by refinement).
+    const subject = this._refineAreaSubject() || (clickTile ? this.currentSubject() : null);
     if (!subject) {
       if (clickTile) {
-        this.state.refineInfo = 'no subject set — draw a box or use Lasso/SlimSAM/Paint first (refinement re-aligns the current subject).';
+        this.state.refineInfo = 'no refine area — draw one with the Refinement panel tools (or set a subject in Select and click inside it).';
         this.refreshStatsText();
       }
       return;
@@ -3366,10 +3490,22 @@ export class InspectorUI {
     // rectOverride is the prospective-zoom rect during gesture/wheel previews
     const rect = rectOverride || { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
 
-    // subject mask fill (when the mask is the effective subject): translucent
-    // tint over the segmented subject, under the bbox stroke below
-    if (this.subjectIsMask() && this.state.maskColor !== 'hide' && !liveRect) {
-      const tint = this._maskTintCanvas();
+    // Displayed selection: while the Refinement panel is open that is the
+    // REFINE AREA (its mask tint / box below); the subject selection shows
+    // only as fallback context when no refine area exists yet. Otherwise
+    // the subject itself.
+    const rSel = this.state.refinePanelOpen ? this.state.refineSel : null;
+    const dispMaskSeg = rSel
+      ? (rSel.kind === 'mask' ? rSel.seg : null)
+      : (this.subjectIsMask() ? this.session.subjectMask : null);
+    const dispRoi = rSel
+      ? (rSel.kind === 'mask' ? rSel.seg.bbox : rSel.roi)
+      : this.state.roi;
+
+    // mask fill (when the displayed selection is a mask): translucent tint
+    // over the segmented area, under the bbox stroke below
+    if (dispMaskSeg && this.state.maskColor !== 'hide' && !liveRect) {
+      const tint = this._tintCanvasFor(dispMaskSeg);
       if (tint) {
         ctx.save();
         ctx.globalAlpha = 0.45;
@@ -3422,9 +3558,9 @@ export class InspectorUI {
       }
     }
 
-    // committed subject area: box boundary only (color from the toolbar setting), no
+    // committed displayed area: box boundary only (color from the toolbar setting), no
     // darkened surround — the photo views must stay readable inside and outside the box
-    const roi = this.state.roi;
+    const roi = dispRoi && dispRoi.x1 > dispRoi.x0 && dispRoi.y1 > dispRoi.y0 ? dispRoi : null;
     const boxColor = this.el.roiColor.value || 'white';
     if (roi && !liveRect) {
       const x0 = rect.x + roi.x0 * rect.w, y0 = rect.y + roi.y0 * rect.h;
@@ -4086,7 +4222,7 @@ export class InspectorUI {
             ? `ROBUSTNESS SLIMSAM: click to set the segmented object ${robustTarget} on this frame`
             : `ROBUSTNESS BOX: drag a rectangle to set it ${robustTarget} on this frame`)
       : this._refineClickActive()
-      ? 'REFINE MODE (panel open): drag = draw the subject area here; click inside it to seed a run, or press Refine selection for the whole selection'
+      ? 'REFINE MODE (panel open): drag = draw the refine area here (subject selection untouched); click inside it to seed a run, or press Refine selection for the whole area'
       : !this._subjectEditCtl()
         ? 'no panel open: expand Select to edit the subject, Robustness to paint weights, or Refinement to refine'
         : s.subjectTool === 'slimsam'

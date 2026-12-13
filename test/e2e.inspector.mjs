@@ -2514,6 +2514,28 @@ try {
     cropMerge.info.includes('· CROP 128×128 of 256×256 at (x 64, y 64)'),
     cropMerge.info.slice(0, 110));
 
+  // ---- stale Custom aligner must not leak into preset inspections ----
+  // planAlign persists while hidden under presets; with Super-res 2x selected
+  // the inspection must run plain (no edge map resolved) even if the hidden
+  // Custom Alignment select still says pyramid+edgePrior.
+  await page.evaluate(() => {
+    const ma = document.getElementById('mergeAlgorithm');
+    ma.value = 'sr2'; ma.dispatchEvent(new Event('change', { bubbles: true }));
+    const pa = document.getElementById('planAlign');
+    pa.value = 'pyramid+edgePrior'; pa.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await loadBurst(true);
+  await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 60000 });
+  await page.waitForFunction(() => window.__inspector?.session?.frameList?.length === 4, { timeout: 120000 });
+  const staleEdge = await page.evaluate(() => ({
+    hasEdgeMap: !!window.__inspector.session.edgeMap,
+    planAlign: document.getElementById('planAlign').value,
+    algorithm: window.__inspector.state.algorithm,
+  }));
+  check('preset Super-res inspection ignores the stale hidden edge-prior aligner setting',
+    staleEdge.hasEdgeMap === false && staleEdge.planAlign === 'pyramid+edgePrior' && staleEdge.algorithm === 'sr',
+    JSON.stringify(staleEdge));
+
   // ---- pass 3: portrait burst (EXIF orientation 8 on landscape sensor frames) ----
   // Stored 256x128 with Orientation 8 (raw IFD + IFD0, as camera DNGs carry it;
   // flashraw resolves a DNG's orientation from IFD0). decodeRaw must rotate the

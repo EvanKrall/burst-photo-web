@@ -166,6 +166,14 @@ function planFromUI() {
 function planForCurrentSelectionOrNull() {
   try { return planFromUI(); } catch { return null; }
 }
+
+// The aligner of the EFFECTIVE plan (preset algorithms ignore the Custom
+// selects). The inspection edge-prior provider must follow this, not the
+// raw planAlign select: that select is hidden under presets but retains
+// (and persists) its last Custom value, which must have no effect there.
+function effectiveAligner() {
+  return planForCurrentSelectionOrNull()?.align ?? null;
+}
 // Preset-equivalent label for logging/timing when the plan is custom.
 function logAlgorithmForPlan(plan, algorithm) {
   if (algorithm !== 'custom') return algorithm;
@@ -568,7 +576,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     // settled reference frame (after the trial) by the provider below
     // (SlimSAM boundary accumulation, + Depth Anything edges when the
     // depth-edge checkbox is on); any failure falls back to plain pyramid.
-    const edgeAligner = document.getElementById('planAlign')?.value === 'pyramid+edgePrior';
+    const edgeAligner = effectiveAligner() === 'pyramid+edgePrior';
     const options = {
       tileSize: Number(document.getElementById('tileSize').value),
       searchDistance: Number(document.getElementById('searchDistance').value),
@@ -631,7 +639,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       if (tileSize !== options.tileSize || searchDistance !== options.searchDistance) {
         return { reason: `alignment parameters changed since the inspection (tile=${tileSize}, search=${searchDistance} vs ${options.tileSize}/${options.searchDistance})` };
       }
-      if (document.getElementById('planAlign')?.value === 'pyramid+edgePrior' && !session.edgeMap) {
+      if (effectiveAligner() === 'pyramid+edgePrior' && !session.edgeMap) {
         return { reason: 'the edge-prior aligner is selected but the inspection aligned with the plain pyramid search — merging aligns from scratch with the edge prior' };
       }
       const grids = new Map(session.frameList.map((f) =>
@@ -1328,7 +1336,7 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
     // showing the plain-pyramid alignment. Session.edgeMap records
     // whether the current grids were aligned with the prior.
     if (id === 'planAlign' && inspector && loadedFrames.length >= 2) {
-      const nowEdge = document.getElementById('planAlign').value === 'pyramid+edgePrior';
+      const nowEdge = effectiveAligner() === 'pyramid+edgePrior';
       const wasEdge = !!inspector.session.edgeMap;
       if (nowEdge !== wasEdge) {
         void redesignateReference(inspector.session.refIdx,
@@ -1343,7 +1351,7 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
 document.getElementById('depthEdgePrior')?.addEventListener('change', () => {
   saveSettings();
   if (inspector && loadedFrames.length >= 2
-    && document.getElementById('planAlign')?.value === 'pyramid+edgePrior') {
+    && effectiveAligner() === 'pyramid+edgePrior') {
     void redesignateReference(inspector.session.refIdx, 'depth-edge prior toggled');
   }
 });

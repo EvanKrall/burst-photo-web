@@ -1765,26 +1765,33 @@ try {
   // there; an include paint dab must bring it back white. (Reset zoom first:
   // earlier zoom tests leave the view at 2.5× scrolled, where overlay
   // fractions map to the visible crop rather than the full frame.)
-  await page.evaluate(() => { window.__inspector.setZoom(1); window.__inspector.setMode('mask'); });
+  await page.evaluate(() => {
+    window.__inspector.setZoom(1);
+    window.__inspector.setSubjectTool('box');
+    window.__inspector.setMode('mask');
+    window.__inspector.setRobustPanelOpen(true); // panel expanded = editing active
+  });
   await page.waitForFunction(() =>
     window.__inspector._renderedMode === 'mask' && !window.__inspector.renderBusy,
     { timeout: 60000 });
   const robustUi = await page.evaluate(() => ({
     subjectHidden: document.getElementById('inspSubjectTools').hidden,
+    panelCollapsed: document.getElementById('inspRobustPanel').classList.contains('collapsed'),
     toolsHidden: document.getElementById('inspRobustTools').hidden,
     includeHidden: document.getElementById('inspRobustIncludeSeg').hidden,
     brushHidden: document.getElementById('inspBrushWrap').hidden,
     hardHidden: document.getElementById('inspBrushHardWrap').hidden,
   }));
-  check('Robustness tab swaps subject tools for robustness tools + include/exclude (paint default: brush + hardness visible)',
-    robustUi.subjectHidden && !robustUi.toolsHidden && !robustUi.includeHidden
+  check('expanded Robustness panel shows robustness tools + include/exclude (subject tools remain in toolbar; paint default: brush + hardness visible)',
+    robustUi.subjectHidden === false && !robustUi.panelCollapsed && !robustUi.toolsHidden && !robustUi.includeHidden
     && !robustUi.brushHidden && !robustUi.hardHidden,
     JSON.stringify(robustUi));
   const maskLum = () => page.evaluate(() => {
     const c = window.__inspector.el.canvas;
     const ctx = c.getContext('2d');
-    const lum = (fx, fy) => ctx.getImageData(Math.round(fx * c.width), Math.round(fy * c.height), 1, 1).data[0];
-    return { center: lum(0.5, 0.5), corner: lum(0.08, 0.08) };
+    const px = (fx, fy) => ctx.getImageData(Math.round(fx * c.width), Math.round(fy * c.height), 1, 1).data;
+    const center = px(0.5, 0.5), corner = px(0.08, 0.08);
+    return { center: center[0], corner: corner[0], centerA: center[3], cornerA: corner[3] };
   });
   const waitLum = async (pred) => {
     const t0 = Date.now();
@@ -1806,8 +1813,8 @@ try {
   await page.mouse.move(ovBox.x + ovBox.width * 0.65, ovBox.y + ovBox.height * 0.65, { steps: 6 });
   await page.mouse.up();
   const lumExcluded = await waitLum((v) => v.center < 60);
-  check('robustness exclude box blacks out the painted region (corner unchanged)',
-    lumExcluded.center < 60 && lumExcluded.corner > 120,
+  check('robustness exclude box blacks out the painted region (unrefined corner transparent over checkerboard)',
+    lumExcluded.center < 60 && lumExcluded.centerA === 255 && lumExcluded.cornerA === 0,
     `before=${JSON.stringify(lumBefore)} after=${JSON.stringify(lumExcluded)}`);
   await page.click('#inspRobustIncludeSeg button[data-rinclude="1"]');
   await page.click('#inspRobustTools button[data-rtool="paint"]');
@@ -1842,6 +1849,35 @@ try {
     lumIncluded.center > 170 && ovState.painted && ovState.version >= 2
     && ovState.centerStrength > 0.9 && ovState.centerValue > 0.9,
     `lum=${JSON.stringify(lumIncluded)} ov=${JSON.stringify(ovState)}`);
+  await page.evaluate(() => {
+    window.__inspector.setRobustPanelOpen(false); // collapsed: subject tools own the pointer again
+    window.__inspector.setMode('alignment');
+  });
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'alignment' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  const checkerState = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const c = insp.el.canvas;
+    const ctx = c.getContext('2d');
+    const alpha = (fx, fy) => ctx.getImageData(Math.round(fx * c.width), Math.round(fy * c.height), 1, 1).data[3];
+    return {
+      boardOn: document.getElementById('inspImageWrap').classList.contains('checkerboard'),
+      centerA: alpha(0.5, 0.5), cornerA: alpha(0.08, 0.08),
+      robustPanelOpen: insp.state.robustPanelOpen,
+    };
+  });
+  check('alignment view shows refined tiles opaque over the fixed checkerboard (unrefined transparent)',
+    checkerState.boardOn === true && checkerState.centerA === 255 && checkerState.cornerA === 0
+    && checkerState.robustPanelOpen === false,
+    JSON.stringify(checkerState));
+  await page.evaluate(() => window.__inspector.setMode('reference'));
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'reference' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  const boardInReference = await page.evaluate(() =>
+    document.getElementById('inspImageWrap').classList.contains('checkerboard'));
+  check('checkerboard is off in the Reference tab', boardInReference === false);
   await page.evaluate(() => window.__inspector.setMode('alignment'));
 
   // merge the remaining 3 frames → back into the inspector with a "Merged" view
@@ -2203,7 +2239,7 @@ try {
   // solver, so the grid-dependent inspector views (Alignment, Robustness) are
   // removed and the refinement panel is collapsed while it is selected.
   await expandPanel();
-  await page.evaluate(() => window.__inspector.setRefinePanelOpen(true)); // open first: LKR must force it closed
+  await page.evaluate(() => { window.__inspector.setRefinePanelOpen(true); window.__inspector.setRobustPanelOpen(true); }); // open first: LKR must force both closed
   await page.select('#mergeAlgorithm', 'lk2');
   const lkrUi = await page.evaluate(() => {
     const btn = (m) => document.querySelector(`#inspModes button[data-mode="${m}"]`);
@@ -2211,12 +2247,13 @@ try {
       alignmentHidden: btn('alignment').hidden,
       maskHidden: btn('mask').hidden,
       refinePanelCollapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
+      robustPanelCollapsed: document.getElementById('inspRobustPanel').classList.contains('collapsed'),
       dctPriorHidden: document.getElementById('lkrPriorWrap').hidden,
       activeMode: window.__inspector.state.mode,
     };
   });
-  check('LK-Reloaded removes the grid-dependent inspector views (Alignment, Robustness), collapses the refinement panel, shows DCT prior',
-    lkrUi.alignmentHidden && lkrUi.maskHidden && lkrUi.refinePanelCollapsed && !lkrUi.dctPriorHidden
+  check('LK-Reloaded removes the grid-dependent inspector views (Alignment, Robustness), collapses both tool panels, shows DCT prior',
+    lkrUi.alignmentHidden && lkrUi.maskHidden && lkrUi.refinePanelCollapsed && lkrUi.robustPanelCollapsed && !lkrUi.dctPriorHidden
     && !['alignment', 'mask'].includes(lkrUi.activeMode), JSON.stringify(lkrUi));
   await page.click('#actionBtn');
   await page.waitForFunction(() =>
@@ -2300,10 +2337,11 @@ try {
     alignmentHidden: document.querySelector('#inspModes button[data-mode="alignment"]').hidden,
     maskHidden: document.querySelector('#inspModes button[data-mode="mask"]').hidden,
     refinePanelCollapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
+    robustPanelCollapsed: document.getElementById('inspRobustPanel').classList.contains('collapsed'),
     dctPriorHidden: document.getElementById('lkrPriorWrap').hidden,
   }));
-  check('restoring a grid-based merge algorithm brings the removed tabs back (panel stays collapsed, DCT prior hidden)',
-    !restored.alignmentHidden && !restored.maskHidden && restored.refinePanelCollapsed && restored.dctPriorHidden,
+  check('restoring a grid-based merge algorithm brings the removed tabs back (panels stay collapsed, DCT prior hidden)',
+    !restored.alignmentHidden && !restored.maskHidden && restored.refinePanelCollapsed && restored.robustPanelCollapsed && restored.dctPriorHidden,
     JSON.stringify(restored));
 
   // ---- custom plan (advanced selects): SR-LK float alignment + frequency

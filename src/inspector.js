@@ -37,6 +37,13 @@ import { fixedAfBox } from './af_area.js';
 import { createRobustnessOverride, robustnessPlaneDims, stampRobustnessDab, applyRobustnessCoverage } from './robustness.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
+// Tabs showing the SELECTED frame in frame coordinates — robustness edits
+// apply there (the Reference tab shows a different frame; Merged is
+// burst-level/cropped; SR-diagnostic and LKR tabs are solver planes).
+const ROBUST_EDIT_MODES = ['alignment', 'difference', 'mask', 'original', 'warped'];
+// Tabs showing the refinement data as an opacity mask over a fixed
+// checkerboard (Alignment through Warped; not Reference/Merged).
+const CHECKER_MODES = ROBUST_EDIT_MODES;
 // View modes that visualize the block-matching alignment grids (the alignment
 // field) or the selected merge algorithm's per-frame robustness weights.
 // LK-Reloaded computes its own affine alignment and robust weights inside the
@@ -157,6 +164,9 @@ export class InspectorUI {
       refinePanel: $('inspRefinePanel'),
       refinePanelHead: $('inspRefinePanelHead'),
       refinePanelToggle: $('inspRefinePanelToggle'),
+      robustPanel: $('inspRobustPanel'),
+      robustPanelHead: $('inspRobustPanelHead'),
+      robustPanelToggle: $('inspRobustPanelToggle'),
       refineAllWrap: $('inspRefineAllWrap'),
       refineAll: $('inspRefineAll'),
       segRefineWrap: $('inspSegRefineWrap'),
@@ -230,6 +240,12 @@ export class InspectorUI {
       refinePanelOpen: (() => {
         try { return localStorage.getItem('bpw.refinePanelOpen') === '1'; } catch { return false; }
       })(),
+      // Robustness panel expanded (persisted, default closed): expanded =
+      // robustness editing active in frame tabs (the pointer paints the
+      // selected frame's robustness override instead of the subject).
+      robustPanelOpen: (() => {
+        try { return localStorage.getItem('bpw.robustPanelOpen') === '1'; } catch { return false; }
+      })(),
       // Subject selection tool (toolbar): 'box' (drag rect; plain click seeds
       // a refinement while the panel is open), 'lasso' (freehand outline →
       // mask), 'slimsam' (click-to-segment point), 'paint'/'erase'
@@ -295,6 +311,8 @@ export class InspectorUI {
     };
     this.refining = false; // a segment refinement is running (button disabled meanwhile)
     this._refineUndo = []; // stack of {frames: before-snapshots, after: after-snapshots, rect, auto} for Undo / Before-After
+    this._refineDataVersion = 0; // bumped on every undo-stack mutation (refinement opacity-mask cache key)
+    this._refineMaskCache = null; // {key, tiles, w, h} per-frame refined-tile union (checkerboard views)
     this._refineBefore = false; // true while the preview shows the top entry's BEFORE grids
     this._beforeBusy = false; // a before/after swap is in flight
     this._segHandle = null; // cached SlimSAM encode of the reference frame (click-to-segment)
@@ -673,6 +691,9 @@ export class InspectorUI {
     // refinement automation
     el.refinePanelHead?.addEventListener('click', () => {
       this.setRefinePanelOpen(!this.state.refinePanelOpen);
+    }, { signal });
+    el.robustPanelHead?.addEventListener('click', () => {
+      this.setRobustPanelOpen(!this.state.robustPanelOpen);
     }, { signal });
     // segment-refinement sliders (persisted; band changes redraw the overlay)
     const segInput = (elm, apply) => elm?.addEventListener('input', () => {
@@ -1281,7 +1302,7 @@ export class InspectorUI {
           this.setMode(btn.dataset.mode);
         }
       } else if (e.key === 'b' || e.key === 'l' || e.key === 's' || e.key === 'p' || e.key === 'e') {
-        if (this.state.mode === 'mask') {
+        if (this.state.robustPanelOpen && ROBUST_EDIT_MODES.includes(this.state.mode)) {
           // robustness tools: Box / Lasso / SlimSAM / Paint (no eraser — the
           // include/exclude toggle is the sign; 'e' is a no-op here)
           const t = { b: 'box', l: 'lasso', s: 'slimsam', p: 'paint' }[e.key];
@@ -1512,6 +1533,7 @@ export class InspectorUI {
       }
     }
     if (lkr && this.state.refinePanelOpen) this.setRefinePanelOpen(false); // manual refinement edits the block grids LKR does not use
+    if (lkr && this.state.robustPanelOpen) this.setRobustPanelOpen(false); // robustness overrides are ignored by the closed-loop LKR solver
     if (lkr) {
       if (!this.modesForAlgorithm('lkr').includes(this.state.mode)) this.setMode('lkr-alignment');
       // the solver views describe the LAST merge's frames: if the selected frame
@@ -2153,16 +2175,17 @@ export class InspectorUI {
   }
 
   // ---------------------------------------------------------- robustness editing
-  // In the Robustness tab the pointer edits the SELECTED comparison frame's
-  // robustness override (src/robustness.js, stored on its frame record):
-  // include paints white (force weight 1), exclude paints black (force 0),
-  // with the brush hardness falloff blending at soft edges. The override
-  // blends into the Robustness view here and into every merge (except
-  // LK-Reloaded, whose trust is closed-loop in its solver).
+  // While the Robustness panel is expanded, the pointer edits the SELECTED
+  // comparison frame's robustness override (src/robustness.js, stored on its
+  // frame record) in any frame tab: include paints white (force weight 1),
+  // exclude paints black (force 0), with the brush hardness falloff blending
+  // at soft edges. The override blends into the Robustness view and into
+  // every merge (except LK-Reloaded, whose trust is closed-loop in its
+  // solver). Collapsing the panel returns the pointer to the subject tools.
 
-  /** Active robustness-editing context, or null (not Robustness tab / reference frame). */
+  /** Active robustness-editing context, or null (panel closed / non-frame tab / reference frame). */
   _robustCtl() {
-    if (this.state.mode !== 'mask') return null;
+    if (!this.state.robustPanelOpen || !ROBUST_EDIT_MODES.includes(this.state.mode)) return null;
     const f = this.session.frame?.(this.state.selectedIdx);
     if (!f || f.isRef) return null;
     return { idx: this.state.selectedIdx, tool: this.state.robustTool, target: this.state.robustInclude ? 1 : 0 };
@@ -2170,8 +2193,29 @@ export class InspectorUI {
 
   /** SlimSAM hover preview is showing for whichever tool owns it right now. */
   _segPreviewActive() {
-    if (this.state.mode === 'mask') return this.state.robustTool === 'slimsam' && !!this._robustCtl();
+    if (this._robustCtl()) return this.state.robustTool === 'slimsam';
     return this.state.subjectTool === 'slimsam';
+  }
+
+  /** Reflect state.robustPanelOpen in the panel DOM (class + toggle glyph/aria). */
+  _syncRobustPanel() {
+    const open = !!this.state.robustPanelOpen;
+    if (this.el.robustPanel) this.el.robustPanel.classList.toggle('collapsed', !open);
+    if (this.el.robustPanelHead) this.el.robustPanelHead.setAttribute('aria-expanded', String(open));
+    if (this.el.robustPanelToggle) this.el.robustPanelToggle.textContent = open ? '▾' : '▸';
+  }
+
+  /** Expand/collapse the robustness panel (persisted; expanded = editing active). */
+  setRobustPanelOpen(open) {
+    open = !!open;
+    if (open === this.state.robustPanelOpen) { this._syncRobustPanel(); return; }
+    this.state.robustPanelOpen = open;
+    try { localStorage.setItem('bpw.robustPanelOpen', open ? '1' : '0'); } catch { /* ignore */ }
+    this._syncRobustPanel();
+    if (!open) this._clearSegPreview(); // a robustness SlimSAM preview ends with the panel
+    this.refreshToolbar();
+    this.refreshStatsText();
+    this.drawOverlay();
   }
 
   /** The frame record's robustness override (created + stored when asked). */
@@ -2487,6 +2531,7 @@ export class InspectorUI {
     if (this.refining || this._beforeBusy) return;
     const entry = this._refineUndo.pop();
     if (!entry) return;
+    this._refineDataVersion++; // refined-tile union changed (checkerboard opacity mask)
     // undoing while previewing BEFORE: the grids already show entry.frames,
     // so popping the entry is the whole undo (the after state is discarded)
     const wasBefore = this._refineBefore;
@@ -2788,6 +2833,7 @@ export class InspectorUI {
           this._refineUndo.push({ frames: updatedFrames, after: captureAfter(updatedFrames), rect: union, auto: !clickTile && coalesceAuto });
           if (this._refineUndo.length > 8) this._refineUndo.shift();
         }
+        this._refineDataVersion++; // refined-tile union changed (checkerboard opacity mask)
         this._refreshUndoButton();
       }
       this.lastThumbKey = null;
@@ -2884,14 +2930,12 @@ export class InspectorUI {
     this._syncRefinePanel();
     this._syncSegRefineControls();
     this._refreshUndoButton();
-    // subject tools segmented control + brush sliders + native cursor visibility.
-    // In the Robustness tab the subject tools give way to the robustness tools
-    // (+ include/exclude toggle); the brush size slider serves whichever brush
-    // is active, hardness only the robustness brush.
-    const maskMode = mode === 'mask';
-    if (el.subjectTools) el.subjectTools.hidden = maskMode;
-    if (el.robustTools) el.robustTools.hidden = !maskMode;
-    if (el.robustIncludeSeg) el.robustIncludeSeg.hidden = !maskMode;
+    // subject tools stay in the toolbar in every tab; the robustness tools
+    // live in their sidebar panel (expanded = editing active). The brush
+    // size slider (toolbar) serves whichever brush is active; hardness
+    // (robustness panel) only the robustness brush.
+    this._syncRobustPanel();
+    el.imageWrap?.classList.toggle('checkerboard', CHECKER_MODES.includes(mode));
     el.subjectTools?.querySelectorAll('button[data-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tool === this.state.subjectTool);
     });
@@ -2901,12 +2945,16 @@ export class InspectorUI {
     el.robustIncludeSeg?.querySelectorAll('button[data-rinclude]').forEach((b) => {
       b.classList.toggle('active', (b.dataset.rinclude === '1') === this.state.robustInclude);
     });
-    const brushTool = !maskMode && (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase');
-    const robustBrush = maskMode && this.state.robustTool === 'paint';
+    const brushTool = this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase';
+    const robustActive = this.state.robustPanelOpen && ROBUST_EDIT_MODES.includes(mode);
+    const robustBrush = robustActive && this.state.robustTool === 'paint';
     if (el.brushWrap) el.brushWrap.hidden = !(brushTool || robustBrush);
     if (el.brushHardWrap) el.brushHardWrap.hidden = !robustBrush;
     this._syncBrushControls();
-    if (el.overlay) el.overlay.style.cursor = (brushTool || robustBrush) ? 'none' : '';
+    // hide the native cursor only while a brush cursor circle will be drawn
+    // (robustness brush while editing is active, else the subject brush)
+    const brushCursorShown = this._robustCtl() ? robustBrush : brushTool;
+    if (el.overlay) el.overlay.style.cursor = brushCursorShown ? 'none' : '';
     if (el.maskColor && el.maskColor.value !== this.state.maskColor) el.maskColor.value = this.state.maskColor;
   }
 
@@ -3215,7 +3263,7 @@ export class InspectorUI {
     }
 
     // brush stroke preview + circular brush cursor (radius = brush size)
-    if (this.state.mode !== 'mask' && (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase')) {
+    if (!this._robustCtl() && (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase')) {
       const rOutCss = (this.state.brush.size * rect.w) / 2;
       const st = this._brushStroke;
       if (st?.points?.length) {
@@ -3258,7 +3306,7 @@ export class InspectorUI {
 
     // robustness paint stroke preview + two-circle cursor (outer = brush
     // size, inner = full-strength radius from hardness) in the target color
-    if (this.state.mode === 'mask' && this.state.robustTool === 'paint' && this._robustCtl()) {
+    if (this.state.robustTool === 'paint' && this._robustCtl()) {
       const rOutCss = (this.state.brush.size * rect.w) / 2;
       const rInCss = rOutCss * this.state.brush.hardness;
       const st = this._robustStroke;
@@ -3292,7 +3340,7 @@ export class InspectorUI {
     // selection-modifier badge (+ green / − red) southeast of the cursor
     // while Shift/Alt is held (subject tools only; click-to-seed and the
     // robustness tools have no modifiers)
-    if (this._cursor && this._cursorMod && this.state.mode !== 'mask' && !this._refineClickActive()) {
+    if (this._cursor && this._cursorMod && !this._robustCtl() && !this._refineClickActive()) {
       const brush = this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase';
       const rCss = brush ? (this.state.brush.size * rect.w) / 2 : 0;
       const dx = brush ? rCss * 0.75 : 10;
@@ -3468,6 +3516,61 @@ export class InspectorUI {
     this.refreshStatsText();
   }
 
+  /**
+   * Union of tiles changed by manual refinement for one frame (before/after
+   * texel diff over the Undo stack), cached per stack version. Null when no
+   * refinement ever touched the frame (checkerboard views stay opaque).
+   */
+  _refinedTileMask(idx) {
+    const key = `${idx}:${this._refineDataVersion}`;
+    if (this._refineMaskCache?.key === key) return this._refineMaskCache.tiles ? this._refineMaskCache : null;
+    const ti = this.session.tileInfo;
+    const n = ti.w * ti.h;
+    const tiles = new Uint8Array(n);
+    let any = false;
+    for (const e of this._refineUndo) {
+      const before = e.frames.get(idx)?.texels;
+      const after = e.after?.get(idx)?.texels;
+      if (!before || !after) continue;
+      for (let t = 0; t < n; t++) {
+        if (tiles[t]) continue;
+        const i = t * 2;
+        if (before[i] !== after[i] || before[i + 1] !== after[i + 1]) { tiles[t] = 1; any = true; }
+      }
+    }
+    const res = any ? { key, tiles, w: ti.w, h: ti.h } : { key, tiles: null };
+    this._refineMaskCache = res;
+    return res.tiles ? res : null;
+  }
+
+  /**
+   * Copy of bitmap.rgba with alpha from the refined-tile mask (255 on
+   * refined tiles, 0 elsewhere — the fixed checkerboard shows through).
+   * Returns the original buffer when no refinement touched this frame.
+   * Crop renders cover a normalized sub-rect of the frame.
+   */
+  _applyRefinementOpacity(bitmap, crop, idx) {
+    const mask = this._refinedTileMask(idx);
+    if (!mask) return bitmap.rgba;
+    const { width: w, height: h } = bitmap;
+    const rgba = new Uint8ClampedArray(bitmap.rgba);
+    const colTile = new Int32Array(w), rowTile = new Int32Array(h);
+    for (let x = 0; x < w; x++) {
+      const fx = crop ? crop.x + ((x + 0.5) / w) * crop.w : (x + 0.5) / w;
+      colTile[x] = this.sceneTile(fx, 0).tileX;
+    }
+    for (let y = 0; y < h; y++) {
+      const fy = crop ? crop.y + ((y + 0.5) / h) * crop.h : (y + 0.5) / h;
+      rowTile[y] = this.sceneTile(0, fy).tileY;
+    }
+    for (let y = 0; y < h; y++) {
+      const rowOff = rowTile[y] * mask.w;
+      let i = y * w * 4 + 3;
+      for (let x = 0; x < w; x++, i += 4) rgba[i] = mask.tiles[rowOff + colTile[x]] ? 255 : 0;
+    }
+    return rgba;
+  }
+
   async pumpRenders() {
     if (this.renderBusy) return;
     const req = this.renderQueue.shift();
@@ -3504,7 +3607,12 @@ export class InspectorUI {
       const ctx = this.el.canvas.getContext('2d');
       this.el.canvas.width = bitmap.width;
       this.el.canvas.height = bitmap.height;
-      ctx.putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+      // Alignment→Warped tabs: refinement data as an opacity mask over the
+      // fixed checkerboard (copy, so cached bitmaps keep their alpha)
+      const rgba = CHECKER_MODES.includes(req.params.mode)
+        ? this._applyRefinementOpacity(bitmap, crop, req.idx)
+        : bitmap.rgba;
+      ctx.putImageData(new ImageData(rgba, bitmap.width, bitmap.height), 0, 0);
       // the alignment view now renders the warp's bilinear field at display resolution —
       // CSS smoothing is what matches it; only the mask view stays a blocky per-cell grid
       // nearest-neighbor once bitmap pixels are magnified: crop-rendered views map the
@@ -3789,7 +3897,8 @@ export class InspectorUI {
     const calibText = calibrating ? ` · measuring shared scale… ${this.session.calibrationProgress}/${this.session.comparisonFrames().length}` : '';
     this.statsText = stats + calibText;
     const robustTarget = s.robustInclude ? 'include (white)' : 'exclude (black)';
-    const actions = s.mode === 'mask'
+    const robustCtx = s.robustPanelOpen && ROBUST_EDIT_MODES.includes(s.mode);
+    const actions = robustCtx
       ? (s.robustTool === 'paint'
         ? `ROBUSTNESS PAINT: drag to paint ${robustTarget} weights on this frame (hardness = soft edge) — applies to merges`
         : s.robustTool === 'lasso'

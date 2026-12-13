@@ -176,6 +176,7 @@
        bounds — and being clipped there it can never cover the UI */
     #inspCheckerboard {
       position: fixed; inset: 0; z-index: 0; display: none; pointer-events: none;
+      clip-path: inset(0 0 100% 0); /* hidden until positionOverlay syncs the image rect */
       background: repeating-conic-gradient(#c9c9c9 0% 25%, #8f8f8f 25% 50%) 0 0 / 48px 48px;
     }
     #inspImageWrap.checkerboard #inspCheckerboard { display: block; }

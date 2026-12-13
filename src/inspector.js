@@ -3192,11 +3192,17 @@ export class InspectorUI {
       const fr = this.currentBitmap ? this.fittedRect() : null;
       if (fr && fr.w > 0 && fr.h > 0) {
         const wr = wrap.getBoundingClientRect();
-        const left = wr.left + fr.x - wrap.scrollLeft;
-        const top = wr.top + fr.y - wrap.scrollTop;
+        const imgL = wr.left + fr.x - wrap.scrollLeft;
+        const imgT = wr.top + fr.y - wrap.scrollTop;
+        // intersect the image rect with the WRAP's viewport rect: at
+        // zoom/scroll the image extends behind the sidebar/toolbar, and the
+        // clip must never reach the surrounding UI
+        const cl = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+        const cL = cl(imgL, wr.left, wr.right), cT = cl(imgT, wr.top, wr.bottom);
+        const cR = cl(imgL + fr.w, wr.left, wr.right), cB = cl(imgT + fr.h, wr.top, wr.bottom);
         const vw = cb.clientWidth || window.innerWidth;
         const vh = cb.clientHeight || window.innerHeight;
-        const inset = `${Math.max(0, top)}px ${Math.max(0, vw - (left + fr.w))}px ${Math.max(0, vh - (top + fr.h))}px ${Math.max(0, left)}px`;
+        const inset = `${cT}px ${Math.max(0, vw - cR)}px ${Math.max(0, vh - cB)}px ${cL}px`;
         const clip = `inset(${inset})`;
         if (cb.style.clipPath !== clip) cb.style.clipPath = clip;
       } else if (cb.style.clipPath) {

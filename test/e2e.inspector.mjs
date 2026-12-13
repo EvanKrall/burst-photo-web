@@ -1885,12 +1885,16 @@ try {
       centerA: alpha(0.5, 0.5), cornerA: alpha(0.08, 0.08),
       robustPanelOpen: insp.state.robustPanelOpen,
       clip: nums.length === 4 ? { top: nums[0], right: nums[1], bottom: nums[2], left: nums[3] } : null,
-      expect: {
-        left: wr.left + fitted.x - wrap.scrollLeft,
-        top: wr.top + fitted.y - wrap.scrollTop,
-        right: cb.clientWidth - (wr.left + fitted.x - wrap.scrollLeft + fitted.w),
-        bottom: cb.clientHeight - (wr.top + fitted.y - wrap.scrollTop + fitted.h),
-      },
+      expect: (() => {
+        const cl = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+        const imgL = wr.left + fitted.x - wrap.scrollLeft, imgT = wr.top + fitted.y - wrap.scrollTop;
+        return {
+          left: cl(imgL, wr.left, wr.right),
+          top: cl(imgT, wr.top, wr.bottom),
+          right: cb.clientWidth - cl(imgL + fitted.w, wr.left, wr.right),
+          bottom: cb.clientHeight - cl(imgT + fitted.h, wr.top, wr.bottom),
+        };
+      })(),
       cbTile: getComputedStyle(cb).backgroundSize,
     };
   });
@@ -1903,23 +1907,31 @@ try {
     && checkerState.robustPanelOpen === false && clipOk
     && checkerState.cbTile === '48px 48px',
     JSON.stringify(checkerState));
-  // the pattern itself is window-fixed: scrolling moves only the clip window
+  // at deep zoom the image extends beyond the wrap on every side: the clip
+  // must intersect with the wrap rect (never reaching sidebar/toolbar)
   await page.evaluate(() => window.__inspector.setZoom(2.5));
   await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
-  const scrollCheck = await page.evaluate(async () => {
+  const clipZoomed = await page.evaluate(() => {
     const insp = window.__inspector;
     const wrap = insp.el.imageWrap;
     const cb = document.getElementById('inspCheckerboard');
-    const leftInset = () => Number((cb.style.clipPath.match(/-?[\d.]+/g) || [])[3]);
-    const before = leftInset();
-    wrap.scrollLeft += 60;
-    wrap.dispatchEvent(new Event('scroll', { bubbles: true }));
-    await new Promise((r) => setTimeout(r, 300));
-    return { before, after: leftInset(), tile: getComputedStyle(cb).backgroundSize };
+    const wr = wrap.getBoundingClientRect();
+    const nums = (cb.style.clipPath.match(/-?[\d.]+/g) || []).map(Number);
+    return {
+      clip: nums.length === 4 ? { top: nums[0], right: nums[1], bottom: nums[2], left: nums[3] } : null,
+      wrapRect: { left: wr.left, top: wr.top, right: wr.right, bottom: wr.bottom },
+      vw: cb.clientWidth, vh: cb.clientHeight,
+      tile: getComputedStyle(cb).backgroundSize,
+    };
   });
-  check('checkerboard clip tracks image bounds on scroll while tile stays window-fixed',
-    scrollCheck.after < scrollCheck.before - 40 && scrollCheck.tile === '48px 48px',
-    JSON.stringify(scrollCheck));
+  check('checkerboard clip intersects the wrap rect at deep zoom (never over UI), tile window-fixed',
+    clipZoomed.clip
+    && Math.abs(clipZoomed.clip.left - clipZoomed.wrapRect.left) < 1.5
+    && Math.abs(clipZoomed.clip.top - clipZoomed.wrapRect.top) < 1.5
+    && Math.abs(clipZoomed.clip.right - (clipZoomed.vw - clipZoomed.wrapRect.right)) < 1.5
+    && Math.abs(clipZoomed.clip.bottom - (clipZoomed.vh - clipZoomed.wrapRect.bottom)) < 1.5
+    && clipZoomed.tile === '48px 48px',
+    JSON.stringify(clipZoomed));
   await page.evaluate(() => window.__inspector.setZoom(1));
   await page.waitForFunction(() => !window.__inspector.renderBusy, { timeout: 60000 });
   // painting exclude in the Warped tab pokes a transparent hole in the photo

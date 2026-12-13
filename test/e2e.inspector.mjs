@@ -2536,6 +2536,40 @@ try {
     staleEdge.hasEdgeMap === false && staleEdge.planAlign === 'pyramid+edgePrior' && staleEdge.algorithm === 'sr',
     JSON.stringify(staleEdge));
 
+  // ---- load-time SlimSAM segmentation runs even with "Sharp reference" off ----
+  // Synthetic DNGs carry no AF maker notes, so stub AF detection via the
+  // window seam; SlimSAM itself is real (already exercised by the
+  // click-to-segment tests above, model cached).
+  await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
+  await page.evaluate((files) => {
+    document.getElementById('autoDownload').checked = false;
+    document.getElementById('inspectFirst').checked = true;
+    document.getElementById('autoSharpRef').checked = false; // Sharp reference OFF
+    window.__detectAfAreaRoi = async () => ({ x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 });
+    const toBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const dt = new DataTransfer();
+    for (const [name, b64] of Object.entries(files)) {
+      dt.items.add(new File([toBytes(b64)], name, { type: 'image/x-adobe-dng' }));
+    }
+    const input = document.getElementById('fileInput');
+    input.files = dt.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }, dngBase64);
+  await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 60000 });
+  await page.waitForFunction(() =>
+    window.__inspector?.state?.subjectSource === 'mask' && !!window.__inspector.session.subjectMask,
+    { timeout: 180000 });
+  const segAutoSharpOff = await page.evaluate(() => ({
+    source: window.__inspector.state.subjectSource,
+    hasMask: !!window.__inspector.session.subjectMask,
+    autoSharpChecked: document.getElementById('autoSharpRef').checked,
+    logHasMask: document.getElementById('log').textContent.includes('Subject mask (SlimSAM'),
+  }));
+  check('load-time segmentation runs with Sharp reference off and becomes the subject',
+    segAutoSharpOff.source === 'mask' && segAutoSharpOff.hasMask
+    && segAutoSharpOff.autoSharpChecked === false && segAutoSharpOff.logHasMask,
+    JSON.stringify(segAutoSharpOff));
+
   // ---- pass 3: portrait burst (EXIF orientation 8 on landscape sensor frames) ----
   // Stored 256x128 with Orientation 8 (raw IFD + IFD0, as camera DNGs carry it;
   // flashraw resolves a DNG's orientation from IFD0). decodeRaw must rotate the

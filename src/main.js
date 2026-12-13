@@ -465,8 +465,11 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     if (!afCache.has(idx)) {
       const f = loadedFrames[idx].file;
       // maker-note fractions are sensor-order; the decoded frame is rotated to
-      // display orientation, so hand over the orientation it was rotated by
-      afCache.set(idx, detectAfAreaRoi(f.name, f, loadedFrames[idx].sensorOrientation ?? 1)
+      // display orientation, so hand over the orientation it was rotated by.
+      // Test seam (e2e): window.__detectAfAreaRoi overrides detection (the
+      // synthetic fixtures carry no maker notes).
+      const detect = window.__detectAfAreaRoi ?? detectAfAreaRoi;
+      afCache.set(idx, detect(f.name, f, loadedFrames[idx].sensorOrientation ?? 1)
         .then((roi) => ({ roi, error: null }))
         .catch((err) => ({ roi: null, error: err?.message || String(err) })));
     }
@@ -475,7 +478,12 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
   let roiForPick = carried?.roi ?? null;
   let roiUsed = false;
   let roiPick = null;
-  if (explicitRef == null && autoSharp && !roiForPick) {
+  // Subject segmentation is independent of "Sharp reference": with the
+  // SlimSAM checkbox on, the AF area is awaited for the segment prompt even
+  // when the sharpness ranking/trial is off (the mask then still becomes the
+  // inspector's default subject, so diff/align scores run inside it).
+  const wantSegment = document.getElementById('segmentSubject')?.checked ?? false;
+  if (explicitRef == null && !roiForPick && (autoSharp || wantSegment)) {
     setProgress(0, 'detecting AF area…');
     const { roi: afRoi } = await afFor(centerIdx);
     // Fixed 12% box centered on the AF point for ranking/trial only (the
@@ -484,12 +492,15 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     if (afRoi && afRoi.x1 > afRoi.x0 && afRoi.y1 > afRoi.y0) roiForPick = fixedAfBox(afRoi);
   }
   // Subject segmentation (SlimSAM, src/segment.js): segment the object at the
-  // AF point on the center frame (developed half-size, downscaled to 1024px)
-  // and rank sharpness over patches inside the MASK instead of a rect — the
-  // mask tracks the subject wherever it sits in the frame. Any failure (model
-  // download, runtime, degenerate mask) falls back to the AF-box ranking below.
+  // AF point on the center frame (developed half-size, downscaled to 1024px).
+  // When "Sharp reference" is on, sharpness ranks over patches inside the
+  // MASK instead of a rect; either way the mask becomes the inspector's
+  // default subject (scores inside it). Runs whenever the checkbox is on
+  // and an AF area is available — independent of "Sharp reference". Any
+  // failure (model download, runtime, degenerate mask) falls back to the
+  // AF box (logged, not just console.warn).
   let subjectMask = null;
-  if (explicitRef == null && autoSharp && roiForPick && document.getElementById('segmentSubject')?.checked) {
+  if (explicitRef == null && roiForPick && wantSegment) {
     try {
       setProgress(0, 'segmenting subject…');
       const dev = await developBayer(loadedFrames[centerIdx], { demosaic: 'half-size' });
@@ -510,9 +521,12 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
         const pct = (v) => Math.round(v * 100);
         const b = subjectMask.bbox;
         log(`Subject mask (SlimSAM ${subjectMask.device}${subjectMask.score != null ? `, score ${subjectMask.score.toFixed(2)}` : ''}): coverage ${(subjectMask.coverage * 100).toFixed(1)}%, bbox x ${pct(b.x0)}–${pct(b.x1)}%, y ${pct(b.y0)}–${pct(b.y1)}%.`);
+      } else {
+        log('Subject segmentation produced no mask — using the AF box as the subject area.');
       }
     } catch (err) {
       console.warn('subject segmentation failed — AF-box ranking only', err);
+      log('Subject segmentation failed — using the AF box as the subject area.');
       subjectMask = null;
     }
   }

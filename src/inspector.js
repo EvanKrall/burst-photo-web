@@ -2930,6 +2930,11 @@ export class InspectorUI {
     this._syncRefinePanel();
     this._syncSegRefineControls();
     this._refreshUndoButton();
+    // Clear-subject is visible whenever a subject exists — including the
+    // auto-selected ones (the load-time SlimSAM mask is installed on the
+    // session before construction, the AF box is applied programmatically),
+    // which never pass through applySubjectMask/setRoi.
+    if (el.clearRoi) el.clearRoi.hidden = !this.currentSubject();
     // subject tools stay in the toolbar in every tab; the robustness tools
     // live in their sidebar panel (expanded = editing active). The brush
     // size slider (toolbar) serves whichever brush is active; hardness

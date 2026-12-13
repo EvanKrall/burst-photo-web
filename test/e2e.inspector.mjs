@@ -2602,10 +2602,12 @@ try {
     hasMask: !!window.__inspector.session.subjectMask,
     autoSharpChecked: document.getElementById('autoSharpRef').checked,
     logHasMask: document.getElementById('log').textContent.includes('Subject mask (SlimSAM'),
+    clearVisible: !document.getElementById('inspClearRoi').hidden,
   }));
-  check('load-time segmentation runs with Sharp reference off and becomes the subject',
+  check('load-time segmentation runs with Sharp reference off and becomes the subject (clear button visible)',
     segAutoSharpOff.source === 'mask' && segAutoSharpOff.hasMask
-    && segAutoSharpOff.autoSharpChecked === false && segAutoSharpOff.logHasMask,
+    && segAutoSharpOff.autoSharpChecked === false && segAutoSharpOff.logHasMask
+    && segAutoSharpOff.clearVisible,
     JSON.stringify(segAutoSharpOff));
 
   // ---- pass 3: portrait burst (EXIF orientation 8 on landscape sensor frames) ----

@@ -254,7 +254,7 @@ try {
   // refinement panel starts collapsed (persisted bpw.refinePanelOpen unset -> closed)
   const panelDefault = await page.evaluate(() => ({
     collapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
-    expanded: document.getElementById('inspRefinePanelToggle').getAttribute('aria-expanded'),
+    expanded: document.getElementById('inspRefinePanelHead').getAttribute('aria-expanded'),
   }));
   check('refinement panel starts collapsed by default',
     panelDefault.collapsed && panelDefault.expanded === 'false', JSON.stringify(panelDefault));
@@ -1466,7 +1466,7 @@ try {
     JSON.stringify(texelsBefore));
   await page.click('#inspRefinePanelToggle'); // expand the panel = refinement mode on
   const refineToggled = await page.evaluate(() => ({
-    expanded: document.getElementById('inspRefinePanelToggle').getAttribute('aria-expanded') === 'true'
+    expanded: document.getElementById('inspRefinePanelHead').getAttribute('aria-expanded') === 'true'
       && !document.getElementById('inspRefinePanel').classList.contains('collapsed'),
     hint: document.getElementById('inspInfoLine').textContent.includes('REFINE MODE'),
   }));
@@ -1568,18 +1568,18 @@ try {
   await page.click('#inspRefinePanelToggle'); // collapse
   await new Promise((r) => setTimeout(r, 150));
   const panelOffState = await page.evaluate(() => ({
-    expanded: document.getElementById('inspRefinePanelToggle').getAttribute('aria-expanded'),
+    expanded: document.getElementById('inspRefinePanelHead').getAttribute('aria-expanded'),
     collapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
     wrapHidden: document.getElementById('inspRefineAllWrap').hidden,
   }));
-  await page.click('#inspRefinePanelToggle'); // expand
+  await page.click('#inspRefinePanelTitle'); // expand by clicking the title text (whole title bar toggles)
   await new Promise((r) => setTimeout(r, 150));
   const panelOnState = await page.evaluate(() => ({
-    expanded: document.getElementById('inspRefinePanelToggle').getAttribute('aria-expanded'),
+    expanded: document.getElementById('inspRefinePanelHead').getAttribute('aria-expanded'),
     collapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
     wrapHidden: document.getElementById('inspRefineAllWrap').hidden,
   }));
-  check('collapsing the refinement panel disables refinement mode; expanding re-enables it',
+  check('collapsing the refinement panel disables refinement mode; expanding (by title-bar click) re-enables it',
     panelOffState.expanded === 'false' && panelOffState.collapsed && panelOffState.wrapHidden === false
     && panelOnState.expanded === 'true' && !panelOnState.collapsed && panelOnState.wrapHidden === false,
     JSON.stringify({ off: panelOffState, on: panelOnState }));
@@ -2407,7 +2407,7 @@ try {
     await page.waitForFunction(() => window.__inspector?.session?.width === 128, { timeout: 60000 });
     // the panel was left expanded in pass 2: that state persists across the reload
     const panelPersisted = await page.evaluate(() =>
-      document.getElementById('inspRefinePanelToggle').getAttribute('aria-expanded') === 'true'
+      document.getElementById('inspRefinePanelHead').getAttribute('aria-expanded') === 'true'
       && !document.getElementById('inspRefinePanel').classList.contains('collapsed'));
     check('refinement panel expanded state persists across reload', panelPersisted);
     const portraitGeom = await page.evaluate(() => ({

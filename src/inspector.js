@@ -154,6 +154,7 @@ export class InspectorUI {
       makeRef: $('inspMakeRef'),
       mergedMode: $('inspMergedMode'),
       refinePanel: $('inspRefinePanel'),
+      refinePanelHead: $('inspRefinePanelHead'),
       refinePanelToggle: $('inspRefinePanelToggle'),
       refineAllWrap: $('inspRefineAllWrap'),
       refineAll: $('inspRefineAll'),
@@ -612,7 +613,7 @@ export class InspectorUI {
     // refinement panel expand/collapse (persisted): expanded = refinement
     // mode on (auto-reruns + Box-tool click-to-seed); collapsed disables all
     // refinement automation
-    el.refinePanelToggle?.addEventListener('click', () => {
+    el.refinePanelHead?.addEventListener('click', () => {
       this.setRefinePanelOpen(!this.state.refinePanelOpen);
     }, { signal });
     // segment-refinement sliders (persisted; band changes redraw the overlay)
@@ -1522,10 +1523,8 @@ export class InspectorUI {
   _syncRefinePanel() {
     const open = !!this.state.refinePanelOpen;
     if (this.el.refinePanel) this.el.refinePanel.classList.toggle('collapsed', !open);
-    if (this.el.refinePanelToggle) {
-      this.el.refinePanelToggle.setAttribute('aria-expanded', String(open));
-      this.el.refinePanelToggle.textContent = open ? '▾' : '▸';
-    }
+    if (this.el.refinePanelHead) this.el.refinePanelHead.setAttribute('aria-expanded', String(open));
+    if (this.el.refinePanelToggle) this.el.refinePanelToggle.textContent = open ? '▾' : '▸';
   }
 
   /**

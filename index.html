@@ -166,9 +166,9 @@
       padding: 0.5rem 0.6rem 0.6rem; display: flex; flex-direction: column; gap: 0.4rem;
     }
     #inspRefinePanelTitle { font-size: 0.68rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #8a929c; }
-    #inspRefinePanelHead { display: flex; align-items: center; justify-content: space-between; }
-    #inspRefinePanelToggle { background: none; border: none; color: #8a929c; cursor: pointer; font-size: 0.72rem; line-height: 1; padding: 0.15rem 0.35rem; }
-    #inspRefinePanelToggle:hover { color: #c9d1d9; }
+    #inspRefinePanelHead { display: flex; align-items: center; justify-content: space-between; width: 100%; background: none; border: none; padding: 0; margin: 0; font: inherit; color: inherit; cursor: pointer; text-align: left; }
+    #inspRefinePanelToggle { color: #8a929c; font-size: 0.72rem; line-height: 1; padding: 0.15rem 0.35rem; }
+    #inspRefinePanelHead:hover #inspRefinePanelToggle { color: #c9d1d9; }
     #inspRefinePanelBody { display: flex; flex-direction: column; gap: 0.4rem; }
     #inspRefinePanel.collapsed #inspRefinePanelBody { display: none; }
     #inspSegRefineWrap { display: flex; flex-direction: column; gap: 0.35rem; }
@@ -518,10 +518,10 @@
             </div>
             <div id="inspFrameList"></div>
             <div id="inspRefinePanel" class="collapsed">
-              <div id="inspRefinePanelHead">
+              <button id="inspRefinePanelHead" aria-expanded="false" title="Expand/collapse the refinement panel. While expanded, refinement is active: clicking inside the subject seeds a run and slider/subject changes re-run automatically">
                 <span id="inspRefinePanelTitle">Refinement</span>
-                <button id="inspRefinePanelToggle" aria-expanded="false" title="Expand/collapse the refinement panel. While expanded, refinement is active: clicking inside the subject seeds a run and slider/subject changes re-run automatically">▸</button>
-              </div>
+                <span id="inspRefinePanelToggle" aria-hidden="true">▸</span>
+              </button>
               <div id="inspRefinePanelBody">
               <span id="inspSegRefineWrap">
                 <label class="insp-ctl" title="Segment-prior strength: scales the capped motion-smoothness penalty (0 = data-only re-search, 1 = prior may override data margins up to ~15% of a tile's best cost, 6 ≈ ~90%, 12 ≈ ~180% — for featureless areas where the data term is all noise)">prior

@@ -33,6 +33,7 @@ const progressPane = document.getElementById('progressPane');
 const inspectorPane = document.getElementById('inspectorPane');
 const fileInput = document.getElementById('fileInput');
 const inspectFirst = document.getElementById('inspectFirst');
+const autoDownload = document.getElementById('autoDownload');
 const appEl = document.getElementById('app');
 const panelToggle = document.getElementById('panelToggle');
 const actionBtn = document.getElementById('actionBtn'); // the single bottom-right Merge/Re-process/Download button
@@ -1205,7 +1206,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       : filename;
     lastDngBlob = blob;
     lastDngName = outName;
-    if (autoDownload.checked) downloadBlob(blob, outName);
+    if (autoDownload?.checked) downloadBlob(blob, outName);
 
     // hand the result to the inspection view (extra "Merged" tab) or finish on the intro
     // panel. The developed RGB preview is no longer rendered here: the Merged view
@@ -1215,11 +1216,11 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       showPane('inspector'); // pane must be visible before the UI measures its canvas area
       inspector.setMerged(merged);
       setProgress(stageProgress('preview', 1), 'done');
-      log(`Merged result added to the inspector as the "Merged" view (${(merged.wallMs / 1000).toFixed(2)} s wall)${autoDownload.checked ? ' — DNG saved to your downloads' : ' — download it with the bottom-right button'}.`);
+      log(`Merged result added to the inspector as the "Merged" view (${(merged.wallMs / 1000).toFixed(2)} s wall)${autoDownload?.checked ? ' — DNG saved to your downloads' : ' — download it with the bottom-right button'}.`);
     } else {
       showPane('intro');
       setProgress(stageProgress('preview', 1), 'done');
-      log(`Done in ${((performance.now() - tAll) / 1000).toFixed(2)} s (wall)${autoDownload.checked ? ' — merged DNG saved to your downloads' : ' — the merged DNG is ready to download'}.`);
+      log(`Done in ${((performance.now() - tAll) / 1000).toFixed(2)} s (wall)${autoDownload?.checked ? ' — merged DNG saved to your downloads' : ' — the merged DNG is ready to download'}.`);
     }
     maybeAutoCollapsePanel(); // processing this stack finished with a merge
     return merged;
@@ -1344,10 +1345,11 @@ function loadSettings() {
   } catch {
     saved = {}; // corrupted entry — keep the HTML defaults
   }
+  if (!saved || typeof saved !== 'object') saved = {};
   for (const id of SETTING_IDS) {
     const el = document.getElementById(id);
     const value = saved[id];
-    if (value === undefined) continue;
+    if (!el || value === undefined) continue;
     if (el.type === 'checkbox') {
       el.checked = value === true;
     } else if ([...el.options].some((o) => o.value === value)) {
@@ -1361,6 +1363,7 @@ function saveSettings() {
     const settings = {};
     for (const id of SETTING_IDS) {
       const el = document.getElementById(id);
+      if (!el) continue;
       settings[id] = el.type === 'checkbox' ? el.checked : el.value;
     }
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -1371,18 +1374,20 @@ function saveSettings() {
 
 /** The LK-Reloaded DCT-prior checkbox only exists for LK-Reloaded merges. */
 function updateLkrPriorVisibility() {
-  const sel = document.getElementById('mergeAlgorithm').value;
-  document.getElementById('planControls').hidden = sel !== 'custom';
+  const sel = document.getElementById('mergeAlgorithm')?.value;
+  const planControls = document.getElementById('planControls');
+  if (planControls) planControls.hidden = sel !== 'custom';
   const isLkr = sel === 'custom'
     ? document.getElementById('planMerge')?.value === 'lkr-hqs'
     : algorithmSetting().algorithm === 'lkr';
-  document.getElementById('lkrPriorWrap').hidden = !isLkr;
+  const lkrPriorWrap = document.getElementById('lkrPriorWrap');
+  if (lkrPriorWrap) lkrPriorWrap.hidden = !isLkr;
 }
 
 loadSettings();
 updateLkrPriorVisibility(); // in case a saved LK-Reloaded algorithm was restored
 for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm', 'planAlign', 'planTrust', 'planMerge', 'planZoom']) {
-  document.getElementById(id).addEventListener('change', () => {
+  document.getElementById(id)?.addEventListener('change', () => {
     saveSettings();
     updateLkrPriorVisibility();
     updateActionButton(); // settings may no longer match the last merge
@@ -1417,25 +1422,24 @@ document.getElementById('depthEdgePrior')?.addEventListener('change', () => {
   }
 });
 // The DCT prior changes the LK-Reloaded result: persist + refresh the button.
-document.getElementById('lkrPrior').addEventListener('change', () => {
+document.getElementById('lkrPrior')?.addEventListener('change', () => {
   saveSettings();
   updateActionButton();
 });
 // Contribution/Weights/Σ Weights are debug views: gate them live on the inspector.
-document.getElementById('debugViews').addEventListener('change', (e) => {
+document.getElementById('debugViews')?.addEventListener('change', (e) => {
   saveSettings();
   inspector?.setDebugViews(e.target.checked);
 });
 // Wheel-over-image zoom vs natural scroll (trackpad pinch always zooms).
-document.getElementById('scrollToZoom').addEventListener('change', (e) => {
+document.getElementById('scrollToZoom')?.addEventListener('change', (e) => {
   saveSettings();
   inspector?.setScrollToZoom(e.target.checked);
 });
 // "Inspect alignment first" and "Auto-download when done" only affect the flow,
 // not the result, so they persist without changing the action button state.
-const autoDownload = document.getElementById('autoDownload');
-for (const id of ['inspectFirst', 'autoDownload']) {
-  document.getElementById(id).addEventListener('change', saveSettings);
+for (const el of [inspectFirst, autoDownload]) {
+  el?.addEventListener('change', saveSettings);
 }
 // The "Reference frame" mode only affects the NEXT burst load's default
 // reference (an open inspection keeps the reference it was aligned against —

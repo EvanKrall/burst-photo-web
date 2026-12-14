@@ -308,18 +308,16 @@ always-center default, the burst is first ranked intrinsically: on sampled
 patches of the pyramid level-0 plane, each frame's structure-tensor λmin
 (the tile Hessian's worst-direction information — it drops under directional
 blur) is compared patch-by-patch against the burst median, normalized for
-brightness flicker, with a small burst-center prior (the center minimizes
-pose drift). A sharpness winner that isn't the center must still *prove* it:
-a trial alignment aligns the same probe frames against both candidates and
-scores alignment-field roughness (median + p90 tile deviation from the
-neighbor median) — the challenger displaces the center only on a clear win,
-and its probe grids are reused in the full inspection pass. The per-frame
-scores are logged at load and shown in the inspector's frame list (with a
-*sharpest* badge); *Make reference* always overrides, and unchecking *Sharp
-reference* restores the center default. Verified headlessly
-(`test/reference.mjs`: ranking, directional blur, flicker normalization,
-roughness, probes) and on GPU (`npm run smoke` T21: a blurred center is
-displaced by a sharp challenger, an all-sharp burst keeps the center).
+brightness flicker. The sharpest frame simply wins — outright, no center
+prior and no trial confirmation (ties go to the center) — and becomes the
+reference. The per-frame scores are logged at load and shown in the
+inspector's frame list (with a *sharpest* badge; the column there follows
+the current subject selection); *Make reference* always overrides, and
+unchecking *Sharp reference* restores the center default. Verified
+headlessly (`test/reference.mjs`: ranking, directional blur, flicker
+normalization, roughness, probes) and on GPU (`npm run smoke` T21 exercises
+the trial-alignment machinery still available in `performInspection` for
+benchmarks).
 
 Focus is depth-dependent, so a global ranking can crown the frame that is
 sharpest on a large textured background while another frame is sharpest on
@@ -330,17 +328,14 @@ Fujifilm focus point turned into a 12% box), the pick therefore also ranks
 patches inside a fixed 12%-of-frame box centered on the AF point for
 scoring (the recorded AF box size is a camera setting, not subject
 information — and is often a few tiles across — with patch size adapted
-down to keep enough paired patches), the subject pick joins the trial as a third
-candidate, and the trial scores alignment-field *variation* inside the
-subject rect (in a small rect the matcher usually locks for every
-candidate; variation is the discriminating signal). The inspector's
-per-frame sharpness then shows the subject-area values. With *Segment
-subject (SlimSAM)* on (default), the subject is instead segmented at the AF
-point on the center frame (SlimSAM-77 in-browser via transformers.js,
-~14 MB of weights downloaded once from Hugging Face and cached) and the
-ranking runs over patches inside the mask (≥50% coverage), with the trial
-rect = mask bbox grown to ≥12% — the mask tracks the subject wherever it
-sits in the frame; any failure falls back to the AF-box ranking. In the
+down to keep enough paired patches). When that subject-area ranking is
+scoreable, its sharpest frame replaces the global pick outright. With
+*Segment subject (SlimSAM)* on (default), the subject is instead segmented
+at the AF point on the center frame (SlimSAM-77 in-browser via
+transformers.js, ~14 MB of weights downloaded once from Hugging Face and
+cached) and the ranking runs over patches inside the mask (≥50% coverage)
+— the mask tracks the subject wherever it sits in the frame; any failure
+falls back to the AF-box ranking. In the
 inspector the mask is drawn tinted over the image, and the diff/align
 scores run inside it (instead of the subject box) whenever the mask is the
 most recently set subject: the auto-segmentation at load sets it first;
@@ -444,9 +439,8 @@ src/viz.js            CPU visualization + scoring math (port of viz/visualize.sw
                       alignment-field renderer, robust brightness matching, ROI metrics
 src/reference_frame.js automatic reference-frame ranking: sampled-patch
                       structure-tensor λmin sharpness per frame (paired
-                      log-ratios vs the burst median, brightness-normalized)
-                      plus a burst-center prior; the trial-alignment
-                      confirmation lives in src/inspect.js
+                      log-ratios vs the burst median, brightness-normalized);
+                      the sharpest frame wins outright (sharpestIdx)
 src/segment.js        SlimSAM-77 subject segmentation at the AF point (transformers.js
                       from CDN, weights fetched from HF hub on first use) → subject
                       mask for reference sharpness ranking; encode-once/decode-many

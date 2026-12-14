@@ -27,13 +27,15 @@
 // uniform, so the noise contribution to λmin is a near-common offset: it
 // can shrink log-ratios toward zero but cannot invert the ranking.
 //
-// A centrality prior (the center frame minimizes the pose drift to the
-// farthest comparison frame) is subtracted in log space: a frame k steps
-// from center must beat it by ≳exp(0.03·k) in λmin (≈ +1.5% gradient
-// amplitude per step) to win. The pick this module returns is still only a
-// *candidate* — src/inspect.js confirms it by trial alignment (field
-// roughness) before committing, and the user can always override with
-// "Make reference".
+// The app's "Sharp reference" pick is the outright sharpest frame
+// (sharpestIdx below: argmax logScore, ties to the center) — no centrality
+// prior, no trial-confirmation gate: simple to predict, and the user can
+// always override with "Make reference". The analyzer also reports a
+// centrality-adjusted `combined`/`bestIdx` (the center frame minimizes the
+// pose drift to the farthest comparison frame, so a frame k steps from
+// center must beat it by ≳exp(0.03·k) in λmin ≈ +1.5% gradient amplitude
+// per step to win that adjusted ranking) — retained for diagnostics/tests,
+// no longer used for the pick.
 //
 // Focus is depth-dependent: with a shallow depth of field the frame that is
 // sharpest on the SUBJECT may not be sharpest on the large textured
@@ -362,4 +364,25 @@ export function analyzeReferenceSharpness(frames, { roi = null, mask = null } = 
     roiUsed: !!roi || !!maskBbox, roi: maskBbox ?? roi ?? null,
     maskUsed: !!maskBbox, maskBbox,
   };
+}
+
+/**
+ * The sharpest frame: argmax logScore (highest √λmin ratio), outright —
+ * no centrality penalty, no trial confirmation. Exact ties (identical
+ * frames score exactly 0) go to the frame nearest `centerIdx`, then the
+ * lowest index, so an unscoreable burst (all-zero scores) falls back to
+ * the center. This is the app's "Sharp reference" pick (global scores
+ * when no subject is known, subject-area scores when one is).
+ */
+export function sharpestIdx(scores, centerIdx) {
+  let best = null;
+  for (const s of scores ?? []) {
+    if (!s || !Number.isFinite(s.logScore) || !Number.isInteger(s.idx)) continue;
+    if (!best || s.logScore > best.logScore + 1e-12
+      || (Math.abs(s.logScore - best.logScore) <= 1e-12
+        && Math.abs(s.idx - centerIdx) < Math.abs(best.idx - centerIdx))) {
+      best = s;
+    }
+  }
+  return best ? best.idx : centerIdx;
 }

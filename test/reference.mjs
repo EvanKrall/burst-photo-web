@@ -3,7 +3,7 @@
 // (src/inspect.js). Synthetic level-0 textures expanded to mosaic cells:
 // a sharp texture, box-blurred variants (motion blur), and a brightness-
 // scaled twin. No GPU needed.
-import { sampleFrameSharpness, sampleFrameSharpnessRoi, analyzeReferenceSharpness } from '../src/reference_frame.js';
+import { sampleFrameSharpness, sampleFrameSharpnessRoi, analyzeReferenceSharpness, sharpestIdx } from '../src/reference_frame.js';
 import { afRoiFromTags, fixedAfBox, FUJI_AF_BOX_FRACTION } from '../src/af_area.js';
 import { alignmentRoughness, alignmentVariationInMask, diffScoreInMask, medoidShift, subjectMedoidShiftInRoi, subjectMedoidShiftInMask, subjectSampleFractions } from '../src/viz.js';
 import { pickMaskIndex, maskSizePenalty, accumulateMaskBoundaries } from '../src/segment.js';
@@ -112,6 +112,21 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
   check('identical frames: center kept, all ratios ≈ 1.00',
     a.bestIdx === a.centerIdx && a.scores.every((s) => Math.abs(s.logScore) < 1e-9),
     `best=${a.bestIdx} center=${a.centerIdx}`);
+}
+
+// --- sharpestIdx: the outright pick (no centrality prior, ties to center)
+{
+  const scores = [0, 1, 2, 3, 4].map((idx) => ({ idx, logScore: [0.1, 0.05, 0.08, 0.05, 0.12][idx] }));
+  check('sharpestIdx: argmax logScore wins outright (edge frame beats near-center)',
+    sharpestIdx(scores, 2) === 4, `pick=${sharpestIdx(scores, 2)}`);
+  const tied = [0, 1, 2, 3, 4].map((idx) => ({ idx, logScore: 0 }));
+  check('sharpestIdx: all-zero scores fall back to the center',
+    sharpestIdx(tied, 2) === 2);
+  const tieMax = [0, 1, 2, 3, 4].map((idx) => ({ idx, logScore: idx === 1 || idx === 3 ? 0.2 : 0 }));
+  check('sharpestIdx: equal maxima resolve to the lower index',
+    sharpestIdx(tieMax, 2) === 1, `pick=${sharpestIdx(tieMax, 2)}`);
+  check('sharpestIdx: empty scores fall back to the center',
+    sharpestIdx([], 3) === 3 && sharpestIdx(null, 3) === 3);
 }
 
 // --- directional (horizontal) motion blur on the center only: λmin drops

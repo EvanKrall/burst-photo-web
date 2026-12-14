@@ -1206,7 +1206,16 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     const rawMB = (payload.pixels.length * 2 / 1e6).toFixed(1);
     log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB${payload.linear ? (compression === 'ljpeg' ? `, LJPEG-compressed from ${rawMB} MB raw` : ', uncompressed') : ''})${payload.linear ? ` — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, ${compression === 'ljpeg' ? 'lossless-JPEG' : 'uncompressed'} raw)` : ''}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
     const blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
-    const filename = payload.name.replace(/\.dng$/i, '') + (payload.linear ? (payload.mergeContext.plan?.merge === 'lkr-hqs' || payload.mergeContext.algorithm === 'lkr' ? `_lkreloaded${payload.mergeContext.zoom}x_web.dng` : `_superres${payload.mergeContext.zoom}x_web.dng`) : '_merged_web.dng');
+    // Output name: <reference base>_<merge>[_<zoom>x]_nr<noise reduction>.dng
+    // (the reference's own extension is stripped — the output is always a DNG).
+    const ctx = payload.mergeContext;
+    const merge = ctx.plan?.merge;
+    const mergeTag = merge === 'lkr-hqs' || (!merge && ctx.algorithm === 'lkr') ? `lkr${ctx.zoom}x`
+      : merge === 'sr-gather' || (!merge && payload.linear) ? `sr${ctx.zoom}x`
+      : merge === 'freq-wiener' ? 'freq'
+      : 'merged'; // spatial-pairwise / weighted-average
+    const nr = Math.round(ctx.noiseReduction ?? 13);
+    const filename = `${payload.name.replace(/\.[^./\\]+$/, '')}_${mergeTag}_nr${nr}.dng`;
     const outName = payload.crop
       ? filename.replace(/\.dng$/i, `_crop${payload.crop.x1 - payload.crop.x0}x${payload.crop.y1 - payload.crop.y0}_${payload.crop.x0}-${payload.crop.y0}.dng`)
       : filename;

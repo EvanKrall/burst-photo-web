@@ -2634,7 +2634,7 @@ try {
     name: window.__inspector.mergedResult?.downloadName,
   }));
   check('action button offers Download DNG with the merged file ready',
-    merged.label === 'Download DNG' && merged.action === 'download' && merged.name === 'a_ref_merged_web.dng',
+    merged.label === 'Download DNG' && merged.action === 'download' && merged.name === 'a_ref_merged_nr13.dng',
     JSON.stringify(merged));
   // click it and wait for Chrome to finish writing the file
   // (a pending download at browser-quit pops the "quit anyway?" dialog)
@@ -2646,7 +2646,7 @@ try {
   // must follow the designated reference, not the burst center — a stale pre-fix merge
   // listener once fired with the old session and named the file c_identical*.dng
   check('Download DNG lands the merged file on disk, named for the designated reference',
-    downloaded.length === 1 && downloaded[0] === 'a_ref_merged_web.dng' && size > 100000,
+    downloaded.length === 1 && downloaded[0] === 'a_ref_merged_nr13.dng' && size > 100000,
     `${downloaded.join(', ')} — ${(size / 1000).toFixed(0)} kB`);
 
   // unchecking a frame that was merged flips Download DNG → Merge; rechecking
@@ -2745,7 +2745,7 @@ try {
     /zoom 2× → \d+×\d+ RGB, SNR ≈ [\d.]+ dB/.test(srLog.summary || '') && srLog.dims,
     srLog.summary || '(missing)');
   check('super-res download is a linear-DNG file named for the zoom',
-    srLog.downloadName.endsWith('_superres2x_web.dng'), srLog.downloadName);
+    srLog.downloadName.endsWith('_sr2x_nr13.dng'), srLog.downloadName);
   // the inspector's merged view must develop the linear DNG through flashraw
   const srView = await page.evaluate(() => window.__inspector.infoText);
   check('super-res merged view renders developed linear RGB',
@@ -2968,7 +2968,7 @@ try {
   check('LK-Reloaded logs its noise fit and operator bound',
     /σ=[\d.]+, a=[\d.e+-]+, b=[\d.e+-]+/.test(lkrLog.noise || ''), lkrLog.noise || '(missing)');
   check('LK-Reloaded download is a linear-DNG file named for the scale',
-    lkrLog.downloadName.endsWith('_lkreloaded2x_web.dng'), lkrLog.downloadName);
+    lkrLog.downloadName.endsWith('_lkr2x_nr13.dng'), lkrLog.downloadName);
   const lkrView = await page.evaluate(() => window.__inspector.infoText);
   check('LK-Reloaded merged view renders developed linear RGB',
     lkrView.includes('linear RGB — no demosaic needed'), lkrView.slice(0, 110));

@@ -667,7 +667,7 @@ function makeHeader(width, height, components, precision, pred, restartRows, tab
   u16be(head, height);
   u16be(head, width);
   head.push(components);
-  for (let i = 0; i < components; i++) head.push(i + 1, 0x11, i); // C, H₁V₁ (no subsampling), Tq
+  for (let i = 0; i < components; i++) head.push(i + 1, 0x11, 0); // C, H₁V₁ (no subsampling), Tq=0 (lossless: no quantization table)
   for (let i = 0; i < components; i++) emitDht(head, tables[i], i);
   // DRI: restart every few MCU rows (see restartRowsFor). The interval (in
   // MCUs = pixels for a 1×1 interleaved stream) lets decoders — flashraw's

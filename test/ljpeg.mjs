@@ -100,6 +100,11 @@ async function roundtrip(label, pixels, meta, opts = {}) {
     check(`${label}: SOF3 lossless frame, P = 16`,
       dng[stripOff + 2] === 0xff && dng[stripOff + 3] === 0xc3 && dng[stripOff + 6] === 16,
       `P=${dng[stripOff + 6]}`);
+    // regression (darktable/RawSpeed rejects otherwise): every component's
+    // quantization-table selector in SOF3 must be 0 — lossless JPEG applies
+    // no quantization. Flashraw ignores the byte, so only strict decoders fail
+    const tqs = Array.from({ length: stream[11] }, (_, i) => stream[12 + i * 3 + 2]);
+    check(`${label}: SOF components carry Tq=0`, tqs.every((t) => t === 0), `Tq=[${tqs.join(',')}]`);
   } else {
     check(`${label}: uncompressed strip holds every sample`, stripLen === rawBytes,
       `${stripLen} B vs ${rawBytes} B raw`);

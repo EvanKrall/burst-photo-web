@@ -197,6 +197,8 @@ export class InspectorUI {
       robustBrushSizeLabel: $('inspRobustBrushSizeLabel'),
       robustTools: $('inspRobustTools'),
       robustIncludeSeg: $('inspRobustIncludeSeg'),
+      robustScopeSeg: $('inspRobustScopeSeg'),
+      refineScopeSeg: $('inspRefineScopeSeg'),
       brushWrap: $('inspBrushWrap'),
       brushSize: $('inspBrushSize'),
       brushSizeLabel: $('inspBrushSizeLabel'),
@@ -277,6 +279,16 @@ export class InspectorUI {
       // stored on the frame records (src/robustness.js), not in this state.
       robustTool: 'paint',
       robustInclude: true, // true = paint white (force weight 1), false = black (force 0)
+      // Apply-to scope per panel (persisted, default 'everywhere' = current
+      // behavior): 'inside'/'outside' constrain the tool's effect to
+      // inside/outside the current SUBJECT selection (greyed out in the UI
+      // while no subject is set; effective scope is 'everywhere' then).
+      robustScope: (() => {
+        try { const v = localStorage.getItem('bpw.robustScope'); return ['inside', 'outside'].includes(v) ? v : 'everywhere'; } catch { return 'everywhere'; }
+      })(),
+      refineScope: (() => {
+        try { const v = localStorage.getItem('bpw.refineScope'); return ['inside', 'outside'].includes(v) ? v : 'everywhere'; } catch { return 'everywhere'; }
+      })(),
       // Brush parameters (persisted): size = diameter as a fraction of the
       // frame width. Subject-mask dabs are hard-edged (the mask is binary);
       // hardness (inner full-strength radius fraction) applies only to
@@ -773,6 +785,13 @@ export class InspectorUI {
     });
     el.robustIncludeSeg?.querySelectorAll('button[data-rinclude]').forEach((b) => {
       b.addEventListener('click', () => this.setRobustInclude(b.dataset.rinclude === '1'), { signal });
+    });
+    // apply-to scope segmented controls (per panel, persisted)
+    el.robustScopeSeg?.querySelectorAll('button[data-rscope]').forEach((b) => {
+      b.addEventListener('click', () => this.setRobustScope(b.dataset.rscope), { signal });
+    });
+    el.refineScopeSeg?.querySelectorAll('button[data-fscope]').forEach((b) => {
+      b.addEventListener('click', () => this.setRefineScope(b.dataset.fscope), { signal });
     });
     // mask tint color ('hide' hides only the tint; scoring keeps using the mask)
     if (el.maskColor) el.maskColor.value = this.state.maskColor;
@@ -2443,6 +2462,103 @@ export class InspectorUI {
   // solver). Collapsing the panel returns the pointer to the Select tools
   // (if that panel is open) — with all three panels collapsed it does nothing.
 
+  /** Effective apply-to scopes: the stored per-panel scope, or
+   *  'everywhere' while no subject is set (the Inside/Outside options are
+   *  greyed out then; a stored non-default scope resumes when a subject
+   *  is set again). */
+  _effectiveRobustScope() {
+    return this.currentSubject() ? this.state.robustScope : 'everywhere';
+  }
+
+  _effectiveRefineScope() {
+    return this.currentSubject() ? this.state.refineScope : 'everywhere';
+  }
+
+  setRobustScope(scope) {
+    if (!['everywhere', 'inside', 'outside'].includes(scope)) return;
+    this.state.robustScope = scope;
+    try { localStorage.setItem('bpw.robustScope', scope); } catch { /* ignore */ }
+    this.refreshToolbar();
+    this.refreshStatsText();
+    this.drawOverlay();
+  }
+
+  setRefineScope(scope) {
+    if (!['everywhere', 'inside', 'outside'].includes(scope)) return;
+    this.state.refineScope = scope;
+    try { localStorage.setItem('bpw.refineScope', scope); } catch { /* ignore */ }
+    this.refreshToolbar();
+    this.refreshStatsText();
+    this.scheduleAutoRefine(); // re-run on the newly gated area (panel-open automation)
+  }
+
+  /** 0/1 plane (w×h) of the current subject selection: mask resampled
+   *  nearest, or the box rect filled. Null when no subject is set. */
+  _subjectGate01(w, h) {
+    const subj = this.currentSubject();
+    if (!subj) return null;
+    const gate = new Uint8Array(w * h);
+    if (subj.kind === 'mask') {
+      const src = subj.mask.mask ?? subj.mask.data;
+      const sw = subj.mask.width, sh = subj.mask.height;
+      if (!src || !sw || !sh) return null;
+      for (let y = 0; y < h; y++) {
+        const sy = Math.min(sh - 1, Math.floor(((y + 0.5) / h) * sh));
+        for (let x = 0; x < w; x++) {
+          const sx = Math.min(sw - 1, Math.floor(((x + 0.5) / w) * sw));
+          gate[y * w + x] = src[sy * sw + sx] ? 1 : 0;
+        }
+      }
+    } else {
+      this._fillMaskRect({ mask: gate, width: w, height: h }, subj.roi, 1);
+    }
+    return gate;
+  }
+
+  /** A subject-shaped selection (box roi or mask seg) rasterized to a
+   *  fresh manual-mask seg at segmentation resolution (≤1024 long side). */
+  _subjectLikeMask(like) {
+    const seg = this._blankMask();
+    if (like.kind === 'mask') {
+      const src = like.mask.mask ?? like.mask.data;
+      const sw = like.mask.width, sh = like.mask.height;
+      const data = seg.mask;
+      for (let y = 0; y < seg.height; y++) {
+        const sy = Math.min(sh - 1, Math.floor(((y + 0.5) / seg.height) * sh));
+        for (let x = 0; x < seg.width; x++) {
+          const sx = Math.min(sw - 1, Math.floor(((x + 0.5) / seg.width) * sw));
+          data[y * seg.width + x] = src[sy * sw + sx] ? 1 : 0;
+        }
+      }
+    } else {
+      this._fillMaskRect(seg, like.roi, 1);
+    }
+    this._recomputeMaskStats(seg);
+    return seg;
+  }
+
+  /** The refine area gated by the refinement Apply-to scope against the
+   *  subject selection: inside → area ∩ subject, outside → area − subject,
+   *  everywhere → area as drawn. Null when the gated area is empty. */
+  _gatedRefineSubject(areaLike = this._refineAreaSubject()) {
+    if (!areaLike) return null;
+    const scope = this._effectiveRefineScope();
+    if (scope === 'everywhere') return areaLike;
+    const subj = this.currentSubject();
+    if (!subj) return areaLike;
+    const areaSeg = this._subjectLikeMask(areaLike);
+    const subjSeg = this._subjectLikeMask(subj);
+    const data = areaSeg.mask, sdata = subjSeg.mask;
+    for (let i = 0; i < data.length; i++) {
+      data[i] = scope === 'inside'
+        ? (data[i] && sdata[i] ? 1 : 0)
+        : (data[i] && !sdata[i] ? 1 : 0);
+    }
+    areaSeg.score = null;
+    if (!this._recomputeMaskStats(areaSeg)) return null;
+    return { kind: 'mask', mask: areaSeg, label: `refine area (${scope} subject)` };
+  }
+
   /** Active robustness-editing context, or null (panel closed / non-frame tab / reference frame).
    *  target is the EFFECTIVE include(1)/exclude(0): the Include/Exclude
    *  toggle, inverted while Alt is held (_robustAlt, synced from key and
@@ -2533,7 +2649,21 @@ export class InspectorUI {
     if (!rec || !coverage) return false;
     const ov = this._robustOverrideFor(idx, true);
     const effective = target ?? this._robustCtl()?.target ?? (this.state.robustInclude ? 1 : 0);
-    applyRobustnessCoverage(ov, coverage, covW, covH, effective);
+    // apply-to scope: zero the coverage outside the subject gate (inside
+    // subject) or inside it (outside subject); everywhere passes through
+    let cov = coverage;
+    const scope = this._effectiveRobustScope();
+    if (scope !== 'everywhere') {
+      const gate = this._subjectGate01(covW, covH);
+      if (gate) {
+        cov = new Float32Array(covW * covH);
+        for (let i = 0; i < cov.length; i++) {
+          const pass = scope === 'inside' ? !!gate[i] : !gate[i];
+          cov[i] = pass ? coverage[i] : 0;
+        }
+      }
+    }
+    applyRobustnessCoverage(ov, cov, covW, covH, effective);
     // painted region (for the Merged-view region update): bounds of coverage > 0
     let bx0 = 1, by0 = 1, bx1 = 0, by1 = 0;
     for (let y = 0; y < covH; y++) {
@@ -2589,7 +2719,10 @@ export class InspectorUI {
       strength: Float32Array.from(existing.strength),
       value: Float32Array.from(existing.value),
     };
-    this._robustStroke = { idx: ctl.idx, target: ctl.target, ov, points: [{ u, v }], lastU: u, lastV: v, bbox: null };
+    this._robustStroke = {
+      idx: ctl.idx, target: ctl.target, ov, points: [{ u, v }], lastU: u, lastV: v, bbox: null,
+      baseStrength: existing.strength, baseValue: existing.value, // pre-stroke planes (scope gate restores from these)
+    };
     this._robustStrokeExpand(u, v);
     stampRobustnessDab(ov, u, v, this.state.brush.size, this.state.brush.hardness, ctl.target);
     return true;
@@ -2630,6 +2763,21 @@ export class InspectorUI {
     if (!apply || !st.ov.painted) return;
     const rec = this.session.framesIn?.[st.idx];
     if (!rec) return;
+    // apply-to scope: restore pre-stroke values wherever the stroke falls
+    // outside the gate (inside subject / outside subject), per-pixel
+    const scope = this._effectiveRobustScope();
+    if (scope !== 'everywhere' && st.baseStrength && st.baseValue) {
+      const gate = this._subjectGate01(st.ov.width, st.ov.height);
+      if (gate) {
+        for (let i = 0; i < gate.length; i++) {
+          const pass = scope === 'inside' ? !!gate[i] : !gate[i];
+          if (!pass) {
+            st.ov.strength[i] = st.baseStrength[i];
+            st.ov.value[i] = st.baseValue[i];
+          }
+        }
+      }
+    }
     rec.robustnessOverride = st.ov;
     this._commitRobustEdit(st.idx, `robustness painted ${st.target ? 'include' : 'exclude'}`, this._fracRectToSensor(st.bbox));
   }
@@ -2811,9 +2959,9 @@ export class InspectorUI {
    * parameter), cached per subject/params/grid geometry.
    */
   _subjectAlphaGrid() {
-    // band around the area actually being refined (refine area while the
-    // Refinement panel is open, else the subject)
-    const subject = (this.state.refinePanelOpen ? this._refineAreaSubject() : null) || this.currentSubject();
+    // band around the area actually being refined (the scoped refine area
+    // while the Refinement panel is open, else the subject)
+    const subject = (this.state.refinePanelOpen ? this._gatedRefineSubject() : null) || this.currentSubject();
     if (!subject) return null;
     const ti = this.session.tileInfo;
     const subjKey = subject.kind === 'mask'
@@ -3062,13 +3210,17 @@ export class InspectorUI {
       }
       return;
     }
-    // Runs target the Refinement panel's refine area; a click-seed with no
+    // Runs target the Refinement panel's refine area, gated by the
+    // Apply-to scope against the subject selection; a click-seed with no
     // refine area falls back to the subject selection (read-only — the
     // subject itself is never modified by refinement).
-    const subject = this._refineAreaSubject() || (clickTile ? this.currentSubject() : null);
+    const rawArea = this._refineAreaSubject() || (clickTile ? this.currentSubject() : null);
+    const subject = rawArea ? this._gatedRefineSubject(rawArea) : null;
     if (!subject) {
-      if (clickTile) {
-        this.state.refineInfo = 'no refine area — draw one with the Refinement panel tools (or set a subject in Select and click inside it).';
+      if (clickTile || rawArea) {
+        this.state.refineInfo = rawArea
+          ? 'nothing to refine in that scope — the drawn area does not overlap the subject there. Adjust the area or the Apply-to scope.'
+          : 'no refine area — draw one with the Refinement panel tools (or set a subject in Select and click inside it).';
         this.refreshStatsText();
       }
       return;
@@ -3282,6 +3434,21 @@ export class InspectorUI {
     el.robustIncludeSeg?.querySelectorAll('button[data-rinclude]').forEach((b) => {
       b.classList.toggle('active', (b.dataset.rinclude === '1') === this.state.robustInclude);
     });
+    // apply-to scope segmented controls: active = effective scope (stored
+    // scope, or Everywhere while no subject is set); Inside/Outside grey
+    // out while no subject is selected
+    {
+      const hasSubject = !!this.currentSubject();
+      const syncScopeSeg = (segEl, key, stored) => {
+        const eff = hasSubject ? stored : 'everywhere';
+        segEl?.querySelectorAll('button').forEach((b) => {
+          b.classList.toggle('active', b.dataset[key] === eff);
+          b.disabled = b.dataset[key] !== 'everywhere' && !hasSubject;
+        });
+      };
+      syncScopeSeg(el.robustScopeSeg, 'rscope', this.state.robustScope);
+      syncScopeSeg(el.refineScopeSeg, 'fscope', this.state.refineScope);
+    }
     const brushTool = !!this._subjectEditCtl()
       && (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase');
     const robustActive = this.state.robustPanelOpen && ROBUST_EDIT_MODES.includes(mode);
@@ -4251,7 +4418,8 @@ export class InspectorUI {
     const calibText = calibrating ? ` · measuring shared scale… ${this.session.calibrationProgress}/${this.session.comparisonFrames().length}` : '';
     this.statsText = stats + calibText;
     const robustCtlNow = this._robustCtl();
-    const robustTarget = `${(robustCtlNow ? robustCtlNow.target === 1 : s.robustInclude) ? 'include (white)' : 'exclude (black)'}${this._robustAlt && robustCtlNow ? ' (Alt-inverted)' : ''} (Alt flips)`;
+    const robustScopeEff = this._effectiveRobustScope();
+    const robustTarget = `${(robustCtlNow ? robustCtlNow.target === 1 : s.robustInclude) ? 'include (white)' : 'exclude (black)'}${this._robustAlt && robustCtlNow ? ' (Alt-inverted)' : ''} (Alt flips)${robustScopeEff === 'everywhere' ? '' : ` — ${robustScopeEff} subject only`}`;
     const robustCtx = s.robustPanelOpen && ROBUST_EDIT_MODES.includes(s.mode);
     const actions = robustCtx
       ? (s.robustTool === 'paint'

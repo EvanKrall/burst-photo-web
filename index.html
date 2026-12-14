@@ -128,6 +128,12 @@
     .seg button:last-child { border-right: none; }
     .seg button.active { background: #1c4e80; color: #fff; font-weight: 600; }
     .seg.small button { padding: 0.15rem 0.5rem; font-size: 0.7rem; }
+    .seg button:disabled { opacity: 0.4; cursor: default; }
+    /* apply-to scope segmented controls: equal-share buttons sized to fit
+       the 252px sidebar (long labels at reduced size, never wrapping) */
+    .seg.scope { display: flex; width: 100%; }
+    .seg.scope button { flex: 1; min-width: 0; padding: 0.15rem 0.25rem; font-size: 0.62rem; white-space: nowrap; }
+    .insp-scope-label { font-size: 0.68rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #8a929c; }
     #inspSubjectTools svg, #inspRobustTools svg { display: block; }
     #inspRobustTools[hidden], #inspRobustIncludeSeg[hidden], #inspSubjectTools[hidden] { display: none; }
     .insp-ctl { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: #8a929c; }
@@ -199,7 +205,7 @@
     #inspSelectPanelHead:hover #inspSelectPanelToggle, #inspRefinePanelHead:hover #inspRefinePanelToggle, #inspRobustPanelHead:hover #inspRobustPanelToggle { color: #c9d1d9; }
     #inspSelectPanelBody, #inspRefinePanelBody, #inspRobustPanelBody { display: flex; flex-direction: column; gap: 0.4rem; }
     #inspSelectPanel.collapsed #inspSelectPanelBody, #inspRefinePanel.collapsed #inspRefinePanelBody, #inspRobustPanel.collapsed #inspRobustPanelBody { display: none; }
-    #inspSelectPanelBody .insp-ctl { display: flex; align-items: center; gap: 6px; }
+    #inspSelectPanelBody .insp-ctl, #inspRobustPanel .insp-ctl { display: flex; align-items: center; gap: 6px; }
     #inspSelectActions { display: flex; gap: 6px; align-items: center; }
     #inspSegRefineWrap { display: flex; flex-direction: column; gap: 0.35rem; }
     #inspRefinePanel .insp-ctl { display: flex; align-items: center; gap: 6px; }
@@ -570,6 +576,10 @@
                 <span class="seg small" id="inspRobustIncludeSeg" title="Painted robustness weight: Include forces weight 1 (white), Exclude forces 0 (black)">
                   <button data-rinclude="1" class="active">Include</button><button data-rinclude="0">Exclude</button>
                 </span>
+                <span class="insp-scope-label">apply to</span>
+                <span class="seg small scope" id="inspRobustScopeSeg" title="Apply-to scope: Everywhere paints anywhere (current behavior); Inside subject paints only inside the current subject selection (set in the Select panel); Outside subject paints only outside it. Inside/Outside are greyed out while no subject is set">
+                  <button data-rscope="everywhere" class="active">Everywhere</button><button data-rscope="inside">Inside subject</button><button data-rscope="outside">Outside subject</button>
+                </span>
                 <span id="inspBrushHardWrap" hidden>
                   <label class="insp-ctl" title="Edge hardness: the inner cursor circle is the full-strength radius (100% = hard edge at the outer circle). Robustness painting only — the subject mask is binary">hardness
                     <input type="range" id="inspBrushHard" min="0" max="100" step="1" value="80"></label>
@@ -596,7 +606,11 @@
                   <input type="range" id="inspRefineBrushSize" min="0.4" max="16" step="0.1" value="3"></label>
                 <span id="inspRefineBrushSizeLabel"></span>
               </span>
-              <span id="inspSegRefineWrap">
+                            <span class="insp-scope-label">apply to</span>
+              <span class="seg small scope" id="inspRefineScopeSeg" title="Apply-to scope: Everywhere refines the drawn refine area as-is (current behavior); Inside subject refines only the part of the drawn area inside the current subject selection; Outside subject only the part outside it. Inside/Outside are greyed out while no subject is set">
+                <button data-fscope="everywhere" class="active">Everywhere</button><button data-fscope="inside">Inside subject</button><button data-fscope="outside">Outside subject</button>
+              </span>
+<span id="inspSegRefineWrap">
                 <label class="insp-ctl" title="Segment-prior strength: scales the capped motion-smoothness penalty (0 = data-only re-search, 1 = prior may override data margins up to ~15% of a tile's best cost, 6 ≈ ~90%, 12 ≈ ~180% — for featureless areas where the data term is all noise)">prior
                   <input type="range" id="inspSegStrength" min="0" max="12" step="0.1" value="1"><span id="inspSegStrengthLabel"></span></label>
                 <label class="insp-ctl" title="Search radius in level-0 px around each mode prediction and the current flow (the clicked seed tile searches radius+2)">radius

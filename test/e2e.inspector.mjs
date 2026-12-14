@@ -1941,6 +1941,42 @@ try {
     el.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
+  // ---- refinement Apply-to scope (inside/outside subject) ----
+  // undo everything so the block is misaligned again; the refine box drawn
+  // in segment B lies fully inside the subject box (.25-.75)
+  await page.evaluate(async () => {
+    const insp = window.__inspector;
+    while (insp._refineUndo.length) await insp.undoRefine();
+  });
+  const undoLenAfterUndo = await page.evaluate(() => window.__inspector._refineUndo.length);
+  await page.click('[data-fscope="outside"]');
+  await page.waitForFunction(() =>
+    window.__inspector.infoText.includes('does not overlap'), { timeout: 30000 });
+  const outsideScopeState = await page.evaluate(() => ({
+    active: document.querySelector('[data-fscope="outside"]').classList.contains('active'),
+    undoLen: window.__inspector._refineUndo.length,
+  }));
+  check('Outside-subject scope: refine box fully inside subject leaves nothing to refine (hint, no run)',
+    outsideScopeState.active && outsideScopeState.undoLen === undoLenAfterUndo,
+    JSON.stringify({ undoLenAfterUndo, ...outsideScopeState }));
+  await page.click('[data-fscope="inside"]');
+  await page.waitForFunction(() =>
+    !window.__inspector.refining && window.__inspector._refineUndo.length > 0,
+    { timeout: 120000 });
+  const insideScopeState = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
+    const w = insp.session.tileInfo.w;
+    return {
+      center: [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]].join(','),
+      undoLen: insp._refineUndo.length,
+    };
+  });
+  check('Inside-subject scope re-runs refinement on the intersected area (block fixed again)',
+    insideScopeState.center === '8,6' && insideScopeState.undoLen > undoLenAfterUndo,
+    JSON.stringify({ undoLenAfterUndo, ...insideScopeState }));
+  await page.click('[data-fscope="everywhere"]'); // restore default scope
+
   // ---- robustness editing (Robustness tab): paint include/exclude weights ----
   // The selected frame is d_subject; its spatial weights are ~1 everywhere
   // after refinement. Exclude-box over the center must blacken the mask
@@ -2129,6 +2165,87 @@ try {
   const lumAltRestored = await waitLum((v) => v.center > 170 && v.centerA === 255);
   check('plain Include box after the Alt test restores white',
     lumAltRestored.center > 170, JSON.stringify(lumAltRestored));
+
+  // ---- robustness Apply-to scope (inside/outside subject) ----
+  // subject is the centered box (.25-.75); corner drags land outside it
+  await page.evaluate(() => {
+    const i = window.__inspector;
+    i.clearSubject();
+    i.refreshToolbar();
+  });
+  const scopeGreyed = await page.evaluate(() => ({
+    rInside: document.querySelector('[data-rscope="inside"]').disabled,
+    rOutside: document.querySelector('[data-rscope="outside"]').disabled,
+    rEverywhere: document.querySelector('[data-rscope="everywhere"]').disabled,
+    fInside: document.querySelector('[data-fscope="inside"]').disabled,
+  }));
+  check('scope Inside/Outside grey out with no subject (Everywhere stays enabled)',
+    scopeGreyed.rInside && scopeGreyed.rOutside && !scopeGreyed.rEverywhere && scopeGreyed.fInside,
+    JSON.stringify(scopeGreyed));
+  await page.evaluate(() => {
+    const i = window.__inspector;
+    i.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 });
+    i.refreshToolbar();
+  });
+  await new Promise((r) => setTimeout(r, 300));
+  const dragRobustBox = async (x0, y0, x1, y1) => {
+    await page.mouse.move(ovBoxAlt.x + ovBoxAlt.width * x0, ovBoxAlt.y + ovBoxAlt.height * y0);
+    await page.mouse.down();
+    await page.mouse.move(ovBoxAlt.x + ovBoxAlt.width * x1, ovBoxAlt.y + ovBoxAlt.height * y1, { steps: 6 });
+    await page.mouse.up();
+  };
+  // Inside scope: a corner Exclude box is gated out (corner stays white)
+  await page.click('[data-rscope="inside"]');
+  await page.click('#inspRobustIncludeSeg button[data-rinclude="0"]');
+  const insideActive = await page.evaluate(() =>
+    document.querySelector('[data-rscope="inside"]').classList.contains('active'));
+  await dragRobustBox(0.08, 0.185, 0.22, 0.3);
+  await new Promise((r) => setTimeout(r, 800));
+  const lumInsideCorner = await maskLum();
+  check('Inside-subject scope gates out a corner Exclude box (corner stays white)',
+    insideActive && lumInsideCorner.corner > 170,
+    JSON.stringify({ insideActive, lumInsideCorner }));
+  // Outside scope: the same corner drag now applies (corner black)
+  await page.click('[data-rscope="outside"]');
+  await dragRobustBox(0.08, 0.185, 0.22, 0.3);
+  const lumOutsideCorner = await waitLum((v) => v.corner < 60 && v.cornerA === 255);
+  const scopeDbg = await page.evaluate(() => {
+    const i = window.__inspector;
+    const ov = i.session.framesIn?.[i.state.selectedIdx]?.robustnessOverride;
+    let bbox = null;
+    if (ov) {
+      let minX = 1e9, minY = 1e9, maxX = -1, maxY = -1;
+      for (let y = 0; y < ov.height; y++) for (let x = 0; x < ov.width; x++) {
+        if (ov.strength[y * ov.width + x] > 0) {
+          minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+          minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+        }
+      }
+      if (maxX >= 0) bbox = { x0: minX / ov.width, y0: minY / ov.height, x1: (maxX + 1) / ov.width, y1: (maxY + 1) / ov.height };
+    }
+    return {
+      scope: i.state.robustScope, eff: i._effectiveRobustScope(),
+      subj: i.currentSubject(), tool: i.state.robustTool,
+      include: i.state.robustInclude, alt: i._robustAlt, bbox,
+    };
+  });
+  check('Outside-subject scope applies the corner Exclude box (corner black)',
+    lumOutsideCorner.corner < 60, JSON.stringify({ lumOutsideCorner, scopeDbg }));
+  // Inside scope: a center drag applies (center black)
+  await page.click('[data-rscope="inside"]');
+  await dragRobustBox(0.4, 0.4, 0.6, 0.6);
+  const lumInsideCenter = await waitLum((v) => v.center < 60 && v.centerA === 255);
+  check('Inside-subject scope applies a center Exclude box (center black)',
+    lumInsideCenter.center < 60, JSON.stringify(lumInsideCenter));
+  // restore: Everywhere + Include repaints center and corner white
+  await page.click('[data-rscope="everywhere"]');
+  await page.click('#inspRobustIncludeSeg button[data-rinclude="1"]');
+  await dragRobustBox(0.4, 0.4, 0.6, 0.6);
+  await dragRobustBox(0.08, 0.185, 0.22, 0.3);
+  const lumScopeRestored = await waitLum((v) => v.center > 170 && v.corner > 170 && v.centerA === 255);
+  check('Everywhere scope + Include restores center and corner white',
+    lumScopeRestored.center > 170 && lumScopeRestored.corner > 170,
+    JSON.stringify(lumScopeRestored));
 
   await page.evaluate(() => {
     window.__inspector.setRobustPanelOpen(false); // collapsed: no panel owns the pointer (Select was closed by exclusivity)

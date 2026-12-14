@@ -180,8 +180,25 @@ function logAlgorithmForPlan(plan, algorithm) {
   return { 'spatial-pairwise': 'fast', 'freq-wiener': 'hq', 'sr-gather': 'sr', 'lkr-hqs': 'lkr', 'weighted-average': 'fast' }[plan?.merge] ?? 'fast';
 }
 
+// Automatic reference-frame selection mode (the "Reference frame" dropdown):
+// 'center' — Burst Photo's default burst-center frame;
+// 'sharp' — the sharpest frame (structure-tensor λmin ranking,
+//   src/reference_frame.js, subject-area scores when a subject is known);
+// 'align' — the frame with the lowest total bbox alignment residual
+//   (trial alignment of the subject bbox against every other frame,
+//   decided inside performInspection — src/inspect.js).
+function referenceModeSetting() {
+  const value = document.getElementById('refMode')?.value;
+  return value === 'center' || value === 'align' ? value : 'sharp';
+}
+
 let loadedFrames = []; // [{ name, width, height, data, blackLevel, whiteLevel, cfa, colorMatrix, make, model, sharpSamples?, sharpness? }]
 let loadedRefAnalysis = null; // analyzeReferenceSharpness(loadedFrames) for the current burst (null until scored)
+// The bbox-align trial's winner of the most recent inspection ("Best
+// alignment" reference mode): reused when a later merge has to align from
+// scratch (the inspection alignment-reuse offer was invalidated) and the
+// trial pick is among the included frames. null when the trial never ran.
+let loadedAlignPick = null;
 let decoding = false; // a dropped burst is currently being decoded
 let processing = false; // the GPU pipeline is currently running
 let inspector = null; // active InspectorUI (alignment inspection session)
@@ -275,6 +292,7 @@ async function loadFiles(fileList) {
   logEl.textContent = '';
   loadedFrames = [];
   loadedRefAnalysis = null;
+  loadedAlignPick = null; // the new burst has its own trial (if "Best alignment" is selected)
   panelAutoCollapseDone = false; // a new stack: the panel may auto-collapse again when done
   disposeInspector();
   updateActionButton(); // clears the previous burst's Download state
@@ -329,10 +347,13 @@ async function loadFiles(fileList) {
     const parallelism = (decodeMsTotal / wallMs).toFixed(1);
     log(`Loaded ${loadedFrames.length} frames in ${(wallMs / 1000).toFixed(2)} s (${(decodeMsTotal / files.length).toFixed(0)} ms/frame average, ${parallelism}× parallel).`);
     // Reference-frame sharpness ranking (structure-tensor λmin on sampled
-    // patches, paired across frames — src/reference_frame.js). With "Sharp
-    // reference" on, the sharpest frame (argmax score, outright) is the
-    // default reference; unchecked, the burst center is. "Make reference"
-    // in the inspector always overrides.
+    // patches, paired across frames — src/reference_frame.js). With the
+    // "Sharpest frame" reference mode on, the sharpest frame (argmax score,
+    // outright) is the default reference; "Center frame" keeps the Burst
+    // Photo center default; "Best alignment" decides by a trial alignment of
+    // the subject bbox during the inspection (the sharpest pick is still
+    // logged here as the fallback when no subject is known). "Make
+    // reference" in the inspector always overrides.
     try {
       loadedRefAnalysis = analyzeReferenceSharpness(loadedFrames);
     } catch (err) {
@@ -347,13 +368,15 @@ async function loadFiles(fileList) {
     } else {
       const a = loadedRefAnalysis;
       const ratios = a.scores.map((s) => `f${s.idx} ×${s.ratio.toFixed(2)}`).join(' ');
-      const auto = document.getElementById('autoSharpRef')?.checked;
+      const mode = referenceModeSetting();
       const pick = sharpestIdx(a.scores, a.centerIdx);
       const pickName = loadedFrames[pick].name;
       if (a.informativePatchCount >= 8) {
         log(`Reference sharpness (gradient amplitude vs burst median = 1.00): ${ratios}`);
-        if (!auto) {
-          log(`Default reference: ${loadedFrames[a.centerIdx].name} (burst center — "Sharp reference" is off; sharpest is ${pickName}).`);
+        if (mode === 'align') {
+          log(`Default reference: decided by the subject-bbox alignment trial during alignment (without a subject it falls back to the sharpest frame, ${pickName}; center is ${loadedFrames[a.centerIdx].name}).`);
+        } else if (mode === 'center') {
+          log(`Default reference: ${loadedFrames[a.centerIdx].name} (burst center — "Center frame" mode; sharpest is ${pickName}).`);
         } else if (pick !== a.centerIdx) {
           log(`Default reference: ${pickName} (sharpest frame; center is ${loadedFrames[a.centerIdx].name}). Override with "Make reference" in the inspector.`);
         } else {
@@ -437,10 +460,13 @@ let remergePending = null;
 
 // ---- alignment inspection (pre-merge review) ----
 // refIdxOverride: designate a specific frame as the reference ("Make reference" action).
-// Otherwise the reference is auto-selected: with "Sharp reference" on, the
-// sharpest frame (loadedRefAnalysis, src/reference_frame.js — subject-area
-// scores when a focused subject is known) wins outright; off keeps the
-// Burst Photo center default. carried: user decisions from a
+// Otherwise the reference is auto-selected by the "Reference frame" mode:
+// "Sharpest frame" picks the sharpest (loadedRefAnalysis,
+// src/reference_frame.js — subject-area scores when a focused subject is
+// known); "Best alignment" runs the bbox-align trial inside performInspection
+// (every frame is a candidate, the lowest total subject-bbox alignment
+// residual wins); "Center frame" keeps the Burst Photo center default.
+// carried: user decisions from a
 // previous inspection view (exclusions, subject area, controls) to restore
 // in the rebuilt view. autoMerge: start merging all frames as soon as alignment
 // finishes ("Inspect alignment first" unchecked) — the view still comes up; the
@@ -450,7 +476,9 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
   setProgress(0, 'aligning…');
   const centerIdx = Math.floor(loadedFrames.length / 2);
   const explicitRef = Number.isInteger(refIdxOverride) ? refIdxOverride : null;
-  const autoSharp = explicitRef == null && document.getElementById('autoSharpRef')?.checked;
+  const refMode = referenceModeSetting();
+  const autoSharp = explicitRef == null && refMode === 'sharp';
+  const wantAlignTrial = explicitRef == null && refMode === 'align';
   const sharpPick = loadedRefAnalysis ? sharpestIdx(loadedRefAnalysis.scores, loadedRefAnalysis.centerIdx) : centerIdx;
   // AF-area detection: WASM exiftool on a frame's maker notes (lazy-loaded —
   // the ~25 MB interpreter downloads on the first inspection only). On the
@@ -479,12 +507,14 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
   let roiForPick = carried?.roi ?? null;
   let roiUsed = false;
   let roiPick = null;
-  // Subject segmentation is independent of "Sharp reference": with the
+  // Subject segmentation is independent of the reference mode: with the
   // SlimSAM checkbox on, the AF area is awaited for the segment prompt even
-  // when the sharpness pick is off (the mask then still becomes the
-  // inspector's default subject, so diff/align scores run inside it).
+  // when neither sharpness pick nor align trial needs it (the mask then
+  // still becomes the inspector's default subject, so diff/align scores run
+  // inside it). Both the sharpness pick and the align trial need the
+  // subject: sharpness ranks inside it, the trial crops to its bbox.
   const wantSegment = document.getElementById('segmentSubject')?.checked ?? false;
-  if (explicitRef == null && !roiForPick && (autoSharp || wantSegment)) {
+  if (explicitRef == null && !roiForPick && (autoSharp || wantAlignTrial || wantSegment)) {
     setProgress(0, 'detecting AF area…');
     const { roi: afRoi } = await afFor(centerIdx);
     // Fixed 12% box centered on the AF point for the subject ranking only
@@ -494,12 +524,13 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
   }
   // Subject segmentation (SlimSAM, src/segment.js): segment the object at the
   // AF point on the center frame (developed half-size, downscaled to 1024px).
-  // When "Sharp reference" is on, sharpness ranks over patches inside the
-  // MASK instead of a rect; either way the mask becomes the inspector's
-  // default subject (scores inside it). Runs whenever the checkbox is on
-  // and an AF area is available — independent of "Sharp reference". Any
-  // failure (model download, runtime, degenerate mask) falls back to the
-  // AF box (logged, not just console.warn).
+  // In "Sharpest frame" mode, sharpness ranks over patches inside the MASK
+  // instead of a rect; in "Best alignment" mode the trial crops to the mask
+  // bbox. Either way the mask becomes the inspector's default subject (scores
+  // inside it). Runs whenever the checkbox is on and an AF area is available
+  // — independent of the reference mode. Any failure (model download,
+  // runtime, degenerate mask) falls back to the AF box (logged, not just
+  // console.warn).
   let subjectMask = null;
   if (explicitRef == null && roiForPick && wantSegment) {
     try {
@@ -553,12 +584,39 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       console.warn('subject-area sharpness scoring failed — global pick only', err);
     }
   }
+  // "Best alignment" mode: the trial runs inside performInspection over the
+  // automatically-selected subject's bbox — the SlimSAM mask bbox when a
+  // mask was segmented (it tracks the actual subject), else the fixed AF box
+  // (segmentation unavailable/off). Without any subject the trial would have
+  // nothing to crop to, so the mode falls back to the sharpest-frame pick.
+  let alignTrialRoi = null;
+  if (wantAlignTrial && roiForPick) {
+    alignTrialRoi = (subjectMask?.bbox && subjectMask.bbox.x1 > subjectMask.bbox.x0)
+      ? subjectMask.bbox
+      : roiForPick;
+    if (alignTrialRoi !== roiForPick) {
+      const pct = (v) => Math.round(v * 100);
+      log(`Align-trial subject: SlimSAM mask bbox x ${pct(alignTrialRoi.x0)}–${pct(alignTrialRoi.x1)}%, y ${pct(alignTrialRoi.y0)}–${pct(alignTrialRoi.y1)}%.`);
+    }
+  } else if (wantAlignTrial) {
+    log(`No subject area available — the alignment trial needs one; falling back to the sharpest frame (${loadedFrames[sharpPick].name}).`);
+  }
   // The reference is settled here: explicit designation, else the sharpest
-  // frame (subject-area pick when scoreable, else global) with "Sharp
-  // reference" on, else the burst center. AF-area detection for the
-  // subject-area default starts on it in parallel with the alignment.
-  const refIdx = explicitRef ?? (autoSharp ? (roiUsed ? roiPick : sharpPick) : centerIdx);
-  const refCandidates = explicitRef != null ? null : [refIdx];
+  // frame (subject-area pick when scoreable, else global) in "Sharpest
+  // frame" mode, else the burst center — with one exception: "Best
+  // alignment" mode defers to the bbox-align trial inside performInspection
+  // (refIdx below is a provisional placeholder and candidates[0] is the
+  // trial's fallback if its subject bbox turns out degenerate — both the
+  // sharpest pick). AF-area detection for the subject-area default starts on
+  // it in parallel with the alignment.
+  const trialPickSeed = wantAlignTrial && alignTrialRoi ? sharpPick : null;
+  const refIdx = explicitRef ?? (autoSharp ? (roiUsed ? roiPick : sharpPick)
+    : (trialPickSeed ?? (wantAlignTrial ? sharpPick : centerIdx)));
+  const refCandidates = explicitRef != null
+    ? null
+    : (trialPickSeed != null
+      ? [trialPickSeed, ...loadedFrames.map((_, i) => i).filter((i) => i !== trialPickSeed)]
+      : [refIdx]);
   const afRoiPromise = carried?.roi
     ? Promise.resolve({ roi: null, error: null })
     : afFor(refIdx);
@@ -591,9 +649,13 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
           return m;
         },
       } : {}),
-      // the reference is already settled above (explicit designation, or the
-      // sharpest/center pick as a single candidate — no trial confirmation)
-      ...(explicitRef != null ? { refIdx: explicitRef } : { refCandidates }),
+      // the reference is already settled above (explicit designation, the
+      // sharpest/center pick as a single candidate, or — "Best alignment"
+      // mode — all frames as candidates for the bbox-align trial, scored on
+      // the automatically-selected subject's bbox)
+      ...(explicitRef != null
+        ? { refIdx: explicitRef }
+        : { refCandidates, ...(trialPickSeed != null ? { refAlignTrial: { roi: alignTrialRoi } } : {}) }),
     };
     log(`Aligning ${loadedFrames.length} frames for inspection (tile=${options.tileSize}, search=${options.searchDistance})…`);
     const session = await performInspection(gpu, loadedFrames, options, (p) => {
@@ -601,6 +663,20 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       if (p.ms !== undefined) log(`aligned ${p.frame}/${p.total} — ${p.ms.toFixed(0)} ms`);
     });
     if (subjectMask) session.subjectMask = subjectMask; // inspector scores/overlay use it (most-recent subject)
+    // Report the bbox-align trial's outcome and remember its winner for a
+    // possible from-scratch merge alignment (loadedAlignPick).
+    loadedAlignPick = null;
+    const trialSel = session.refSelection;
+    if (trialSel?.mode === 'bbox-align') {
+      if (Array.isArray(trialSel.results) && trialSel.results.length) {
+        loadedAlignPick = session.refIdx;
+        const pct = (v) => Math.round(v * 100);
+        const totals = trialSel.results.map((r) => `f${r.idx} ${r.score.toFixed(2)}`).join(' ');
+        log(`Align trial (subject bbox x ${pct(trialSel.roi.x0)}–${pct(trialSel.roi.x1)}%, y ${pct(trialSel.roi.y0)}–${pct(trialSel.roi.y1)}%, ${(trialSel.results[0].pairs)} trial alignments per candidate): Σ residual ${totals} — frame ${session.refIdx} (${loadedFrames[session.refIdx].name}) has the lowest total and becomes the reference.`);
+      } else if (trialSel.skipped) {
+        log(`Align trial skipped (${trialSel.skipped}) — using ${loadedFrames[session.refIdx].name} instead.`);
+      }
+    }
     setProgress(1, 'inspection ready');
     const at = session.timings;
     const avg = at.frames > 0 ? at.totalMs / at.frames : 0;
@@ -730,16 +806,20 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   // reference frame: when merging from the inspection view, keep the inspection's
   // reference (the alignment grids are relative to it, and it's the frame the user
   // reviewed). Otherwise (fresh alignment, e.g. reuse invalidated by a
-  // tile-size change) use the sharpest included frame (scores computed at
-  // load; ties to the list center) when "Sharp reference" is on, or the list
-  // center when it's off (Burst Photo default).
+  // tile-size change) follow the "Reference frame" mode: "Best alignment"
+  // reuses the bbox-align trial's winner when it is among the included
+  // frames; "Sharpest frame" uses the sharpest included frame (scores
+  // computed at load; ties to the list center); "Center frame" keeps the
+  // list center (Burst Photo default).
   const pinnedRef = reuse && indices.includes(reuse.refCaptureIdx) ? reuse.refCaptureIdx : -1;
   let refPos = pinnedRef >= 0 ? indices.indexOf(pinnedRef) : Math.floor(indices.length / 2);
-  if (pinnedRef < 0 && document.getElementById('autoSharpRef')?.checked) {
+  if (pinnedRef < 0 && referenceModeSetting() !== 'center') {
     const centerCapture = indices[refPos];
-    const pickCapture = sharpestIdx(
-      indices.map((idx) => ({ idx, logScore: loadedFrames[idx]?.sharpness?.logScore ?? 0 })),
-      centerCapture);
+    const pickCapture = referenceModeSetting() === 'align' && Number.isInteger(loadedAlignPick) && indices.includes(loadedAlignPick)
+      ? loadedAlignPick
+      : sharpestIdx(
+        indices.map((idx) => ({ idx, logScore: loadedFrames[idx]?.sharpness?.logScore ?? 0 })),
+        centerCapture);
     refPos = indices.indexOf(pickCapture);
   }
   const refIdxCapture = indices[refPos];
@@ -1255,7 +1335,7 @@ actionBtn.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'autoSharpRef', 'segmentSubject', 'depthEdgePrior'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior'];
 
 function loadSettings() {
   let saved;
@@ -1357,8 +1437,8 @@ const autoDownload = document.getElementById('autoDownload');
 for (const id of ['inspectFirst', 'autoDownload']) {
   document.getElementById(id).addEventListener('change', saveSettings);
 }
-// "Sharp reference" only affects the NEXT burst load's default reference (an
-// open inspection keeps the reference it was aligned against — change it there
-// with "Make reference"), so it just persists.
-document.getElementById('autoSharpRef')?.addEventListener('change', saveSettings);
+// The "Reference frame" mode only affects the NEXT burst load's default
+// reference (an open inspection keeps the reference it was aligned against —
+// change it there with "Make reference"), so it just persists.
+document.getElementById('refMode')?.addEventListener('change', saveSettings);
 document.getElementById('segmentSubject')?.addEventListener('change', saveSettings);

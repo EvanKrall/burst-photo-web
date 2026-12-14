@@ -36,7 +36,7 @@ import {
   renderLkrMotionField, renderLkrWeights, lkrMotionAt as lkrMotionAtWrap,
   srDiagRGBBitmap, srFlowBitmap, srFlowWhite,
 } from './viz.js';
-import { developBayer } from './raw.js';
+import { developBayer, cropBayerFrame } from './raw.js';
 import { applyRobustnessToWeights } from './robustness.js';
 import {
   SEG_PRIOR_CAP_FRAC, gridGeomFrom, subjectCoverageGrid, priorAlphaGrid,
@@ -103,13 +103,91 @@ export function pickTrialProbes(nFrames, candidateIdxs, count = 3) {
 }
 
 /**
+ * Host-side scoring of one aligned pair of the bbox-align trial: per-tile
+ * mean |ref − comp(+grid shift)| over the level-0 planes (mosaic-cell means,
+ * black-subtracted) for every tile whose window lies fully inside the guarded
+ * interior window `win` (level-0 px, padded-plane coords; out-of-plane shifted
+ * reads are skipped), then the TRIMMED MEAN over tiles (lowest 75%). The trim
+ * matters: a few tiles whose ±2 level-0 search window missed the true shift
+ * (padding-adjacent grid nodes, upsampling-correction pulls) misalign hugely
+ * and would swamp a plain mean, while the systematic signals a good reference
+ * minimizes — blur mismatch, sub-pixel residual, parallax strain — raise MOST
+ * tiles a little and survive the trim. Returns { score, median, tiles }, or
+ * null when no tile qualifies (degenerate window).
+ */
+export function bboxTrialPairScore(refL0, compL0, lw0, lh0, texels, gw, gh, tileL0, win) {
+  const half = Math.max(1, Math.floor(tileL0 / 2));
+  const costs = [];
+  for (let ty = 0; ty < gh; ty++) {
+    const oy = ty * half;
+    if (oy < win.y0 || oy + tileL0 > win.y1) continue;
+    for (let tx = 0; tx < gw; tx++) {
+      const ox = tx * half;
+      if (ox < win.x0 || ox + tileL0 > win.x1) continue;
+      const k = (ty * gw + tx) * 2;
+      const dx = texels[k], dy = texels[k + 1];
+      let s = 0, n = 0;
+      for (let yy = 0; yy < tileL0; yy++) {
+        const sy = oy + yy + dy;
+        if (sy < 0 || sy >= lh0) continue;
+        const ry = (oy + yy) * lw0 + ox;
+        const cy = sy * lw0;
+        for (let xx = 0; xx < tileL0; xx++) {
+          const cx = ox + xx + dx;
+          if (cx < 0 || cx >= lw0) continue;
+          s += Math.abs(refL0[ry + xx] - compL0[cy + cx]);
+          n++;
+        }
+      }
+      if (n > 0) costs.push(s / n);
+    }
+  }
+  if (!costs.length) return null;
+  costs.sort((a, b) => a - b);
+  const keep = Math.max(1, Math.floor(costs.length * 0.75));
+  let s = 0;
+  for (let i = 0; i < keep; i++) s += costs[i];
+  return { score: s / keep, median: costs[costs.length >> 1], tiles: costs.length };
+}
+
+/**
+ * Sensor-px crop rect for the bbox-align reference trial (the "Best
+ * alignment" reference mode): expand the subject-ROI fractions OUTWARD to
+ * level-0 tile boundaries, so the crop's own tile grid (tiles of
+ * `tileSizeL0` level-0 px at pitch tileSizeL0/2 — tile ix covers
+ * [ix·half, ix·half + tileSizeL0)) tiles the subject rect exactly and every
+ * trial pair aligns the same pixels. All frames of a burst share
+ * dimensions, so one rect serves every crop. Returns null when the rect
+ * covers no tile at all (a degenerate subject bbox).
+ */
+export function bboxAlignTrialRect(roi, frameW, frameH, mosaic, tileSizeL0) {
+  const half = Math.max(1, Math.floor(tileSizeL0 / 2));
+  const lw = Math.floor(frameW / mosaic), lh = Math.floor(frameH / mosaic);
+  const clampi = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const bx0 = clampi(Math.floor(roi.x0 * lw), 0, lw);
+  const bx1 = clampi(Math.ceil(roi.x1 * lw), 0, lw);
+  const by0 = clampi(Math.floor(roi.y0 * lh), 0, lh);
+  const by1 = clampi(Math.ceil(roi.y1 * lh), 0, lh);
+  const nT = (len) => Math.floor(len / half); // tile count of the level-0 axis
+  const tx0 = clampi(Math.floor(bx0 / half), 0, nT(lw));
+  const ty0 = clampi(Math.floor(by0 / half), 0, nT(lh));
+  const tx1 = clampi(Math.ceil(bx1 / half), tx0 + 1, nT(lw));
+  const ty1 = clampi(Math.ceil(by1 / half), ty0 + 1, nT(lh));
+  if (tx1 - tx0 < 1 || ty1 - ty0 < 1) return null;
+  return {
+    x0: tx0 * half * mosaic, y0: ty0 * half * mosaic,
+    x1: tx1 * half * mosaic, y1: ty1 * half * mosaic,
+  };
+}
+
+/**
  * Align every frame of the burst against the reference frame (identical setup to
  * alignMergeSpatial, so the visualization shows exactly the alignment the merge would use)
  * and return an InspectionSession. No merging is performed.
  *
  * frames: [{ name, width, height, data: Uint16Array, blackLevel: number[4], ... }] in capture order.
  * options: { tileSize, searchDistance, refIdx?, refCandidates?, roi?,
- *            edgePrior?, edgePriorProvider? } — an
+ *            refAlignTrial?, edgePrior?, edgePriorProvider? } — an
  * explicit refIdx wins (user designation / tests). Otherwise refCandidates
  * (baseline first, typically [center, sharpest...]) are confirmed by a trial
  * alignment: each candidate aligns the same few probe frames, scored by
@@ -123,6 +201,13 @@ export function pickTrialProbes(nFrames, candidateIdxs, count = 3) {
  * small rect the matcher usually locks — the discriminating signal there is
  * field variation from subject motion, not ±1 texel flips). No candidates →
  * burst center.
+ * refAlignTrial ({ roi: {x0,y0,x1,y1} fractions }) replaces the probe trial
+ * with the bbox-align trial: every frame is a reference candidate, all frames
+ * are cropped to the subject bbox (expanded outward to level-0 tile
+ * boundaries), each candidate's crop is pyramid-aligned against every other
+ * frame's crop, and the candidate with the LOWEST TOTAL post-alignment
+ * residual (∑ align(candidate, frameᵢ) over all comparison frames — no
+ * margins, no probe subset) becomes the reference.
  * onProgress: ({ stage, frame, total }) => void; trial events use stages
  * 'ref-trial' (per probe) and 'ref-trial-done' (per candidate, with score).
  * The returned session carries `refSelection` describing the trial (or null).
@@ -163,7 +248,121 @@ export async function performInspection(gpu, frames, options, onProgress) {
   const trialStart = performance.now();
   let refSelection = null;
   let precomputedGrids = new Map(); // probe idx -> {texels, w, h, ms} for the winner
-  if (candidates && candidates.length > 1) {
+  const alignTrialRoi = candidates && candidates.length > 1
+    ? (options.refAlignTrial?.roi ?? null)
+    : null;
+  if (alignTrialRoi) {
+    // ---- bbox-align trial: every frame is a reference candidate. All frames
+    // are cropped to the subject bbox (expanded outward to level-0 tile
+    // boundaries), each candidate's crop is pyramid-aligned against every
+    // other frame's crop with the merge's own coarse-to-fine search, and the
+    // candidate's score is the TOTAL post-alignment residual over all
+    // comparison frames (∑ align(candidate, frameᵢ)): per pair, per-tile
+    // mean |ref − comp(shifted)| on the level-0 planes, trimmed-meaned over
+    // the guarded interior tiles (bboxTrialPairScore). No brightness match:
+    // burst frames share one exposure, so residuals are comparable across
+    // pairs. The frame the rest of the burst aligns to most cleanly wins
+    // outright, no margins: a blurred candidate leaves its blur-mismatch
+    // residual in every pair it anchors (weak, shallow cost minima — the very
+    // thing a reference must avoid), a pose-outlier leaves parallax strain in
+    // every pair — the minimum-total frame is sharp on the subject AND
+    // central in the burst's pose distribution. The trial's crop grids
+    // describe the bbox, not the frame, so nothing feeds the full pass below
+    // (precomputedGrids stays empty).
+    const cropRect = bboxAlignTrialRect(alignTrialRoi, W, H, mosaic, tileSizeArray[0]);
+    if (cropRect) {
+      // Tiny subject rects are grown around their center (cropBayerFrame's
+      // minSize) so the crop keeps a handful of tiles to score over — a
+      // 2-tile-wide grid makes the total a coin flip.
+      const minSize = Math.max(96, 8 * (tileSizeArray[0] / 2) * mosaic);
+      const crops = frames.map((f) => cropBayerFrame(f, cropRect, { minSize }) ?? f);
+      const cSetup = deriveAlignmentSetup(crops[0].width, crops[0].height, tileSize, searchDistance, mosaic);
+      const { downscaleFactorArray: cDs, tileSizeArray: cTs, nLevels: cNl, padX: cPx, padY: cPy } = cSetup;
+      // Scoring guards, fitted to the crop so tiny subject rects keep a
+      // positive window (caps are identical for every candidate pair, so a
+      // capped guard cannot bias the ranking):
+      //   • border — extra padding beyond the derived minimum, ≥ the
+      //     coarse-to-fine search reach plus a tile: the warp samples the
+      //     comparison plane at ref-position + grid shift, and clamped reads
+      //     at the plane border put wrong pixel values into the residual
+      //     (observed as a large constant floor on exactly-alignable pairs).
+      //     The padding itself never enters the score (windowed sum below).
+      //   • inset — one warp-grid pitch excluded around the score window:
+      //     tiles whose windows touch the padding lock to a zero shift
+      //     (padding-vs-padding costs 0 at any motion), and the warp
+      //     interpolates node shifts bilinearly, so that error bleeds one
+      //     pitch into the crop. With both guards a perfectly alignable pair
+      //     scores ~0 instead of a large constant.
+      const reachL0 = 2 * (2 ** cNl - 1); // coarse-to-fine search reach, level-0 px
+      const borderWanted = (reachL0 + cTs[0]) * mosaic;
+      const insetWanted = (mosaic === 2 ? 1 : mosaic) * cTs[0]; // one grid pitch, sensor px
+      const px2 = Math.min(cPx + borderWanted, Math.floor(crops[0].width / 4));
+      const py2 = Math.min(cPy + borderWanted, Math.floor(crops[0].height / 4));
+      const insetX = Math.min(insetWanted, Math.floor((crops[0].width - 2 * px2) / 4));
+      const insetY = Math.min(insetWanted, Math.floor((crops[0].height - 2 * py2) / 4));
+      const paddedCrops = [], cropPyramids = [], level0 = [];
+      for (const f of crops) {
+        const padded = await prepareFrame(gpu, f, px2, py2);
+        const pyramid = buildPyramid(gpu, padded, cDs, blackMean(f));
+        paddedCrops.push(padded);
+        cropPyramids.push(pyramid);
+        // the level-0 plane (mosaic-cell means, black-subtracted) on the CPU:
+        // residuals are scored host-side per tile (bboxTrialPairScore) — a
+        // warp + full-plane diff would let a few misaligned tiles swamp the
+        // comparison
+        level0.push(new Float32Array(await gpu.readBack(pyramid[0].buf, pyramid[0].w * pyramid[0].h * 4)));
+      }
+      // guarded interior score window (level-0 px, padded-plane coords):
+      // the unpadded crop minus the inset
+      const lw0 = cropPyramids[0][0].w;
+      const lh0 = cropPyramids[0][0].h;
+      const winL0 = {
+        x0: Math.ceil((px2 + insetX) / mosaic),
+        y0: Math.ceil((py2 + insetY) / mosaic),
+        x1: Math.floor((px2 + crops[0].width - insetX) / mosaic),
+        y1: Math.floor((py2 + crops[0].height - insetY) / mosaic),
+      };
+      const totals = new Map(candidates.map((c) => [c, { idx: c, total: 0, mean: 0, pairs: 0, pairScores: [] }]));
+      for (const c of candidates) {
+        for (let i = 0; i < frames.length; i++) {
+          if (i === c) continue;
+          onProgress?.({ stage: 'ref-trial', candidateIdx: c, probeIdx: i, frame: i, total: frames.length });
+          const t0 = performance.now();
+          const { alignment } = alignTextureEx(gpu, cropPyramids[c], paddedCrops[i], {
+            nLevels: cNl, downscaleFactorArray: cDs, tileSizeArray: cTs,
+            compPyramid: cropPyramids[i], // one pyramid per frame, shared across all candidates
+            skipWarp: true, // residuals are scored host-side from the grid + level-0 planes
+          });
+          const texels = new Int32Array(await gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
+          const gw = alignment.w, gh = alignment.h;
+          alignment.buf.destroy();
+          const scored = bboxTrialPairScore(level0[c], level0[i], lw0, lh0, texels, gw, gh, cTs[0], winL0);
+          if (scored == null) continue; // no eligible tile — degenerate window
+          const rec = totals.get(c);
+          rec.total += scored.score;
+          rec.pairs += 1;
+          rec.pairScores[i] = scored.score;
+          rec.ms = (rec.ms ?? 0) + (performance.now() - t0);
+          await gpu.device.queue.onSubmittedWorkDone(); // drain so progress stays visible
+        }
+        const rec = totals.get(c);
+        rec.mean = rec.pairs > 0 ? rec.total / rec.pairs : 0;
+        onProgress?.({ stage: 'ref-trial-done', candidateIdx: c, score: rec.total, roiUsed: true });
+      }
+      for (const p of cropPyramids) for (const q of p) q.buf.destroy();
+      for (const p of paddedCrops) p.buf.destroy();
+      const ranked = [...totals.values()].sort((a, b) => a.total - b.total || a.idx - b.idx);
+      refIdx = ranked[0].idx;
+      refSelection = {
+        mode: 'bbox-align', roi: alignTrialRoi, cropRect,
+        baselineIdx: candidates[0], winnerIdx: refIdx, refIdx,
+        switched: refIdx !== candidates[0],
+        results: ranked.map(({ idx, total, mean, pairs, ms, pairScores }) => ({ idx, score: total, mean, pairs, ms, pairScores })),
+      };
+    } else {
+      refSelection = { mode: 'bbox-align', roi: alignTrialRoi, skipped: 'degenerate subject bbox' };
+    }
+  } else if (candidates && candidates.length > 1) {
     const probes = pickTrialProbes(frames.length, candidates);
     if (probes.length) {
       const results = [];

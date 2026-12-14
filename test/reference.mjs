@@ -7,7 +7,7 @@ import { sampleFrameSharpness, sampleFrameSharpnessRoi, analyzeReferenceSharpnes
 import { afRoiFromTags, fixedAfBox, FUJI_AF_BOX_FRACTION } from '../src/af_area.js';
 import { alignmentRoughness, alignmentVariationInMask, diffScoreInMask, medoidShift, subjectMedoidShiftInRoi, subjectMedoidShiftInMask, subjectSampleFractions } from '../src/viz.js';
 import { pickMaskIndex, maskSizePenalty, accumulateMaskBoundaries } from '../src/segment.js';
-import { pickTrialProbes } from '../src/inspect.js';
+import { pickTrialProbes, bboxAlignTrialRect, bboxTrialPairScore } from '../src/inspect.js';
 import {
   SEG_PRIOR_CAP_FRAC, subjectCoverageGrid, priorAlphaGrid,
   fitMotionModel, evalMotionModel, priorFactor, relaxRegion,
@@ -533,6 +533,88 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
     JSON.stringify(p3) === JSON.stringify([2]), JSON.stringify(p3));
   const p2 = pickTrialProbes(2, [0, 1]);
   check('probes: empty when candidates cover the burst', p2.length === 0);
+}
+
+// --- bbox-align trial rect: subject fractions expanded OUTWARD to level-0
+// tile boundaries, one sensor-px rect for every frame's crop
+{
+  // 4800×3200 Bayer (mosaic 2), tile 32 → half = 16 level-0 px, level-0 dims
+  // 2400×1600, tile count 150×100. Dyadic fractions only (exact in float64):
+  // x 0.5→1200 (tile 75, on the boundary), 0.75→1800 (ceil to tile 113);
+  // y 0.4375→700 (floor to tile 43), 0.5625→900 (ceil to tile 57).
+  const r = bboxAlignTrialRect({ x0: 0.5, y0: 0.4375, x1: 0.75, y1: 0.5625 }, 4800, 3200, 2, 32);
+  check('bbox rect: boundary fractions stay put, inner edges round out to tiles',
+    r.x0 === 75 * 16 * 2 && r.x1 === 113 * 16 * 2 && r.y0 === 43 * 16 * 2 && r.y1 === 57 * 16 * 2,
+    JSON.stringify(r));
+  check('bbox rect: sensor rect is mosaic-phase-aligned',
+    r.x0 % 2 === 0 && r.y0 % 2 === 0 && (r.x1 - r.x0) % 4 === 0 && (r.y1 - r.y0) % 4 === 0,
+    JSON.stringify(r));
+  // sub-tile sliver: expands outward to at least a half-pitch cell
+  const s = bboxAlignTrialRect({ x0: 0.5, y0: 0.5, x1: 0.501, y1: 0.501 }, 4800, 3200, 2, 32);
+  check('bbox rect: sliver expands to a whole half-pitch cell',
+    s.x1 - s.x0 >= 32 && s.y1 - s.y0 >= 32, JSON.stringify(s));
+  // whole-frame fractions cover every tile of the frame
+  const w = bboxAlignTrialRect({ x0: 0, y0: 0, x1: 1, y1: 1 }, 4800, 3200, 2, 32);
+  check('bbox rect: whole-frame fractions cover the frame',
+    w.x0 === 0 && w.y0 === 0 && w.x1 === 4800 && w.y1 === 3200,
+    JSON.stringify(w));
+  // X-Trans (mosaic 6) keeps phase multiples of 6
+  const xt = bboxAlignTrialRect({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }, 6000, 4000, 6, 16);
+  check('bbox rect: X-Trans rect is mosaic-phase-aligned',
+    xt.x0 % 6 === 0 && xt.y0 % 6 === 0 && (xt.x1 - xt.x0) % 12 === 0 && (xt.y1 - xt.y0) % 12 === 0,
+    JSON.stringify(xt));
+  // degenerate: fractions outside the frame cover no tile
+  check('bbox rect: out-of-frame fractions → null',
+    bboxAlignTrialRect({ x0: 1.5, y0: 0, x1: 2, y1: 1 }, 4800, 3200, 2, 32) === null);
+  // clamped at the frame edge: fractions running past the edge (and their
+  // float overshoot) still snap inside the level-0 tile count
+  const edge = bboxAlignTrialRect({ x0: 0.9, y0: 0.9, x1: 1.2, y1: 1.2 }, 4800, 3200, 2, 32);
+  check('bbox rect: edge-clamped fractions stay inside the level-0 grid',
+    edge.x1 <= 4800 && edge.y1 <= 3200 && edge.x1 > edge.x0 && edge.y1 > edge.y0,
+    JSON.stringify(edge));
+}
+
+// --- bbox trial pair score: per-tile L1 on level-0 planes, trimmed mean
+{
+  // 24×24 level-0 ramp; tile 8, grid pitch 4 → tiles at 0,4,8,12,16,20 on each
+  // axis (grid 5×5); the guarded window [4,20)² admits the nine tiles with
+  // origins at (4|8|12, 4|8|12).
+  const LW = 24;
+  const ramp = new Float32Array(LW * LW);
+  for (let y = 0; y < LW; y++) for (let x = 0; x < LW; x++) ramp[y * LW + x] = 100 + x + y;
+  const shiftOf = (dx, dy) => {
+    const t = new Int32Array(5 * 5 * 2);
+    for (let ty = 0; ty < 5; ty++) for (let tx = 0; tx < 5; tx++) {
+      t[(ty * 5 + tx) * 2] = dx;
+      t[(ty * 5 + tx) * 2 + 1] = dy;
+    }
+    return t;
+  };
+  const win = { x0: 4, y0: 4, x1: 20, y1: 20 };
+  const shifted = new Float32Array(LW * LW);
+  for (let y = 0; y < LW; y++) for (let x = 0; x < LW; x++) {
+    const xs = Math.min(LW - 1, Math.max(0, x - 2));
+    const ys = Math.min(LW - 1, Math.max(0, y - 1));
+    shifted[y * LW + x] = 100 + xs + ys; // ramp content displaced by (+2,+1)
+  }
+  const exact = bboxTrialPairScore(ramp, shifted, LW, LW, shiftOf(2, 1), 5, 5, 8, win);
+  check('pair score: exact shift → zero trimmed mean (comp = ref content shifted by −d)',
+    exact !== null && exact.score < 1e-9 && exact.tiles === 9, JSON.stringify(exact));
+  const wrong = bboxTrialPairScore(ramp, shifted, LW, LW, shiftOf(0, 0), 5, 5, 8, win);
+  check('pair score: wrong shift → nonzero (per-tile residual = |shift error| × ramp slope)',
+    wrong !== null && wrong.score > 1 && wrong.tiles === 9, JSON.stringify(wrong));
+  // trim: poison one tile's window with a huge cost (simulating a missed
+  // search). Overlapping tile windows share the poison, but the trimmed mean
+  // (lowest 75%) must keep the score far below the poison magnitude — a plain
+  // mean would scale with it.
+  const poisoned = shifted.slice();
+  for (let y = 4; y < 12; y++) for (let x = 4; x < 12; x++) poisoned[y * LW + x] = 5000;
+  const trimmed = bboxTrialPairScore(ramp, poisoned, LW, LW, shiftOf(2, 1), 5, 5, 8, win);
+  check('pair score: poison tile trimmed — score stays under 10% of the poison magnitude',
+    trimmed !== null && trimmed.score < 488 && trimmed.median < 1, JSON.stringify(trimmed));
+  // window admits nothing → null
+  check('pair score: window smaller than a tile → null',
+    bboxTrialPairScore(ramp, shifted, LW, LW, shiftOf(-2, -1), 5, 5, 8, { x0: 5, y0: 5, x1: 7, y1: 7 }) === null);
 }
 
 // --- segment prior: coverage/alpha grids, motion fits, bimodal penalty, ICM

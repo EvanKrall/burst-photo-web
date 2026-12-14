@@ -299,25 +299,42 @@ refinement): the solver performs its own affine alignment and robustness
 inside the reconstruction and only uses the block-matching grids as a coarse
 starting point.
 
-**Automatic reference selection** (*Sharp reference* checkbox, on by default):
-every aligner measures comparison tiles against the reference, so a
-motion-blurred reference — weak, shallow cost minima — makes the per-tile
-argmin flip ±1 level-0 texel on textured tiles (1–2 px alignment errors over
-small areas), while a sharp one locks cleanly. Instead of Burst Photo's
-always-center default, the burst is first ranked intrinsically: on sampled
-patches of the pyramid level-0 plane, each frame's structure-tensor λmin
-(the tile Hessian's worst-direction information — it drops under directional
-blur) is compared patch-by-patch against the burst median, normalized for
-brightness flicker. The sharpest frame simply wins — outright, no center
-prior and no trial confirmation (ties go to the center) — and becomes the
-reference. The per-frame scores are logged at load and shown in the
-inspector's frame list (with a *sharpest* badge; the column there follows
-the current subject selection); *Make reference* always overrides, and
-unchecking *Sharp reference* restores the center default. Verified
-headlessly (`test/reference.mjs`: ranking, directional blur, flicker
-normalization, roughness, probes) and on GPU (`npm run smoke` T21 exercises
-the trial-alignment machinery still available in `performInspection` for
-benchmarks).
+**Automatic reference selection** (*Reference frame* dropdown, “Sharpest
+frame” by default): every aligner measures comparison tiles against the
+reference, so a motion-blurred reference — weak, shallow cost minima — makes
+the per-tile argmin flip ±1 level-0 texel on textured tiles (1–2 px
+alignment errors over small areas), while a sharp one locks cleanly. Instead
+of Burst Photo's always-center default, the dropdown picks between three
+modes. *Center frame* is Burst Photo's behavior. *Sharpest frame* ranks the
+burst intrinsically: on sampled patches of the pyramid level-0 plane, each
+frame's structure-tensor λmin (the tile Hessian's worst-direction
+information — it drops under directional blur) is compared patch-by-patch
+against the burst median, normalized for brightness flicker. The sharpest
+frame simply wins — outright, no center prior and no trial confirmation
+(ties go to the center) — and becomes the reference. The per-frame scores
+are logged at load and shown in the inspector's frame list (with a
+*sharpest* badge; the column there follows the current subject selection).
+*Best alignment (trial)* decides by measurement instead: every frame of the
+burst is a reference candidate; the automatically-selected subject's
+bounding box (SlimSAM mask bbox when segmented, else the AF-area box,
+expanded outward to level-0 tile boundaries) is cropped out of every frame,
+each candidate's crop is trial-aligned against every other frame's crop
+with the merge's own pyramid search, and the candidate's score is the total
+post-alignment residual (∑ align(candidate, frameᵢ): per pair, per-tile mean
+|ref − shifted comparison| on the pyramid level-0 plane, trimmed-meaned over
+the guarded interior tiles — the trim keeps widespread degradation (blur
+mismatch, sub-pixel residual, parallax strain) visible while a few
+search-missed tiles cannot swamp the comparison; burst frames share one
+exposure, so no brightness match). The lowest total wins
+outright: a blurred candidate leaves its blur-mismatch residual in every
+pair it anchors and a pose-outlier leaves parallax strain in every pair, so
+the winner is sharp on the subject AND central in the burst's pose
+distribution. In both modes a subject is required for the subject-area
+behavior (without AF notes or a mask the trial falls back to the sharpest
+pick); *Make reference* always overrides. Verified headlessly
+(`test/reference.mjs`: ranking, directional blur, flicker normalization,
+roughness, probes, trial-rect snapping, pair scoring) and on GPU (`npm run smoke` T21
+exercises the probe trial and the bbox-align trial).
 
 Focus is depth-dependent, so a global ranking can crown the frame that is
 sharpest on a large textured background while another frame is sharpest on
@@ -335,7 +352,8 @@ at the AF point on the center frame (SlimSAM-77 in-browser via
 transformers.js, ~14 MB of weights downloaded once from Hugging Face and
 cached) and the ranking runs over patches inside the mask (≥50% coverage)
 — the mask tracks the subject wherever it sits in the frame; any failure
-falls back to the AF-box ranking. In the
+falls back to the AF-box ranking. The same subject also anchors the
+*Best alignment* trial mode (its bbox becomes the trial crop). In the
 inspector the mask is drawn tinted over the image, and the diff/align
 scores run inside it (instead of the subject box) whenever the mask is the
 most recently set subject: the auto-segmentation at load sets it first;
@@ -440,7 +458,12 @@ src/viz.js            CPU visualization + scoring math (port of viz/visualize.sw
 src/reference_frame.js automatic reference-frame ranking: sampled-patch
                       structure-tensor λmin sharpness per frame (paired
                       log-ratios vs the burst median, brightness-normalized);
-                      the sharpest frame wins outright (sharpestIdx)
+                      the sharpest frame wins outright (sharpestIdx). The
+                      “Best alignment” mode instead picks the reference by a
+                      trial alignment of the subject bbox inside
+                      src/inspect.js (bboxAlignTrialRect + the bbox-align
+                      trial in performInspection: lowest total
+                      post-alignment residual over all frames)
 src/segment.js        SlimSAM-77 subject segmentation at the AF point (transformers.js
                       from CDN, weights fetched from HF hub on first use) → subject
                       mask for reference sharpness ranking; encode-once/decode-many

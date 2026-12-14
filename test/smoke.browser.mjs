@@ -1674,6 +1674,25 @@ try {
       const sessD = await performInspection(gpu, burstC, { ...trialOpts, refCandidates: [2, 1] }, null);
       t21.roiTrialGlobal = { refIdx: sessD.refIdx, selection: sessD.refSelection };
       sessD.destroy();
+      // bbox-align trial ("Best alignment" reference mode): every frame is a
+      // candidate; the subject bbox (expanded to tile boundaries) is cropped
+      // out of every frame and each candidate's crop is trial-aligned
+      // against every other frame's crop with the merge's own search, scored
+      // by the total trimmed-mean per-tile residual — lowest total wins
+      // outright. The trial roi sits INSIDE the blurred rect so the grown
+      // crop is (mostly) blurred content: the rect-blurred frame must have
+      // the highest total (its blur mismatch raises every tile of every pair
+      // it participates in) and must lose.
+      const sessE = await performInspection(gpu, burstC,
+        { ...trialOpts, refCandidates: [0, 1, 2, 3, 4], refAlignTrial: { roi: { x0: 0.45, y0: 0.35, x1: 0.55, y1: 0.45 } } }, null);
+      t21.bboxTrial = { refIdx: sessE.refIdx, selection: sessE.refSelection };
+      sessE.destroy();
+      // degenerate bbox (outside the frame): the trial is skipped and the
+      // seed candidate (candidates[0]) stays the reference
+      const sessF = await performInspection(gpu, burstC,
+        { ...trialOpts, refCandidates: [0, 1, 2, 3, 4], refAlignTrial: { roi: { x0: 1.2, y0: 0.1, x1: 1.4, y1: 0.9 } } }, null);
+      t21.bboxTrialDegenerate = { refIdx: sessF.refIdx, selection: sessF.refSelection };
+      sessF.destroy();
     }
 
     // ---- T22: pyramid edge prior (pyramid+edgePrior core) ----
@@ -2226,6 +2245,21 @@ try {
         check('T21 ROI trial: same burst under a global trial keeps the center',
           out.t21.roiTrialGlobal?.refIdx === 2 && out.t21.roiTrialGlobal?.selection?.switched === false,
           `ref=${out.t21.roiTrialGlobal?.refIdx}`);
+      }
+      {
+        const selB = out.t21.bboxTrial?.selection;
+        const totalB = (idx) => selB?.results?.find((r) => r.idx === idx)?.score;
+        check('T21 bbox trial: rect-blurred frame has the highest total residual and loses outright',
+          out.t21.bboxTrial?.refIdx !== 2 && selB?.mode === 'bbox-align'
+          && totalB(2) > totalB(out.t21.bboxTrial?.refIdx),
+          `ref=${out.t21.bboxTrial?.refIdx} totals=${JSON.stringify(selB?.results?.map((r) => +r.score.toFixed(2)))}`);
+        check('T21 bbox trial: each candidate scored over n−1 crop alignments',
+          (selB?.results ?? []).every((r) => r.pairs === 4),
+          `pairs=${JSON.stringify(selB?.results?.map((r) => r.pairs))}`);
+        check('T21 bbox trial: degenerate bbox skips the trial, seed candidate stays',
+          out.t21.bboxTrialDegenerate?.selection?.skipped !== undefined
+          && out.t21.bboxTrialDegenerate?.refIdx === 0,
+          `ref=${out.t21.bboxTrialDegenerate?.refIdx} sel=${JSON.stringify(out.t21.bboxTrialDegenerate?.selection)}`);
       }
       console.log('T21 details:', JSON.stringify(out.t21));
     }

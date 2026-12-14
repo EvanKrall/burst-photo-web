@@ -3290,7 +3290,7 @@ try {
     staleEdge.hasEdgeMap === false && staleEdge.planAlign === 'pyramid+edgePrior' && staleEdge.algorithm === 'sr',
     JSON.stringify(staleEdge));
 
-  // ---- load-time SlimSAM segmentation runs even with "Sharp reference" off ----
+  // ---- load-time SlimSAM segmentation runs even with "Center frame" reference mode ----
   // Synthetic DNGs carry no AF maker notes, so stub AF detection via the
   // window seam; SlimSAM itself is real (already exercised by the
   // click-to-segment tests above, model cached).
@@ -3298,7 +3298,8 @@ try {
   await page.evaluate((files) => {
     document.getElementById('autoDownload').checked = false;
     document.getElementById('inspectFirst').checked = true;
-    document.getElementById('autoSharpRef').checked = false; // Sharp reference OFF
+    document.getElementById('refMode').value = 'center'; // Center frame mode
+    document.getElementById('refMode').dispatchEvent(new Event('change', { bubbles: true }));
     window.__detectAfAreaRoi = async () => ({ x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 });
     const toBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     const dt = new DataTransfer();
@@ -3316,13 +3317,13 @@ try {
   const segAutoSharpOff = await page.evaluate(() => ({
     source: window.__inspector.state.subjectSource,
     hasMask: !!window.__inspector.session.subjectMask,
-    autoSharpChecked: document.getElementById('autoSharpRef').checked,
+    refModeValue: document.getElementById('refMode').value,
     logHasMask: document.getElementById('log').textContent.includes('Subject mask (SlimSAM'),
     clearVisible: !document.getElementById('inspClearRoi').hidden,
   }));
-  check('load-time segmentation runs with Sharp reference off and becomes the subject (clear button visible)',
+  check('load-time segmentation runs with Center frame mode and becomes the subject (clear button visible)',
     segAutoSharpOff.source === 'mask' && segAutoSharpOff.hasMask
-    && segAutoSharpOff.autoSharpChecked === false && segAutoSharpOff.logHasMask
+    && segAutoSharpOff.refModeValue === 'center' && segAutoSharpOff.logHasMask
     && segAutoSharpOff.clearVisible,
     JSON.stringify(segAutoSharpOff));
 

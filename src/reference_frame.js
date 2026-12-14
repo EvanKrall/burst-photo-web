@@ -27,7 +27,7 @@
 // uniform, so the noise contribution to λmin is a near-common offset: it
 // can shrink log-ratios toward zero but cannot invert the ranking.
 //
-// The app's "Sharp reference" pick is the outright sharpest frame
+// The app's "Sharpest frame" reference mode picks the outright sharpest frame
 // (sharpestIdx below: argmax logScore, ties to the center) — no centrality
 // prior, no trial-confirmation gate: simple to predict, and the user can
 // always override with "Make reference". The analyzer also reports a
@@ -371,7 +371,7 @@ export function analyzeReferenceSharpness(frames, { roi = null, mask = null } = 
  * no centrality penalty, no trial confirmation. Exact ties (identical
  * frames score exactly 0) go to the frame nearest `centerIdx`, then the
  * lowest index, so an unscoreable burst (all-zero scores) falls back to
- * the center. This is the app's "Sharp reference" pick (global scores
+ * the center. This is the app's "Sharpest frame" mode's pick (global scores
  * when no subject is known, subject-area scores when one is).
  */
 export function sharpestIdx(scores, centerIdx) {

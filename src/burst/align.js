@@ -46,8 +46,11 @@ function upsampleNearest(gpu, align, outW, outH) {
 // The returned tile geometry describes the level-0 grid: tiles of `tileSize` level-0 px with
 // 50% overlap, grid pitch = tileSize/2, tile (ix, iy) centered at level-0 (ix+1, iy+1)*tileSize/2
 // (see the warp kernel).
-export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null }) {
-  const compPyramid = buildPyramid(gpu, compPadded, downscaleFactorArray, compBlackMean);
+export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, compPyramid: prebuiltComp = null }) {
+  // prebuiltComp: a caller-owned comparison pyramid (the reference trial aligns
+  // one comparison frame against many candidates, so its pyramid is built once
+  // and shared) — no rebuild here and no internal destruction of its levels.
+  const compPyramid = prebuiltComp ?? buildPyramid(gpu, compPadded, downscaleFactorArray, compBlackMean);
 
   // 1x1 initial alignment (all zeros)
   let prevAlign = new Plane(gpu.zeros('align-0', 16), 1, 1);
@@ -161,11 +164,13 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
 
   const out = skipWarp ? null : warpWithGrid(gpu, refPyramid, compPadded, prevAlign, { downscaleFactorArray, tileSizeArray });
 
-  for (const p of compPyramid.slice(1)) p.buf.destroy();
-  // level 0 of the comparison pyramid is dead after the search loop (the
-  // warp reads the padded plane) — no caller ever consumes it, and waiting
-  // for GC left a ~24 MB GPU buffer per comparison frame in flight
-  compPyramid[0].buf.destroy();
+  if (!prebuiltComp) {
+    for (const p of compPyramid.slice(1)) p.buf.destroy();
+    // level 0 of the comparison pyramid is dead after the search loop (the
+    // warp reads the padded plane) — no caller ever consumes it, and waiting
+    // for GC left a ~24 MB GPU buffer per comparison frame in flight
+    compPyramid[0].buf.destroy();
+  }
   return {
     warped: out,
     alignment: {

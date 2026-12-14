@@ -9,7 +9,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import puppeteer from 'puppeteer-core';
+import { launchTestBrowser } from './browser.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const port = 8129;
@@ -27,11 +27,7 @@ const server = createServer(async (req, res) => {
 }).listen(port);
 await new Promise((r) => server.on('listening', r));
 
-const browser = await puppeteer.launch({
-  executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  headless: false,
-  args: ['--window-size=900,700', '--enable-unsafe-webgpu'],
-});
+const browser = await launchTestBrowser({ windowSize: [900, 700] });
 
 try {
   const page = await browser.newPage();

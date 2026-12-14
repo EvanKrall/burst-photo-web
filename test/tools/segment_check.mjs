@@ -12,7 +12,7 @@ import { createReadStream } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import puppeteer from 'puppeteer-core';
+import { launchTestBrowser } from '../browser.mjs';
 
 const args = {};
 let file = null;
@@ -29,7 +29,6 @@ const outPath = args.out || `/private/var/folders/7l/3wh_362d4ll81k7qvshvkblm000
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const port = 8134;
-const chromePath = process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8', '.wasm': 'application/wasm', '.json': 'application/json; charset=utf-8',
@@ -57,10 +56,7 @@ const server = createServer(async (req, res) => {
 }).listen(port);
 await new Promise((r) => server.on('listening', r));
 
-const browser = await puppeteer.launch({
-  executablePath: chromePath, headless: false,
-  args: ['--window-size=1100,800', '--enable-unsafe-webgpu'],
-});
+const browser = await launchTestBrowser({ windowSize: [1100, 800] });
 try {
   const page = await browser.newPage();
   page.on('console', (msg) => console.log('  [page]', msg.text().slice(0, 200)));

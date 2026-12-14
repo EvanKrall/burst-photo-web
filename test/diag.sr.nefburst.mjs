@@ -13,7 +13,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, normalize, resolve } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import puppeteer from 'puppeteer-core';
+import { launchTestBrowser } from './browser.mjs';
 
 const [inArg, zoomArg, nrArg, outArg, maxArg] = process.argv.slice(2);
 if (!inArg || !zoomArg || !nrArg || !outArg) {
@@ -30,8 +30,6 @@ console.log(`burst: ${files.length} frames, zoom ${zoom}×, NR ${nr} → ${outAr
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const port = 8125;
-const chromePath = process.env.CHROME_BIN ||
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8', '.wasm': 'application/wasm',
@@ -55,11 +53,7 @@ const server = createServer(async (req, res) => {
 }).listen(port);
 await new Promise((r) => server.on('listening', r));
 
-const browser = await puppeteer.launch({
-  executablePath: chromePath,
-  headless: false,
-  args: ['--window-size=1280,900', '--enable-unsafe-webgpu'],
-});
+const browser = await launchTestBrowser({ windowSize: [1280, 900] });
 const downloadDir = mkdtempSync(join(tmpdir(), 'bpw-nefburst-download-'));
 const cdp = await browser.target().createCDPSession();
 await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir, eventsEnabled: true });

@@ -14,7 +14,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import puppeteer from 'puppeteer-core';
+import { launchTestBrowser } from './browser.mjs';
 import { notchBayerPeriod } from '../src/lkr_host.js';
 
 // ---- unit: the site-scale notch must remove the carrier in ANY phase ----
@@ -69,8 +69,6 @@ if (!unitNotch()) process.exit(1);
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const port = 8131;
-const chromePath = process.env.CHROME_BIN ||
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -95,12 +93,7 @@ const server = createServer(async (req, res) => {
 }).listen(port);
 await new Promise((r) => server.on('listening', r));
 
-const browser = await puppeteer.launch({
-  executablePath: chromePath,
-  headless: false,
-  protocolTimeout: 600000,
-  args: ['--window-size=900,700', '--enable-unsafe-webgpu'],
-});
+const browser = await launchTestBrowser({ windowSize: [900, 700], protocolTimeout: 600000 });
 
 const log = (...a) => console.log(...a);
 let failed = false;

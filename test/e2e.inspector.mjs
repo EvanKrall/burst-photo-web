@@ -2,7 +2,7 @@
 // (file input → decode → alignment inspection → frame selection → merge → preview) in a
 // WebGPU-capable Chrome, and verifies the inspector behavior end to end.
 //
-// Usage: node test/e2e.inspector.mjs   (starts its own server on :8124, opens a Chrome window)
+// Usage: node test/e2e.inspector.mjs   (starts its own server on :8124, headless by default)
 // Requires: Google Chrome at the default macOS path (override via CHROME_BIN).
 
 import { createServer } from 'node:http';
@@ -11,13 +11,11 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import puppeteer from 'puppeteer-core';
+import { launchTestBrowser } from './browser.mjs';
 import { writeDNG } from '../src/dng_writer.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const port = 8124;
-const chromePath = process.env.CHROME_BIN ||
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -44,11 +42,7 @@ const server = createServer(async (req, res) => {
 
 await new Promise((r) => server.on('listening', r));
 
-const browser = await puppeteer.launch({
-  executablePath: chromePath,
-  headless: false,
-  args: ['--window-size=1280,900', '--enable-unsafe-webgpu'],
-});
+const browser = await launchTestBrowser({ windowSize: [1280, 900] });
 
 // Route downloads into a temp dir and let the test wait for Chrome's 'completed'
 // event: closing the browser while a download is still in flight pops the
@@ -145,6 +139,27 @@ try {
   // uncaught page exceptions only — console resource 404s (vendored flashraw fallback) are expected in dev
   page.on('pageerror', (e) => pageErrors.push(String(e).slice(0, 300)));
   await page.setViewport({ width: 1280, height: 900 });
+
+  // Wait for the inspector's render queue to drain instead of sleeping a fixed
+  // interval: renders run through pumpRenders (renderBusy + spinner), so a
+  // busy->idle cycle means the canvas/DOM reflect the last action. Actions
+  // that trigger no render settle after a 100ms grace window (enough for a
+  // just-dispatched handler to start its render). The 30s cap only guards a
+  // wedged render; downstream checks then fail with their own detail.
+  const settle = async () => {
+    await page.evaluate(() => new Promise((resolve) => {
+      let sawBusy = false;
+      const t0 = performance.now();
+      const iv = setInterval(() => {
+        const i = window.__inspector;
+        const s = document.getElementById('inspSpinner');
+        const busy = !!(i?.renderBusy || i?.renderQueue?.length || (s && !s.hidden));
+        if (busy) sawBusy = true;
+        if (!busy && (sawBusy || performance.now() - t0 > 100)) { clearInterval(iv); resolve(); }
+      }, 10);
+      setTimeout(() => { clearInterval(iv); resolve(); }, 30000);
+    }));
+  };
 
   // fixed-height app shell (short viewport): the page itself must not scroll —
   // the settings panel and the stage scroll internally instead, and the
@@ -468,7 +483,7 @@ try {
     window.__blurSharpHalf(frames[3], true);
     insp.setRoi({ x0: 0.02, y0: 0.25, x1: 0.48, y1: 0.75 });
   });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const leftSharp = await sharpVals();
   check('sharpness updates with the selection: left selection ranks the left-sharp frame first (badge on it)',
     leftSharp.byFile['a_ref.dng'] > leftSharp.byFile['b_shifted.dng']
@@ -493,7 +508,7 @@ try {
     window.__blurSharpHalf(frames[3], false);
     insp.setRoi({ x0: 0.52, y0: 0.25, x1: 0.98, y1: 0.75 });
   });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const rightSharp = await sharpVals();
   check('sharpness flips with the selection: right selection ranks the right-sharp frame first (badge moves)',
     rightSharp.byFile['b_shifted.dng'] > rightSharp.byFile['a_ref.dng']
@@ -502,7 +517,7 @@ try {
     JSON.stringify(rightSharp));
   // cleared selection: whole-frame grid (unscoreable on this 256px burst) dashes like diff/align
   await page.evaluate(() => window.__inspector.clearSubject());
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const clearedSharp = await page.evaluate(() => ({
     sharp: [...document.querySelectorAll('.insp-row .insp-sharp')].map((e) => e.textContent),
     diff: [...document.querySelectorAll('.insp-row .insp-diff')].map((e) => e.textContent),
@@ -520,7 +535,7 @@ try {
     insp.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 });
   });
   await page.click('#inspColHead button[data-sort="2"]'); // restore align order for the steps below
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
 
   // shift-click range selection must follow the display order, not the capture order: with
   // a_ref (display pos 1) as anchor, shift-clicking the last row selects exactly the three
@@ -531,12 +546,12 @@ try {
       .find((r) => r.querySelector('.insp-file').textContent === 'a_ref.dng')
       .dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   await page.evaluate(() => {
     const rows = [...document.querySelectorAll('.insp-row')];
     rows[rows.length - 1].dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
   });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const selNames = await page.evaluate(() =>
     [...document.querySelectorAll('.insp-row.selected .insp-file')].map((e) => e.textContent));
   check('shift-click selects the display-order range',
@@ -548,7 +563,7 @@ try {
       .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng')
       .dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
 
   // exclude the subject frame via its checkbox
   await page.evaluate(() => {
@@ -612,7 +627,7 @@ try {
       .find((r) => r.querySelector('.insp-file').textContent === 'c_identical.dng')
       .dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const refBtnOnRef = await page.evaluate(() => ({
     disabled: document.getElementById('inspMakeRef').disabled,
     title: document.getElementById('inspMakeRef').title,
@@ -627,7 +642,7 @@ try {
       .find((r) => r.querySelector('.insp-file').textContent === 'b_shifted.dng')
       .dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   await page.click('#inspMakeRef');
   // re-inspection shows the progress pane, then the inspector comes back
   await page.waitForFunction(() =>
@@ -657,7 +672,7 @@ try {
       .find((r) => r.querySelector('.insp-file').textContent === 'a_ref.dng')
       .dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   await page.keyboard.press('r');
   await page.waitForFunction(() => {
     const badge = [...document.querySelectorAll('.insp-row')].find((r) => r.querySelector('.insp-refbadge'));
@@ -667,13 +682,13 @@ try {
 
   // number keys jump to the nth visible tab (1 = Alignment, 4 = Original)
   await page.keyboard.press('4');
-  await new Promise((r) => setTimeout(r, 600));
+  await settle();
   const mode4 = await page.evaluate(() => document.querySelector('#inspModes button.active')?.dataset.mode);
   await page.keyboard.press('1');
-  await new Promise((r) => setTimeout(r, 600));
+  await settle();
   const mode1 = await page.evaluate(() => document.querySelector('#inspModes button.active')?.dataset.mode);
   await page.keyboard.press('9'); // beyond the visible tab count: no-op
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const mode9 = await page.evaluate(() => document.querySelector('#inspModes button.active')?.dataset.mode);
   check('number keys jump to the nth tab (4=Original, 1=Alignment, 9=no-op)',
     mode4 === 'original' && mode1 === 'alignment' && mode9 === 'alignment',
@@ -681,9 +696,9 @@ try {
 
   // mode switch to Difference and back renders without errors
   await page.click('#inspModes button[data-mode="difference"]');
-  await new Promise((r) => setTimeout(r, 1500));
+  await settle();
   await page.click('#inspModes button[data-mode="alignment"]');
-  await new Promise((r) => setTimeout(r, 800));
+  await settle();
   const infoAfterModes = await page.evaluate(() => window.__inspector.infoText);
   check('render info present after mode switches', infoAfterModes.length > 20, infoAfterModes.slice(0, 90));
 
@@ -693,7 +708,7 @@ try {
   const mask = await (async () => {
     const out = {};
     await page.click('#inspModes button[data-mode="mask"]');
-    await new Promise((r) => setTimeout(r, 1200));
+    await settle();
     out.fast = await page.evaluate(() => ({
       active: document.querySelector('#inspModes button[data-mode="mask"]').classList.contains('active'),
       info: window.__inspector.infoText,
@@ -701,10 +716,10 @@ try {
     }));
     await expandPanel();
     await page.select('#mergeAlgorithm', 'hq');
-    await new Promise((r) => setTimeout(r, 1200));
+    await settle();
     out.hq = await page.evaluate(() => window.__inspector.infoText);
     await page.select('#mergeAlgorithm', 'sr2');
-    await new Promise((r) => setTimeout(r, 2500));
+    await settle();
     out.sr = await page.evaluate(() => window.__inspector.infoText);
     await page.select('#mergeAlgorithm', 'fast'); // restore for the rest of the run
     return out;
@@ -816,12 +831,12 @@ try {
   // zoomed photo views render the visible crop at pane device resolution (1:1 detail
   // at any zoom depth), not a CSS-stretched fit-size bitmap
   await page.click('#inspModes button[data-mode="original"]');
-  await new Promise((r) => setTimeout(r, 600));
+  await settle();
   await page.evaluate(() => {
     const insp = window.__inspector;
     insp.setZoom(4, { clientX: 200, clientY: 200 });
   });
-  await new Promise((r) => setTimeout(r, 700));
+  await settle();
   const cropRender = await page.evaluate(() => {
     const c = document.getElementById('inspCanvas');
     const wrap = document.getElementById('inspImageWrap');
@@ -836,7 +851,7 @@ try {
     Math.abs(cropRender.bmp - cropRender.deviceTarget) <= 8 && Math.abs(cropRender.css - cropRender.wrapW) <= 4,
     JSON.stringify(cropRender));
   await page.evaluate(() => { window.__inspector.setZoom(1); });
-  await new Promise((r) => setTimeout(r, 400));
+  await settle();
 
   // subject box tracking through zoom: at fit the holder is CENTERED in the wrap
   // (margin:auto → holder.offsetLeft/Top > 0), collapsing to 0 per axis as the
@@ -886,7 +901,7 @@ try {
       && zoomBox.filter((s) => s.visible).length >= 2
       && zoomBox.filter((s) => s.visible).every((s) => s.border?.[3] === 255 && s.border?.[0] > 200 && s.border?.[1] < 60),
     JSON.stringify(zoomBox).slice(0, 400));
-  await new Promise((r) => setTimeout(r, 400)); // let the zoom-back renders land
+  await settle(); // let the zoom-back renders land
 
   // zoom badge shows true photographic magnification (100% = 1 image px per
   // display px), not the internal fit-relative ×N: at internal zoom 1 ("fit")
@@ -919,9 +934,9 @@ try {
     const row = [...document.querySelectorAll('.insp-row')].find((r) => r.querySelector('.insp-file').textContent === 'b_shifted.dng');
     row.click();
   });
-  await new Promise((r) => setTimeout(r, 400));
+  await settle();
   await page.keyboard.press('ArrowDown');
-  await new Promise((r) => setTimeout(r, 400));
+  await settle();
   const statsAfterDown = await page.evaluate(() => window.__inspector.statsText);
   check('arrow-down selects the next frame', /frame 2/.test(statsAfterDown), statsAfterDown.slice(0, 60));
 
@@ -931,7 +946,11 @@ try {
 
   await page.mouse.move(cx, cy);
   await page.mouse.wheel({ deltaY: -600 });
-  await new Promise((r) => setTimeout(r, 300));
+  // wheel zoom previews via transform and commits the real zoom ~150ms after
+  // the last tick (state.zoom unchanged until then, spinner hidden during the
+  // preview) — wait for the commit itself, then for the render it triggers
+  await page.waitForFunction(() => window.__inspector.state.zoom > 1.3, { timeout: 10000 });
+  await settle();
   const zoomed = await page.evaluate(() => ({
     badge: document.getElementById('inspZoomBadge').hidden === false,
     zoom: window.__inspector.state.zoom,
@@ -943,7 +962,7 @@ try {
     `badge=${zoomed.badge} zoom=${zoomed.zoom.toFixed(2)} holder=${zoomed.holderW}px wrap=${zoomed.wrapW}px`);
   await page.keyboard.press('Escape'); // no ROI yet — must be a no-op
   await page.evaluate(() => { window.__inspector.state.zoom = 1; window.__inspector.applyCanvasSize(); });
-  await new Promise((r) => setTimeout(r, 200));
+  await settle();
 
   // "Scroll wheel zooms" option: a plain wheel over the image zooms only when the
   // option is on (off: left to the browser to scroll, event not prevented), while
@@ -1085,7 +1104,7 @@ try {
   await page.mouse.move(cx + 50, cy + 40);
   await page.mouse.move(cx - 50, cy + 40);
   await page.mouse.up();
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const lassoState = await page.evaluate(() => {
     const insp = window.__inspector;
     return {
@@ -1111,7 +1130,7 @@ try {
   await page.mouse.down();
   await page.mouse.move(cx + 80, cy);
   await page.mouse.up();
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const paintState = await page.evaluate(() => ({
     wrapShown: !document.getElementById('inspBrushWrap').hidden,
     coverage: window.__inspector.session.subjectMask?.coverage ?? null,
@@ -1126,7 +1145,7 @@ try {
   await page.mouse.down();
   await page.mouse.move(cx + 80, cy);
   await page.mouse.up();
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const eraseCov = await page.evaluate(() => window.__inspector.session.subjectMask?.coverage ?? null);
   check('eraser tool: stroke removes coverage again',
     eraseCov != null && eraseCov < paintState.coverage,
@@ -1194,7 +1213,7 @@ try {
   }, { timeout: 30000 }, preview1.pos);
   await page.mouse.down();
   await page.mouse.up();
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const previewApplied = await page.evaluate(() => ({
     source: window.__inspector.state.subjectSource,
     device: window.__inspector.session.subjectMask?.device ?? null,
@@ -1236,7 +1255,7 @@ try {
   await page.mouse.move(cx - 20, cy - 10);
   await page.mouse.up();
   await page.keyboard.up('Shift');
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const boxAddState = await page.evaluate(() => ({
     source: window.__inspector.state.subjectSource,
     coverage: window.__inspector.session.subjectMask?.coverage ?? null,
@@ -1250,7 +1269,7 @@ try {
   await page.mouse.move(cx - 20, cy - 10);
   await page.mouse.up();
   await page.keyboard.up('Alt');
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const covAfterBoxSub = await covOf();
   check('box modifiers: Alt+drag subtracts the rectangle from the mask selection',
     covAfterBoxSub < boxAddState.coverage - 0.005,
@@ -1274,14 +1293,14 @@ try {
   });
   await page.keyboard.down('Shift');
   await page.mouse.move(cx + 40, cy + 30);
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const badgeAdd = await badgeAt();
   check('cursor badge: Shift shows a green + badge southeast of the cursor',
     badgeAdd.mod === 'add' && badgeAdd.g > badgeAdd.r && badgeAdd.a > 200, JSON.stringify(badgeAdd));
   await page.keyboard.up('Shift');
   await page.keyboard.down('Alt');
   await page.mouse.move(cx + 41, cy + 31);
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const badgeSub = await badgeAt();
   check('cursor badge: Alt shows a red − badge southeast of the cursor',
     badgeSub.mod === 'subtract' && badgeSub.r > badgeSub.g && badgeSub.a > 200, JSON.stringify(badgeSub));
@@ -1360,15 +1379,14 @@ try {
       && cropPreview.after.zoom === 8 && cropPreview.after.display === 'none'
       && cropPreview.after.transform === '' && cropPreview.after.canvasVisibility === '',
     JSON.stringify(cropPreview));
-  await new Promise((r) => setTimeout(r, 300));
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
 
   // drag a subject-area rectangle on the left part of the image
   await page.mouse.move(cx - overlayBox.width * 0.3, cy - overlayBox.height * 0.2);
   await page.mouse.down();
   await page.mouse.move(cx - overlayBox.width * 0.1, cy + overlayBox.height * 0.2, { steps: 8 });
   await page.mouse.up();
-  await new Promise((r) => setTimeout(r, 500));
+  await settle();
   const roiState = await page.evaluate(() => ({
     roi: window.__inspector.state.roi,
     clearBtn: document.getElementById('inspClearRoi').hidden === false,
@@ -1387,14 +1405,14 @@ try {
   await page.mouse.move(cx + overlayBox.width * 0.25, cy + overlayBox.height * 0.1);
   await page.mouse.down();
   await page.mouse.up();
-  await new Promise((r) => setTimeout(r, 600));
+  await settle();
   const afterClick = await page.evaluate(() => JSON.stringify(window.__inspector.state.roi));
   check('plain click does not change the subject (no anchor)',
     afterClick === roiBeforeClick, `roi=${afterClick}`);
 
   // escape clears the subject area
   await page.keyboard.press('Escape');
-  await new Promise((r) => setTimeout(r, 400));
+  await settle();
   const escState = await page.evaluate(() => window.__inspector.state.roi);
   check('escape clears the subject area', escState === null);
 
@@ -1409,7 +1427,7 @@ try {
   }));
   check('AF-subject button appears once an AF area exists', afShown.hidden === false);
   await page.click('#inspSetAfRoi');
-  await new Promise((r) => setTimeout(r, 500));
+  await settle();
   const afApplied = await page.evaluate(() => {
     const s = window.__inspector.state;
     return { roi: s.roi, touched: s.roiTouched, clearBtn: !document.getElementById('inspClearRoi').hidden,
@@ -1432,7 +1450,7 @@ try {
       .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng');
     row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  await new Promise((r) => setTimeout(r, 400));
+  await settle();
   const selBefore = await page.evaluate(() => window.__inspector.state.selectedIdx);
   const hadEdgeBefore = await page.evaluate(() => !!window.__inspector.session.edgeMap);
   await page.evaluate(() => {
@@ -1466,7 +1484,7 @@ try {
   });
   await page.waitForFunction(() =>
     window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy, { timeout: 30000 });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const viewBefore = await page.evaluate(() => ({
     zoom: window.__inspector.state.zoom,
     center: window.__inspector.viewCenterFractions(),
@@ -1502,7 +1520,7 @@ try {
     const ma = document.getElementById('mergeAlgorithm');
     ma.value = 'fast'; ma.dispatchEvent(new Event('change', { bubbles: true }));
   });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
 
   // ---- Edge prior debug tab ----
   // Gated behind debug views; with no edge map on the session it renders the
@@ -1553,7 +1571,7 @@ try {
     window.__inspector.setMode('alignment');
     window.__inspector.setDebugViews(false);
   });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
 
   // ---- Clear subject also clears the mask ----
   await page.evaluate(() => {
@@ -1565,7 +1583,7 @@ try {
     });
   });
   await page.click('#inspClearRoi');
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const afterClear = await page.evaluate(() => ({
     mask: window.__inspector.session.subjectMask,
     source: window.__inspector.state.subjectSource,
@@ -1596,7 +1614,7 @@ try {
     origSum !== refSum && refSum > 0, `orig=${origSum} ref=${refSum}`);
   // restore the default centered subject box for the refinement tests
   await page.evaluate(() => window.__inspector.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }));
-  await new Promise((r) => setTimeout(r, 200));
+  await settle();
 
   // ---- manual alignment refinement (panel expanded = refinement mode) ----
   // The subject frame's moved block is misaligned after the pyramid search (its (8,6)
@@ -1610,7 +1628,7 @@ try {
       .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng');
     row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  await new Promise((r) => setTimeout(r, 500));
+  await settle();
   const texelsBefore = await page.evaluate(() => {
     const insp = window.__inspector;
     const f = insp.session.frame(insp.state.selectedIdx);
@@ -1733,11 +1751,16 @@ try {
     const row = [...document.querySelectorAll('.insp-row')].find((r) => r.querySelector('.insp-refbadge'));
     row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
+  // deliberate real-time wait (not settle): the previous overlay click (the
+  // single-frame refine above) must age out of the inspector's 400ms
+  // double-click window (inspector.js pointerup handler), or this click is
+  // swallowed as a double-click and never reaches refineAt
   await new Promise((r) => setTimeout(r, 500));
+  await settle();
   await page.mouse.move(cx, cy);
   await page.mouse.down();
   await page.mouse.up();
-  await new Promise((r) => setTimeout(r, 500));
+  await settle();
   const refReject = await page.evaluate(() => ({
     info: window.__inspector.infoText,
     busy: document.getElementById('inspSegRun').disabled,
@@ -1750,14 +1773,14 @@ try {
   // disables refinement mode; expanding re-enables it; the all-frames
   // checkbox itself just lives in the panel body
   await page.click('#inspRefinePanelToggle'); // collapse
-  await new Promise((r) => setTimeout(r, 150));
+  await settle();
   const panelOffState = await page.evaluate(() => ({
     expanded: document.getElementById('inspRefinePanelHead').getAttribute('aria-expanded'),
     collapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
     wrapHidden: document.getElementById('inspRefineAllWrap').hidden,
   }));
   await page.click('#inspRefinePanelTitle'); // expand by clicking the title text (whole title bar toggles)
-  await new Promise((r) => setTimeout(r, 150));
+  await settle();
   const panelOnState = await page.evaluate(() => ({
     expanded: document.getElementById('inspRefinePanelHead').getAttribute('aria-expanded'),
     collapsed: document.getElementById('inspRefinePanel').classList.contains('collapsed'),
@@ -1778,7 +1801,10 @@ try {
       .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng');
     row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  await new Promise((r) => setTimeout(r, 400));
+  // 500ms spacing for the 400ms double-click window (see the refReject click
+  // above): the previous plain overlay click must age out first
+  await new Promise((r) => setTimeout(r, 500));
+  await settle();
   await page.mouse.move(cx, cy);
   await page.mouse.down();
   await page.mouse.up();
@@ -1875,7 +1901,7 @@ try {
 
   // ---- grey-out follows the refine area, not the subject ----
   await page.evaluate(() => window.__inspector._setRefineBox(null));
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const greyed = await page.evaluate(() => ({
     runDisabled: document.getElementById('inspSegRun').disabled,
     source: window.__inspector.state.subjectSource,
@@ -2066,7 +2092,7 @@ try {
   // others — but the subject selection itself stays active throughout
   // (set a roi first for a deterministic selection to observe)
   await page.evaluate(() => window.__inspector.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 }));
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const roiBeforeExcl = await page.evaluate(() => JSON.stringify(window.__inspector.state.roi));
   const panelStates = () => page.evaluate(() => ({
     robust: window.__inspector.state.robustPanelOpen,
@@ -2113,7 +2139,7 @@ try {
     const t0 = Date.now();
     let v = await maskLum();
     while (!pred(v) && Date.now() - t0 < 30000) {
-      await new Promise((r) => setTimeout(r, 300));
+      await settle();
       v = await maskLum();
     }
     return v;
@@ -2200,13 +2226,13 @@ try {
   });
   const ovBoxAlt = await (await page.$('#inspOverlay')).boundingBox();
   await page.mouse.move(ovBoxAlt.x + ovBoxAlt.width * 0.5, ovBoxAlt.y + ovBoxAlt.height * 0.5);
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const badgeInclude = await badgePx();
   check('robustness badge shows + (green) for include',
     badgeInclude.target === 1 && badgeInclude.green > 20 && badgeInclude.red < 5,
     JSON.stringify(badgeInclude));
   await page.keyboard.down('Alt');
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const badgeInverted = await badgePx();
   check('holding Alt flips the badge to − (red), inverts the target, and updates the stats text',
     badgeInverted.alt === true && badgeInverted.target === 0
@@ -2222,7 +2248,7 @@ try {
     lumAltExcluded.center < 60, JSON.stringify(lumAltExcluded));
   await page.keyboard.up('Alt');
   await page.mouse.move(ovBoxAlt.x + ovBoxAlt.width * 0.5, ovBoxAlt.y + ovBoxAlt.height * 0.5);
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const badgeRestored = await badgePx();
   check('badge returns to + (green) after Alt is released',
     badgeRestored.target === 1 && badgeRestored.green > 20 && badgeRestored.red < 5,
@@ -2257,7 +2283,7 @@ try {
     i.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 });
     i.refreshToolbar();
   });
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   const dragRobustBox = async (x0, y0, x1, y1) => {
     await page.mouse.move(ovBoxAlt.x + ovBoxAlt.width * x0, ovBoxAlt.y + ovBoxAlt.height * y0);
     await page.mouse.down();
@@ -2270,7 +2296,7 @@ try {
   const insideActive = await page.evaluate(() =>
     document.querySelector('[data-rscope="inside"]').classList.contains('active'));
   await dragRobustBox(0.08, 0.185, 0.22, 0.3);
-  await new Promise((r) => setTimeout(r, 800));
+  await settle();
   const lumInsideCorner = await maskLum();
   check('Inside-subject scope gates out a corner Exclude box (corner stays white)',
     insideActive && lumInsideCorner.corner > 170,
@@ -2429,7 +2455,7 @@ try {
     wrap.scrollTop += 11;
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   });
-  await new Promise((r) => setTimeout(r, 350));
+  await settle();
   const rowAfter = await shotPixels(rowXs);
   const rowSame = rowBefore && rowAfter
     && rowBefore.every((px, i) => isCheckerGrey(px) && isCheckerGrey(rowAfter[i])
@@ -2572,7 +2598,7 @@ try {
 
   // the merged render must be a developed RGB image (the fixture's as-shot WB is strongly
   // warm, so channel spread is a real signal that flashraw developed it — not a gray tonemap)
-  await new Promise((r) => setTimeout(r, 1000)); // let the render pump finish
+  await settle(); // let the render pump finish
   const mergedView = await page.evaluate(() => {
     const c = document.getElementById('inspCanvas');
     const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
@@ -2880,7 +2906,7 @@ try {
     diagAdopt.patchedBlock && diagAdopt.stillFull, JSON.stringify(diagAdopt));
   // disabling debug views while on a gated tab moves off it (to Merged) and hides it
   await page.click('#inspModes button[data-mode="contribution"]');
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   await expandPanel();
   await page.evaluate(() => {
     const el = document.getElementById('debugViews');
@@ -2981,12 +3007,12 @@ try {
   // ←/→ cycling in LKR mode follows the visual tab order:
   // Alignment (solver) -> Difference -> Robustness (solver)
   await page.click('#inspModes button[data-mode="lkr-alignment"]');
-  await new Promise((r) => setTimeout(r, 400));
+  await settle();
   await page.keyboard.press('ArrowRight');
-  await new Promise((r) => setTimeout(r, 600));
+  await settle();
   const afterRight1 = await page.evaluate(() => document.querySelector('#inspModes button.active')?.dataset.mode);
   await page.keyboard.press('ArrowRight');
-  await new Promise((r) => setTimeout(r, 600));
+  await settle();
   const afterRight2 = await page.evaluate(() => document.querySelector('#inspModes button.active')?.dataset.mode);
   check('LKR arrow-key cycling follows visual tab order (Alignment -> Difference -> Robustness)',
     afterRight1 === 'difference' && afterRight2 === 'lkr-weights',
@@ -3067,7 +3093,7 @@ try {
   // display alignment to the seed grids: the last valid plan stays in effect
   await page.select('#planMerge', 'freq-wiener');
   await page.click('#inspModes button[data-mode="alignment"]');
-  await new Promise((r) => setTimeout(r, 1200));
+  await settle();
   const dispBefore = await page.evaluate(async () => {
     const s = window.__inspector.session;
     const f = s.frameList.find((fr) => !fr.isRef);
@@ -3077,7 +3103,7 @@ try {
     return { align: s.displayPlan?.align, sum };
   });
   await page.select('#planTrust', 'spatial'); // invalid with freq-wiener
-  await new Promise((r) => setTimeout(r, 1200));
+  await settle();
   const dispAfter = await page.evaluate(async () => {
     const s = window.__inspector.session;
     const f = s.frameList.find((fr) => !fr.isRef);
@@ -3112,7 +3138,7 @@ try {
     const b = document.getElementById('inspMergedMode');
     return b && !b.hidden && !document.getElementById('inspectorPane').hidden;
   }, { timeout: 120000 });
-  await new Promise((r) => setTimeout(r, 800)); // let the Merged render land
+  await settle(); // let the Merged render land
 
   const mergedRegionSum = () => page.evaluate(() => {
     const m = window.__inspector.mergedResult;
@@ -3135,13 +3161,13 @@ try {
   // refine the subject frame from the Original tab: draw the refine area with
   // the Refinement panel's Box tool (finishing the drag auto-runs) → the update must defer
   await page.click('#inspModes button[data-mode="original"]');
-  await new Promise((r) => setTimeout(r, 600));
+  await settle();
   await page.evaluate(() => {
     const row = [...document.querySelectorAll('.insp-row')]
       .find((r) => r.querySelector('.insp-file').textContent === 'd_subject.dng');
     row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  await new Promise((r) => setTimeout(r, 500));
+  await settle();
   await page.click('#inspRefinePanelToggle'); // expand = refinement mode (panel was collapsed)
   await page.click('#inspRefineToolBox');
   const ovBoxRegion = await (await page.$('#inspOverlay')).boundingBox();
@@ -3165,7 +3191,7 @@ try {
   await page.click('#inspMergedMode');
   await page.waitForFunction(() =>
     window.__inspector.infoText.includes('Merged view updated'), { timeout: 120000 });
-  await new Promise((r) => setTimeout(r, 800)); // let the follow-up render land
+  await settle(); // let the follow-up render land
   const mergedAfter = await mergedRegionSum();
   check('pass 2: Merged view updated in the refined region (block changed, corner untouched)',
     mergedAfter.center !== mergedBefore.center && mergedAfter.corner === mergedBefore.corner,
@@ -3217,7 +3243,7 @@ try {
   await page.click('#inspMergedMode');
   await page.waitForFunction(() =>
     window.__inspector.infoText.includes('Merged view updated'), { timeout: 120000 });
-  await new Promise((r) => setTimeout(r, 800)); // let the follow-up render land
+  await settle(); // let the follow-up render land
   const mergedAfterRobust = await mergedRegionSum();
   check('pass 2: Merged view updated in the robustness-painted region (center changed, corner untouched)',
     mergedAfterRobust.center !== mergedBeforeRobust.center && mergedAfterRobust.corner === mergedBeforeRobust.corner,

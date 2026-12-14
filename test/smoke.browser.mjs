@@ -1,5 +1,5 @@
 // Browser smoke test: compiles the WGSL module and runs a numerical end-to-end
-// pipeline check in a WebGPU-capable Chrome (headed — headless hides navigator.gpu).
+// pipeline check in a WebGPU-capable Chrome (headless by default; CHROME_HEADFUL=1 for foreground).
 //
 // Usage: node test/smoke.browser.mjs        (starts its own server on :8123)
 // Requires: Google Chrome at the default macOS path (override via CHROME_BIN).
@@ -8,12 +8,10 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import puppeteer from 'puppeteer-core';
+import { launchTestBrowser } from './browser.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const port = 8123;
-const chromePath = process.env.CHROME_BIN ||
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -41,11 +39,7 @@ const server = createServer(async (req, res) => {
 
 await new Promise((r) => server.on('listening', r));
 
-const browser = await puppeteer.launch({
-  executablePath: chromePath,
-  headless: false,
-  args: ['--window-size=900,700', '--enable-unsafe-webgpu'],
-});
+const browser = await launchTestBrowser({ windowSize: [900, 700] });
 
 let failures = 0;
 const check = (label, ok, detail = '') => {

@@ -4,7 +4,7 @@
 //
 // Usage: node test/tools/af_check.mjs --dir <folder> <file1> [file2...]
 //        node test/tools/af_check.mjs --dir <folder> --prefix DSCF39 --first 72 --count 12 --ext RAF
-// Requires: Google Chrome (headed; override via CHROME_BIN).
+// Requires: Google Chrome (headless by default; CHROME_HEADFUL=1 for foreground; override via CHROME_BIN).
 
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
@@ -12,7 +12,7 @@ import { createReadStream } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import puppeteer from 'puppeteer-core';
+import { launchTestBrowser } from '../browser.mjs';
 
 const args = {};
 const files = [];
@@ -30,8 +30,6 @@ if (!files.length) { console.error('usage: af_check.mjs --dir <folder> <file...>
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const port = 8133;
-const chromePath = process.env.CHROME_BIN ||
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8', '.wasm': 'application/wasm',
@@ -60,10 +58,7 @@ const server = createServer(async (req, res) => {
 }).listen(port);
 await new Promise((r) => server.on('listening', r));
 
-const browser = await puppeteer.launch({
-  executablePath: chromePath, headless: false,
-  args: ['--window-size=900,700', '--enable-unsafe-webgpu'],
-});
+const browser = await launchTestBrowser({ windowSize: [900, 700] });
 try {
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log('  [pageexception]', String(e).slice(0, 300)));

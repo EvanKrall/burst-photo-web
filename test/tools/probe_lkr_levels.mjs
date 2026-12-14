@@ -9,15 +9,13 @@ import { createReadStream } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import puppeteer from 'puppeteer-core';
+import { launchTestBrowser } from '../browser.mjs';
 
 const dir = '~/Downloads/Fuji RAWs/ISO500'.replace(/^~/, homedir());
 const names = ['DSCF3940.RAF', 'DSCF3941.RAF'];
 const crop = [1536, 1024];
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const port = 8139;
-const chromePath = process.env.CHROME_BIN ||
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8', '.wasm': 'application/wasm',
@@ -45,10 +43,7 @@ const server = createServer(async (req, res) => {
   }
 }).listen(port);
 await new Promise((r) => server.on('listening', r));
-const browser = await puppeteer.launch({
-  executablePath: chromePath, headless: false,
-  args: ['--window-size=900,700', '--enable-unsafe-webgpu'],
-});
+const browser = await launchTestBrowser({ windowSize: [900, 700] });
 
 try {
   const page = await browser.newPage();

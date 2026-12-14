@@ -9,11 +9,9 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
-import puppeteer from 'puppeteer-core';
+import { launchTestBrowser } from '../browser.mjs';
 const root = '/Users/meatmanek/Dropbox/code/burst-photo-web';
 const port = 8137;
-const chromePath = process.env.CHROME_BIN ||
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.wasm': 'application/wasm' };
 const server = createServer(async (req, res) => {
   let p = decodeURIComponent(new URL(req.url, 'http://x').pathname);
@@ -25,7 +23,7 @@ const server = createServer(async (req, res) => {
   } catch { res.writeHead(404); res.end(); }
 }).listen(port);
 await new Promise((r) => server.on('listening', r));
-const browser = await puppeteer.launch({ executablePath: chromePath, headless: false, args: ['--window-size=600,400', '--enable-unsafe-webgpu'] });
+const browser = await launchTestBrowser({ windowSize: [600, 400] });
 try {
   const page = await browser.newPage();
   await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });

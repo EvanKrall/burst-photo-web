@@ -149,15 +149,23 @@ export function sampleFrameSharpness(frame) {
 // PATCH_L0 px from `start`, plus the last patch flush with `end`. Small
 // rects (a camera AF box can be ~2% of the frame — a handful of 32px
 // patches, too few to rank) shrink the patch toward span/4 (floor 8px) so
-// the rect still yields a few dozen paired patches.
+// the rect still yields a few dozen paired patches. Very large rects thin
+// the step so an axis yields at most ~40 origins (≤1600 patches): dense
+// tiling visits every pixel of the rect, and past a few hundred paired
+// patches the median log-ratio stops gaining precision — the cap bounds
+// the sampling cost of whole-frame-ish selections (inspector subject
+// boxes/masks can be re-analyzed on every selection change). The grid
+// depends only on (len, start, end), so it stays identical across frames.
 function roiPatchOrigins(len, start, end) {
   const lo = Math.min(Math.max(0, start), len);
   const hi = Math.min(Math.max(lo, end), len);
   const span = hi - lo;
   if (span < 8) return { origins: [], size: 0 };
   const size = Math.min(SHARPNESS_PATCH_L0, Math.max(8, Math.floor(span / 4)), span);
+  const approx = Math.ceil(span / size);
+  const step = approx > 40 ? size * Math.ceil(approx / 40) : size;
   const origins = [];
-  for (let x = lo; x + size <= hi; x += size) origins.push(x);
+  for (let x = lo; x + size <= hi; x += step) origins.push(x);
   const last = hi - size;
   if (origins[origins.length - 1] !== last) origins.push(last);
   return { origins, size };
@@ -247,7 +255,17 @@ export function analyzeReferenceSharpness(frames, { roi = null, mask = null } = 
 
   const roiKey = roi ? [roi.x0, roi.y0, roi.x1, roi.y1].map((v) => v.toFixed(3)).join(',') : null;
   const samples = frames.map((f) => {
-    if (maskBbox) return sampleFrameSharpnessRoi(f, maskBbox);
+    if (maskBbox) {
+      // Same bbox-grid samples as the rect path (cached per bbox rect): only
+      // the ≥50%-coverage patch filter below depends on the mask pixels, so
+      // mask edits inside an unchanged bbox (paint strokes) reuse them.
+      const maskKey = [maskBbox.x0, maskBbox.y0, maskBbox.x1, maskBbox.y1].map((v) => v.toFixed(3)).join(',');
+      if (!f.sharpRoiSamples || f.sharpRoiSamplesKey !== maskKey) {
+        f.sharpRoiSamples = sampleFrameSharpnessRoi(f, maskBbox);
+        f.sharpRoiSamplesKey = maskKey;
+      }
+      return f.sharpRoiSamples;
+    }
     if (roi) {
       if (!f.sharpRoiSamples || f.sharpRoiSamplesKey !== roiKey) {
         f.sharpRoiSamples = sampleFrameSharpnessRoi(f, roi);

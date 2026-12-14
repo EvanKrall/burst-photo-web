@@ -35,6 +35,7 @@ import { prepareSegmentation, decodeSegmentation } from './segment.js';
 import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions } from './segment_prior.js';
 import { fixedAfBox } from './af_area.js';
 import { createRobustnessOverride, robustnessPlaneDims, stampRobustnessDab, applyRobustnessCoverage, sampleFloatPlane } from './robustness.js';
+import { analyzeReferenceSharpness, MIN_INFORMATIVE_PATCHES } from './reference_frame.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
 // Tabs showing the SELECTED frame in frame coordinates — robustness edits
@@ -382,6 +383,8 @@ export class InspectorUI {
     this.baseScale = this.baseScaleFor(this.renderTargetSize());
 
     this.rows = new Map(); // idx -> row element
+    this._sharpKey = null; // subject render key the cached sharpScores were computed for (see _refreshSharpnessScores)
+    this._sharpInfo = null; // {mode:'mask'|'box'|'global'|'fallback', usable, hasSubject} of the last sharpness pass
     this.thumbs = new Map(); // idx -> ImageBitmap-ish {rgba, width, height}
     this.afRoi = null; // AF-area-derived subject area from the reference frame (via main.js)
 
@@ -466,12 +469,16 @@ export class InspectorUI {
     const list = this.el.frameList;
     list.textContent = '';
     this.rows.clear();
-    this.sharpScores = new Map(); // idx -> logScore (static load-time ranking; diff/align recompute per subject in refreshScores)
+    this.sharpScores = new Map(); // idx -> logScore (recomputed per subject in refreshScores; seeded below from the load-time ranking until the first refresh — refreshScores runs right after buildFrameList in the constructor)
+    this._sharpKey = null; // force the first refreshScores to recompute sharpness for the rows just built
+    this._sharpInfo = null;
     // sharpest frame by the reference-selection metric (√λmin vs burst median,
     // attached to the frame records at load; absent for synthetic/test frames).
     // framesIn is in capture order: its position IS the capture idx. The badge
     // requires a meaningful margin over the median (the ranking fallback for
     // tiny/flat bursts leaves every ratio at exactly 1.00 — no badge then).
+    // This is only the initial placement: _refreshSharpBadge moves the badge
+    // with the subject-local scores on every selection change.
     let sharpestIdx = -1, sharpestRatio = 1.005;
     (this.session.framesIn ?? []).forEach((f, i) => {
       const r = f?.sharpness?.ratio;
@@ -496,6 +503,7 @@ export class InspectorUI {
       const name = document.createElement('div');
       name.className = 'insp-name';
       name.textContent = `frame ${String(f.idx).padStart(2, '0')}`;
+      let sharpBadge = null; // moved by _refreshSharpBadge as the subject-local sharpest frame changes
       if (f.isRef) {
         const badge = document.createElement('span');
         badge.className = 'insp-refbadge';
@@ -506,9 +514,10 @@ export class InspectorUI {
         const badge = document.createElement('span');
         badge.className = 'insp-sharpbadge';
         badge.textContent = 'sharpest';
-        badge.title = 'Sharpest frame by the structure-tensor metric (√λmin vs burst median) — the automatic reference pick challenges the center with it; “Make reference” adopts it';
+        badge.title = 'Sharpest frame in the current subject area by the structure-tensor metric (√λmin vs burst median) — “Make reference” adopts it';
         name.appendChild(document.createTextNode(' '));
         name.appendChild(badge);
+        sharpBadge = badge;
       }
       const file = document.createElement('div');
       file.className = 'insp-file';
@@ -516,13 +525,12 @@ export class InspectorUI {
       file.title = f.name;
       meta.append(name, file);
 
-      // sharpness column: shown only when the ranking actually scored this
-      // burst (logScore exactly 0 = fallback/identical frames — nothing to
-      // report). When the subject-area (AF rect) ranking ran, `sharpness`
-      // holds THOSE scores (sharpnessRoi marks them) — focus is
-      // depth-dependent, so they can disagree with the global ranking in
-      // the log. Unlike diff/align these are the load-time ranking (the
-      // burst median reference), not recomputed per subject edit.
+      // sharpness column: seeded here from the load-time ranking records
+      // (shown only when that ranking actually scored this burst — logScore
+      // exactly 0 = fallback/identical frames, nothing to report); the
+      // constructor's refreshScores immediately replaces these with the
+      // subject-local scores for the current selection (see
+      // _refreshSharpnessScores), which then follow every selection change.
       const sharpRec = this.session.framesIn?.[f.idx];
       const sharp = sharpRec?.sharpness;
       const showSharp = sharp && Number.isFinite(sharp.ratio) && sharp.logScore !== 0;
@@ -547,7 +555,7 @@ export class InspectorUI {
 
       row.append(check, thumb, meta, sharpScore, diffScore, alignScore);
       list.appendChild(row);
-      this.rows.set(f.idx, { row, check, thumb, sharpScore, diffScore, alignScore });
+      this.rows.set(f.idx, { row, check, thumb, sharpScore, diffScore, alignScore, sharpBadge });
     }
     this.refreshSelection();
     this.refreshIncluded();
@@ -586,6 +594,12 @@ export class InspectorUI {
         if (a != null) this.alignScores.set(f.idx, a);
       }
     }
+    // sharpness follows the same subject (mask patches / box patches /
+    // whole frame when cleared) — recomputed here, cached by subject key
+    // so subject-preserving refreshes (calibration progress, refinement)
+    // don't resample (see _refreshSharpnessScores)
+    this._refreshSharpnessScores();
+    const sharpInfo = this._sharpInfo;
     for (const [idx, row] of this.rows) {
       const d = this.diffScores.get(idx);
       const a = this.alignScores.get(idx);
@@ -599,8 +613,110 @@ export class InspectorUI {
       row.alignScore.title = useMask
         ? 'Variation of the alignment field inside the subject mask, in level-0 pixels (lower = cleaner mapping)'
         : 'Variation of the alignment field inside the subject area, in level-0 pixels (lower = cleaner mapping)';
+      const slog = this.sharpScores.get(idx);
+      const showSharp = !!sharpInfo?.usable && slog != null;
+      if (showSharp) {
+        const ratio = Math.exp(slog / 2);
+        row.sharpScore.textContent = `×${ratio.toFixed(2)}`;
+        row.sharpScore.classList.remove('none');
+        row.sharpScore.title = sharpInfo.mode === 'mask'
+          ? `Sharpness ×${ratio.toFixed(2)} (√λmin gradient amplitude vs burst median inside the subject mask = 1.00; higher = sharper; follows the current selection)`
+          : sharpInfo.mode === 'box'
+            ? `Sharpness ×${ratio.toFixed(2)} (√λmin gradient amplitude vs burst median inside the subject area = 1.00; higher = sharper; follows the current selection)`
+            : sharpInfo.mode === 'global'
+              ? `Sharpness ×${ratio.toFixed(2)} (√λmin gradient amplitude vs burst median over the whole frame = 1.00; higher = sharper; select a subject to score inside it)`
+              : `Sharpness ×${ratio.toFixed(2)} (√λmin gradient amplitude vs burst median = 1.00; load-time ranking; higher = sharper)`;
+      } else {
+        row.sharpScore.textContent = '–';
+        row.sharpScore.classList.add('none');
+        row.sharpScore.title = sharpInfo?.hasSubject
+          ? 'Sharpness unavailable inside the current selection (too few textured patches to rank)'
+          : 'Sharpness ranking unavailable for this burst';
+      }
     }
     this.rebuildOrder();
+  }
+
+  /**
+   * (Re)compute the sharpness column for the CURRENT subject selection,
+   * like diff/align: mask subject → coverage-filtered patches inside the
+   * mask; box subject → dense patches inside the box; no subject → the
+   * whole-frame global grid. Cached by subject render key (mask version /
+   * box coords / 'none'), so refreshes that don't change the subject are
+   * free; sampling itself is cached per rect/bbox in reference_frame.js.
+   * An unscoreable selection (too few textured patches) leaves the column
+   * blank ('–') like diff/align — never silently whole-frame numbers.
+   * Falls back to the load-time ranking records (framesIn[].sharpness)
+   * only when the frame data cannot be sampled at all (fake/test sessions
+   * without raw pixels).
+   */
+  _refreshSharpnessScores() {
+    const subj = this.currentSubject();
+    const key = this._subjectRenderKey(subj);
+    if (key === this._sharpKey && this._sharpInfo) return; // subject unchanged: cached scores still current
+    this._sharpKey = key;
+    const frames = this.session.framesIn ?? [];
+    const mode = subj?.kind === 'mask' ? 'mask' : subj ? 'box' : 'global';
+    let analysis = null;
+    try {
+      if (frames.length >= 2 && frames.every((f) => f?.data && f.width > 0 && f.height > 0)) {
+        analysis = subj?.kind === 'mask'
+          ? analyzeReferenceSharpness(frames, { mask: subj.mask })
+          : subj
+            ? analyzeReferenceSharpness(frames, { roi: subj.roi })
+            : analyzeReferenceSharpness(frames);
+      }
+    } catch (err) {
+      console.warn('subject sharpness recompute failed — keeping the load-time ranking', err);
+      analysis = null;
+    }
+    this.sharpScores = new Map();
+    if (analysis) {
+      const usable = mode === 'mask' ? analysis.maskUsed
+        : mode === 'box' ? analysis.roiUsed
+        : analysis.informativePatchCount >= MIN_INFORMATIVE_PATCHES;
+      if (usable) {
+        for (const s of analysis.scores) this.sharpScores.set(s.idx, s.logScore);
+      }
+      this._sharpInfo = { mode, usable, hasSubject: !!subj };
+    } else {
+      let any = false;
+      frames.forEach((f, i) => {
+        const s = f?.sharpness;
+        if (s && Number.isFinite(s.logScore) && s.logScore !== 0) {
+          this.sharpScores.set(i, s.logScore);
+          any = true;
+        }
+      });
+      this._sharpInfo = { mode: 'fallback', usable: any, hasSubject: !!subj };
+    }
+    this._refreshSharpBadge();
+  }
+
+  /** Move the 'sharpest' badge to the frame with the highest CURRENT sharpness ratio (reference excluded — it shows REF). */
+  _refreshSharpBadge() {
+    let sharpestIdx = -1, sharpestRatio = 1.005;
+    for (const [idx, logScore] of this.sharpScores ?? []) {
+      const r = Math.exp(logScore / 2);
+      if (r > sharpestRatio) { sharpestRatio = r; sharpestIdx = idx; }
+    }
+    for (const f of this.session.frameList) {
+      const row = this.rows.get(f.idx);
+      if (!row) continue;
+      const want = !f.isRef && f.idx === sharpestIdx;
+      if (want && !row.sharpBadge) {
+        const badge = document.createElement('span');
+        badge.className = 'insp-sharpbadge';
+        badge.textContent = 'sharpest';
+        badge.title = 'Sharpest frame in the current subject area by the structure-tensor metric (√λmin vs burst median) — “Make reference” adopts it';
+        row.row.querySelector('.insp-name')?.append(document.createTextNode(' '), badge);
+        row.sharpBadge = badge;
+      }
+      if (!want && row.sharpBadge) {
+        row.sharpBadge.remove();
+        row.sharpBadge = null;
+      }
+    }
   }
 
   rebuildOrder() {
@@ -1560,6 +1676,7 @@ export class InspectorUI {
       const known = this.modesForAlgorithm();
       s.mode = known.includes(carried.mode) ? carried.mode : known[0];
     }
+    this.refreshScores(); // the carried subject area drives all three scores (incl. sharpness)
     this.refreshToolbar();
     this.refreshIncluded();
     this.drawOverlay();

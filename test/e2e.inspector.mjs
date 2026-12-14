@@ -428,41 +428,97 @@ try {
     document.querySelector('#inspColHead button.active')?.dataset.sort);
   check('sort header marks the active column', activeHeader === '2', `active=${activeHeader}`);
 
-  // sharpness is its own sortable column (like diff/align): inject distinct
-  // load-time ranking records (the synthetic burst's own scores are ~1.00),
-  // rebuild the rows, and verify the column values + descending sort
-  // (reference pinned first, sharpest next) + the filename no longer carries
-  // the sharp suffix
+  // sharpness is its own sortable column and follows the current subject
+  // selection like diff/align: the synthetic frames are textured identically
+  // everywhere (their whole-frame ranking is ~1.00 / unscoreable), so blur
+  // halves of the raw data in place to make sharpness region-dependent —
+  // first only a_ref stays sharp on the left, then only b_shifted on the
+  // right. Selecting the left ranks a_ref first (badge on it); selecting
+  // the right flips the ranking to b_shifted (badge moves). Original pixels
+  // are restored afterwards so the later segments see untouched frames.
+  const sharpVals = () => page.evaluate(() => {
+    const byFile = {}, badges = [];
+    for (const r of document.querySelectorAll('.insp-row')) {
+      const name = r.querySelector('.insp-file').textContent;
+      byFile[name] = parseFloat(r.querySelector('.insp-sharp').textContent.replace('×', ''));
+      if (r.querySelector('.insp-sharpbadge')) badges.push(name);
+    }
+    return { byFile, badges };
+  });
   await page.evaluate(() => {
     const insp = window.__inspector;
-    const ratios = [0.9, 1.2, 1.05, 1.1]; // a_ref, b_shifted, c_identical (ref), d_subject
-    insp.session.framesIn.forEach((fr, i) => {
-      fr.sharpness = { idx: i, logScore: 2 * Math.log(ratios[i]), ratio: ratios[i], combined: 0, medianLambda: 0 };
-    });
-    insp.buildFrameList();
-    insp.refreshScores();
+    const frames = insp.session.framesIn;
+    window.__sharpBackup = frames.map((f) => f.data.slice());
+    window.__blurSharpHalf = (fr, left) => {
+      const W = fr.width, H = fr.height, src = fr.data.slice(), R = 3;
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        if (left ? x >= W / 2 : x < W / 2) continue;
+        let s = 0, n = 0;
+        for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+          const xx = Math.min(W - 1, Math.max(0, x + dx)), yy = Math.min(H - 1, Math.max(0, y + dy));
+          s += src[yy * W + xx]; n++;
+        }
+        fr.data[y * W + x] = Math.round(s / n);
+      }
+      fr.sharpSamples = null; fr.sharpRoiSamples = null; fr.sharpRoiSamplesKey = null;
+    };
+    // left half: only a_ref (frames[0]) stays sharp
+    window.__blurSharpHalf(frames[1], true);
+    window.__blurSharpHalf(frames[2], true);
+    window.__blurSharpHalf(frames[3], true);
+    insp.setRoi({ x0: 0.02, y0: 0.25, x1: 0.48, y1: 0.75 });
   });
   await new Promise((r) => setTimeout(r, 300));
-  const sharpCells = await page.evaluate(() => {
-    const byFile = {};
-    for (const r of document.querySelectorAll('.insp-row')) {
-      byFile[r.querySelector('.insp-file').textContent] = r.querySelector('.insp-sharp').textContent;
-    }
-    return byFile;
-  });
-  check('sharpness shows in its own column (×ratio), not in the filename',
-    sharpCells['a_ref.dng'] === '×0.90' && sharpCells['b_shifted.dng'] === '×1.20'
-    && sharpCells['d_subject.dng'] === '×1.10',
-    JSON.stringify(sharpCells));
+  const leftSharp = await sharpVals();
+  check('sharpness updates with the selection: left selection ranks the left-sharp frame first (badge on it)',
+    leftSharp.byFile['a_ref.dng'] > leftSharp.byFile['b_shifted.dng']
+    && leftSharp.byFile['a_ref.dng'] > leftSharp.byFile['d_subject.dng']
+    && JSON.stringify(leftSharp.badges) === JSON.stringify(['a_ref.dng']),
+    JSON.stringify(leftSharp));
   await page.click('#inspColHead button[data-sort="3"]');
   const sharpOrder = await page.evaluate(() =>
     [...document.querySelectorAll('.insp-row .insp-file')].map((e) => e.textContent));
-  check('sharp-sort: reference pinned first, then sharpest-first',
-    JSON.stringify(sharpOrder) === JSON.stringify(['c_identical.dng', 'b_shifted.dng', 'd_subject.dng', 'a_ref.dng']),
+  check('sharp-sort: reference pinned first, then sharpest-in-selection first',
+    sharpOrder[0] === 'c_identical.dng' && sharpOrder[1] === 'a_ref.dng',
     sharpOrder.join(', '));
   const sharpActiveHeader = await page.evaluate(() =>
     document.querySelector('#inspColHead button.active')?.dataset.sort);
   check('sharp-sort header marks the sharp column active', sharpActiveHeader === '3', `active=${sharpActiveHeader}`);
+  // right half: additionally blur the right sides of a_ref/c/d — only b_shifted stays sharp there
+  await page.evaluate(() => {
+    const insp = window.__inspector;
+    const frames = insp.session.framesIn;
+    window.__blurSharpHalf(frames[0], false);
+    window.__blurSharpHalf(frames[2], false);
+    window.__blurSharpHalf(frames[3], false);
+    insp.setRoi({ x0: 0.52, y0: 0.25, x1: 0.98, y1: 0.75 });
+  });
+  await new Promise((r) => setTimeout(r, 300));
+  const rightSharp = await sharpVals();
+  check('sharpness flips with the selection: right selection ranks the right-sharp frame first (badge moves)',
+    rightSharp.byFile['b_shifted.dng'] > rightSharp.byFile['a_ref.dng']
+    && rightSharp.byFile['b_shifted.dng'] > rightSharp.byFile['d_subject.dng']
+    && JSON.stringify(rightSharp.badges) === JSON.stringify(['b_shifted.dng']),
+    JSON.stringify(rightSharp));
+  // cleared selection: whole-frame grid (unscoreable on this 256px burst) dashes like diff/align
+  await page.evaluate(() => window.__inspector.clearSubject());
+  await new Promise((r) => setTimeout(r, 300));
+  const clearedSharp = await page.evaluate(() => ({
+    sharp: [...document.querySelectorAll('.insp-row .insp-sharp')].map((e) => e.textContent),
+    diff: [...document.querySelectorAll('.insp-row .insp-diff')].map((e) => e.textContent),
+  }));
+  check('cleared selection: sharpness dashes with diff (whole-frame ranking unscoreable here)',
+    clearedSharp.sharp.every((v) => v === '–') && clearedSharp.diff.every((v) => v === '–'),
+    JSON.stringify(clearedSharp));
+  // restore untouched pixels + the default centered subject + align order for the steps below
+  await page.evaluate(() => {
+    const insp = window.__inspector;
+    insp.session.framesIn.forEach((f, i) => {
+      f.data.set(window.__sharpBackup[i]);
+      f.sharpSamples = null; f.sharpRoiSamples = null; f.sharpRoiSamplesKey = null;
+    });
+    insp.setRoi({ x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 });
+  });
   await page.click('#inspColHead button[data-sort="2"]'); // restore align order for the steps below
   await new Promise((r) => setTimeout(r, 300));
 

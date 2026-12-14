@@ -262,7 +262,10 @@ browser may ask permission for automatic downloads on repeat merges. Uncheck
 the box to merge automatically instead. Linear RGB DNGs (super-res /
 LK-Reloaded output) are lossless-JPEG compressed by default (typically about
 half the file size); uncheck **Compress DNG (lossless JPEG)** in the settings
-to write them uncompressed instead. Afterwards the bottom-right button
+to write them uncompressed instead. Linear DNGs also bake the black level into
+the sample data (`BlackLevel` 0) — darktable doesn't subtract `BlackLevel` from
+LinearRaw samples and would otherwise render them with a pink cast; every other
+converter reads both layouts identically. Afterwards the bottom-right button
 tracks the merge state: *Re-process burst* when settings have changed since
 the merge, *Merge M of N images* when the checked frames (or crop) differ
 from what was merged, and *Download DNG* when everything still matches. The

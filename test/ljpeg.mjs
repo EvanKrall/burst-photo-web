@@ -384,6 +384,62 @@ await roundtrip('single pixel', new Uint16Array([7, 8, 9]), LIN_META(1, 1), { co
 await roundtrip('odd dimensions (29×17)', mkLinearRGB(29, 17), LIN_META(29, 17));
 await roundtrip('linear uncompressed (compression: none)', mkLinearRGB(64, 48), LIN_META(64, 48), { compression: 'none' });
 
+// ---- linear black-level baking (darktable LinearRaw interop) ----
+// darktable/RawSpeed never subtracts BlackLevel from LinearRaw samples, so a
+// nonzero tag leaves a +black offset that downstream white balance scales per
+// channel — a strong pink cast. writeDNG bakes a UNIFORM linear black into the
+// sample data and retags BlackLevel=0 / WhiteLevel−black (Adobe's merged linear
+// DNGs use the same zero-black convention); non-uniform black keeps the old
+// layout (it would need per-channel WhiteLevel tags).
+{
+  const W = 64, H = 48, BL = 1008;
+  const parseIfd = (dv, off) => {
+    const tags = new Map();
+    const n = dv.getUint16(off, true);
+    for (let i = 0; i < n; i++) {
+      const e = off + 2 + i * 12;
+      tags.set(dv.getUint16(e, true), {
+        type: dv.getUint16(e + 2, true),
+        count: dv.getUint32(e + 4, true),
+        value: dv.getUint32(e + 8, true), // inline value or offset (RATIONAL arrays)
+      });
+    }
+    return tags;
+  };
+
+  const src = mkLinearRGB(W, H);
+  const px = new Uint16Array(src.length);
+  for (let i = 0; i < src.length; i++) px[i] = src[i] + BL; // everything above black
+  const dng = await writeDNG(px, { ...LIN_META(W, H, [BL, BL, BL]), whiteLevel: 16383 }, { thumbnail: null });
+  const dv = new DataView(dng.buffer, dng.byteOffset, dng.byteLength);
+  const rawTags = parseIfd(dv, parseIfd(dv, dv.getUint32(4, true)).get(330).value);
+  check('baked black: BlackLevel retagged to 0', (() => {
+    const bl = rawTags.get(50714);
+    if (bl?.type !== 5 /* RATIONAL */ || bl.count !== 3) return false;
+    for (let i = 0; i < 3; i++) {
+      if (dv.getUint32(bl.value + i * 8, true) !== 0) return false; // numerators
+    }
+    return true;
+  })());
+  check('baked black: WhiteLevel lowered by the black level',
+    rawTags.get(50717)?.value === 16383 - BL, String(rawTags.get(50717)?.value));
+
+  const raw = await FlashRaw.open(dng);
+  const frame = await raw.decode({ backend: 'cpu', output: 'raw-u16', crop: 'active' });
+  const data = frame.zeroCopy ? frame.detach() : frame.data;
+  let diffs = 0;
+  for (let i = 0; i < px.length; i++) if (data[i] !== px[i] - BL) diffs++;
+  check('baked black: decoded samples are source − black', diffs === 0, `${diffs} mismatched`);
+
+  // non-uniform per-channel black must skip the bake (WhiteLevel unchanged)
+  const dng2 = await writeDNG(mkLinearRGB(W, H), LIN_META(W, H), { thumbnail: null });
+  const dv2 = new DataView(dng2.buffer, dng2.byteOffset, dng2.byteLength);
+  const rawTags2 = parseIfd(dv2, parseIfd(dv2, dv2.getUint32(4, true)).get(330).value);
+  check('non-uniform black: no bake (WhiteLevel kept)',
+    rawTags2.get(50717)?.value === 4000, String(rawTags2.get(50717)?.value));
+}
+
+
 // ---- deterministic encoding ----
 {
   const px = mkLinearRGB(80, 60, { seed: 9 });

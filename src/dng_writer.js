@@ -23,9 +23,12 @@
 // which produces full RGB instead of a Bayer mosaic): the raw SubIFD stores
 // interleaved 16-bit RGB with PhotometricInterpretation = LinearRaw (34892)
 // instead of CFA — a "pre-demosaicked DNG" per the DNG spec. All other tags
-// (color matrix, AsShotNeutral, white/black levels, EXIF) are unchanged, so
-// RAW converters treat it like camera raw. blackLevel must be [r, g, b]
-// (one value per channel) for linear output. Linear raw data is compressed
+// (color matrix, AsShotNeutral, EXIF) are unchanged, so RAW converters treat it
+// like camera raw. blackLevel must be [r, g, b] (one value per channel) for
+// linear output; a UNIFORM black level is baked into the sample data and
+// retagged BlackLevel=0 — darktable/RawSpeed doesn't subtract BlackLevel from
+// LinearRaw samples (pink cast), and Adobe's merged linear DNGs use the same
+// zero-black convention. Linear raw data is compressed
 // with lossless JPEG (ISO/IEC 14495-1, Compression tag 259 = 7, src/ljpeg.js)
 // — the same raw compression Adobe DNG Converter, Google's HDR+ linear DNGs
 // and the Burst Photo desktop app use — typically halving the download size.
@@ -124,6 +127,30 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
     : compression;
   if (rawCompression !== 'ljpeg' && rawCompression !== 'none') {
     throw new Error(`writeDNG: compression must be 'auto' | 'ljpeg' | 'none', got ${compression}`);
+  }
+  // Linear RGB only: bake a uniform black level into the sample data and retag
+  // BlackLevel=0 / WhiteLevel−black. darktable/RawSpeed never subtracts
+  // BlackLevel from LinearRaw samples, so the leftover +black offset gets
+  // white-balanced per channel downstream and renders as a strong pink/magenta
+  // cast (Apple ImageIO and RawTherapee subtract it correctly). Adobe's own
+  // merged linear DNGs use the same zero-black convention, so this is strictly
+  // more portable. Non-uniform per-channel black is left alone (it would need
+  // per-channel WhiteLevel tags); Bayer is untouched (darktable handles CFA
+  // black levels correctly). The data is copied, never mutated in place: the
+  // caller may re-encode the same buffer (e.g. after toggling compression)
+  // and would otherwise double-subtract.
+  if (meta.linear === true
+      && Array.isArray(meta.blackLevel) && meta.blackLevel.length === 3
+      && meta.blackLevel.every((b) => Number.isFinite(b) && b === meta.blackLevel[0] && b > 0)) {
+    const bl = meta.blackLevel[0];
+    const white = Number.isFinite(meta.whiteLevel) && meta.whiteLevel > 0 ? meta.whiteLevel : 65535;
+    const baked = new Uint16Array(pixels.length);
+    for (let i = 0; i < pixels.length; i++) {
+      const v = pixels[i] - bl;
+      baked[i] = v < 0 ? 0 : v;
+    }
+    pixels = baked;
+    meta = { ...meta, blackLevel: [0, 0, 0], whiteLevel: white - bl };
   }
   // Compress before layout: the stream length feeds the IFD/strip sizes, and
   // the worker-parallel encoder is async. Start it before the thumbnail so the

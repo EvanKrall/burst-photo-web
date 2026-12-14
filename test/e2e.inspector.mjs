@@ -3117,6 +3117,46 @@ try {
     `before=${JSON.stringify(dispBefore)} after=${JSON.stringify(dispAfter)}`);
   await page.select('#mergeAlgorithm', 'fast');
 
+  // ---- uncompressed linear DNG option: unchecking "Compress DNG" writes the
+  // next linear merge uncompressed, and the toggle marks the last merge stale
+  // (Download -> Re-process) instead of silently serving the old blob ----
+  await expandPanel();
+  await page.select('#mergeAlgorithm', 'sr2');
+  const mergedCount = () => page.evaluate(() =>
+    (document.getElementById('log').textContent.match(/Merged result added/g) || []).length);
+  const mergedBeforeSr = await mergedCount();
+  await page.click('#actionBtn');
+  await page.waitForFunction((prev) =>
+    (document.getElementById('log').textContent.match(/Merged result added/g) || []).length > prev,
+    { timeout: 300000 }, mergedBeforeSr);
+  const compressedLen = await page.evaluate(() => window.__inspector.mergedResult?.dngBytes?.length ?? 0);
+  check('baseline super-res merge writes a compressed linear DNG', compressedLen > 0, `${compressedLen} B`);
+  await page.click('#compressDng'); // uncheck: uncompressed linear output
+  const afterToggle = await page.evaluate(() => ({
+    checked: document.getElementById('compressDng').checked,
+    action: document.getElementById('actionBtn').textContent,
+  }));
+  check('unchecking Compress DNG marks the last (compressed) merge stale',
+    !afterToggle.checked && afterToggle.action === 'Re-process burst', JSON.stringify(afterToggle));
+  const mergedBeforeRaw = await mergedCount();
+  await page.click('#actionBtn'); // re-process with the current (uncompressed) setting
+  await page.waitForFunction((prev) =>
+    (document.getElementById('log').textContent.match(/Merged result added/g) || []).length > prev,
+    { timeout: 300000 }, mergedBeforeRaw);
+  const rawInfo = await page.evaluate(() => ({
+    len: window.__inspector.mergedResult?.dngBytes?.length ?? 0,
+    linear: window.__inspector.mergedResult?.linear ?? null,
+    dngLines: document.getElementById('log').textContent.split('\n').filter((l) => l.includes('DNG written')),
+  }));
+  const lastDngLine = rawInfo.dngLines[rawInfo.dngLines.length - 1] || '';
+  check('uncompressed super-res DNG is full-size and logged as uncompressed',
+    rawInfo.linear && rawInfo.len > compressedLen * 1.25
+      && lastDngLine.includes('uncompressed raw') && !lastDngLine.includes('LJPEG-compressed'),
+    `len=${rawInfo.len} vs compressed=${compressedLen} — ${lastDngLine.slice(0, 120)}`);
+  await expandPanel();
+  await page.click('#compressDng'); // restore the default for the sections below
+  await page.select('#mergeAlgorithm', 'fast');
+
   // ---- pass 2: refinement + deferred Merged-view region update ----
   // A fresh burst with "Inspect alignment first" on: merge all 4 frames with the
   // ORIGINAL (misaligned) grids, then refine the subject frame from another tab. The

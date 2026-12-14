@@ -259,7 +259,10 @@ developed RGB **Merged** view plus a 16-bit uncompressed Bayer DNG to
 download. With **Auto-download when done** checked (the default) the merged
 DNG is saved to your downloads folder as soon as the merge finishes — the
 browser may ask permission for automatic downloads on repeat merges. Uncheck
-the box to merge automatically instead. Afterwards the bottom-right button
+the box to merge automatically instead. Linear RGB DNGs (super-res /
+LK-Reloaded output) are lossless-JPEG compressed by default (typically about
+half the file size); uncheck **Compress DNG (lossless JPEG)** in the settings
+to write them uncompressed instead. Afterwards the bottom-right button
 tracks the merge state: *Re-process burst* when settings have changed since
 the merge, *Merge M of N images* when the checked frames (or crop) differ
 from what was merged, and *Download DNG* when everything still matches. The

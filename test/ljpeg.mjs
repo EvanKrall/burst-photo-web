@@ -100,6 +100,9 @@ async function roundtrip(label, pixels, meta, opts = {}) {
     check(`${label}: SOF3 lossless frame, P = 16`,
       dng[stripOff + 2] === 0xff && dng[stripOff + 3] === 0xc3 && dng[stripOff + 6] === 16,
       `P=${dng[stripOff + 6]}`);
+  } else {
+    check(`${label}: uncompressed strip holds every sample`, stripLen === rawBytes,
+      `${stripLen} B vs ${rawBytes} B raw`);
   }
 
   const raw = await FlashRaw.open(dng);
@@ -374,6 +377,7 @@ await roundtrip('1 px wide', mkLinearRGB(1, 24), LIN_META(1, 24), { compression:
 await roundtrip('1 px tall', mkLinearRGB(24, 1), LIN_META(24, 1), { compression: 'ljpeg' });
 await roundtrip('single pixel', new Uint16Array([7, 8, 9]), LIN_META(1, 1), { compression: 'ljpeg' });
 await roundtrip('odd dimensions (29×17)', mkLinearRGB(29, 17), LIN_META(29, 17));
+await roundtrip('linear uncompressed (compression: none)', mkLinearRGB(64, 48), LIN_META(64, 48), { compression: 'none' });
 
 // ---- deterministic encoding ----
 {

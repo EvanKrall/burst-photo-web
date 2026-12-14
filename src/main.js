@@ -34,6 +34,7 @@ const inspectorPane = document.getElementById('inspectorPane');
 const fileInput = document.getElementById('fileInput');
 const inspectFirst = document.getElementById('inspectFirst');
 const autoDownload = document.getElementById('autoDownload');
+const compressDng = document.getElementById('compressDng');
 const appEl = document.getElementById('app');
 const panelToggle = document.getElementById('panelToggle');
 const actionBtn = document.getElementById('actionBtn'); // the single bottom-right Merge/Re-process/Download button
@@ -1176,6 +1177,11 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
   try {
     const payload = await computeMergedPayload({ frameIndices: indices, reuse, cropRoi });
     payload.wallMs = performance.now() - tAll;
+    // stamp the effective write-time compression so the action-button dirty
+    // check notices a later toggle (only meaningful for linear output)
+    const compression = payload.linear ? linearCompression() : 'none';
+    payload.mergeContext.compression = compression;
+    payload.mergeContext.linear = !!payload.linear;
     lastMergeContext = payload.mergeContext;
 
     // ---- DNG output (metadata follows Google's HDR+ convention) ----
@@ -1195,10 +1201,10 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       make: payload.make,
       model: payload.model,
       exif: payload.exif,
-    });
+    }, { compression });
     recordTiming('dng', performance.now() - tDng);
     const rawMB = (payload.pixels.length * 2 / 1e6).toFixed(1);
-    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB${payload.linear ? `, LJPEG-compressed from ${rawMB} MB raw` : ''})${payload.linear ? ' — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, lossless-JPEG raw)' : ''}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
+    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB${payload.linear ? (compression === 'ljpeg' ? `, LJPEG-compressed from ${rawMB} MB raw` : ', uncompressed') : ''})${payload.linear ? ` — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, ${compression === 'ljpeg' ? 'lossless-JPEG' : 'uncompressed'} raw)` : ''}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
     const blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
     const filename = payload.name.replace(/\.dng$/i, '') + (payload.linear ? (payload.mergeContext.plan?.merge === 'lkr-hqs' || payload.mergeContext.algorithm === 'lkr' ? `_lkreloaded${payload.mergeContext.zoom}x_web.dng` : `_superres${payload.mergeContext.zoom}x_web.dng`) : '_merged_web.dng');
     const outName = payload.crop
@@ -1249,6 +1255,11 @@ function robustnessStamp() {
   return loadedFrames.reduce((sum, f) => sum + (f.robustnessOverride?.version ?? 0), 0);
 }
 
+/** Raw compression a linear DNG would be written with under the current setting. */
+function linearCompression() {
+  return compressDng?.checked === false ? 'none' : 'ljpeg';
+}
+
 function currentSettingsSnapshot() {
   const algo = algorithmSetting();
   return {
@@ -1258,6 +1269,7 @@ function currentSettingsSnapshot() {
     tileSize: Number(document.getElementById('tileSize').value),
     searchDistance: Number(document.getElementById('searchDistance').value),
     dctPrior: document.getElementById('lkrPrior').checked,
+    compression: linearCompression(),
     plan: (() => { const pl = planForCurrentSelectionOrNull(); return pl ? JSON.stringify([pl.align, pl.trust, pl.merge, pl.zoom]) : null; })(),
     robustness: robustnessStamp(),
   };
@@ -1273,6 +1285,7 @@ function mergedSettingsMismatch() {
   if (ctx.tileSize !== undefined && ctx.tileSize !== cur.tileSize) return true;
   if (ctx.searchDistance !== undefined && ctx.searchDistance !== cur.searchDistance) return true;
   if (ctx.algorithm === 'lkr' && ctx.dctPrior !== undefined && ctx.dctPrior !== cur.dctPrior) return true;
+  if (ctx.linear && ctx.compression !== undefined && ctx.compression !== cur.compression) return true; // linear-DNG compression toggled since the merge (Bayer output is always uncompressed)
   if (ctx.plan && cur.plan && JSON.stringify([ctx.plan.align, ctx.plan.trust, ctx.plan.merge, ctx.plan.zoom]) !== cur.plan) return true;
   if (ctx.robustness !== undefined && ctx.robustness !== cur.robustness) return true; // painted overrides changed since the merge
   return false;
@@ -1336,7 +1349,7 @@ actionBtn.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'compressDng', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior'];
 
 function loadSettings() {
   let saved;
@@ -1423,6 +1436,13 @@ document.getElementById('depthEdgePrior')?.addEventListener('change', () => {
 });
 // The DCT prior changes the LK-Reloaded result: persist + refresh the button.
 document.getElementById('lkrPrior')?.addEventListener('change', () => {
+  saveSettings();
+  updateActionButton();
+});
+// Compression only changes the written bytes, not the merge itself: persist +
+// refresh the button, so toggling after a linear merge flips Download ->
+// Re-process burst instead of silently re-downloading the old blob.
+document.getElementById('compressDng')?.addEventListener('change', () => {
   saveSettings();
   updateActionButton();
 });

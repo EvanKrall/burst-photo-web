@@ -2032,6 +2032,20 @@ try {
     && excl1.roi === roiBeforeExcl && excl2.roi === roiBeforeExcl
     && excl1.hasSubject && excl2.hasSubject,
     JSON.stringify({ excl0, excl1, excl2 }));
+  // the whole title bar is the expand/collapse click target: its padding
+  // strips (above the text, far-right edge) toggle too, not just the text/▸
+  const refineHeadBox = await (await page.$('#inspRefinePanelHead')).boundingBox();
+  await page.mouse.click(refineHeadBox.x + 3, refineHeadBox.y + 3);
+  const barClick1 = await panelStates();
+  // re-capture: opening Refinement collapsed Robustness above it, shifting the head up
+  const refineHeadBox2 = await (await page.$('#inspRefinePanelHead')).boundingBox();
+  await page.mouse.click(refineHeadBox2.x + refineHeadBox2.width - 3, refineHeadBox2.y + refineHeadBox2.height / 2);
+  const barClick2 = await panelStates();
+  await page.evaluate(() => window.__inspector.setRobustPanelOpen(true)); // restore for the painting tests below
+  check('whole panel title bar is clickable (padding strips toggle; bar taller than the text)',
+    refineHeadBox.height > 24 && barClick1.refine === true && barClick1.robust === false
+    && barClick2.refine === false,
+    JSON.stringify({ headH: refineHeadBox.height, barClick1, barClick2 }));
   const maskLum = () => page.evaluate(() => {
     const c = window.__inspector.el.canvas;
     const ctx = c.getContext('2d');

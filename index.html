@@ -200,7 +200,11 @@
       padding: 0.5rem 0.6rem 0.6rem; display: flex; flex-direction: column; gap: 0.4rem;
     }
     #inspSelectPanelTitle, #inspRefinePanelTitle, #inspRobustPanelTitle { font-size: 0.68rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #8a929c; }
-    #inspSelectPanelHead, #inspRefinePanelHead, #inspRobustPanelHead { display: flex; align-items: center; justify-content: space-between; width: 100%; background: none; border: none; padding: 0; margin: 0; font: inherit; color: inherit; cursor: pointer; text-align: left; }
+    /* whole title bar is the click target: negative margins bleed the button
+       into the panel padding (top/sides) and the gap below the text, with
+       compensating padding so the title/toggle positions don't move */
+    #inspSelectPanelHead, #inspRefinePanelHead, #inspRobustPanelHead { display: flex; align-items: center; justify-content: space-between; width: auto; background: none; border: none; padding: 0.5rem 0.6rem 0.4rem; margin: -0.5rem -0.6rem -0.4rem; font: inherit; color: inherit; cursor: pointer; text-align: left; }
+    #inspSelectPanelHead:hover, #inspRefinePanelHead:hover, #inspRobustPanelHead:hover { background: rgba(255, 255, 255, 0.04); }
     #inspSelectPanelToggle, #inspRefinePanelToggle, #inspRobustPanelToggle { color: #8a929c; font-size: 0.72rem; line-height: 1; padding: 0.15rem 0.35rem; }
     #inspSelectPanelHead:hover #inspSelectPanelToggle, #inspRefinePanelHead:hover #inspRefinePanelToggle, #inspRobustPanelHead:hover #inspRobustPanelToggle { color: #c9d1d9; }
     #inspSelectPanelBody, #inspRefinePanelBody, #inspRobustPanelBody { display: flex; flex-direction: column; gap: 0.4rem; }

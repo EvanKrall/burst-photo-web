@@ -170,8 +170,9 @@ consistent, which is what the comparison needs.)
   viewport-synced: zooming/panning any pane moves them all.
 - **Additional neural denoise**: the toolbar seg control
   (*Additional neural denoise:* Off / SCUNet / NAFNet / Restormer) applies to
-  every variant; hold-to-blink (**Space** or the *Hold: NN* button) flashes
-  the selected model's version (SCUNet when Off). Keys: `←/→` cycle,
+  every variant; holding **Space** (or the *Hold: invert* button)
+  momentarily inverts on/off at the slider intensity (on → off, off → on
+  at slider %, per-side in Split). Keys: `←/→` toggle NN,
   `+/-` zoom, `0` fit, `1/2/3` modes, `n` toggles the denoise on/off
   (remembering the last model), `Shift+click` a row sets split-B. View state
   persists in `localStorage`.

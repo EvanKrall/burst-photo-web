@@ -151,7 +151,7 @@
       <b>Zoom/pan (same as the inspector):</b> wheel zooms at the cursor, trackpad pinch zooms,
       drag pans, double-click resets. <b>↑/↓</b> cycle variants · <b>←/→</b> toggle NN (split: A/B sides) · <b>+/-</b> zoom · <b>0</b> fit ·
       <b>1/2/3</b> Single/Split/Grid · <b>n</b> toggle Additional neural denoise ·
-      hold <b>Space</b> or the blink button to flash the NN version · <b>Shift+click</b> a row sets split-B.
+      hold <b>Space</b> (or the Hold button) to momentarily invert neural denoise on/off at the slider intensity · <b>Shift+click</b> a row sets split-B.
     </div>
   </aside>
 
@@ -176,7 +176,7 @@
         <input type="range" id="nnIntensity" min="0" max="100" step="1" value="100" title="Denoise intensity (opacity of the Restormer layer over the base image)">
         <span id="nnIntensityVal">100%</span>
       </span>
-      <button id="blinkBtn" class="tbtn" title="Hold to temporarily show the NN-denoised version of what is on screen (Space)">Hold: NN</button>
+      <button id="blinkBtn" class="tbtn" title="Hold to momentarily invert Additional neural denoise on/off (at slider intensity) (Space)">Hold: invert</button>
       <button id="fitBtn" title="Fit whole scene (0)">Fit</button>
       <button id="zoom100Btn" title="One scene pixel per display pixel">100%</button>
       <label class="ctl" title="Mouse wheel over the image zooms it (trackpad pinch always zooms)"><input type="checkbox" id="scrollToZoom" checked> Scroll wheel zooms</label>
@@ -226,7 +226,7 @@ const state = {
   // Migrates the old cmp.nnModel/cmp.nnOn toggles: on iff either was on.
   nnOn: LS("cmp.nnModel") ? LS("cmp.nnModel") !== "off" : LS("cmp.nnOn") === "1",
   nnIntensity: clamp(parseInt(LS("cmp.nnIntensity") || "100", 10) || 100, 0, 100),
-  blink: false,            // hold-to-flash NN version
+  blink: false,            // hold Space/button: momentarily invert NN on/off
   scrollToZoom: LS("cmp.scrollToZoom") !== "0",
   // shared viewport: zoom relative to scene fit (inspector zoom: 1 = fit),
   // center = scene fraction (0..1) under the viewport centre
@@ -242,12 +242,14 @@ if (LS("cmp.nnB") !== null) state.nnB = LS("cmp.nnB") === "1";
 
 const byId = (id) => state.variants.find((v) => v.id === id);
 const hasNN = (v) => !!(v && v.restormer_png);
-/* Restormer layer opacity per side: blink (hold) flashes full strength;
-   split view uses per-side toggles, single/grid the global toggle. */
+/* Restormer layer opacity per side: split view uses per-side toggles,
+   single/grid the global toggle. Holding Space (blink) momentarily
+   *inverts* the on/off state — at the slider intensity, never forced to
+   100%: NN on -> temporarily off; NN off -> temporarily on at slider %. */
 const nnOpacityFor = (side) => {
-  if (state.blink) return 1;
-  const on = state.mode === "split" && side === "A" ? state.nnA
+  let on = state.mode === "split" && side === "A" ? state.nnA
     : state.mode === "split" && side === "B" ? state.nnB : state.nnOn;
+  if (state.blink) on = !on;
   return on ? state.nnIntensity / 100 : 0;
 };
 const nnActive = (v, side) => nnOpacityFor(side) > 0 && hasNN(v);

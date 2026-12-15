@@ -191,7 +191,13 @@ in megvii-research/NAFNet), and Restormer real-denoising
 swz30/Restormer v1.0; architecture vendored in `compare/restormer_arch.py`
 because the chaiNNer-bundled spandrel has no Restormer). Inputs are
 reflect-padded to a multiple of 64; modest frames run whole-image, large
-ones in 512 px tiles with 64 px context. Outputs are clamped to [0, 1] and
+ones in 512 px tiles with 64 px context. (The Gaussian-σ15 Restormer weights were
+tested as a gentler option for the already-denoised NR23 merges and
+rejected: they shift colour green/warm and warp micro-texture on clean
+inputs. The blind real-denoising model has no strength parameter; the
+page's intensity slider — opacity of the Restormer layer over the base —
+is the strength control, and double-denoising NR23 merges will smooth
+fine feather texture at 100%.) Outputs are clamped to [0, 1] and
 written as 16-bit sRGB PNG+TIFF per model (`<id>-<model>.png/.tif`, mirrored
 into `~/Downloads/lkr vs wronski comparison/scunet/`). Identical inputs
 (the three lkr2x NR variants) are denoised once and copied. Per-model

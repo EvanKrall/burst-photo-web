@@ -75,7 +75,9 @@
     font-size: 0.72rem; font-weight: 700; font-style: italic; line-height: 1; cursor: pointer;
   }
   #nnInfoPop {
-    position: absolute; top: calc(100% + 8px); left: 0; width: 280px; z-index: 20;
+    /* fixed, positioned from the button rect in JS: an absolutely-positioned
+       popover here is clipped by the toolbar's overflow-x:auto */
+    position: fixed; width: 280px; z-index: 20;
     background: #161b22; border: 1px solid #2b333d; border-radius: 8px; padding: 8px 10px;
     box-shadow: 0 10px 28px rgba(0,0,0,0.5); font-size: 0.72rem; line-height: 1.5; color: #d8dde4;
     font-weight: 400; letter-spacing: normal; text-transform: none; white-space: normal;
@@ -946,6 +948,11 @@ function init(manifest) {
   $("nnInfoBtn").addEventListener("click", (e) => {
     e.stopPropagation();
     nnPop.hidden = !nnPop.hidden;
+    if (!nnPop.hidden) {
+      const r = e.currentTarget.getBoundingClientRect();
+      nnPop.style.left = `${clamp(r.left, 8, Math.max(8, window.innerWidth - 296))}px`;
+      nnPop.style.top = `${r.bottom + 8}px`;
+    }
   });
   document.addEventListener("click", (e) => {
     if (!nnPop.hidden && !e.target.closest(".nnlabwrap")) nnPop.hidden = true;

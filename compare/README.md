@@ -18,6 +18,13 @@ npm start      # static server for the whole repo
 # → http://localhost:8080/compare/
 ```
 
+**Hosted version:** `make_assets.py web` generates a lightweight AVIF set
+in `compare/web/` (mirroring `img/`, q72), and `npm run build` copies the
+page + those assets into `dist/compare/` so
+https://www.evankrall.com/burst-photo-web/compare/index.html works. The
+hosted set is lossy 8-bit (local 16-bit PNGs remain the pixel-peeping
+reference); regenerate it after any re-prepare/denoise run and commit it.
+
 Regenerate the images (one-time, or after re-exporting from darktable):
 
 ```bash

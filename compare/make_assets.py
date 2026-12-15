@@ -742,9 +742,62 @@ def cmd_regenerate(args):
     print(f"regenerate done (workdir {workdir})")
 
 
+def cmd_web(args):
+    """Generate the lightweight deployable asset set in compare/web/
+    (AVIF q72 mirrors of img/*.png + copied thumbs + manifest with .avif
+    filenames). scripts/build.mjs copies this to dist/compare/img/ for
+    GitHub Pages; the full-res 16-bit PNGs stay local-only."""
+    try:
+        import pillow_avif  # noqa: F401  (registers AVIF in PIL)
+    except ImportError as e:
+        raise SystemExit("pillow-avif not found: pip install pillow-avif "
+                         "(the chaiNNer-bundled Python has it)") from e
+    import shutil
+    man = load_manifest(args.out)
+    webdir = os.path.join(HERE, "web")
+    os.makedirs(os.path.join(webdir, "thumb"), exist_ok=True)
+    total = 0
+    web_variants = []
+    for v in man.get("variants", []):
+        nv = dict(v)
+        for field in ("png", "scunet_png", "nafnet_png", "restormer_png"):
+            src_name = v.get(field)
+            if not src_name:
+                continue
+            src = os.path.join(args.out, src_name)
+            if not os.path.exists(src):
+                print(f"  skip {field} (missing {src})")
+                nv[field] = None
+                continue
+            im = cv2.imread(src, cv2.IMREAD_UNCHANGED)
+            if im is None:
+                raise SystemExit(f"could not read {src}")
+            rgb = im[:, :, ::-1]
+            arr8 = np.round(rgb.astype(np.float32) / 257).clip(0, 255).astype(np.uint8) \
+                if rgb.dtype == np.uint16 else rgb
+            stem = src_name[:-4] if src_name.endswith(".png") else os.path.splitext(src_name)[0]
+            dst_name = stem + ".avif"
+            dst = os.path.join(webdir, dst_name)
+            Image.fromarray(arr8).save(dst, quality=args.avif_quality, speed=4)
+            total += os.path.getsize(dst)
+            nv[field] = dst_name
+        for f in ("scunet_tif", "nafnet_tif", "restormer_tif"):
+            if f in nv:
+                nv[f] = None
+        thumb_src = os.path.join(args.out, v.get("thumb") or "")
+        if v.get("thumb") and os.path.exists(thumb_src):
+            shutil.copyfile(thumb_src, os.path.join(webdir, v["thumb"]))
+        web_variants.append(nv)
+    webman = {**man, "variants": web_variants}
+    with open(os.path.join(webdir, "manifest.json"), "w") as f:
+        json.dump(webman, f, indent=1)
+    print(f"web assets: {len(web_variants)} variants, {total / 1e6:.1f} MB AVIF "
+          f"(q{args.avif_quality}) in {webdir}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("cmd", choices=["prepare", "scunet", "denoise", "all", "regenerate"])
+    ap.add_argument("cmd", choices=["prepare", "scunet", "denoise", "all", "regenerate", "web"])
     ap.add_argument("--src", default=DEFAULT_SRC)
     ap.add_argument("--out", default=DEFAULT_OUT)
     ap.add_argument("--model", default=DEFAULT_MODEL)
@@ -771,12 +824,15 @@ def main():
                          "(scunet,nafnet,restormer); denoise/all default to all")
     ap.add_argument("--resume", action="store_true",
                     help="skip variant/model combos already present in the manifest")
+    ap.add_argument("--avif-quality", type=int, default=72)
     ap.add_argument("--nafnet-model", default=DEFAULT_NAFNET_MODEL)
     ap.add_argument("--restormer-model", default=DEFAULT_RESTORMER_MODEL)
     args = ap.parse_args()
     args.nr_list = [int(x) for x in str(args.nr).split(",") if x.strip() != ""]
     args.model_list = [m.strip() for m in str(args.models).split(",") if m.strip()] \
         if args.models else None
+    if args.cmd == "web":
+        cmd_web(args)
     if args.cmd == "regenerate":
         cmd_regenerate(args)
     if args.cmd in ("prepare", "all"):

@@ -215,7 +215,10 @@ dist/ contains exactly what a web server needs:
 dist/
 ├── index.html
 ├── src/                    # the JS modules, unchanged
-└── vendor/flashraw/dist/   # flashraw JS glue + .wasm binaries
+├── vendor/flashraw/dist/   # flashraw JS glue + .wasm binaries
+└── compare/                # merge-comparison page + lightweight AVIF assets
+                            # (only when compare/web/ is generated; see
+                            # compare/README.md)
 ```
 
 - **HTTPS is required** — WebGPU only exists in secure contexts (localhost

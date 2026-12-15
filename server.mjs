@@ -21,6 +21,8 @@ const MIME = {
   '.txt': 'text/plain; charset=utf-8',
   '.wasm': 'application/wasm',
   '.png': 'image/png',
+  '.avif': 'image/avif',
+  '.webp': 'image/webp',
   '.jpg': 'image/jpeg',
   '.json': 'application/json',
   '.tif': 'image/tiff',

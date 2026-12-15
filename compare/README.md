@@ -195,7 +195,11 @@ ones in 512 px tiles with 64 px context. Outputs are clamped to [0, 1] and
 written as 16-bit sRGB PNG+TIFF per model (`<id>-<model>.png/.tif`, mirrored
 into `~/Downloads/lkr vs wronski comparison/scunet/`). Identical inputs
 (the three lkr2x NR variants) are denoised once and copied. Per-model
-runtimes/overshoot/guard stats are in the manifest.
+runtimes/overshoot/guard stats are in the manifest. Restormer always runs
+tiled: its whole-image MPS forward both OOMs at these sizes and, on one
+frame under memory pressure, transiently diverged into a strong blue cast
+(R ×0.4, B ×3); a per-channel median-shift sanity check now rejects any
+implausible output and retries tiled (and refuses to write if still bad).
 
 On the yellow highlights: with the correct sRGB feeding, **no yellowing
 occurs** on any of the seven variants (0 pixels by a yellow metric:

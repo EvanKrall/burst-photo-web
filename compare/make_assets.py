@@ -534,16 +534,40 @@ def denoise_tiled(model, arr, device, core=512, ctx=64):
     return out
 
 
-def denoise_image(model, arr, device):
+def _output_sane(inp, out):
+    """A denoiser must not shift global colour balance: per-channel code
+    medians of the output stay within ~±20% of the input's. (Caught a real
+    transient MPS divergence: Restormer whole-image on one frame returned
+    R x0.4 / B x3.0 — a blue cast — under memory pressure.)"""
+    if not np.isfinite(out).all():
+        return False
+    oc = np.clip(out, 0, 1)
+    for c in range(3):
+        mi = float(np.median(inp[:, :, c]))
+        mo = float(np.median(oc[:, :, c]))
+        if mi > 0.02 and not (0.8 < mo / mi < 1.25):
+            return False
+    return True
+
+
+def denoise_image(model, arr, device, force_tiled=False):
     """Whole-image when modest, tiled for large frames (memory-safe).
     Restormer whole-image OOMs on MPS above ~2.5 MP, and failed attempts
-    waste minutes on allocation churn — go straight to tiling past that."""
-    if arr.shape[0] * arr.shape[1] <= 2_500_000:
+    waste minutes on allocation churn — go straight to tiling past that
+    (and for Restormer at any size: tiled is equally fast and stable)."""
+    if not force_tiled and arr.shape[0] * arr.shape[1] <= 2_500_000:
         try:
-            return denoise_forward(model, arr, device), "whole-image"
+            out = denoise_forward(model, arr, device)
+            if _output_sane(arr, out):
+                return out, "whole-image"
+            print("  whole-image output implausible (median colour shift); tiling")
         except RuntimeError as e:
             print(f"  whole-image forward failed ({e}); tiling")
-    return denoise_tiled(model, arr, device), "tiled 512+64"
+    out = denoise_tiled(model, arr, device)
+    if not _output_sane(arr, out):
+        raise RuntimeError("denoise output implausible even tiled "
+                           "(median colour shift) — refusing to write it")
+    return out, "tiled 512+64"
 
 
 def guard_clipped_white(inp_srgb, out_srgb):
@@ -616,7 +640,8 @@ def cmd_denoise(args, models):
                     stats = {**base_stats, "seconds": 0.0, "deduped_from": first_vid}
                     how = base_stats["how"]
                 else:
-                    raw, how = denoise_image(model, inp, device)
+                    raw, how = denoise_image(model, inp, device,
+                                             force_tiled=(model_id == "restormer"))
                     frac_over = [round(float(np.mean(raw[:, :, c] > 1)), 5) for c in range(3)]
                     frac_under = [round(float(np.mean(raw[:, :, c] < 0)), 5) for c in range(3)]
                     clamped = np.clip(raw, 0, 1)

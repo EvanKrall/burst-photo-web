@@ -20,7 +20,7 @@
     "model_file": "real_denoising.pth",
     "how": "tiled 512+64",
     "device": "mps",
-    "seconds": 60.2,
+    "seconds": 50.5,
     "raw_frac_over_1": [
      0.00062,
      0.00168,
@@ -1054,7 +1054,7 @@
       "model_file": "real_denoising.pth",
       "how": "tiled 512+64",
       "device": "mps",
-      "seconds": 60.2,
+      "seconds": 50.5,
       "raw_frac_over_1": [
        0.00062,
        0.00168,
@@ -2086,13 +2086,13 @@
      "restormer_stats": {
       "model": "restormer",
       "model_file": "real_denoising.pth",
-      "how": "whole-image",
+      "how": "tiled 512+64",
       "device": "mps",
-      "seconds": 499.8,
+      "seconds": 30.9,
       "raw_frac_over_1": [
        0.0,
        0.0,
-       1e-05
+       0.0
       ],
       "raw_frac_under_0": [
        0.0,
@@ -3056,18 +3056,18 @@
      "restormer_stats": {
       "model": "restormer",
       "model_file": "real_denoising.pth",
-      "how": "whole-image",
+      "how": "tiled 512+64",
       "device": "mps",
-      "seconds": 304.3,
+      "seconds": 30.8,
       "raw_frac_over_1": [
-       0.00011,
-       0.00579,
-       0.02956
+       0.0,
+       0.0,
+       0.0
       ],
       "raw_frac_under_0": [
-       0.001,
-       1e-05,
-       3e-05
+       0.0,
+       0.0,
+       0.0
       ],
       "yellow_before_guard": 0,
       "yellow_after_guard": 0,

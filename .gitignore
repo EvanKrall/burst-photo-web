@@ -6,3 +6,6 @@ test/safari/pinch-log.json
 dist/
 vendor/
 .pi/
+compare/img/
+compare/regen/
+__pycache__/

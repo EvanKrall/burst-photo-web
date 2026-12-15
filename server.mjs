@@ -21,13 +21,17 @@ const MIME = {
   '.txt': 'text/plain; charset=utf-8',
   '.wasm': 'application/wasm',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.json': 'application/json',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
   '.dng': 'image/x-adobe-dng',
 };
 
 createServer(async (req, res) => {
   try {
     let urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname);
-    if (urlPath === '/') urlPath = '/index.html';
+    if (urlPath.endsWith('/')) urlPath += 'index.html';
     const filePath = normalize(join(root, urlPath));
     if (!filePath.startsWith(root)) throw new Error('path traversal');
     const data = await readFile(filePath);

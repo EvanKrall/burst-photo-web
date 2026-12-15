@@ -1,0 +1,965 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Merge comparison — DSC_0331 crop</title>
+<style>
+  :root { color-scheme: dark; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #111418; color: #d8dde4; margin: 0;
+    height: 100dvh; box-sizing: border-box; overflow: hidden; overscroll-behavior: none;
+    padding: 1.5rem 2rem 1.5rem 0;
+  }
+  #app { display: flex; gap: 2rem; height: 100%; min-height: 0; }
+  /* ---------- sidebar (variant list, inspector-style rows) ---------- */
+  #sidebar {
+    flex: 0 0 300px; display: flex; flex-direction: column; gap: 0.6rem; min-height: 0;
+    overflow-y: auto; overscroll-behavior: contain;
+    background: #0c0e11; border: 1px solid #22272e; border-radius: 0 12px 12px 0; padding: 0.75rem;
+  }
+  #sidebar h1 { font-size: 1.05rem; font-weight: 600; margin: 0; }
+  #sidebar .sub { font-size: 0.72rem; color: #8a929c; line-height: 1.45; margin: 0; }
+  .vgroup { font-size: 0.62rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #5a626b; margin-top: 0.5rem; }
+  .vrow { display: flex; align-items: center; gap: 8px; padding: 5px; border-radius: 8px; cursor: pointer; border: 1px solid transparent; }
+  .vrow:hover { background: rgba(255,255,255,0.04); }
+  .vrow.selected { background: rgba(74,158,255,0.18); border-color: rgba(74,158,255,0.45); }
+  .vrow.isA { box-shadow: inset 3px 0 0 #4a9eff; }
+  .vrow.isB { box-shadow: inset 3px 0 0 #ffb84a; }
+  .vthumb { flex: none; width: 72px; height: 54px; border-radius: 4px; object-fit: cover; background: #181d24; border: 0.5px solid #22272e; }
+  .vmeta { flex: 1; min-width: 0; line-height: 1.3; }
+  .vname { font-size: 0.8rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .vfile { font-size: 0.62rem; color: #8a929c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vdims { font-size: 0.62rem; color: #5a626b; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+  #help { font-size: 0.68rem; color: #5a626b; line-height: 1.55; border-top: 1px solid #22272e; padding-top: 0.6rem; margin-top: auto; }
+  #help b { color: #8a929c; font-weight: 600; }
+  /* ---------- main column / toolbar ---------- */
+  #main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #0c0e11; border: 1px solid #22272e; border-radius: 12px; overflow: hidden; }
+  #toolbar {
+    display: flex; align-items: center; gap: 0.9rem; flex-wrap: wrap; flex: none;
+    padding: 0.5rem 0.75rem; background: #181d24; border-bottom: 1px solid #22272e;
+  }
+  .seg { display: inline-flex; border: 1px solid #3a4149; border-radius: 8px; overflow: hidden; }
+  .seg button { background: #222a33; color: #d8dde4; border: none; border-radius: 0; padding: 0.3rem 0.7rem; font-size: 0.8rem; cursor: pointer; border-right: 1px solid #3a4149; }
+  .seg button:last-child { border-right: none; }
+  .seg button.active { background: #1c4e80; color: #fff; font-weight: 600; }
+  .seg button:disabled { opacity: 0.4; cursor: default; }
+  select, button { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 8px; padding: 0.35rem 0.6rem; font-size: 0.8rem; }
+  button { cursor: pointer; }
+  button:disabled { opacity: 0.4; cursor: default; }
+  .tbtn.active { background: #1c4e80; color: #fff; font-weight: 600; }
+  .ctl { display: flex; align-items: center; gap: 0.4rem; font-size: 0.78rem; color: #8a929c; }
+  .ctl input[type="checkbox"] { accent-color: #4a9eff; }
+  .lab { font-size: 0.62rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: #8a929c; }
+  #statusText { font-size: 0.72rem; color: #8a929c; margin-left: auto; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+  /* ---------- viewer (zoom/scroll copied from the alignment inspector) ----------
+     #wrap is the scroller (flex, so the holder centers with margin:auto while it
+     fits), #holder spans the whole scene extent at the current zoom, <img>
+     layers fill it. Same geometry as #inspImageWrap/#inspCanvasHolder in the
+     main app — see src/inspector.js fittedRect/setZoom. */
+  #viewerHost { flex: 1; min-height: 0; position: relative; display: flex; }
+  .view { flex: 1; min-height: 0; min-width: 0; position: relative; display: flex; }
+  .wrap { flex: 1; position: relative; overflow: auto; background: #000; display: flex; overscroll-behavior: contain; touch-action: none; }
+  .wrap.fit { touch-action: pan-y pan-x; }
+  .holder { position: relative; margin: auto; flex-shrink: 0; background: #000; }
+  .holder img.layer { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; user-select: none; -webkit-user-drag: none; }
+  .holder.pix img.layer { image-rendering: pixelated; }
+  .chip {
+    position: absolute; font-size: 0.72rem; font-weight: 600; color: #fff;
+    background: rgba(0,0,0,0.55); border-radius: 4px; padding: 3px 8px; pointer-events: none; z-index: 3;
+  }
+  .chip.A { left: 10px; top: 10px; box-shadow: inset 3px 0 0 #4a9eff; }
+  .chip.B { right: 10px; top: 10px; box-shadow: inset -3px 0 0 #ffb84a; }
+  .zoomBadge {
+    position: absolute; right: 10px; bottom: 10px; font-size: 0.68rem; color: #fff; z-index: 3;
+    background: rgba(0,0,0,0.55); border-radius: 4px; padding: 3px 6px; pointer-events: none;
+  }
+  .spinner {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); z-index: 4;
+    color: #8a929c; font-size: 0.8rem; background: rgba(0,0,0,0.6); padding: 4px 10px;
+    border-radius: 6px; pointer-events: none;
+  }
+  #divider { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; z-index: 2; cursor: ew-resize; touch-action: none; }
+  #dividerHandle {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%);
+    width: 26px; height: 26px; border-radius: 50%; background: rgba(0,0,0,0.65); color: #fff;
+    display: flex; align-items: center; justify-content: center; font-size: 0.72rem; border: 1px solid rgba(255,255,255,0.7);
+    pointer-events: none;
+  }
+  .grabbing { cursor: grabbing !important; }
+  /* ---------- grid view ---------- */
+  #gridView { overflow-y: auto; overscroll-behavior: contain; padding: 10px; box-sizing: border-box; align-items: flex-start; }
+  #gridInner { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 10px; align-content: start; width: 100%; }
+  .pane { display: flex; flex-direction: column; background: #111418; border: 1px solid #22272e; border-radius: 8px; overflow: hidden; min-width: 0; }
+  .paneHead { display: flex; align-items: center; gap: 8px; padding: 5px 8px; background: #181d24; border-bottom: 1px solid #22272e; flex: none; }
+  .paneHead .pname { flex: 1; min-width: 0; font-size: 0.78rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .paneHead .pdims { font-size: 0.62rem; color: #5a626b; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+  .pane .wrap { height: 300px; flex: none; }
+  /* ---------- info bar ---------- */
+  #infoBar {
+    flex: none; display: flex; gap: 1.2rem; flex-wrap: wrap; align-items: baseline;
+    padding: 0.45rem 0.75rem; border-top: 1px solid #22272e; background: #101317;
+    font-size: 0.72rem; color: #8a929c;
+  }
+  #infoBar .infoname { color: #d8dde4; font-weight: 600; font-size: 0.78rem; }
+  #infoBar code { font-family: ui-monospace, "SF Mono", Menlo, monospace; color: #aab4bf; }
+  @media (max-width: 820px) {
+    body { padding: 0.75rem; }
+    #app { flex-direction: column; gap: 0.75rem; }
+    #sidebar { flex: none; max-height: 38dvh; border-radius: 12px; }
+    #main { flex: 1; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <h1>Merge comparison</h1>
+    <p class="sub">DSC_0331 crop — one frame, HDR+ spatial &amp; frequency merges,
+      LK-Reloaded and Wronski super-res, each ± SCUNet denoise. All variants share one
+      scene-locked zoom/scroll viewport. Sources: the sRGB <code>_01</code> TIFF exports
+      (the plain exports are PQ P3 — same image, see README). Colours are LUT-matched to
+      Spatial · NR 23 so only detail/noise differ (sr2x's export had a stacked
+      darktable history — filmic ×3 — see README).</p>
+    <div id="variantList"></div>
+    <div id="help">
+      <b>Zoom/pan (same as the inspector):</b> wheel zooms at the cursor, trackpad pinch zooms,
+      drag pans, double-click resets. <b>←/→</b> cycle variants · <b>+/-</b> zoom · <b>0</b> fit ·
+      <b>1/2/3</b> Single/Split/Grid · <b>n</b> toggle Additional neural denoise ·
+      hold <b>Space</b> or the blink button to flash the NN version · <b>Shift+click</b> a row sets split-B.
+    </div>
+  </aside>
+
+  <main id="main">
+    <div id="toolbar">
+      <div class="seg" id="modeSeg" title="Single / split A-B wipe / synced grid">
+        <button data-mode="single" class="active">Single</button>
+        <button data-mode="split">Split A/B</button>
+        <button data-mode="grid">Grid</button>
+      </div>
+      <span id="splitControls" hidden>
+        <span class="lab">A</span><select id="selA"></select>
+        <button id="swapBtn" title="Swap A and B">⇄</button>
+        <span class="lab">B</span><select id="selB"></select>
+      </span>
+      <span class="ctl"><span class="lab">Additional neural denoise:</span>
+        <span class="seg" id="nnSeg" title="Apply a neural denoise model on every variant">
+          <button data-nn="off" class="active">Off</button><button data-nn="scunet">SCUNet</button><button data-nn="nafnet">NAFNet</button><button data-nn="restormer">Restormer</button>
+        </span>
+      </span>
+      <button id="blinkBtn" class="tbtn" title="Hold to temporarily show the NN-denoised version of what is on screen (Space)">Hold: NN</button>
+      <button id="fitBtn" title="Fit whole scene (0)">Fit</button>
+      <button id="zoom100Btn" title="One scene pixel per display pixel">100%</button>
+      <label class="ctl" title="Mouse wheel over the image zooms it (trackpad pinch always zooms)"><input type="checkbox" id="scrollToZoom" checked> Scroll wheel zooms</label>
+      <span id="statusText"></span>
+    </div>
+
+    <div id="viewerHost">
+      <section id="singleView" class="view">
+        <div class="wrap" id="wrap">
+          <div class="holder" id="holder">
+            <img class="layer" id="imgB" alt="" draggable="false">
+            <img class="layer" id="imgA" alt="" draggable="false">
+            <div id="divider" hidden><div id="dividerHandle">⇔</div></div>
+          </div>
+        </div>
+        <div class="chip A" id="chipA" hidden></div>
+        <div class="chip B" id="chipB" hidden></div>
+        <div class="zoomBadge" id="zoomBadge" hidden></div>
+        <div class="spinner" id="spinner" hidden>loading…</div>
+      </section>
+      <section id="gridView" class="view" hidden><div id="gridInner"></div></section>
+    </div>
+
+    <div id="infoBar"></div>
+  </main>
+</div>
+
+<script>
+"use strict";
+/* ============================== state ============================== */
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const $ = (id) => document.getElementById(id);
+const LS = (k, v) => { try { return v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v); } catch { return null; } };
+
+const state = {
+  variants: [],            // from img/manifest.json (+ fallback)
+  mode: LS("cmp.mode") || "single",
+  selected: LS("cmp.selected") || "spatial-nr23",
+  splitA: LS("cmp.splitA") || "spatial-nr23",
+  splitB: LS("cmp.splitB") || "sr2x-nr23",
+  divider: 0.5,
+  // Additional neural denoise model: off | scunet | nafnet | restormer
+  // (migrates the old cmp.nnOn binary toggle to scunet)
+  nnModel: ["off", "scunet", "nafnet", "restormer"].includes(LS("cmp.nnModel"))
+    ? LS("cmp.nnModel") : (LS("cmp.nnOn") === "1" ? "scunet" : "off"),
+  nnLastModel: ["scunet", "nafnet", "restormer"].includes(LS("cmp.nnLastModel"))
+    ? LS("cmp.nnLastModel") : "scunet",
+  blink: false,            // hold-to-flash NN version
+  scrollToZoom: LS("cmp.scrollToZoom") !== "0",
+  // shared viewport: zoom relative to scene fit (inspector zoom: 1 = fit),
+  // center = scene fraction (0..1) under the viewport centre
+  zoom: clamp(parseFloat(LS("cmp.zoom") || "1") || 1, 1, 64),
+  center: { x: 0.5, y: 0.5 },
+};
+try { const c = JSON.parse(LS("cmp.center") || "null"); if (c) state.center = c; } catch {}
+
+const byId = (id) => state.variants.find((v) => v.id === id);
+const NN_LABELS = { scunet: "SCUNet", nafnet: "NAFNet", restormer: "Restormer" };
+const hasNN = (v, model) => !!(v && model && v[`${model}_png`]);
+/* Blink (hold) previews the selected model, or SCUNet when Off is selected. */
+const effectiveModel = () => state.blink
+  ? (state.nnModel !== "off" ? state.nnModel : "scunet") : state.nnModel;
+const nnActive = (v) => effectiveModel() !== "off" && hasNN(v, effectiveModel());
+const srcFor = (v) => `img/${nnActive(v) ? v[`${effectiveModel()}_png`] : v.png}`;
+const scene = () => state.scene || { width: 1461, height: 2403 };
+
+/* Fallback variant list (used only if img/manifest.json is missing). */
+function fallbackManifest() {
+  const mk = (id, label, group, scale, w, h) => ({
+    id, label, group, scale, width: w, height: h,
+    png: `${id}.png`, thumb: `thumb/${id}.jpg`,
+    scunet_png: null, scunet_tif: null, scunet_stats: null,
+    source_file: "", source_profile: "",
+  });
+  return {
+    scene: { width: 1461, height: 2403 },
+    variants: [
+      mk("reference", "Reference frame", "Single frame", 1, 1461, 2403),
+      mk("spatial-nr0", "Spatial · NR 0", "HDR+ spatial merge", 1, 1461, 2403),
+      mk("spatial-nr13", "Spatial · NR 13", "HDR+ spatial merge", 1, 1461, 2403),
+      mk("spatial-nr23", "Spatial · NR 23", "HDR+ spatial merge", 1, 1461, 2403),
+      mk("frequency-nr0", "Frequency · NR 0", "HDR+ frequency merge", 1, 1461, 2403),
+      mk("frequency-nr13", "Frequency · NR 13", "HDR+ frequency merge", 1, 1461, 2403),
+      mk("frequency-nr23", "Frequency · NR 23", "HDR+ frequency merge", 1, 1461, 2403),
+      mk("lkr2x-nr0", "LK-Reloaded 2× · NR 0", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
+      mk("lkr2x-nr13", "LK-Reloaded 2× · NR 13", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
+      mk("lkr2x-nr23", "LK-Reloaded 2× · NR 23", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
+      mk("sr2x-nr0", "Super-res 2× (Wronski) · NR 0", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
+      mk("sr2x-nr13", "Super-res 2× (Wronski) · NR 13", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
+      mk("sr2x-nr23", "Super-res 2× (Wronski) · NR 23", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
+    ],
+  };
+}
+
+/* ============================== Pane ==============================
+   One zoomable viewer: scroll wrap (flex) + holder (margin:auto) + one
+   or two <img> layers. Geometry/interactions mirror the main app's
+   alignment inspector (src/inspector.js): fittedRect/fullCssSize,
+   setZoom anchor math, wheel-zoom preview via CSS transform +
+   150 ms settle commit, ctrl+wheel pinch, Safari gesture* events,
+   touch pinch, wheel-pan fallback, double-click reset, zoom badge,
+   pixelated past 2 CSS px per source px. */
+let syncing = false; // grid viewport propagation guard
+
+class Pane {
+  constructor(wrap, holder, imgs, opts = {}) {
+    this.wrap = wrap; this.holder = holder; this.imgs = imgs; // imgs: [{el, srcW}]
+    this.onView = opts.onView || null;      // (pane) => grid sync propagation
+    this.onZoomBadge = opts.onZoomBadge || null;
+    this.ac = new AbortController();
+    this.baseScale = 1;
+    this._sizeKey = "";
+    this.bindEvents();
+    this.ro = new ResizeObserver(() => this.resizeKeepCenter());
+    this.ro.observe(wrap);
+  }
+  destroy() { this.ac.abort(); this.ro.disconnect(); this.holder.style.transform = ""; }
+
+  /* --- geometry (inspector fittedRect/fullCssSize equivalents) --- */
+  fullCssSize() {
+    const s = scene();
+    return { w: s.width * this.baseScale * state.zoom, h: s.height * this.baseScale * state.zoom };
+  }
+  baseScaleFor() {
+    const cw = this.wrap.clientWidth - 24, ch = this.wrap.clientHeight - 24;
+    const s = scene();
+    if (!(cw > 0) || !(ch > 0)) return this.baseScale || 1;
+    return Math.min(cw / s.width, ch / s.height);
+  }
+  applySize() {
+    const full = this.fullCssSize();
+    this.holder.style.width = `${Math.round(full.w)}px`;
+    this.holder.style.height = `${Math.round(full.h)}px`;
+    this.updatePixelated();
+    this.wrap.classList.toggle("fit", state.zoom <= 1.0001);
+    if (this.onZoomBadge) this.onZoomBadge(this);
+  }
+  /* inspector rule: pixelated once CSS px per bitmap (source) px exceeds 2 */
+  updatePixelated() {
+    const w = this.holder.clientWidth;
+    for (const { el, srcW } of this.imgs) {
+      if (!srcW || !w) continue;
+      el.style.imageRendering = (w / srcW > 2) ? "pixelated" : "auto";
+    }
+  }
+  centerFractions() {
+    const wrap = this.wrap, holder = this.holder, full = this.fullCssSize();
+    if (!(full.w > 0 && full.h > 0)) return { x: 0.5, y: 0.5 };
+    return {
+      x: clamp((wrap.scrollLeft + wrap.clientWidth / 2 - holder.offsetLeft) / full.w, 0, 1),
+      y: clamp((wrap.scrollTop + wrap.clientHeight / 2 - holder.offsetTop) / full.h, 0, 1),
+    };
+  }
+  centerAt(f) {
+    const wrap = this.wrap, holder = this.holder, full = this.fullCssSize();
+    wrap.scrollLeft = clamp(f.x, 0, 1) * full.w + holder.offsetLeft - wrap.clientWidth / 2;
+    wrap.scrollTop = clamp(f.y, 0, 1) * full.h + holder.offsetTop - wrap.clientHeight / 2;
+  }
+  resizeKeepCenter() {
+    const key = `${this.wrap.clientWidth}x${this.wrap.clientHeight}`;
+    if (key === this._sizeKey) return;
+    this._sizeKey = key;
+    const c = this.centerFractions();
+    this.baseScale = this.baseScaleFor();
+    this.applySize();
+    this.centerAt(c);
+  }
+  initSize() { this._sizeKey = ""; this.resizeKeepCenter(); }
+
+  /* inspector setZoom: keep the anchor's content point at the same
+     viewport position across the resize (holder offset term covers the
+     margin:auto centering collapsing once the image overflows). */
+  setZoom(zoom, anchorClient = null) {
+    const wrap = this.wrap, holder = this.holder;
+    const prevScale = this.baseScale * state.zoom;
+    const ox0 = holder.offsetLeft, oy0 = holder.offsetTop;
+    // Callers pass client-point objects ({clientX, clientY} — wheel/touch/
+    // gesture/dblclick events, or our own anchor records); tolerate {x, y} too.
+    // (Reading .x off a MouseEvent gave NaN -> scrollLeft NaN -> 0: the
+    // "pinch resets to top-left" bug.)
+    const acx = anchorClient ? (anchorClient.clientX ?? anchorClient.x) : null;
+    const acy = anchorClient ? (anchorClient.clientY ?? anchorClient.y) : null;
+    const wrect = wrap.getBoundingClientRect();
+    const ax = (acx != null ? acx - wrect.left + wrap.scrollLeft : wrap.clientWidth / 2 + wrap.scrollLeft) - ox0;
+    const ay = (acy != null ? acy - wrect.top + wrap.scrollTop : wrap.clientHeight / 2 + wrap.scrollTop) - oy0;
+    const sl = wrap.scrollLeft, st = wrap.scrollTop;
+    state.zoom = clamp(zoom, 1, 64);
+    this.applySize();
+    const scale = this.baseScale * state.zoom;
+    const ratio = prevScale > 0 ? scale / prevScale : 1;
+    wrap.scrollLeft = ax * (ratio - 1) + sl + (holder.offsetLeft - ox0);
+    wrap.scrollTop = ay * (ratio - 1) + st + (holder.offsetTop - oy0);
+    this.propagate();
+  }
+  /* grid sync: adopt the shared zoom + center without re-anchoring */
+  adoptView() {
+    this.applySize();
+    this.centerAt(state.center);
+  }
+  propagate() {
+    state.center = this.centerFractions();
+    LS("cmp.zoom", String(state.zoom));
+    LS("cmp.center", JSON.stringify(state.center));
+    if (this.onView && !syncing) {
+      syncing = true;
+      try { this.onView(this); } finally { requestAnimationFrame(() => { syncing = false; }); }
+    }
+    if (this.onZoomBadge) this.onZoomBadge(this);
+  }
+
+  /* --- zoom magnification badge (inspector zoomMagnification):
+     100% = 1 scene px per device px. Per-source-px magnification for
+     2x variants is shown in the info bar. --- */
+  magnification() {
+    const s = scene();
+    return (this.fullCssSize().w / s.width) * (window.devicePixelRatio || 1);
+  }
+  formatPercent(zoom = state.zoom) {
+    const m = (scene().width * this.baseScale * zoom / scene().width) * (window.devicePixelRatio || 1);
+    return `${m < 0.1 ? (m * 100).toFixed(1) : Math.round(m * 100)}%`;
+  }
+
+  bindEvents() {
+    const { signal } = this.ac;
+    const wrap = this.wrap, holder = this.holder;
+    const isSafari = /Safari\/\d/.test(navigator.userAgent) && !/Chrome|Chromium|CriOS|Edg\//.test(navigator.userAgent);
+
+    /* ---- shared zoom preview (wheel + gesture): CSS transform of the
+       holder about the cursor/pinch anchor, real zoom commits once at
+       gestureend / after a 150 ms wheel settle (inspector behaviour). */
+    let gestureActive = false;
+    let previewAnchor = null;
+    let zoomPreviewGen = 0;
+    const clearZoomPreview = () => {
+      zoomPreviewGen++;
+      previewAnchor = null;
+      holder.style.transform = "";
+    };
+    const applyZoomPreview = (prospective, baseZoom) => {
+      if (baseZoom == null || prospective == null) return;
+      holder.style.transform = `scale(${prospective / baseZoom})`;
+      if (this.onZoomBadge) this.onZoomBadge(this, prospective);
+    };
+    const startZoomPreview = (e) => {
+      zoomPreviewGen++;
+      const r = wrap.getBoundingClientRect();
+      const ex = Number.isFinite(e.clientX) ? e.clientX : r.left + r.width / 2;
+      const ey = Number.isFinite(e.clientY) ? e.clientY : r.top + r.height / 2;
+      const vx = ex - r.left, vy = ey - r.top;
+      const cx = vx + wrap.scrollLeft - holder.offsetLeft;
+      const cy = vy + wrap.scrollTop - holder.offsetTop;
+      holder.style.transformOrigin = `${cx}px ${cy}px`;
+      previewAnchor = { vx, vy, cx, cy };
+    };
+
+    let wheelPreview = null;
+    const commitWheelPreview = () => {
+      if (!wheelPreview) return;
+      const { targetZoom, anchor, baseZoom } = wheelPreview;
+      wheelPreview = null;
+      clearZoomPreview();
+      if (state.zoom === baseZoom && targetZoom !== state.zoom) {
+        this.setZoom(targetZoom, anchor);
+      }
+    };
+    const applyWheelZoom = (e, factor) => {
+      if (wheelPreview && state.zoom !== wheelPreview.baseZoom) {
+        clearTimeout(wheelPreview.timer);
+        wheelPreview = null;
+        clearZoomPreview();
+      }
+      if (!wheelPreview) {
+        startZoomPreview(e);
+        wheelPreview = { baseZoom: state.zoom, targetZoom: state.zoom, anchor: { clientX: e.clientX, clientY: e.clientY }, timer: null };
+      }
+      wheelPreview.targetZoom = clamp(wheelPreview.targetZoom * factor, 1, 64);
+      wheelPreview.anchor = { clientX: e.clientX, clientY: e.clientY };
+      applyZoomPreview(wheelPreview.targetZoom, state.zoom);
+      clearTimeout(wheelPreview.timer);
+      wheelPreview.timer = setTimeout(commitWheelPreview, 150);
+    };
+
+    const onWheel = (e) => {
+      if (e.ctrlKey) {
+        e.preventDefault();
+        if (gestureActive) return; // Safari gesture stream drives the zoom
+        const factor = clamp(Math.exp(-e.deltaY * (isSafari ? 0.015 : 0.010)), 1 / 1.4, 1.4);
+        applyWheelZoom(e, factor);
+      } else if (state.scrollToZoom) {
+        e.preventDefault();
+        applyWheelZoom(e, Math.exp(-e.deltaY * 0.0015));
+      } else {
+        // scroll-to-scroll: pan the wrap ourselves; fall through to the
+        // page only at the wrap's edge (inspector behaviour).
+        let dx = e.deltaX, dy = e.deltaY;
+        if (e.shiftKey && !dx) { dx = dy; dy = 0; }
+        if (e.deltaMode === 1) { dx *= 16; dy *= 16; }
+        else if (e.deltaMode === 2) { dx *= wrap.clientWidth; dy *= wrap.clientHeight; }
+        const bx = wrap.scrollLeft, by = wrap.scrollTop;
+        wrap.scrollLeft += dx; wrap.scrollTop += dy;
+        if (wrap.scrollLeft !== bx || wrap.scrollTop !== by) e.preventDefault();
+      }
+    };
+    wrap.addEventListener("wheel", onWheel, { passive: false, signal });
+
+    /* Safari trackpad pinch: gesture* events (document capture, filtered
+       to this pane's rect). Preview-only during the gesture; commit once
+       at gestureend. */
+    let gestureStartZoom = null, gestureLatestScale = null;
+    const inViewer = (e) => {
+      const r = wrap.getBoundingClientRect();
+      return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    };
+    document.addEventListener("gesturestart", (e) => {
+      if (!inViewer(e)) return;
+      e.preventDefault();
+      gestureActive = true;
+      gestureStartZoom = state.zoom;
+      gestureLatestScale = Number.isFinite(e.scale) && e.scale > 0 ? e.scale : 1;
+      startZoomPreview(e);
+    }, { capture: true, passive: false, signal });
+    document.addEventListener("gesturechange", (e) => {
+      if (!inViewer(e) || gestureStartZoom == null) return;
+      e.preventDefault();
+      gestureActive = true;
+      if (Number.isFinite(e.scale) && e.scale > 0) {
+        gestureLatestScale = e.scale;
+        applyZoomPreview(clamp(gestureStartZoom * gestureLatestScale, 1, 64), gestureStartZoom);
+      }
+    }, { capture: true, passive: false, signal });
+    document.addEventListener("gestureend", (e) => {
+      if (!inViewer(e) && gestureStartZoom == null) return;
+      e.preventDefault();
+      gestureActive = false;
+      const z0 = gestureStartZoom, sc = gestureLatestScale;
+      gestureStartZoom = null; gestureLatestScale = null;
+      // GestureEvent may lack clientX/Y in some engines; fall back to the
+      // preview anchor captured at gesturestart (viewport-relative).
+      const anchor = (e.clientX != null && e.clientY != null) ? e
+        : previewAnchor ? (() => { const r = wrap.getBoundingClientRect();
+            return { clientX: r.left + previewAnchor.vx, clientY: r.top + previewAnchor.vy }; })()
+        : null;
+      clearZoomPreview();
+      if (z0 != null && sc != null) this.setZoom(clamp(z0 * sc, 1, 64), anchor);
+    }, { capture: true, passive: false, signal });
+
+    /* Touchscreen pinch (2 touch pointers): zoom about the midpoint. */
+    const touchPinch = new Map();
+    let touchPinchStart = null;
+    wrap.addEventListener("pointerdown", (e) => {
+      if (e.pointerType !== "touch") return;
+      touchPinch.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touchPinch.size === 2) {
+        const [a, b] = [...touchPinch.values()];
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        if (dist > 0) touchPinchStart = { zoom: state.zoom, dist, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
+      }
+    }, { signal });
+    wrap.addEventListener("pointermove", (e) => {
+      if (!touchPinch.has(e.pointerId)) return;
+      touchPinch.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touchPinchStart && touchPinch.size >= 2) {
+        const [a, b] = [...touchPinch.values()];
+        const d = Math.hypot(a.x - b.x, a.y - b.y);
+        if (d > 0) this.setZoom(clamp(touchPinchStart.zoom * d / touchPinchStart.dist, 1, 64),
+          { clientX: touchPinchStart.cx, clientY: touchPinchStart.cy });
+      }
+    }, { signal });
+    const endTouch = (e) => { touchPinch.delete(e.pointerId); if (touchPinch.size < 2) touchPinchStart = null; };
+    wrap.addEventListener("pointerup", endTouch, { signal });
+    wrap.addEventListener("pointercancel", endTouch, { signal });
+
+    /* Drag to pan (mouse + single touch). The split divider stops
+       propagation on its own pointerdown, so it never starts a pan. */
+    let pan = null;
+    wrap.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "touch" && touchPinch.size >= 1) return; // pinch owns the gesture
+      if (e.button !== 0 && e.pointerType === "mouse") return;
+      pan = { x: e.clientX, y: e.clientY, sl: wrap.scrollLeft, st: wrap.scrollTop, id: e.pointerId };
+      wrap.setPointerCapture?.(e.pointerId);
+      wrap.classList.add("grabbing");
+    }, { signal });
+    wrap.addEventListener("pointermove", (e) => {
+      if (!pan || e.pointerId !== pan.id) return;
+      wrap.scrollLeft = pan.sl - (e.clientX - pan.x);
+      wrap.scrollTop = pan.st - (e.clientY - pan.y);
+    }, { signal });
+    const endPan = (e) => {
+      if (pan && e.pointerId === pan.id) { pan = null; wrap.classList.remove("grabbing"); }
+    };
+    wrap.addEventListener("pointerup", endPan, { signal });
+    wrap.addEventListener("pointercancel", endPan, { signal });
+
+    /* Double-click resets zoom to fit (inspector behaviour). */
+    wrap.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      this.setZoom(1, e);
+    }, { signal });
+
+    /* Scroll: keep the shared centre current (grid sync follows via
+       propagate from the scroll handler on other panes). */
+    wrap.addEventListener("scroll", () => {
+      if (syncing) return;
+      state.center = this.centerFractions();
+      if (this.onView) this.propagate();
+    }, { passive: true, signal });
+  }
+}
+
+/* ============================== UI ============================== */
+const els = {};
+let singlePane = null, gridPanes = [];
+let imgLoading = 0;
+
+function setImg(layer, variant) {
+  if (!variant) return;
+  const src = srcFor(variant);
+  if (layer.el.dataset.src === src) return;
+  layer.el.dataset.src = src;
+  layer.srcW = variant.width;
+  layer.el.alt = variant.label;
+  imgLoading++;
+  $("spinner").hidden = false;
+  layer.el.onload = () => { if (--imgLoading <= 0) { imgLoading = 0; $("spinner").hidden = true; } };
+  layer.el.onerror = () => {
+    imgLoading = Math.max(0, imgLoading - 1);
+    if (!imgLoading) $("spinner").hidden = true;
+    els.status.textContent = `failed to load ${src} (run make_assets.py?)`;
+  };
+  layer.el.src = src;
+  layer.el.style.imageRendering = "auto";
+}
+
+function refreshSingleLayers() {
+  const a = byId(state.splitA), b = byId(state.splitB), sel = byId(state.selected);
+  const divider = $("divider");
+  if (state.mode === "split") {
+    // bottom layer (imgB) = B, top layer (imgA) = A clipped left of the divider
+    setImg(singlePane.imgs[0], b);
+    setImg(singlePane.imgs[1], a);
+    singlePane.imgs[0].el.style.visibility = "";
+    singlePane.imgs[0].el.style.zIndex = "1";
+    singlePane.imgs[1].el.style.zIndex = "2";
+    divider.hidden = false;
+    applyDivider();
+    $("chipA").hidden = false; $("chipB").hidden = false;
+    $("chipA").textContent = `A · ${a?.label || ""}${nnActive(a) ? ` · ${NN_LABELS[effectiveModel()]}` : ""}`;
+    $("chipB").textContent = `B · ${b?.label || ""}${nnActive(b) ? ` · ${NN_LABELS[effectiveModel()]}` : ""}`;
+  } else {
+    // single: top layer (imgA) shows the selection, bottom layer hidden
+    setImg(singlePane.imgs[1], sel);
+    singlePane.imgs[0].el.style.visibility = "hidden";
+    singlePane.imgs[1].el.style.zIndex = "1";
+    $("imgA").style.clipPath = "";
+    divider.hidden = true;
+    $("chipA").hidden = $("chipB").hidden = true;
+  }
+  singlePane.updatePixelated();
+  updateInfoBar();
+  refreshRowStates();
+}
+
+function applyDivider() {
+  $("divider").style.left = `calc(${state.divider * 100}% - 1px)`;
+  $("imgA").style.clipPath = `inset(0 ${(1 - state.divider) * 100}% 0 0)`;
+}
+
+function refreshGridLayers() {
+  for (const gp of gridPanes) {
+    const v = gp.variant;
+    const src = srcFor(v);
+    if (gp.img.el.dataset.src !== src) {
+      gp.img.el.dataset.src = src;
+      gp.img.srcW = v.width;
+      gp.img.el.alt = v.label;
+      gp.img.el.src = src;
+    }
+  }
+  for (const gp of gridPanes) gp.pane.updatePixelated();
+}
+
+function refreshLayers() {
+  if (state.mode === "grid") refreshGridLayers();
+  else refreshSingleLayers();
+}
+
+function updateBadge(pane, prospectiveZoom) {
+  const badge = $("zoomBadge");
+  if (state.mode === "grid") { badge.hidden = true; return; }
+  badge.hidden = false;
+  const z = prospectiveZoom != null ? prospectiveZoom : state.zoom;
+  badge.textContent = `${pane.formatPercent(z)}${state.zoom > 1 || prospectiveZoom != null ? "  (double-click to reset)" : ""}`;
+}
+
+function variantInfoHTML(v) {
+  if (!v) return "";
+  const effM = effectiveModel();
+  const st = effM !== "off" ? (v[`${effM}_stats`] || v.scunet_stats) : null;
+  const cm = v.color_match;
+  const cmMax = cm?.max_deviation_linear ? Math.max(...cm.max_deviation_linear) : 0;
+  const bits = [
+    `<span class="infoname">${v.label}${nnActive(v) ? ` · ${NN_LABELS[effM]}` : ""}</span>`,
+    `<code>${v.width}×${v.height}</code>`,
+    v.source_file ? `<code>${v.source_file}</code> [${v.source_profile || "?"}]` : "",
+    cmMax > 0.01 ? `colour-matched to ${cm.anchor} (LUT max Δ ${cmMax.toFixed(3)} linear)` : "",
+    st ? `${NN_LABELS[effM]}${st.device ? ` ${st.device}` : ""}${st.seconds != null ? `, ${st.seconds}s` : ""}${st.how ? `, ${st.how}` : ""}${st.raw_frac_over_1 ? `; raw &gt;1 per channel ${st.raw_frac_over_1.map((x) => Math.round(x * 1000) / 10 + "%").join("/")}` : ""}${st.guard_pixels_touched != null ? `; clipped-white guard ${st.guard_pixels_touched} px` : ""}` : "",
+  ].filter(Boolean);
+  return bits.join(" &nbsp;·&nbsp; ");
+}
+
+function updateInfoBar() {
+  const bar = els.info;
+  if (state.mode === "split") {
+    bar.innerHTML = `${variantInfoHTML(byId(state.splitA))}<br>${variantInfoHTML(byId(state.splitB))}`;
+  } else if (state.mode === "grid") {
+    bar.innerHTML = `<span class="infoname">Grid</span> &nbsp;·&nbsp; all ${state.variants.length} variants, synced viewport — zoom/pan in any pane moves them all.`;
+  } else {
+    bar.innerHTML = variantInfoHTML(byId(state.selected));
+  }
+  // per-source magnification for the lead variant
+  const lead = state.mode === "split" ? byId(state.splitA) : byId(state.selected);
+  if (lead && singlePane && state.mode !== "grid") {
+    const m = singlePane.magnification() / lead.scale;
+    els.status.textContent = `${lead.label}: ${m.toFixed(m < 1 ? 2 : 1)}× per source px`;
+  } else if (state.mode === "grid") {
+    els.status.textContent = "synced grid";
+  }
+}
+
+/* ---------- sidebar ---------- */
+function buildSidebar() {
+  const list = $("variantList");
+  list.innerHTML = "";
+  let lastGroup = null;
+  for (const v of state.variants) {
+    if (v.group !== lastGroup) {
+      const g = document.createElement("div");
+      g.className = "vgroup"; g.textContent = v.group;
+      list.appendChild(g);
+      lastGroup = v.group;
+    }
+    const row = document.createElement("div");
+    row.className = "vrow"; row.dataset.id = v.id;
+    row.innerHTML = `
+      <img class="vthumb" loading="lazy" decoding="async" src="img/${v.thumb}" alt="">
+      <div class="vmeta">
+        <div class="vname">${v.label}</div>
+        <div class="vfile">${v.source_file || ""}</div>
+        <div class="vdims">${v.width}×${v.height} · ${v.scale}×</div>
+      </div>`;
+    row.addEventListener("click", (e) => {
+      if (e.shiftKey && state.mode === "split") {
+        state.splitB = v.id; LS("cmp.splitB", v.id); syncSplitSelects();
+      } else {
+        state.selected = v.id; LS("cmp.selected", v.id);
+        if (state.mode === "split") { state.splitA = v.id; LS("cmp.splitA", v.id); syncSplitSelects(); }
+      }
+      refreshLayers();
+      refreshRowStates();
+    });
+    list.appendChild(row);
+  }
+  refreshRowStates();
+}
+
+function refreshRowStates() {
+  document.querySelectorAll(".vrow").forEach((row) => {
+    const id = row.dataset.id;
+    const v = byId(id);
+    row.classList.toggle("selected",
+      state.mode === "split" ? id === state.splitA : id === state.selected);
+    row.classList.toggle("isA", state.mode === "split" && id === state.splitA);
+    row.classList.toggle("isB", state.mode === "split" && id === state.splitB);
+  });
+  document.querySelectorAll("#nnSeg button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.nn === state.nnModel);
+  });
+}
+
+function persistNN() {
+  LS("cmp.nnModel", state.nnModel);
+  LS("cmp.nnLastModel", state.nnLastModel);
+}
+
+function syncSplitSelects() {
+  $("selA").value = state.splitA;
+  $("selB").value = state.splitB;
+}
+
+function fillSplitSelects() {
+  for (const sel of [$("selA"), $("selB")]) {
+    sel.innerHTML = "";
+    for (const v of state.variants) {
+      const o = document.createElement("option");
+      o.value = v.id; o.textContent = v.label;
+      sel.appendChild(o);
+    }
+  }
+  syncSplitSelects();
+}
+
+/* ---------- grid ---------- */
+function buildGrid() {
+  destroyGrid();
+  const inner = $("gridInner");
+  inner.innerHTML = "";
+  gridPanes = [];
+  for (const v of state.variants) {
+    const paneEl = document.createElement("div");
+    paneEl.className = "pane";
+    paneEl.innerHTML = `
+      <div class="paneHead">
+        <span class="pname">${v.label}</span>
+        <span class="pdims">${v.width}×${v.height}</span>
+      </div>
+      <div class="wrap"><div class="holder"><img class="layer" alt="" draggable="false" loading="lazy" decoding="async"></div></div>`;
+    inner.appendChild(paneEl);
+    const wrap = paneEl.querySelector(".wrap");
+    const holder = paneEl.querySelector(".holder");
+    const img = paneEl.querySelector("img.layer");
+    const pane = new Pane(wrap, holder, [{ el: img, srcW: v.width }], {
+      onView: (src) => {
+        for (const gp of gridPanes) if (gp.pane !== src) gp.pane.adoptView();
+      },
+    });
+    gridPanes.push({ variant: v, pane, img: pane.imgs[0] });
+  }
+  // sizes settle after layout; adopt shared view in each pane
+  requestAnimationFrame(() => {
+    for (const gp of gridPanes) { gp.pane.initSize(); gp.pane.adoptView(); }
+    refreshGridLayers();
+  });
+}
+
+function destroyGrid() {
+  for (const gp of gridPanes) gp.pane.destroy();
+  gridPanes = [];
+}
+
+/* ---------- modes ---------- */
+function setMode(mode, keepView = true) {
+  const prevCenter = state.center, prevZoom = state.zoom;
+  state.mode = mode;
+  LS("cmp.mode", mode);
+  document.querySelectorAll("#modeSeg button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.mode === mode));
+  $("splitControls").hidden = mode !== "split";
+  $("singleView").hidden = mode === "grid";
+  $("gridView").hidden = mode !== "grid";
+  $("zoomBadge").hidden = mode === "grid";
+  if (mode === "grid") {
+    buildGrid();
+  } else {
+    destroyGrid();
+    requestAnimationFrame(() => {
+      singlePane.initSize();
+      if (keepView) { singlePane.adoptView(); }
+      refreshSingleLayers();
+    });
+  }
+  if (keepView) { state.center = prevCenter; state.zoom = prevZoom; }
+  updateInfoBar();
+  refreshRowStates();
+}
+
+function cycleSelected(delta) {
+  const ids = state.variants.map((v) => v.id);
+  const cur = state.mode === "split" ? state.splitA : state.selected;
+  let i = ids.indexOf(cur);
+  i = ((i + delta) % ids.length + ids.length) % ids.length;
+  state.selected = ids[i]; LS("cmp.selected", ids[i]);
+  if (state.mode === "split") { state.splitA = ids[i]; LS("cmp.splitA", ids[i]); syncSplitSelects(); }
+  refreshLayers();
+  refreshRowStates();
+}
+
+function setBlink(on) {
+  if (state.blink === on) return;
+  state.blink = on;
+  $("blinkBtn").classList.toggle("active", on);
+  refreshLayers();
+  refreshRowStates();
+}
+
+/* ---------- wiring ---------- */
+function init(manifest) {
+  state.scene = manifest.scene;
+  state.variants = manifest.variants;
+  if (!byId(state.selected)) state.selected = state.variants[0]?.id;
+  if (!byId(state.splitA)) state.splitA = state.selected;
+  if (!byId(state.splitB)) state.splitB = byId("sr2x-nr23")?.id || state.variants.find((v) => v.id !== state.splitA)?.id || state.splitA;
+
+  els.info = $("infoBar"); els.status = $("statusText");
+  $("scrollToZoom").checked = state.scrollToZoom;
+
+  buildSidebar();
+  fillSplitSelects();
+
+  const imgB = { el: $("imgB"), srcW: 0 };
+  const imgA = { el: $("imgA"), srcW: 0 };
+  singlePane = new Pane($("wrap"), $("holder"), [imgB, imgA], {
+    onZoomBadge: (p, prospective) => updateBadge(p, prospective),
+  });
+
+  document.querySelectorAll("#modeSeg button").forEach((b) =>
+    b.addEventListener("click", () => setMode(b.dataset.mode)));
+
+  $("selA").addEventListener("change", (e) => { state.splitA = e.target.value; LS("cmp.splitA", state.splitA); refreshLayers(); refreshRowStates(); });
+  $("selB").addEventListener("change", (e) => { state.splitB = e.target.value; LS("cmp.splitB", state.splitB); refreshLayers(); refreshRowStates(); });
+  $("swapBtn").addEventListener("click", () => {
+    [state.splitA, state.splitB] = [state.splitB, state.splitA];
+    LS("cmp.splitA", state.splitA); LS("cmp.splitB", state.splitB);
+    syncSplitSelects(); refreshLayers(); refreshRowStates();
+  });
+
+  document.querySelectorAll("#nnSeg button").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.nnModel = b.dataset.nn;
+      if (state.nnModel !== "off") state.nnLastModel = state.nnModel;
+      persistNN();
+      refreshLayers();
+      refreshRowStates();
+    }));
+
+  const blinkBtn = $("blinkBtn");
+  blinkBtn.addEventListener("pointerdown", (e) => { e.preventDefault(); setBlink(true); });
+  blinkBtn.addEventListener("pointerup", () => setBlink(false));
+  blinkBtn.addEventListener("pointerleave", () => setBlink(false));
+  blinkBtn.addEventListener("pointercancel", () => setBlink(false));
+
+  $("fitBtn").addEventListener("click", () => {
+    const p = state.mode === "grid" ? gridPanes[0]?.pane : singlePane;
+    p?.setZoom(1);
+    if (state.mode === "grid") for (const gp of gridPanes) gp.pane.adoptView();
+  });
+  $("zoom100Btn").addEventListener("click", () => {
+    const p = state.mode === "grid" ? gridPanes[0]?.pane : singlePane;
+    if (!p) return;
+    const dpr = window.devicePixelRatio || 1;
+    p.setZoom(Math.max(1, 1 / (p.baseScale * dpr)));
+    if (state.mode === "grid") for (const gp of gridPanes) gp.pane.adoptView();
+  });
+
+  $("scrollToZoom").addEventListener("change", (e) => {
+    state.scrollToZoom = e.target.checked;
+    LS("cmp.scrollToZoom", state.scrollToZoom ? "1" : "0");
+  });
+
+  /* split divider drag */
+  const divider = $("divider");
+  let divDrag = null;
+  divider.addEventListener("pointerdown", (e) => {
+    e.stopPropagation();
+    divDrag = e.pointerId;
+    divider.setPointerCapture?.(e.pointerId);
+  });
+  divider.addEventListener("pointermove", (e) => {
+    if (e.pointerId !== divDrag) return;
+    const r = $("holder").getBoundingClientRect();
+    state.divider = clamp((e.clientX - r.left) / r.width, 0.02, 0.98);
+    applyDivider();
+  });
+  const endDiv = (e) => { if (e.pointerId === divDrag) divDrag = null; };
+  divider.addEventListener("pointerup", endDiv);
+  divider.addEventListener("pointercancel", endDiv);
+
+  /* keyboard (inspector-style: only when no form control has focus) */
+  window.addEventListener("keydown", (e) => {
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
+      if (e.key !== " ") return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") { cycleSelected(1); e.preventDefault(); }
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") { cycleSelected(-1); e.preventDefault(); }
+    else if (e.key === "+" || e.key === "=") {
+      const p = state.mode === "grid" ? gridPanes[0]?.pane : singlePane; p?.setZoom(state.zoom * 1.4);
+      if (state.mode === "grid") for (const gp of gridPanes) gp.pane.adoptView();
+    } else if (e.key === "-" || e.key === "_") {
+      const p = state.mode === "grid" ? gridPanes[0]?.pane : singlePane; p?.setZoom(state.zoom / 1.4);
+      if (state.mode === "grid") for (const gp of gridPanes) gp.pane.adoptView();
+    } else if (e.key === "0") {
+      const p = state.mode === "grid" ? gridPanes[0]?.pane : singlePane; p?.setZoom(1);
+      if (state.mode === "grid") for (const gp of gridPanes) gp.pane.adoptView();
+    } else if (e.key === "1") setMode("single");
+    else if (e.key === "2") setMode("split");
+    else if (e.key === "3") setMode("grid");
+    else if (e.key === "n" || e.key === "N") {
+      state.nnModel = state.nnModel === "off" ? state.nnLastModel : "off";
+      persistNN(); refreshLayers(); refreshRowStates();
+    } else if (e.key === " " && tag !== "BUTTON") {
+      setBlink(true); e.preventDefault();
+    }
+  });
+  window.addEventListener("keyup", (e) => {
+    if (e.key === " ") setBlink(false);
+  });
+
+  if (!["single", "split", "grid"].includes(state.mode)) state.mode = "single";
+  setMode(state.mode, true);
+}
+
+/* boot */
+fetch("img/manifest.json")
+  .then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.status))))
+  .catch(() => fallbackManifest())
+  .then(init)
+  .catch((err) => { $("statusText").textContent = `init failed: ${err.message}`; });
+</script>
+</body>
+</html>

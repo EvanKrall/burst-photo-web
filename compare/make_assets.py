@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare comparison-page assets and SCUNet-denoised variants.
+"""Prepare comparison-page assets and neural-denoised variants.
 
 Subcommands:
   prepare  Convert the darktable-exported TIFFs to 16-bit sRGB PNGs (+ thumbs,
@@ -31,14 +31,13 @@ Subcommands:
            luminance. Saturated-but-unclipped colours (e.g. the owl's yellow
            eye, input min-channel ~0.2) are untouched.
 
-  regenerate  Re-merge the burst from scratch (headless Chrome harness
-           compare/regen_merge.mjs driving the app's own mergeBurst/writeDNG:
-           spatial + frequency at --nr values, sr2x/lkr2x at NR 0/13/23
-           (lkr NR-independent without the DCT prior), reference frame
-           first), re-develop every DNG through one clean
-           darktable chain (darktable-cli EXR export with templates/*.xmp),
-           then run prepare + scunet on the staged renders.
-           Workdir: compare/regen/.
+  regenerate  Re-merge each dataset's burst from scratch (headless Chrome
+           harness compare/regen_merge.mjs driving the app's own
+           mergeBurst/writeDNG: spatial NR23 + frequency NR23 + sr2x NR0,
+           reference frame first), re-develop every DNG through one clean
+           darktable chain patched to the dataset crop (darktable-cli EXR
+           export), then run prepare + denoise (Restormer by default) on
+           the staged renders. Workdir: compare/regen/<dataset>/.
 
 Run with the chaiNNer-bundled Python (has torch + spandrel + cv2 + PIL):
   ~/Library/Application Support/chaiNNer/python/python/bin/python3.11 \
@@ -64,57 +63,48 @@ from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
 _LEGACY_SRC = os.path.expanduser(
     "~/Downloads/lkr vs wronski comparison/darktable_exported")
-_STAGED_SRC = os.path.join(HERE, "regen", "staged")
-# Regenerated renders (compare/regen/staged) supersede the legacy exports
-# when present; the legacy folder lacks the NR13/SR-NR variants.
+_STAGED_SRC = os.path.join(HERE, "regen")  # per-dataset staged/ subdirs live here
+# Regenerated renders (compare/regen/<dataset>/staged) supersede the legacy
+# exports when present; the legacy folder only has the owl dataset.
 DEFAULT_SRC = _STAGED_SRC if os.path.isdir(_STAGED_SRC) else _LEGACY_SRC
 DEFAULT_OUT = os.path.join(HERE, "img")
 DEFAULT_MODEL = os.path.expanduser("~/Downloads/scunet_color_real_psnr.pth")
 
-# (id, label, group, scale, PQ-P3 filename, sRGB _01 filename)
-VARIANTS = [
-    ("reference", "Reference frame", "Single frame", 1,
-     "DSC_0331.tif", "DSC_0331_01.tif"),
-    ("spatial-nr0", "Spatial · NR 0", "HDR+ spatial merge", 1,
-     "DSC_0331.NEF_merged_web spatial nr0.tif",
-     "DSC_0331.NEF_merged_web spatial nr0_01.tif"),
-    ("spatial-nr13", "Spatial · NR 13", "HDR+ spatial merge", 1,
-     "DSC_0331.NEF_merged_web spatial nr13.tif",
-     "DSC_0331.NEF_merged_web spatial nr13_01.tif"),
-    ("spatial-nr23", "Spatial · NR 23", "HDR+ spatial merge", 1,
-     "DSC_0331.NEF_merged_web spatial nr23.tif",
-     "DSC_0331.NEF_merged_web spatial nr23_01.tif"),
-    ("frequency-nr0", "Frequency · NR 0", "HDR+ frequency merge", 1,
-     "DSC_0331.NEF_merged_web frequency nr0.tif",
-     "DSC_0331.NEF_merged_web frequency nr0_01.tif"),
-    ("frequency-nr13", "Frequency · NR 13", "HDR+ frequency merge", 1,
-     "DSC_0331.NEF_merged_web frequency nr13.tif",
-     "DSC_0331.NEF_merged_web frequency nr13_01.tif"),
-    ("frequency-nr23", "Frequency · NR 23", "HDR+ frequency merge", 1,
-     "DSC_0331.NEF_merged_web frequency nr23.tif",
-     "DSC_0331.NEF_merged_web frequency nr23_01.tif"),
-    # NOTE: lkr2x NR 0/13/23 are byte-identical without the DCT prior
-    # (noiseReduction only scales the prior) — kept as separate variants
-    # because they were requested; see README.
-    ("lkr2x-nr0", "LK-Reloaded 2× · NR 0", "Super-resolution / reconstruction 2×", 2,
-     "DSC_0331.NEF_lkreloaded2x nr0_web 1.tif",
-     "DSC_0331.NEF_lkreloaded2x nr0_web 1_01.tif"),
-    ("lkr2x-nr13", "LK-Reloaded 2× · NR 13", "Super-resolution / reconstruction 2×", 2,
-     "DSC_0331.NEF_lkreloaded2x nr13_web 1.tif",
-     "DSC_0331.NEF_lkreloaded2x nr13_web 1_01.tif"),
-    ("lkr2x-nr23", "LK-Reloaded 2× · NR 23", "Super-resolution / reconstruction 2×", 2,
-     "DSC_0331.NEF_lkreloaded2x nr23_web 1.tif",
-     "DSC_0331.NEF_lkreloaded2x nr23_web 1_01.tif"),
-    ("sr2x-nr0", "Super-res 2× (Wronski) · NR 0", "Super-resolution / reconstruction 2×", 2,
-     "DSC_0331.NEF_superres2x nr0_web 1.tif",
-     "DSC_0331.NEF_superres2x nr0_web 1_01.tif"),
-    ("sr2x-nr13", "Super-res 2× (Wronski) · NR 13", "Super-resolution / reconstruction 2×", 2,
-     "DSC_0331.NEF_superres2x nr13_web 1.tif",
-     "DSC_0331.NEF_superres2x nr13_web 1_01.tif"),
-    ("sr2x-nr23", "Super-res 2× (Wronski) · NR 23", "Super-resolution / reconstruction 2×", 2,
-     "DSC_0331.NEF_superres2x nr23_web 1.tif",
-     "DSC_0331.NEF_superres2x nr23_web 1_01.tif"),
+# Datasets: a burst + reference frame + crop fractions (x0,y0,x1,y1 of the
+# full frame) + its staged-render filenames. Variants are
+# (id, label, group, scale, PQ-P3 filename, sRGB _01 filename); staged
+# renders live in regen/<dataset>/staged/.
+def _variants_for(ref_base):
+    return [
+        ("reference", "Reference frame", "Single frame", 1,
+         f"{ref_base}.tif", f"{ref_base}_01.tif"),
+        ("spatial-nr23", "Spatial \u00b7 NR 23", "HDR+ spatial merge", 1,
+         f"{ref_base}.NEF_merged_web spatial nr23.tif",
+         f"{ref_base}.NEF_merged_web spatial nr23_01.tif"),
+        ("frequency-nr23", "Frequency \u00b7 NR 23", "HDR+ frequency merge", 1,
+         f"{ref_base}.NEF_merged_web frequency nr23.tif",
+         f"{ref_base}.NEF_merged_web frequency nr23_01.tif"),
+        ("sr2x-nr0", "Super-res 2\u00d7 (Wronski) \u00b7 NR 0",
+         "Super-resolution / reconstruction 2\u00d7", 2,
+         f"{ref_base}.NEF_superres2x nr0_web 1.tif",
+         f"{ref_base}.NEF_superres2x nr0_web 1_01.tif"),
+    ]
+
+
+DATASETS = [
+    {"id": "owl-10", "label": "Owl (10 frames \u00d7 ISO 25600)", "ref": "DSC_0331.NEF",
+     "frames": [f"DSC_{i:04d}.NEF" for i in range(329, 339)],
+     "crop": (0.322, 0.295, 0.563, 0.890), "variants": _variants_for("DSC_0331")},
+    {"id": "owlet-10", "label": "Owlet (10 frames \u00d7 ISO 800)", "ref": "DSC_4551.NEF",
+     "frames": [f"DSC_{i:04d}.NEF" for i in range(4546, 4556)],
+     "crop": (0.4575, 0.314, 0.6675, 0.706), "variants": _variants_for("DSC_4551")},
+    {"id": "owlet-79", "label": "Owlet (79 frames \u00d7 ISO 800)", "ref": "DSC_4551.NEF",
+     "frames": [f"DSC_{i:04d}.NEF" for i in range(4521, 4600)],
+     "crop": (0.4575, 0.314, 0.6675, 0.706), "variants": _variants_for("DSC_4551")},
 ]
+# Flat view for scale lookup by variant id (ids repeat across datasets with
+# the same scale).
+VARIANTS = [v for ds in DATASETS for v in ds["variants"]]
 
 # ---------------------------------------------------------------- colour math
 
@@ -286,14 +276,30 @@ def _down2(lin):
     return lin.reshape(lin.shape[0] // 2, 2, lin.shape[1] // 2, 2, 3).mean(axis=(1, 3))
 
 
-def _anchor_linear(src):
-    key = os.path.abspath(src)
+def _anchor_linear(src, ds_id):
+    key = (os.path.abspath(src), ds_id)
     if key not in _anchor_cache:
+        ds = next(d for d in DATASETS if d["id"] == ds_id)
         _, _, _, _, pq_name, srgb_name = next(
-            v for v in VARIANTS if v[0] == ANCHOR_ID)
+            v for v in ds["variants"] if v[0] == ANCHOR_ID)
         codes, _, _ = variant_srgb_float(src, pq_name, srgb_name)
         _anchor_cache[key] = srgb_decode(codes)
     return _anchor_cache[key]
+
+
+def _manifest_datasets(man):
+    """Manifest datasets list (older flat manifests become the owl dataset)."""
+    if man.get("datasets"):
+        return man["datasets"]
+    return [{"id": "owl-10", "label": "Owl (10 frames \\u00d7 ISO 25600)",
+             "scene": man.get("scene", {}), "variants": man.get("variants", [])}]
+
+
+def _dataset_src(src, ds_id):
+    for cand in (os.path.join(src, ds_id, "staged"), os.path.join(src, ds_id)):
+        if os.path.isdir(cand):
+            return cand
+    return src  # flat legacy layout (single dataset's files directly in src)
 
 
 def _estimate_lut(s_aligned_lin, t_lin):
@@ -336,11 +342,11 @@ def _ratio_table(img_lin_aligned, anchor_lin):
     return rows
 
 
-def variant_matched_float(src, vid, pq_name, srgb_name):
+def variant_matched_float(src, ds_id, vid, pq_name, srgb_name):
     """(matched sRGB codes, source filename, profile, match-info dict,
-    unmatched sRGB codes). Colour-matched to the anchor (see above)."""
+    unmatched sRGB codes). Colour-matched to the dataset anchor."""
     codes, fname, prof = variant_srgb_float(src, pq_name, srgb_name)
-    anchor = _anchor_linear(src)
+    anchor = _anchor_linear(src, ds_id)
     lin = srgb_decode(codes)
     scale = next(v[3] for v in VARIANTS if v[0] == vid)
     aligned = _down2(lin) if scale == 2 else lin
@@ -363,50 +369,70 @@ def variant_matched_float(src, vid, pq_name, srgb_name):
 
 
 def cmd_prepare(args):
+    import shutil
     src, out = args.src, args.out
     os.makedirs(os.path.join(out, "thumb"), exist_ok=True)
     man = load_manifest(out)
-    by_id = {v["id"]: v for v in man.get("variants", [])}
-    for vid, label, group, scale, pq_name, srgb_name in VARIANTS:
-        arr, fname, prof, match_info, unmatched = variant_matched_float(
-            src, vid, pq_name, srgb_name)
-        h, w = arr.shape[:2]
-        write_png16_rgb(os.path.join(out, f"{vid}.png"), arr)
-        write_thumb(os.path.join(out, "thumb", f"{vid}.jpg"), arr)
-        if max(match_info["max_deviation_linear"]) > 0.05:
-            # materially colour-corrected (sr2x): keep the as-exported
-            # rendering alongside for audit (not referenced by the page)
-            write_png16_rgb(os.path.join(out, f"{vid}-unmatched.png"), unmatched)
-        check = pq_conversion_check(src, pq_name, srgb_name)
-        entry = {
-            "id": vid, "label": label, "group": group, "scale": scale,
-            "width": w, "height": h,
-            "png": f"{vid}.png", "thumb": f"thumb/{vid}.jpg",
-            "scunet_png": by_id.get(vid, {}).get("scunet_png"),
-            "scunet_tif": by_id.get(vid, {}).get("scunet_tif"),
-            "scunet_stats": by_id.get(vid, {}).get("scunet_stats"),
-            "nafnet_png": by_id.get(vid, {}).get("nafnet_png"),
-            "nafnet_tif": by_id.get(vid, {}).get("nafnet_tif"),
-            "nafnet_stats": by_id.get(vid, {}).get("nafnet_stats"),
-            "restormer_png": by_id.get(vid, {}).get("restormer_png"),
-            "restormer_tif": by_id.get(vid, {}).get("restormer_tif"),
-            "restormer_stats": by_id.get(vid, {}).get("restormer_stats"),
-            "source_file": fname, "source_profile": prof,
-            "pq_check": check,
-            "color_match": match_info,
-        }
-        by_id[vid] = entry
-        print(f"{vid:16s} {w}x{h} from {fname} [{prof}]"
-              + (f" PQ-conv median {check['median_codes']} codes"
-                 if check else "")
-              + f" colour-match maxdev {match_info['max_deviation_linear']}")
-    # scene dims = the 1x variant dims
-    ref = by_id["reference"]
-    man["scene"] = {"width": ref["width"], "height": ref["height"]}
-    # keep canonical variant order
-    man["variants"] = [by_id[v[0]] for v in VARIANTS]
+    prev = {(ds["id"], v["id"]): v
+            for ds in _manifest_datasets(man) for v in ds.get("variants", [])}
+    datasets_out = []
+    for ds in DATASETS:
+        src_ds = _dataset_src(src, ds["id"])
+        entries = []
+        scene = None
+        for vid, label, group, scale, pq_name, srgb_name in ds["variants"]:
+            arr, fname, prof, match_info, unmatched = variant_matched_float(
+                src_ds, ds["id"], vid, pq_name, srgb_name)
+            h, w = arr.shape[:2]
+            stem = f"{ds['id']}-{vid}"
+            write_png16_rgb(os.path.join(out, f"{stem}.png"), arr)
+            write_thumb(os.path.join(out, "thumb", f"{stem}.jpg"), arr)
+            if max(match_info["max_deviation_linear"]) > 0.05:
+                write_png16_rgb(os.path.join(out, f"{stem}-unmatched.png"), unmatched)
+            check = pq_conversion_check(src_ds, pq_name, srgb_name)
+            old = prev.get((ds["id"], vid), {})
+            entry = {
+                "id": vid, "label": label, "group": group, "scale": scale,
+                "width": w, "height": h,
+                "png": f"{stem}.png", "thumb": f"thumb/{stem}.jpg",
+                "restormer_png": None, "restormer_tif": None,
+                "restormer_stats": old.get("restormer_stats"),
+                "source_file": fname, "source_profile": prof,
+                "pq_check": check,
+                "color_match": match_info,
+            }
+            # carry denoise outputs over under the new per-dataset names, but
+            # only if they postdate the staged input (else they're stale —
+            # e.g. restormer of the previous 9-frame owl merges)
+            staged_path = os.path.join(src_ds, srgb_name)
+            staged_mtime = os.path.getmtime(staged_path) if os.path.exists(staged_path) else 0
+            for suf in ("png", "tif"):
+                old_name = old.get(f"restormer_{suf}")
+                old_path = os.path.join(out, old_name) if old_name else None
+                if old_path and os.path.exists(old_path) \
+                        and os.path.getmtime(old_path) >= staged_mtime:
+                    new_name = f"{stem}-restormer.{suf}"
+                    if os.path.abspath(old_path) != os.path.join(out, new_name):
+                        shutil.copyfile(old_path, os.path.join(out, new_name))
+                    entry[f"restormer_{suf}"] = new_name
+                elif old_path and os.path.exists(old_path):
+                    entry["restormer_stats"] = None
+            entries.append(entry)
+            if vid == "reference":
+                scene = {"width": w, "height": h}
+            print(f"[{ds['id']}] {vid:16s} {w}x{h} from {fname} [{prof}]"
+                  + (f" PQ-conv median {check['median_codes']} codes"
+                     if check else "")
+                  + f" colour-match maxdev {match_info['max_deviation_linear']}")
+        datasets_out.append({"id": ds["id"], "label": ds["label"],
+                             "scene": scene, "variants": entries})
+    man["datasets"] = datasets_out
+    man["scene"] = datasets_out[0]["scene"]
+    man["variants"] = datasets_out[0]["variants"]
     save_manifest(out, man)
-    print(f"wrote {len(man['variants'])} variants + manifest to {out}")
+    print(f"wrote {sum(len(d['variants']) for d in datasets_out)} variants "
+          f"in {len(datasets_out)} datasets + manifest to {out}")
+
 
 
 # ------------------------------------------------------------------- denoise
@@ -415,7 +441,7 @@ def cmd_prepare(args):
 # arch in restormer_arch.py — the chaiNNer-bundled spandrel has no Restormer).
 # All take sRGB float [0,1] RGB and return raw float (unclamped).
 
-DENOISE_MODELS = ("scunet", "nafnet", "restormer")
+DENOISE_MODELS = ("restormer",)  # page default; --models can add scunet/nafnet
 DEFAULT_NAFNET_MODEL = os.path.expanduser("~/Downloads/NAFNet-SIDD-width64.pth")
 DEFAULT_RESTORMER_MODEL = os.path.expanduser("~/Downloads/real_denoising.pth")
 
@@ -509,8 +535,10 @@ def denoise_tiled(model, arr, device, core=512, ctx=64):
 
 
 def denoise_image(model, arr, device):
-    """Whole-image when modest, tiled for large frames (memory-safe)."""
-    if arr.shape[0] * arr.shape[1] <= 6_000_000:
+    """Whole-image when modest, tiled for large frames (memory-safe).
+    Restormer whole-image OOMs on MPS above ~2.5 MP, and failed attempts
+    waste minutes on allocation churn — go straight to tiling past that."""
+    if arr.shape[0] * arr.shape[1] <= 2_500_000:
         try:
             return denoise_forward(model, arr, device), "whole-image"
         except RuntimeError as e:
@@ -547,7 +575,7 @@ def yellow_stats(disp):
 def cmd_denoise(args, models):
     """Run each denoise model on the colour-matched variants (same loader as
     prepare), applying the clipped-white guard. Identical inputs (the three
-    lkr2x NR variants) are denoised once and copied (stats say so)."""
+    lkr2x NR variants within a dataset) are denoised once and copied."""
     import hashlib
     import torch
     device = pick_device(args.device)
@@ -557,66 +585,75 @@ def cmd_denoise(args, models):
     src, out = args.src, args.out
     os.makedirs(out, exist_ok=True)
     man = load_manifest(out)
-    by_id = {v["id"]: v for v in man.get("variants", [])}
+    datasets_m = _manifest_datasets(man)
+    by_key = {(ds["id"], v["id"]): v
+              for ds in datasets_m for v in ds.get("variants", [])}
     only = set(args.only.split(",")) if args.only else None
     for model_id in models:
         model = load_denoise_model(model_id, paths[model_id], device)
         print(f"model {model_id}: {os.path.basename(paths[model_id])}", flush=True)
         cache = {}
-        for vid, label, group, scale, pq_name, srgb_name in VARIANTS:
-            if only and vid not in only:
-                continue
-            if getattr(args, "resume", False):
-                prev = by_id.get(vid, {})
-                if prev.get(f"{model_id}_stats") and os.path.exists(
-                        os.path.join(out, f"{vid}-{model_id}.png")):
-                    print(f"{vid:16s} {model_id:9s} skipped (--resume)", flush=True)
+        for ds in DATASETS:
+            src_ds = _dataset_src(src, ds["id"])
+            for vid, label, group, scale, pq_name, srgb_name in ds["variants"]:
+                if only and vid not in only:
                     continue
-            t0 = time.time()
-            inp, fname, prof, match_info, _unmatched = variant_matched_float(
-                src, vid, pq_name, srgb_name)
-            key = hashlib.sha1(np.ascontiguousarray(inp).tobytes()).hexdigest()
-            if key in cache:
-                guarded32, base_stats, first_vid = cache[key]
-                guarded = guarded32.astype(np.float64)
-                stats = {**base_stats, "seconds": 0.0, "deduped_from": first_vid}
-                how = base_stats["how"]
-            else:
-                raw, how = denoise_image(model, inp, device)
-                frac_over = [round(float(np.mean(raw[:, :, c] > 1)), 5) for c in range(3)]
-                frac_under = [round(float(np.mean(raw[:, :, c] < 0)), 5) for c in range(3)]
-                clamped = np.clip(raw, 0, 1)
-                yellow_before = yellow_stats(clamped)
-                guarded, touched, maxchg = guard_clipped_white(inp, clamped)
-                yellow_after = yellow_stats(guarded)
-                stats = {"model": model_id,
-                         "model_file": os.path.basename(paths[model_id]),
-                         "how": how, "device": device,
-                         "seconds": round(time.time() - t0, 1),
-                         "raw_frac_over_1": frac_over,
-                         "raw_frac_under_0": frac_under,
-                         "yellow_before_guard": yellow_before,
-                         "yellow_after_guard": yellow_after,
-                         "guard_pixels_touched": touched,
-                         "guard_max_change": round(maxchg, 5)}
-                cache[key] = (guarded.astype(np.float32), stats, vid)
-            write_png16_rgb(os.path.join(out, f"{vid}-{model_id}.png"), guarded)
-            write_tiff16_rgb(os.path.join(out, f"{vid}-{model_id}.tif"), guarded)
-            entry = by_id.setdefault(vid, {"id": vid, "label": label,
-                                           "group": group, "scale": scale})
-            entry.update({f"{model_id}_png": f"{vid}-{model_id}.png",
-                          f"{model_id}_tif": f"{vid}-{model_id}.tif",
-                          f"{model_id}_stats": stats,
-                          "color_match": match_info})
-            print(f"{vid:16s} {model_id:9s} {inp.shape[1]}x{inp.shape[0]} {how} "
-                  f"{stats['seconds']}s yellow {stats['yellow_before_guard']}->"
-                  f"{stats['yellow_after_guard']} guard {stats['guard_pixels_touched']} px"
-                  + (f" (deduped from {stats['deduped_from']})" if "deduped_from" in stats else ""),
-                  flush=True)
-            # incremental manifest: a killed run keeps completed work resumable
-            man["variants"] = [by_id.get(v[0], {"id": v[0]}) for v in VARIANTS]
-            save_manifest(out, man)
-    man["variants"] = [by_id.get(v[0], {"id": v[0]}) for v in VARIANTS]
+                stem = f"{ds['id']}-{vid}"
+                entry = by_key.setdefault(
+                    (ds["id"], vid),
+                    {"id": vid, "label": label, "group": group, "scale": scale})
+                if getattr(args, "resume", False) and entry.get(f"{model_id}_stats") \
+                        and os.path.exists(os.path.join(out, f"{stem}-{model_id}.png")):
+                    print(f"[{ds['id']}] {vid:16s} {model_id:9s} skipped (--resume)", flush=True)
+                    continue
+                t0 = time.time()
+                inp, fname, prof, match_info, _unmatched = variant_matched_float(
+                    src_ds, ds["id"], vid, pq_name, srgb_name)
+                key = hashlib.sha1(np.ascontiguousarray(inp).tobytes()).hexdigest()
+                if key in cache:
+                    guarded32, base_stats, first_vid = cache[key]
+                    guarded = guarded32.astype(np.float64)
+                    stats = {**base_stats, "seconds": 0.0, "deduped_from": first_vid}
+                    how = base_stats["how"]
+                else:
+                    raw, how = denoise_image(model, inp, device)
+                    frac_over = [round(float(np.mean(raw[:, :, c] > 1)), 5) for c in range(3)]
+                    frac_under = [round(float(np.mean(raw[:, :, c] < 0)), 5) for c in range(3)]
+                    clamped = np.clip(raw, 0, 1)
+                    yellow_before = yellow_stats(clamped)
+                    guarded, touched, maxchg = guard_clipped_white(inp, clamped)
+                    yellow_after = yellow_stats(guarded)
+                    stats = {"model": model_id,
+                             "model_file": os.path.basename(paths[model_id]),
+                             "how": how, "device": device,
+                             "seconds": round(time.time() - t0, 1),
+                             "raw_frac_over_1": frac_over,
+                             "raw_frac_under_0": frac_under,
+                             "yellow_before_guard": yellow_before,
+                             "yellow_after_guard": yellow_after,
+                             "guard_pixels_touched": touched,
+                             "guard_max_change": round(maxchg, 5)}
+                    cache[key] = (guarded.astype(np.float32), stats, vid)
+                write_png16_rgb(os.path.join(out, f"{stem}-{model_id}.png"), guarded)
+                write_tiff16_rgb(os.path.join(out, f"{stem}-{model_id}.tif"), guarded)
+                try:
+                    torch.mps.empty_cache()
+                except Exception:
+                    pass
+                entry.update({f"{model_id}_png": f"{stem}-{model_id}.png",
+                              f"{model_id}_tif": f"{stem}-{model_id}.tif",
+                              f"{model_id}_stats": stats,
+                              "color_match": match_info})
+                print(f"[{ds['id']}] {vid:16s} {model_id:9s} {inp.shape[1]}x{inp.shape[0]} {how} "
+                      f"{stats['seconds']}s yellow {stats['yellow_before_guard']}->"
+                      f"{stats['yellow_after_guard']} guard {stats['guard_pixels_touched']} px"
+                      + (f" (deduped from {stats['deduped_from']})" if "deduped_from" in stats else ""),
+                      flush=True)
+                man["datasets"] = datasets_m
+                save_manifest(out, man)
+    man["datasets"] = datasets_m
+    man["scene"] = datasets_m[0]["scene"]
+    man["variants"] = datasets_m[0]["variants"]
     save_manifest(out, man)
     print("manifest updated:", os.path.join(out, "manifest.json"))
 
@@ -624,6 +661,7 @@ def cmd_denoise(args, models):
 def cmd_scunet(args):
     """Backward-compatible alias: SCUNet only."""
     cmd_denoise(args, ["scunet"])
+
 
 
 # -------------------------------------------------------------- regenerate
@@ -637,109 +675,128 @@ def _find_darktable_cli():
     return p
 
 
-def cmd_regenerate(args):
-    """Re-merge the burst from scratch and re-develop everything through one
-    clean darktable chain, then run prepare (+ scunet unless --skip-scunet).
+def _patched_template(template_path, fractions, dst_path):
+    """Copy a template XMP with its crop module fractions replaced."""
+    import re
+    import struct
+    s = open(template_path).read()
+    hexnew = struct.pack("<6f", *fractions, 0.0, 0.0).hex()
 
-    Merges (headless Chrome harness, compare/regen_merge.mjs, using the app's
-    own mergeBurst/writeDNG): spatial & frequency at each --nr value, plus
-    sr2x/lkr2x at NR 13 and 23 (unless --skip-sr-lkr).
-    Develop: darktable-cli EXR export (float display-referred codes — the
-    CLI's TIFF/PNG exports are 8-bit only) with templates/bayer_clean.xmp for
-    Bayer DNGs + the reference NEF and templates/linear_clean.xmp for linear
-    DNGs (both templates carry this scene's crop)."""
+    def repl(m):
+        return re.sub(r'darktable:params="[^"]*"',
+                      f'darktable:params="{hexnew}"', m.group(0))
+
+    s2, n = re.subn(r'<rdf:li[^>]*darktable:operation="crop"[^>]*/>', repl, s)
+    if n != 1:
+        raise SystemExit(f"crop entry not found in template {template_path}")
+    open(dst_path, "w").write(s2)
+    return dst_path
+
+
+def cmd_regenerate(args):
+    """Re-merge every dataset's burst from scratch and re-develop everything
+    through one clean darktable chain, then run prepare + denoise.
+
+    Per dataset (see DATASETS): merges via the headless Chrome harness
+    (compare/regen_merge.mjs using the app's mergeBurst/writeDNG): spatial
+    NR23, frequency NR23, sr2x NR0, reference frame first. Develop:
+    darktable-cli EXR export (float display-referred codes — the CLI's
+    TIFF/PNG exports are 8-bit only) with the clean templates patched to the
+    dataset's crop."""
     import glob
     import subprocess
 
     burst_dir = os.path.expanduser(args.burst_dir)
-    files = sorted(glob.glob(os.path.join(burst_dir, args.pattern)))
-    names = [os.path.basename(p) for p in files]
-    if args.reference not in names:
-        raise SystemExit(f"reference {args.reference} not in burst {names}")
     workdir = args.workdir
-    dngdir = os.path.join(workdir, "dng")
-    staged = os.path.join(workdir, "staged")
-    for d in (dngdir, staged):
-        os.makedirs(d, exist_ok=True)
-    by_id = {v[0]: v for v in VARIANTS}
-
-    specs = [f"{algo}:{nr}" for algo in ("spatial", "frequency") for nr in args.nr_list]
-    sr_nrs = [] if args.skip_sr_lkr else [0, 13, 23]
-    for nr in sr_nrs:
-        specs.append(f"sr2:{nr}")
-        specs.append(f"lkr2:{nr}")
-    def _expected_dng(tok):
-        a, _, nr = tok.partition(":")
-        a = {"sr2": "sr2x", "lkr2": "lkr2x"}.get(a, a)
-        return f"regen_{a}_nr{nr or 13}.dng"
-    expected = [_expected_dng(s) for s in specs]
-    if not args.force_merges and all(
-            os.path.exists(os.path.join(dngdir, f)) for f in expected):
-        print(f"merges already present in {dngdir} (skipping; --force-merges to redo)")
-    else:
-        repo_root = os.path.dirname(HERE)
-        cmd = ["node", os.path.join(HERE, "regen_merge.mjs"),
-               "--dir", burst_dir, "--names", ",".join(names),
-               "--ref", args.reference, "--spec", ",".join(specs),
-               "--out", dngdir, "--tile", str(args.tile), "--search", str(args.search)]
-        print("merging:", " ".join(cmd))
-        subprocess.run(cmd, cwd=repo_root, check=True)
-
-    # (label, input, template, staged _01 filename)
-    jobs = [("reference", os.path.join(burst_dir, args.reference),
-             os.path.join(HERE, "templates", "bayer_clean.xmp"),
-             by_id["reference"][5])]
-    for algo in ("spatial", "frequency"):
-        for nr in args.nr_list:
-            vid = f"{algo}-nr{nr}"
-            jobs.append((vid, os.path.join(dngdir, f"regen_{algo}_nr{nr}.dng"),
-                         os.path.join(HERE, "templates", "bayer_clean.xmp"),
-                         by_id[vid][5]))
-    linear_tmpl = os.path.join(HERE, "templates", "linear_clean.xmp")
-    for nr in sr_nrs:
-        jobs.append((f"sr2x-nr{nr}", os.path.join(dngdir, f"regen_sr2x_nr{nr}.dng"),
-                     linear_tmpl, by_id[f"sr2x-nr{nr}"][5]))
-        jobs.append((f"lkr2x-nr{nr}", os.path.join(dngdir, f"regen_lkr2x_nr{nr}.dng"),
-                     linear_tmpl, by_id[f"lkr2x-nr{nr}"][5]))
-
+    os.makedirs(workdir, exist_ok=True)
     dt = _find_darktable_cli()
-    cfgdir, cachedir = os.path.join(workdir, "dtconfig"), os.path.join(workdir, "dtcache")
+    cfgdir = os.path.join(workdir, "dtconfig")
+    cachedir = os.path.join(workdir, "dtcache")
     os.makedirs(cfgdir, exist_ok=True)
     os.makedirs(cachedir, exist_ok=True)
-    for label, inp, tmpl, staged_name in jobs:
-        if not os.path.exists(inp):
-            raise SystemExit(f"missing input for {label}: {inp}")
-        outdir = os.path.join(workdir, "exr", label)
-        os.makedirs(outdir, exist_ok=True)
-        for stale in glob.glob(os.path.join(outdir, "*.exr")):
-            os.remove(stale)  # darktable would otherwise suffix-collide (_01)
-        print(f"developing {label}: {os.path.basename(inp)} + {os.path.basename(tmpl)}")
-        subprocess.run([dt, inp, tmpl, outdir, "--out-ext", "exr", "--hq", "true",
-                        "--core", "--library", ":memory:",
-                        "--configdir", cfgdir, "--cachedir", cachedir],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-        exrs = sorted(glob.glob(os.path.join(outdir, "*.exr")))
-        if len(exrs) != 1:
-            raise SystemExit(f"{label}: expected one EXR in {outdir}, got {exrs}")
-        im = cv2.imread(exrs[0], cv2.IMREAD_UNCHANGED)
-        if im is None:
-            raise SystemExit(f"{label}: cv2 could not read {exrs[0]} "
-                             "(needs OPENCV_IO_ENABLE_OPENEXR=1, set at import)")
-        rgb = np.clip(im[:, :, ::-1].astype(np.float64), 0, 1)
-        # Templates crop to the whole-owl rect: ~1461x2403 @1x, ~2922x4806 @2x
-        # (darktable rounds fraction*dimension per axis, ±1px at 2x).
-        exp = (4806, 2922) if rgb.shape[1] > 2000 else (2403, 1461)
-        if abs(rgb.shape[0] - exp[0]) > 2 or abs(rgb.shape[1] - exp[1]) > 2:
-            raise SystemExit(f"{label}: unexpected developed size {rgb.shape} "
-                             "(template crop mismatch?)")
-        write_tiff16_rgb(os.path.join(staged, staged_name), rgb)
-        print(f"  staged {staged_name} {rgb.shape[1]}x{rgb.shape[0]}")
+    specs = ["spatial:23", "frequency:23", "sr2:0"]
+    expected = ["regen_spatial_nr23.dng", "regen_frequency_nr23.dng",
+                "regen_sr2x_nr0.dng"]
 
-    args.src = staged
+    for ds in DATASETS:
+        if args.datasets and ds["id"] not in args.datasets:
+            continue
+        names = ds["frames"]
+        missing = [n for n in names
+                   if not os.path.exists(os.path.join(burst_dir, n))]
+        if missing:
+            raise SystemExit(f"{ds['id']}: missing burst frames {missing[:5]} "
+                             f"({len(missing)} of {len(names)}) in {burst_dir}")
+        dngdir = os.path.join(workdir, ds["id"], "dng")
+        staged = os.path.join(workdir, ds["id"], "staged")
+        os.makedirs(dngdir, exist_ok=True)
+        os.makedirs(staged, exist_ok=True)
+        if not args.force_merges and all(
+                os.path.exists(os.path.join(dngdir, f)) for f in expected):
+            print(f"[{ds['id']}] merges already present in {dngdir} (skipping)")
+        else:
+            cmd = ["node", os.path.join(HERE, "regen_merge.mjs"),
+                   "--dir", burst_dir, "--names", ",".join(names),
+                   "--ref", ds["ref"], "--spec", ",".join(specs),
+                   "--out", dngdir, "--tile", str(args.tile),
+                   "--search", str(args.search)]
+            print(f"[{ds['id']}] merging {len(names)} frames:", " ".join(cmd))
+            subprocess.run(cmd, cwd=os.path.dirname(HERE), check=True)
+
+        tmpl_b = _patched_template(
+            os.path.join(HERE, "templates", "bayer_clean.xmp"), ds["crop"],
+            os.path.join(workdir, ds["id"], "template_bayer.xmp"))
+        tmpl_l = _patched_template(
+            os.path.join(HERE, "templates", "linear_clean.xmp"), ds["crop"],
+            os.path.join(workdir, ds["id"], "template_linear.xmp"))
+        byv = {v[0]: v for v in ds["variants"]}
+        jobs = [
+            ("reference", os.path.join(burst_dir, ds["ref"]), tmpl_b,
+             byv["reference"][5], 1),
+            ("spatial-nr23", os.path.join(dngdir, "regen_spatial_nr23.dng"),
+             tmpl_b, byv["spatial-nr23"][5], 1),
+            ("frequency-nr23", os.path.join(dngdir, "regen_frequency_nr23.dng"),
+             tmpl_b, byv["frequency-nr23"][5], 1),
+            ("sr2x-nr0", os.path.join(dngdir, "regen_sr2x_nr0.dng"),
+             tmpl_l, byv["sr2x-nr0"][5], 2),
+        ]
+        x0, y0, x1, y1 = ds["crop"]
+        for label, inp, tmpl, staged_name, scale in jobs:
+            if not os.path.exists(inp):
+                raise SystemExit(f"missing input for {ds['id']}/{label}: {inp}")
+            outdir = os.path.join(workdir, ds["id"], "exr", label)
+            os.makedirs(outdir, exist_ok=True)
+            for stale in glob.glob(os.path.join(outdir, "*.exr")):
+                os.remove(stale)
+            print(f"[{ds['id']}] developing {label}: {os.path.basename(inp)}")
+            subprocess.run([dt, inp, tmpl, outdir, "--out-ext", "exr",
+                            "--hq", "true", "--core", "--library", ":memory:",
+                            "--configdir", cfgdir, "--cachedir", cachedir],
+                           check=True, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.STDOUT)
+            exrs = sorted(glob.glob(os.path.join(outdir, "*.exr")))
+            if len(exrs) != 1:
+                raise SystemExit(f"{label}: expected one EXR in {outdir}, got {exrs}")
+            im = cv2.imread(exrs[0], cv2.IMREAD_UNCHANGED)
+            if im is None:
+                raise SystemExit(f"{label}: cv2 could not read {exrs[0]} "
+                                 "(needs OPENCV_IO_ENABLE_OPENEXR=1, set at import)")
+            rgb = np.clip(im[:, :, ::-1].astype(np.float64), 0, 1)
+            exp_w = round((x1 - x0) * 6064 * scale)
+            exp_h = round((y1 - y0) * 4040 * scale)
+            if abs(rgb.shape[1] - exp_w) > 3 or abs(rgb.shape[0] - exp_h) > 3:
+                raise SystemExit(
+                    f"{label}: unexpected developed size {rgb.shape} "
+                    f"(expected ~{exp_w}x{exp_h}; template crop mismatch?)")
+            write_tiff16_rgb(os.path.join(staged, staged_name), rgb)
+            print(f"  staged {staged_name} {rgb.shape[1]}x{rgb.shape[0]}")
+
+    args.src = workdir
     cmd_prepare(args)
     if not args.skip_scunet:
         cmd_denoise(args, list(DENOISE_MODELS))
     print(f"regenerate done (workdir {workdir})")
+
 
 
 def cmd_web(args):
@@ -757,42 +814,49 @@ def cmd_web(args):
     webdir = os.path.join(HERE, "web")
     os.makedirs(os.path.join(webdir, "thumb"), exist_ok=True)
     total = 0
-    web_variants = []
-    for v in man.get("variants", []):
-        nv = dict(v)
-        for field in ("png", "scunet_png", "nafnet_png", "restormer_png"):
-            src_name = v.get(field)
-            if not src_name:
-                continue
-            src = os.path.join(args.out, src_name)
-            if not os.path.exists(src):
-                print(f"  skip {field} (missing {src})")
-                nv[field] = None
-                continue
-            im = cv2.imread(src, cv2.IMREAD_UNCHANGED)
-            if im is None:
-                raise SystemExit(f"could not read {src}")
-            rgb = im[:, :, ::-1]
-            arr8 = np.round(rgb.astype(np.float32) / 257).clip(0, 255).astype(np.uint8) \
-                if rgb.dtype == np.uint16 else rgb
-            stem = src_name[:-4] if src_name.endswith(".png") else os.path.splitext(src_name)[0]
-            dst_name = stem + ".avif"
-            dst = os.path.join(webdir, dst_name)
-            Image.fromarray(arr8).save(dst, quality=args.avif_quality, speed=4)
-            total += os.path.getsize(dst)
-            nv[field] = dst_name
-        for f in ("scunet_tif", "nafnet_tif", "restormer_tif"):
-            if f in nv:
-                nv[f] = None
-        thumb_src = os.path.join(args.out, v.get("thumb") or "")
-        if v.get("thumb") and os.path.exists(thumb_src):
-            shutil.copyfile(thumb_src, os.path.join(webdir, v["thumb"]))
-        web_variants.append(nv)
-    webman = {**man, "variants": web_variants}
+    count = 0
+    web_datasets = []
+    for ds in _manifest_datasets(man):
+        web_variants = []
+        for v in ds.get("variants", []):
+            nv = dict(v)
+            for field in ("png", "scunet_png", "nafnet_png", "restormer_png"):
+                src_name = v.get(field)
+                if not src_name:
+                    continue
+                src = os.path.join(args.out, src_name)
+                if not os.path.exists(src):
+                    print(f"  skip {field} (missing {src})")
+                    nv[field] = None
+                    continue
+                im = cv2.imread(src, cv2.IMREAD_UNCHANGED)
+                if im is None:
+                    raise SystemExit(f"could not read {src}")
+                rgb = im[:, :, ::-1]
+                arr8 = np.round(rgb.astype(np.float32) / 257).clip(0, 255).astype(np.uint8) \
+                    if rgb.dtype == np.uint16 else rgb
+                stem = src_name[:-4] if src_name.endswith(".png") else os.path.splitext(src_name)[0]
+                dst_name = stem + ".avif"
+                dst = os.path.join(webdir, dst_name)
+                Image.fromarray(arr8).save(dst, quality=args.avif_quality, speed=4)
+                total += os.path.getsize(dst)
+                nv[field] = dst_name
+            for f in ("scunet_tif", "nafnet_tif", "restormer_tif"):
+                if f in nv:
+                    nv[f] = None
+            thumb_src = os.path.join(args.out, v.get("thumb") or "")
+            if v.get("thumb") and os.path.exists(thumb_src):
+                shutil.copyfile(thumb_src, os.path.join(webdir, v["thumb"]))
+            web_variants.append(nv)
+            count += 1
+        web_datasets.append({**ds, "variants": web_variants})
+    webman = {**man, "datasets": web_datasets,
+              "scene": web_datasets[0]["scene"], "variants": web_datasets[0]["variants"]}
     with open(os.path.join(webdir, "manifest.json"), "w") as f:
         json.dump(webman, f, indent=1)
-    print(f"web assets: {len(web_variants)} variants, {total / 1e6:.1f} MB AVIF "
+    print(f"web assets: {count} variants, {total / 1e6:.1f} MB AVIF "
           f"(q{args.avif_quality}) in {webdir}")
+
 
 
 def main():
@@ -806,14 +870,11 @@ def main():
     ap.add_argument("--only", default=None,
                     help="comma-separated variant ids (scunet only)")
     ap.add_argument("--burst-dir", default="~/Downloads")
-    ap.add_argument("--pattern", default="DSC_033*.NEF")
-    ap.add_argument("--reference", default="DSC_0331.NEF")
-    ap.add_argument("--nr", dest="nr", default="0,13,23",
-                    help="comma-separated NR values to merge (regenerate)")
+    ap.add_argument("--datasets", default=None,
+                    help="comma-separated dataset ids to regenerate "
+                         "(owl-10,owlet-10,owlet-79; default all)")
     ap.add_argument("--tile", type=int, default=32)
     ap.add_argument("--search", type=int, default=64)
-    ap.add_argument("--skip-sr-lkr", action="store_true",
-                    help="skip re-merging sr2x/lkr2x at NR 13/23")
     ap.add_argument("--force-merges", action="store_true",
                     help="re-merge even if the DNGs already exist in the workdir")
     ap.add_argument("--workdir", default=os.path.join(HERE, "regen"))
@@ -821,14 +882,15 @@ def main():
                     action="store_true")
     ap.add_argument("--models", default=None,
                     help="comma-separated denoise models "
-                         "(scunet,nafnet,restormer); denoise/all default to all")
+                         "(scunet,nafnet,restormer); denoise/all default to restormer")
     ap.add_argument("--resume", action="store_true",
                     help="skip variant/model combos already present in the manifest")
     ap.add_argument("--avif-quality", type=int, default=72)
     ap.add_argument("--nafnet-model", default=DEFAULT_NAFNET_MODEL)
     ap.add_argument("--restormer-model", default=DEFAULT_RESTORMER_MODEL)
     args = ap.parse_args()
-    args.nr_list = [int(x) for x in str(args.nr).split(",") if x.strip() != ""]
+    args.datasets = {d.strip() for d in str(args.datasets).split(",") if d.strip()} \
+        if args.datasets else None
     args.model_list = [m.strip() for m in str(args.models).split(",") if m.strip()] \
         if args.models else None
     if args.cmd == "web":

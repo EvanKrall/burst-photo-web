@@ -68,6 +68,22 @@
   .wrap.fit { touch-action: pan-y pan-x; }
   .holder { position: relative; margin: auto; flex-shrink: 0; background: #000; }
   .holder img.layer { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; user-select: none; -webkit-user-drag: none; }
+  .holder img.nnlayer { opacity: 0; }
+  .nnlabwrap { position: relative; display: inline-flex; align-items: center; gap: 4px; }
+  .infobtn {
+    width: 20px; height: 20px; border-radius: 50%; padding: 0; flex: none;
+    font-size: 0.72rem; font-weight: 700; font-style: italic; line-height: 1; cursor: pointer;
+  }
+  #nnInfoPop {
+    position: absolute; top: calc(100% + 8px); left: 0; width: 280px; z-index: 20;
+    background: #161b22; border: 1px solid #2b333d; border-radius: 8px; padding: 8px 10px;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.5); font-size: 0.72rem; line-height: 1.5; color: #d8dde4;
+    font-weight: 400; letter-spacing: normal; text-transform: none; white-space: normal;
+  }
+  #nnIntensity { width: 90px; accent-color: #4a9eff; }
+  #nnIntensityVal { font-size: 0.72rem; color: #8a929c; min-width: 34px; }
+  #datasetSelWrap { margin-top: 2px; }
+  #datasetSel { width: 100%; box-sizing: border-box; }
   .holder.pix img.layer { image-rendering: pixelated; }
   .chip {
     position: absolute; font-size: 0.72rem; font-weight: 600; color: #fff;
@@ -123,12 +139,9 @@
 <div id="app">
   <aside id="sidebar">
     <h1>Merge comparison</h1>
-    <p class="sub">DSC_0331 crop — one frame, HDR+ spatial &amp; frequency merges,
-      LK-Reloaded and Wronski super-res, each ± SCUNet denoise. All variants share one
-      scene-locked zoom/scroll viewport. Sources: the sRGB <code>_01</code> TIFF exports
-      (the plain exports are PQ P3 — same image, see README). Colours are LUT-matched to
-      Spatial · NR 23 so only detail/noise differ (sr2x's export had a stacked
-      darktable history — filmic ×3 — see README).</p>
+    <div id="datasetSelWrap">
+      <select id="datasetSel" title="Dataset (burst + frame count)"></select>
+    </div>
     <div id="variantList"></div>
     <div id="help">
       <b>Zoom/pan (same as the inspector):</b> wheel zooms at the cursor, trackpad pinch zooms,
@@ -150,24 +163,27 @@
         <button id="swapBtn" title="Swap A and B">⇄</button>
         <span class="lab">B</span><select id="selB"></select>
       </span>
-      <span class="ctl"><span class="lab">Additional neural denoise:</span>
-        <span class="seg" id="nnSeg" title="Apply a neural denoise model on every variant">
-          <button data-nn="off" class="active">Off</button><button data-nn="scunet">SCUNet</button><button data-nn="nafnet">NAFNet</button><button data-nn="restormer">Restormer</button>
+      <span class="ctl"><span class="nnlabwrap"><span class="lab">Additional neural denoise:</span><button id="nnInfoBtn" class="infobtn" title="About Additional neural denoise" aria-label="About Additional neural denoise">i</button><span id="nnInfoPop" hidden>Burst Photo Web does not perform neural denoising. With this setting enabled, we show the output of a neural denoise model (Restormer) applied to the selected image.</span></span>
+        <span class="seg" id="nnSeg" title="Additional neural denoise (Restormer) on every variant">
+          <button data-nn="off" class="active">Off</button><button data-nn="on">On</button>
         </span>
+        <input type="range" id="nnIntensity" min="0" max="100" step="1" value="100" title="Denoise intensity (opacity of the Restormer layer over the base image)">
+        <span id="nnIntensityVal">100%</span>
       </span>
       <button id="blinkBtn" class="tbtn" title="Hold to temporarily show the NN-denoised version of what is on screen (Space)">Hold: NN</button>
       <button id="fitBtn" title="Fit whole scene (0)">Fit</button>
       <button id="zoom100Btn" title="One scene pixel per display pixel">100%</button>
       <label class="ctl" title="Mouse wheel over the image zooms it (trackpad pinch always zooms)"><input type="checkbox" id="scrollToZoom" checked> Scroll wheel zooms</label>
-      <span id="statusText"></span>
     </div>
 
     <div id="viewerHost">
       <section id="singleView" class="view">
         <div class="wrap" id="wrap">
           <div class="holder" id="holder">
-            <img class="layer" id="imgB" alt="" draggable="false">
-            <img class="layer" id="imgA" alt="" draggable="false">
+            <img class="layer" id="imgB" alt="" draggable="false" style="z-index:1">
+            <img class="layer nnlayer" id="imgBnn" alt="" draggable="false" style="z-index:2">
+            <img class="layer" id="imgA" alt="" draggable="false" style="z-index:3">
+            <img class="layer nnlayer" id="imgAnn" alt="" draggable="false" style="z-index:4">
             <div id="divider" hidden><div id="dividerHandle">⇔</div></div>
           </div>
         </div>
@@ -191,18 +207,19 @@ const $ = (id) => document.getElementById(id);
 const LS = (k, v) => { try { return v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v); } catch { return null; } };
 
 const state = {
-  variants: [],            // from img/manifest.json (+ fallback)
+  datasets: [],            // [{id,label,scene,variants}] from manifest
+  datasetId: LS("cmp.dataset") || "owl-10",
+  variants: [],            // current dataset's variants (synced by applyDataset)
+  scene: null,             // current dataset's scene dims
   mode: LS("cmp.mode") || "single",
   selected: LS("cmp.selected") || "spatial-nr23",
   splitA: LS("cmp.splitA") || "spatial-nr23",
   splitB: LS("cmp.splitB") || "sr2x-nr23",
   divider: 0.5,
-  // Additional neural denoise model: off | scunet | nafnet | restormer
-  // (migrates the old cmp.nnOn binary toggle to scunet)
-  nnModel: ["off", "scunet", "nafnet", "restormer"].includes(LS("cmp.nnModel"))
-    ? LS("cmp.nnModel") : (LS("cmp.nnOn") === "1" ? "scunet" : "off"),
-  nnLastModel: ["scunet", "nafnet", "restormer"].includes(LS("cmp.nnLastModel"))
-    ? LS("cmp.nnLastModel") : "scunet",
+  // Additional neural denoise (Restormer): on/off + intensity (opacity %).
+  // Migrates the old cmp.nnModel/cmp.nnOn toggles: on iff either was on.
+  nnOn: LS("cmp.nnModel") ? LS("cmp.nnModel") !== "off" : LS("cmp.nnOn") === "1",
+  nnIntensity: clamp(parseInt(LS("cmp.nnIntensity") || "100", 10) || 100, 0, 100),
   blink: false,            // hold-to-flash NN version
   scrollToZoom: LS("cmp.scrollToZoom") !== "0",
   // shared viewport: zoom relative to scene fit (inspector zoom: 1 = fit),
@@ -213,13 +230,11 @@ const state = {
 try { const c = JSON.parse(LS("cmp.center") || "null"); if (c) state.center = c; } catch {}
 
 const byId = (id) => state.variants.find((v) => v.id === id);
-const NN_LABELS = { scunet: "SCUNet", nafnet: "NAFNet", restormer: "Restormer" };
-const hasNN = (v, model) => !!(v && model && v[`${model}_png`]);
-/* Blink (hold) previews the selected model, or SCUNet when Off is selected. */
-const effectiveModel = () => state.blink
-  ? (state.nnModel !== "off" ? state.nnModel : "scunet") : state.nnModel;
-const nnActive = (v) => effectiveModel() !== "off" && hasNN(v, effectiveModel());
-const srcFor = (v) => `img/${nnActive(v) ? v[`${effectiveModel()}_png`] : v.png}`;
+const hasNN = (v) => !!(v && v.restormer_png);
+/* Restormer layer opacity: blink (hold) flashes full strength; otherwise
+   the toggle + intensity slider govern. */
+const nnOpacity = () => state.blink ? 1 : (state.nnOn ? state.nnIntensity / 100 : 0);
+const nnActive = (v) => nnOpacity() > 0 && hasNN(v);
 const scene = () => state.scene || { width: 1461, height: 2403 };
 
 /* Fallback variant list (used only if img/manifest.json is missing). */
@@ -227,26 +242,19 @@ function fallbackManifest() {
   const mk = (id, label, group, scale, w, h) => ({
     id, label, group, scale, width: w, height: h,
     png: `${id}.png`, thumb: `thumb/${id}.jpg`,
-    scunet_png: null, scunet_tif: null, scunet_stats: null,
+    restormer_png: null, restormer_tif: null, restormer_stats: null,
     source_file: "", source_profile: "",
   });
+  const owl = [
+    mk("reference", "Reference frame", "Single frame", 1, 1461, 2403),
+    mk("spatial-nr23", "Spatial · NR 23", "HDR+ spatial merge", 1, 1461, 2403),
+    mk("frequency-nr23", "Frequency · NR 23", "HDR+ frequency merge", 1, 1461, 2403),
+    mk("sr2x-nr0", "Super-res 2× (Wronski) · NR 0", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
+  ];
   return {
+    datasets: [{ id: "owl-10", label: "Owl (10 frames × ISO 25600)", scene: { width: 1461, height: 2403 }, variants: owl }],
     scene: { width: 1461, height: 2403 },
-    variants: [
-      mk("reference", "Reference frame", "Single frame", 1, 1461, 2403),
-      mk("spatial-nr0", "Spatial · NR 0", "HDR+ spatial merge", 1, 1461, 2403),
-      mk("spatial-nr13", "Spatial · NR 13", "HDR+ spatial merge", 1, 1461, 2403),
-      mk("spatial-nr23", "Spatial · NR 23", "HDR+ spatial merge", 1, 1461, 2403),
-      mk("frequency-nr0", "Frequency · NR 0", "HDR+ frequency merge", 1, 1461, 2403),
-      mk("frequency-nr13", "Frequency · NR 13", "HDR+ frequency merge", 1, 1461, 2403),
-      mk("frequency-nr23", "Frequency · NR 23", "HDR+ frequency merge", 1, 1461, 2403),
-      mk("lkr2x-nr0", "LK-Reloaded 2× · NR 0", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
-      mk("lkr2x-nr13", "LK-Reloaded 2× · NR 13", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
-      mk("lkr2x-nr23", "LK-Reloaded 2× · NR 23", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
-      mk("sr2x-nr0", "Super-res 2× (Wronski) · NR 0", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
-      mk("sr2x-nr13", "Super-res 2× (Wronski) · NR 13", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
-      mk("sr2x-nr23", "Super-res 2× (Wronski) · NR 23", "Super-resolution / reconstruction 2×", 2, 2922, 4807),
-    ],
+    variants: owl,
   };
 }
 
@@ -262,7 +270,7 @@ let syncing = false; // grid viewport propagation guard
 
 class Pane {
   constructor(wrap, holder, imgs, opts = {}) {
-    this.wrap = wrap; this.holder = holder; this.imgs = imgs; // imgs: [{el, srcW}]
+    this.wrap = wrap; this.holder = holder; this.imgs = imgs; // layers: [{base, nn, srcW}] (base + Restormer overlay)
     this.onView = opts.onView || null;      // (pane) => grid sync propagation
     this.onZoomBadge = opts.onZoomBadge || null;
     this.ac = new AbortController();
@@ -296,9 +304,11 @@ class Pane {
   /* inspector rule: pixelated once CSS px per bitmap (source) px exceeds 2 */
   updatePixelated() {
     const w = this.holder.clientWidth;
-    for (const { el, srcW } of this.imgs) {
-      if (!srcW || !w) continue;
-      el.style.imageRendering = (w / srcW > 2) ? "pixelated" : "auto";
+    for (const layer of this.imgs) {
+      if (!layer.srcW || !w) continue;
+      const rendering = (w / layer.srcW > 2) ? "pixelated" : "auto";
+      layer.base.style.imageRendering = rendering;
+      if (layer.nn) layer.nn.style.imageRendering = rendering;
     }
   }
   centerFractions() {
@@ -570,46 +580,60 @@ const els = {};
 let singlePane = null, gridPanes = [];
 let imgLoading = 0;
 
-function setImg(layer, variant) {
-  if (!variant) return;
-  const src = srcFor(variant);
-  if (layer.el.dataset.src === src) return;
-  layer.el.dataset.src = src;
-  layer.srcW = variant.width;
-  layer.el.alt = variant.label;
-  imgLoading++;
-  $("spinner").hidden = false;
-  layer.el.onload = () => { if (--imgLoading <= 0) { imgLoading = 0; $("spinner").hidden = true; } };
-  layer.el.onerror = () => {
-    imgLoading = Math.max(0, imgLoading - 1);
-    if (!imgLoading) $("spinner").hidden = true;
-    els.status.textContent = `failed to load ${src} (run make_assets.py?)`;
-  };
-  layer.el.src = src;
-  layer.el.style.imageRendering = "auto";
+function setImgEl(el, src, variant, { silent = false } = {}) {
+  if (!src) { el.style.display = "none"; return; }
+  el.style.display = "";
+  if (el.dataset.src === src) return;
+  el.dataset.src = src;
+  el.alt = variant.label;
+  if (!silent) {
+    imgLoading++;
+    $("spinner").hidden = false;
+    el.onload = () => { if (--imgLoading <= 0) { imgLoading = 0; $("spinner").hidden = true; } };
+    el.onerror = () => {
+      imgLoading = Math.max(0, imgLoading - 1);
+      if (!imgLoading) $("spinner").hidden = true;
+      console.warn(`failed to load ${src} (run make_assets.py?)`);
+    };
+  } else {
+    el.onerror = () => { el.style.display = "none"; };
+  }
+  el.src = src;
+  el.style.imageRendering = "auto";
+}
+
+/* One viewer layer = base image + Restormer overlay (opacity-blended). */
+function setLayer(pair, variant) {
+  if (!variant || !pair) return;
+  pair.srcW = variant.width;
+  setImgEl(pair.base, `img/${variant.png}`, variant);
+  setImgEl(pair.nn, variant.restormer_png ? `img/${variant.restormer_png}` : null, variant, { silent: true });
+}
+
+function applyNNOpacity() {
+  const o = nnOpacity();
+  document.querySelectorAll(".nnlayer").forEach((el) => { el.style.opacity = o; });
 }
 
 function refreshSingleLayers() {
   const a = byId(state.splitA), b = byId(state.splitB), sel = byId(state.selected);
   const divider = $("divider");
   if (state.mode === "split") {
-    // bottom layer (imgB) = B, top layer (imgA) = A clipped left of the divider
-    setImg(singlePane.imgs[0], b);
-    setImg(singlePane.imgs[1], a);
-    singlePane.imgs[0].el.style.visibility = "";
-    singlePane.imgs[0].el.style.zIndex = "1";
-    singlePane.imgs[1].el.style.zIndex = "2";
+    // bottom pair (imgB) = B, top pair (imgA+imgAnn) = A clipped left of the divider
+    setLayer(singlePane.imgs[0], b);
+    setLayer(singlePane.imgs[1], a);
+    for (const el of [singlePane.imgs[0].base, singlePane.imgs[0].nn]) el.style.visibility = "";
     divider.hidden = false;
     applyDivider();
     $("chipA").hidden = false; $("chipB").hidden = false;
-    $("chipA").textContent = `A · ${a?.label || ""}${nnActive(a) ? ` · ${NN_LABELS[effectiveModel()]}` : ""}`;
-    $("chipB").textContent = `B · ${b?.label || ""}${nnActive(b) ? ` · ${NN_LABELS[effectiveModel()]}` : ""}`;
+    $("chipA").textContent = `A · ${a?.label || ""}${nnActive(a) ? " · Restormer" : ""}`;
+    $("chipB").textContent = `B · ${b?.label || ""}${nnActive(b) ? " · Restormer" : ""}`;
   } else {
-    // single: top layer (imgA) shows the selection, bottom layer hidden
-    setImg(singlePane.imgs[1], sel);
-    singlePane.imgs[0].el.style.visibility = "hidden";
-    singlePane.imgs[1].el.style.zIndex = "1";
+    // single: top pair (imgA+imgAnn) shows the selection, bottom pair hidden
+    setLayer(singlePane.imgs[1], sel);
+    for (const el of [singlePane.imgs[0].base, singlePane.imgs[0].nn]) el.style.visibility = "hidden";
     $("imgA").style.clipPath = "";
+    $("imgAnn").style.clipPath = "";
     divider.hidden = true;
     $("chipA").hidden = $("chipB").hidden = true;
   }
@@ -620,26 +644,20 @@ function refreshSingleLayers() {
 
 function applyDivider() {
   $("divider").style.left = `calc(${state.divider * 100}% - 1px)`;
-  $("imgA").style.clipPath = `inset(0 ${(1 - state.divider) * 100}% 0 0)`;
+  const clip = `inset(0 ${(1 - state.divider) * 100}% 0 0)`;
+  $("imgA").style.clipPath = clip;
+  $("imgAnn").style.clipPath = clip;
 }
 
 function refreshGridLayers() {
-  for (const gp of gridPanes) {
-    const v = gp.variant;
-    const src = srcFor(v);
-    if (gp.img.el.dataset.src !== src) {
-      gp.img.el.dataset.src = src;
-      gp.img.srcW = v.width;
-      gp.img.el.alt = v.label;
-      gp.img.el.src = src;
-    }
-  }
+  for (const gp of gridPanes) setLayer(gp.pair, gp.variant);
   for (const gp of gridPanes) gp.pane.updatePixelated();
 }
 
 function refreshLayers() {
   if (state.mode === "grid") refreshGridLayers();
   else refreshSingleLayers();
+  applyNNOpacity();
 }
 
 function updateBadge(pane, prospectiveZoom) {
@@ -652,13 +670,12 @@ function updateBadge(pane, prospectiveZoom) {
 
 function variantInfoHTML(v) {
   if (!v) return "";
-  const effM = effectiveModel();
   // No per-model stats segment: it made the bar wrap to two lines on some
   // variants, resizing the viewer on switch. Stats live in the manifest.
   const cm = v.color_match;
   const cmMax = cm?.max_deviation_linear ? Math.max(...cm.max_deviation_linear) : 0;
   const bits = [
-    `<span class="infoname">${v.label}${nnActive(v) ? ` · ${NN_LABELS[effM]}` : ""}</span>`,
+    `<span class="infoname">${v.label}${nnActive(v) ? " · Restormer" : ""}</span>`,
     `<code>${v.width}×${v.height}</code>`,
     v.source_file ? `<code>${v.source_file}</code> [${v.source_profile || "?"}]` : "",
     cmMax > 0.01 ? `colour-matched to ${cm.anchor} (LUT max Δ ${cmMax.toFixed(3)} linear)` : "",
@@ -674,14 +691,6 @@ function updateInfoBar() {
       ? [`<span class="infoname">Grid</span> &nbsp;·&nbsp; all ${state.variants.length} variants, synced viewport — zoom/pan in any pane moves them all.`]
       : [variantInfoHTML(byId(state.selected))];
   bar.innerHTML = rows.map((h) => `<div class="inforow">${h}</div>`).join("");
-  // per-source magnification for the lead variant
-  const lead = state.mode === "split" ? byId(state.splitA) : byId(state.selected);
-  if (lead && singlePane && state.mode !== "grid") {
-    const m = singlePane.magnification() / lead.scale;
-    els.status.textContent = `${lead.label}: ${m.toFixed(m < 1 ? 2 : 1)}× per source px`;
-  } else if (state.mode === "grid") {
-    els.status.textContent = "synced grid";
-  }
 }
 
 /* ---------- sidebar ---------- */
@@ -730,13 +739,37 @@ function refreshRowStates() {
     row.classList.toggle("isB", state.mode === "split" && id === state.splitB);
   });
   document.querySelectorAll("#nnSeg button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.nn === state.nnModel);
+    b.classList.toggle("active", (b.dataset.nn === "on") === state.nnOn);
   });
 }
 
 function persistNN() {
-  LS("cmp.nnModel", state.nnModel);
-  LS("cmp.nnLastModel", state.nnLastModel);
+  LS("cmp.nnOn", state.nnOn ? "1" : "0");
+  LS("cmp.nnIntensity", String(state.nnIntensity));
+}
+
+/* ---------- datasets ---------- */
+function applyDataset(dsId, { resetView = true } = {}) {
+  const ds = state.datasets.find((d) => d.id === dsId) || state.datasets[0];
+  if (!ds) return;
+  state.datasetId = ds.id;
+  LS("cmp.dataset", ds.id);
+  state.variants = ds.variants;
+  state.scene = ds.scene;
+  $("datasetSel").value = ds.id;
+  if (!byId(state.selected)) state.selected = state.variants[0]?.id;
+  if (!byId(state.splitA)) state.splitA = state.selected;
+  if (!byId(state.splitB)) state.splitB = byId("sr2x-nr0")?.id || state.variants.find((v) => v.id !== state.splitA)?.id || state.splitA;
+  if (resetView) {
+    state.zoom = 1;
+    state.center = { x: 0.5, y: 0.5 };
+    LS("cmp.zoom", "1");
+    LS("cmp.center", JSON.stringify(state.center));
+  }
+  buildSidebar();
+  fillSplitSelects();
+  if (state.mode === "grid") setMode("grid");
+  else refreshLayers();
 }
 
 function syncSplitSelects() {
@@ -770,17 +803,17 @@ function buildGrid() {
         <span class="pname">${v.label}</span>
         <span class="pdims">${v.width}×${v.height}</span>
       </div>
-      <div class="wrap"><div class="holder"><img class="layer" alt="" draggable="false" loading="lazy" decoding="async"></div></div>`;
+      <div class="wrap"><div class="holder"><img class="layer" alt="" draggable="false" loading="lazy" decoding="async"><img class="layer nnlayer" alt="" draggable="false" loading="lazy" decoding="async"></div></div>`;
     inner.appendChild(paneEl);
     const wrap = paneEl.querySelector(".wrap");
     const holder = paneEl.querySelector(".holder");
-    const img = paneEl.querySelector("img.layer");
-    const pane = new Pane(wrap, holder, [{ el: img, srcW: v.width }], {
+    const [baseImg, nnImg] = paneEl.querySelectorAll("img.layer");
+    const pane = new Pane(wrap, holder, [{ base: baseImg, nn: nnImg, srcW: v.width }], {
       onView: (src) => {
         for (const gp of gridPanes) if (gp.pane !== src) gp.pane.adoptView();
       },
     });
-    gridPanes.push({ variant: v, pane, img: pane.imgs[0] });
+    gridPanes.push({ variant: v, pane, pair: pane.imgs[0] });
   }
   // sizes settle after layout; adopt shared view in each pane
   requestAnimationFrame(() => {
@@ -841,21 +874,37 @@ function setBlink(on) {
 
 /* ---------- wiring ---------- */
 function init(manifest) {
-  state.scene = manifest.scene;
-  state.variants = manifest.variants;
+  state.datasets = (manifest.datasets && manifest.datasets.length)
+    ? manifest.datasets
+    : [{ id: "owl-10", label: "Owl (10 frames × ISO 25600)", scene: manifest.scene, variants: manifest.variants }];
+  if (!state.datasets.some((d) => d.id === state.datasetId)) state.datasetId = state.datasets[0].id;
+  const ds0 = state.datasets.find((d) => d.id === state.datasetId);
+  state.scene = ds0.scene;
+  state.variants = ds0.variants;
   if (!byId(state.selected)) state.selected = state.variants[0]?.id;
   if (!byId(state.splitA)) state.splitA = state.selected;
-  if (!byId(state.splitB)) state.splitB = byId("sr2x-nr23")?.id || state.variants.find((v) => v.id !== state.splitA)?.id || state.splitA;
+  if (!byId(state.splitB)) state.splitB = byId("sr2x-nr0")?.id || state.variants.find((v) => v.id !== state.splitA)?.id || state.splitA;
 
-  els.info = $("infoBar"); els.status = $("statusText");
+  els.info = $("infoBar");
   $("scrollToZoom").checked = state.scrollToZoom;
+
+  // dataset selector (left panel)
+  const dsSel = $("datasetSel");
+  dsSel.innerHTML = "";
+  for (const ds of state.datasets) {
+    const o = document.createElement("option");
+    o.value = ds.id; o.textContent = ds.label;
+    dsSel.appendChild(o);
+  }
+  dsSel.value = state.datasetId;
+  dsSel.addEventListener("change", (e) => applyDataset(e.target.value));
 
   buildSidebar();
   fillSplitSelects();
 
-  const imgB = { el: $("imgB"), srcW: 0 };
-  const imgA = { el: $("imgA"), srcW: 0 };
-  singlePane = new Pane($("wrap"), $("holder"), [imgB, imgA], {
+  const pairB = { base: $("imgB"), nn: $("imgBnn"), srcW: 0 };
+  const pairA = { base: $("imgA"), nn: $("imgAnn"), srcW: 0 };
+  singlePane = new Pane($("wrap"), $("holder"), [pairB, pairA], {
     onZoomBadge: (p, prospective) => updateBadge(p, prospective),
   });
 
@@ -872,12 +921,35 @@ function init(manifest) {
 
   document.querySelectorAll("#nnSeg button").forEach((b) =>
     b.addEventListener("click", () => {
-      state.nnModel = b.dataset.nn;
-      if (state.nnModel !== "off") state.nnLastModel = state.nnModel;
+      state.nnOn = b.dataset.nn === "on";
       persistNN();
       refreshLayers();
       refreshRowStates();
     }));
+
+  // denoise intensity slider (opacity of the Restormer overlay)
+  const nnSlider = $("nnIntensity"), nnVal = $("nnIntensityVal");
+  nnSlider.value = state.nnIntensity;
+  nnVal.textContent = `${state.nnIntensity}%`;
+  nnSlider.addEventListener("input", () => {
+    state.nnIntensity = Number(nnSlider.value);
+    nnVal.textContent = `${state.nnIntensity}%`;
+    if (!state.nnOn && state.nnIntensity > 0) state.nnOn = true;
+    persistNN();
+    applyNNOpacity();
+    refreshRowStates();
+    updateInfoBar();
+  });
+
+  // info (i) popover for Additional neural denoise
+  const nnPop = $("nnInfoPop");
+  $("nnInfoBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    nnPop.hidden = !nnPop.hidden;
+  });
+  document.addEventListener("click", (e) => {
+    if (!nnPop.hidden && !e.target.closest(".nnlabwrap")) nnPop.hidden = true;
+  });
 
   const blinkBtn = $("blinkBtn");
   blinkBtn.addEventListener("pointerdown", (e) => { e.preventDefault(); setBlink(true); });
@@ -943,7 +1015,7 @@ function init(manifest) {
     else if (e.key === "2") setMode("split");
     else if (e.key === "3") setMode("grid");
     else if (e.key === "n" || e.key === "N") {
-      state.nnModel = state.nnModel === "off" ? state.nnLastModel : "off";
+      state.nnOn = !state.nnOn;
       persistNN(); refreshLayers(); refreshRowStates();
     } else if (e.key === " " && tag !== "BUTTON") {
       setBlink(true); e.preventDefault();
@@ -962,7 +1034,7 @@ fetch("img/manifest.json")
   .then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.status))))
   .catch(() => fallbackManifest())
   .then(init)
-  .catch((err) => { $("statusText").textContent = `init failed: ${err.message}`; });
+  .catch((err) => { console.error(`init failed: ${err.message}`); });
 </script>
 </body>
 </html>

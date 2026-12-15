@@ -2923,13 +2923,20 @@ try {
     JSON.stringify(debugOff));
   await page.click('#inspModes button[data-mode="merged"]');
 
-  // ---- re-merge with the LK-Reloaded algorithm (2×) through the UI ----
+  // ---- re-merge with LK-Reloaded (2×) through the UI ----
+  // There is no LK-Reloaded preset in the main menu anymore; the Custom
+  // combination below is exactly the former lk2 preset (affine/local aligner
+  // seed + iterative trust + HQS merge at 2×).
   // The approach computes its own affine alignment + robust weights inside the
   // solver, so the grid-dependent inspector views (Alignment, Robustness) are
   // removed and the refinement panel is collapsed while it is selected.
   await expandPanel();
   await page.evaluate(() => { window.__inspector.setRefinePanelOpen(true); window.__inspector.setRobustPanelOpen(true); }); // open first: LKR must force both closed
-  await page.select('#mergeAlgorithm', 'lk2');
+  await page.select('#mergeAlgorithm', 'custom');
+  await page.select('#planAlign', 'pyramid+affineLocal');
+  await page.select('#planTrust', 'lkrIterative');
+  await page.select('#planMerge', 'lkr-hqs');
+  await page.select('#planZoom', '2');
   const lkrUi = await page.evaluate(() => {
     const btn = (m) => document.querySelector(`#inspModes button[data-mode="${m}"]`);
     return {

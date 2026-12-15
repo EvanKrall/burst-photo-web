@@ -142,8 +142,10 @@ function planStageWidths(nShots, algorithm = 'fast') {
 }
 
 // Merge-algorithm select value → the keys used for planning/timings/logging.
-// 'sr1' | 'sr2' | 'sr3' select the super-resolution merge at a zoom factor;
-// 'lk1' | 'lk2' select the LK-Reloaded merge at a scale factor.
+// 'sr1' | 'sr2' select the Wronski super-resolution merge at a zoom factor.
+// (LK-Reloaded and 3× SR have no main-menu presets anymore — they remain
+// available through the Custom selects; the lk/sr3 prefixes are still
+// decoded here so any stale programmatic value keeps working.)
 function algorithmSetting() {
   const value = document.getElementById('mergeAlgorithm').value;
   if (value === 'custom') return { algorithm: 'custom', zoom: Number(document.getElementById('planZoom')?.value) || 1 };

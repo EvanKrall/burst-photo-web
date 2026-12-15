@@ -82,7 +82,17 @@ try {
     document.getElementById('autoDownload').checked = false;
     document.getElementById('inspectFirst').checked = false;
     const algo = document.getElementById('mergeAlgorithm');
-    algo.value = `sr${z}`;
+    if (z === 3) {
+      // no sr3 preset in the main menu: the Custom combo is the sr3 preset
+      // (SR-LK aligner + Wronski R̂ trust + Wronski gather at 3×)
+      algo.value = 'custom';
+      document.getElementById('planAlign').value = 'pyramid+srLK';
+      document.getElementById('planTrust').value = 'srRhat';
+      document.getElementById('planMerge').value = 'sr-gather';
+      document.getElementById('planZoom').value = '3';
+    } else {
+      algo.value = `sr${z}`;
+    }
     const nrSel = document.getElementById('noiseReduction');
     nrSel.value = String(n);
   }, zoom, nr);

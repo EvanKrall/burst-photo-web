@@ -242,16 +242,17 @@ if (LS("cmp.nnB") !== null) state.nnB = LS("cmp.nnB") === "1";
 
 const byId = (id) => state.variants.find((v) => v.id === id);
 const hasNN = (v) => !!(v && v.restormer_png);
-/* Restormer layer opacity per side: split view uses per-side toggles,
+/* Effective NN on/off per side: split view uses per-side toggles,
    single/grid the global toggle. Holding Space (blink) momentarily
    *inverts* the on/off state — at the slider intensity, never forced to
    100%: NN on -> temporarily off; NN off -> temporarily on at slider %. */
-const nnOpacityFor = (side) => {
+const nnOnFor = (side) => {
   let on = state.mode === "split" && side === "A" ? state.nnA
     : state.mode === "split" && side === "B" ? state.nnB : state.nnOn;
   if (state.blink) on = !on;
-  return on ? state.nnIntensity / 100 : 0;
+  return on;
 };
+const nnOpacityFor = (side) => nnOnFor(side) ? state.nnIntensity / 100 : 0;
 const nnActive = (v, side) => nnOpacityFor(side) > 0 && hasNN(v);
 const scene = () => state.scene || { width: 1461, height: 2403 };
 
@@ -769,11 +770,13 @@ function refreshRowStates() {
     row.classList.toggle("isA", state.mode === "split" && id === state.splitA);
     row.classList.toggle("isB", state.mode === "split" && id === state.splitB);
   });
+  // toggles show the *effective* state: while Space/Hold is held (blink
+  // invert) the seg + per-side buttons flip to the inverted side
   document.querySelectorAll("#nnSeg button").forEach((b) => {
-    b.classList.toggle("active", (b.dataset.nn === "on") === state.nnOn);
+    b.classList.toggle("active", (b.dataset.nn === "on") === nnOnFor("all"));
   });
-  $("nnAbtn")?.classList.toggle("active", state.nnA);
-  $("nnBbtn")?.classList.toggle("active", state.nnB);
+  $("nnAbtn")?.classList.toggle("active", nnOnFor("A"));
+  $("nnBbtn")?.classList.toggle("active", nnOnFor("B"));
 }
 
 function persistNN() {
@@ -788,7 +791,7 @@ function setAllNN(on) {
 }
 
 /* ---------- datasets ---------- */
-function applyDataset(dsId, { resetView = true } = {}) {
+function applyDataset(dsId) {
   const ds = state.datasets.find((d) => d.id === dsId) || state.datasets[0];
   if (!ds) return;
   state.datasetId = ds.id;
@@ -799,12 +802,9 @@ function applyDataset(dsId, { resetView = true } = {}) {
   if (!byId(state.selected)) state.selected = state.variants[0]?.id;
   if (!byId(state.splitA)) state.splitA = state.selected;
   if (!byId(state.splitB)) state.splitB = byId("sr2x-nr0")?.id || state.variants.find((v) => v.id !== state.splitA)?.id || state.splitA;
-  if (resetView) {
-    state.zoom = 1;
-    state.center = { x: 0.5, y: 0.5 };
-    LS("cmp.zoom", "1");
-    LS("cmp.center", JSON.stringify(state.center));
-  }
+  // zoom + center are scene-relative (zoom 1 = fit, center = scene
+  // fraction), so they carry across datasets unchanged: refitForScene /
+  // grid rebuild re-apply them against the new scene dims below.
   buildSidebar();
   fillSplitSelects();
   if (state.mode === "grid") setMode("grid");

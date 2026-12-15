@@ -28,8 +28,8 @@
   .vrow { display: flex; align-items: center; gap: 8px; padding: 5px; border-radius: 8px; cursor: pointer; border: 1px solid transparent; }
   .vrow:hover { background: rgba(255,255,255,0.04); }
   .vrow.selected { background: rgba(74,158,255,0.18); border-color: rgba(74,158,255,0.45); }
-  .vrow.isA { box-shadow: inset 3px 0 0 #4a9eff; }
-  .vrow.isB { box-shadow: inset 3px 0 0 #ffb84a; }
+  .vrow.isA { background: rgba(74,158,255,0.18); border-color: rgba(74,158,255,0.45); }
+  .vrow.isB { background: rgba(255,140,0,0.16); border-color: rgba(255,140,0,0.55); }
   .vthumb { flex: none; width: 72px; height: 54px; border-radius: 4px; object-fit: cover; background: #181d24; border: 0.5px solid #22272e; }
   .vmeta { flex: 1; min-width: 0; line-height: 1.3; }
   .vname { font-size: 0.8rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -102,7 +102,8 @@
     color: #8a929c; font-size: 0.8rem; background: rgba(0,0,0,0.6); padding: 4px 10px;
     border-radius: 6px; pointer-events: none;
   }
-  #divider { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; z-index: 2; cursor: ew-resize; touch-action: none; }
+  #divider { position: absolute; top: 0; bottom: 0; width: 28px; margin-left: -14px; z-index: 5; cursor: ew-resize; touch-action: none; }
+  #divider::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #fff; }
   #dividerHandle {
     position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%);
     width: 26px; height: 26px; border-radius: 50%; background: rgba(0,0,0,0.65); color: #fff;
@@ -112,12 +113,13 @@
   .grabbing { cursor: grabbing !important; }
   /* ---------- grid view ---------- */
   #gridView { overflow-y: auto; overscroll-behavior: contain; padding: 10px; box-sizing: border-box; align-items: flex-start; }
-  #gridInner { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 10px; align-content: start; width: 100%; }
-  .pane { display: flex; flex-direction: column; background: #111418; border: 1px solid #22272e; border-radius: 8px; overflow: hidden; min-width: 0; }
+  /* forced 2x2 (4 variants per dataset), panes fill the available height */
+  #gridInner { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 10px; width: 100%; height: 100%; box-sizing: border-box; }
+  .pane { display: flex; flex-direction: column; background: #111418; border: 1px solid #22272e; border-radius: 8px; overflow: hidden; min-width: 0; min-height: 0; }
   .paneHead { display: flex; align-items: center; gap: 8px; padding: 5px 8px; background: #181d24; border-bottom: 1px solid #22272e; flex: none; }
   .paneHead .pname { flex: 1; min-width: 0; font-size: 0.78rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .paneHead .pdims { font-size: 0.62rem; color: #5a626b; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
-  .pane .wrap { height: 300px; flex: none; }
+  .pane .wrap { flex: 1; min-height: 0; height: auto; }
   /* ---------- info bar (fixed height: switching variants must not
      resize the viewer; rows are single-line with ellipsis) ---------- */
   #infoBar {
@@ -164,6 +166,8 @@
         <span class="lab">A</span><select id="selA"></select>
         <button id="swapBtn" title="Swap A and B">⇄</button>
         <span class="lab">B</span><select id="selB"></select>
+        <button id="nnAbtn" class="tbtn" title="Restormer overlay on the A (left) image">A NN</button>
+        <button id="nnBbtn" class="tbtn" title="Restormer overlay on the B (right) image">B NN</button>
       </span>
       <span class="ctl"><span class="nnlabwrap"><span class="lab">Additional neural denoise:</span><button id="nnInfoBtn" class="infobtn" title="About Additional neural denoise" aria-label="About Additional neural denoise">i</button><span id="nnInfoPop" hidden>Burst Photo Web does not perform neural denoising. With this setting enabled, we show the output of a neural denoise model (Restormer) applied to the selected image.</span></span>
         <span class="seg" id="nnSeg" title="Additional neural denoise (Restormer) on every variant">
@@ -183,9 +187,9 @@
         <div class="wrap" id="wrap">
           <div class="holder" id="holder">
             <img class="layer" id="imgB" alt="" draggable="false" style="z-index:1">
-            <img class="layer nnlayer" id="imgBnn" alt="" draggable="false" style="z-index:2">
+            <img class="layer nnlayer" id="imgBnn" data-side="B" alt="" draggable="false" style="z-index:2">
             <img class="layer" id="imgA" alt="" draggable="false" style="z-index:3">
-            <img class="layer nnlayer" id="imgAnn" alt="" draggable="false" style="z-index:4">
+            <img class="layer nnlayer" id="imgAnn" data-side="A" alt="" draggable="false" style="z-index:4">
             <div id="divider" hidden><div id="dividerHandle">⇔</div></div>
           </div>
         </div>
@@ -230,13 +234,23 @@ const state = {
   center: { x: 0.5, y: 0.5 },
 };
 try { const c = JSON.parse(LS("cmp.center") || "null"); if (c) state.center = c; } catch {}
+// per-side NN toggles for split view (default: follow the global toggle)
+state.nnA = state.nnOn;
+state.nnB = state.nnOn;
+if (LS("cmp.nnA") !== null) state.nnA = LS("cmp.nnA") === "1";
+if (LS("cmp.nnB") !== null) state.nnB = LS("cmp.nnB") === "1";
 
 const byId = (id) => state.variants.find((v) => v.id === id);
 const hasNN = (v) => !!(v && v.restormer_png);
-/* Restormer layer opacity: blink (hold) flashes full strength; otherwise
-   the toggle + intensity slider govern. */
-const nnOpacity = () => state.blink ? 1 : (state.nnOn ? state.nnIntensity / 100 : 0);
-const nnActive = (v) => nnOpacity() > 0 && hasNN(v);
+/* Restormer layer opacity per side: blink (hold) flashes full strength;
+   split view uses per-side toggles, single/grid the global toggle. */
+const nnOpacityFor = (side) => {
+  if (state.blink) return 1;
+  const on = state.mode === "split" && side === "A" ? state.nnA
+    : state.mode === "split" && side === "B" ? state.nnB : state.nnOn;
+  return on ? state.nnIntensity / 100 : 0;
+};
+const nnActive = (v, side) => nnOpacityFor(side) > 0 && hasNN(v);
 const scene = () => state.scene || { width: 1461, height: 2403 };
 
 /* Fallback variant list (used only if img/manifest.json is missing). */
@@ -613,8 +627,9 @@ function setLayer(pair, variant) {
 }
 
 function applyNNOpacity() {
-  const o = nnOpacity();
-  document.querySelectorAll(".nnlayer").forEach((el) => { el.style.opacity = o; });
+  document.querySelectorAll(".nnlayer").forEach((el) => {
+    el.style.opacity = nnOpacityFor(el.dataset.side || "all");
+  });
 }
 
 function refreshSingleLayers() {
@@ -628,8 +643,8 @@ function refreshSingleLayers() {
     divider.hidden = false;
     applyDivider();
     $("chipA").hidden = false; $("chipB").hidden = false;
-    $("chipA").textContent = `A · ${a?.label || ""}${nnActive(a) ? " · Restormer" : ""}`;
-    $("chipB").textContent = `B · ${b?.label || ""}${nnActive(b) ? " · Restormer" : ""}`;
+    $("chipA").textContent = `A · ${a?.label || ""}${nnActive(a, "A") ? " · Restormer" : ""}`;
+    $("chipB").textContent = `B · ${b?.label || ""}${nnActive(b, "B") ? " · Restormer" : ""}`;
   } else {
     // single: top pair (imgA+imgAnn) shows the selection, bottom pair hidden
     setLayer(singlePane.imgs[1], sel);
@@ -645,7 +660,7 @@ function refreshSingleLayers() {
 }
 
 function applyDivider() {
-  $("divider").style.left = `calc(${state.divider * 100}% - 1px)`;
+  $("divider").style.left = `${state.divider * 100}%`;
   const clip = `inset(0 ${(1 - state.divider) * 100}% 0 0)`;
   $("imgA").style.clipPath = clip;
   $("imgAnn").style.clipPath = clip;
@@ -670,14 +685,14 @@ function updateBadge(pane, prospectiveZoom) {
   badge.textContent = `${pane.formatPercent(z)}${state.zoom > 1 || prospectiveZoom != null ? "  (double-click to reset)" : ""}`;
 }
 
-function variantInfoHTML(v) {
+function variantInfoHTML(v, side) {
   if (!v) return "";
   // No per-model stats segment: it made the bar wrap to two lines on some
   // variants, resizing the viewer on switch. Stats live in the manifest.
   const cm = v.color_match;
   const cmMax = cm?.max_deviation_linear ? Math.max(...cm.max_deviation_linear) : 0;
   const bits = [
-    `<span class="infoname">${v.label}${nnActive(v) ? " · Restormer" : ""}</span>`,
+    `<span class="infoname">${v.label}${nnActive(v, side) ? " · Restormer" : ""}</span>`,
     `<code>${v.width}×${v.height}</code>`,
     v.source_file ? `<code>${v.source_file}</code> [${v.source_profile || "?"}]` : "",
     cmMax > 0.01 ? `colour-matched to ${cm.anchor} (LUT max Δ ${cmMax.toFixed(3)} linear)` : "",
@@ -688,7 +703,7 @@ function variantInfoHTML(v) {
 function updateInfoBar() {
   const bar = els.info;
   const rows = state.mode === "split"
-    ? [variantInfoHTML(byId(state.splitA)), variantInfoHTML(byId(state.splitB))]
+    ? [variantInfoHTML(byId(state.splitA), "A"), variantInfoHTML(byId(state.splitB), "B")]
     : state.mode === "grid"
       ? [`<span class="infoname">Grid</span> &nbsp;·&nbsp; all ${state.variants.length} variants, synced viewport — zoom/pan in any pane moves them all.`]
       : [variantInfoHTML(byId(state.selected))];
@@ -735,19 +750,26 @@ function refreshRowStates() {
   document.querySelectorAll(".vrow").forEach((row) => {
     const id = row.dataset.id;
     const v = byId(id);
-    row.classList.toggle("selected",
-      state.mode === "split" ? id === state.splitA : id === state.selected);
+    row.classList.toggle("selected", state.mode !== "split" && id === state.selected);
     row.classList.toggle("isA", state.mode === "split" && id === state.splitA);
     row.classList.toggle("isB", state.mode === "split" && id === state.splitB);
   });
   document.querySelectorAll("#nnSeg button").forEach((b) => {
     b.classList.toggle("active", (b.dataset.nn === "on") === state.nnOn);
   });
+  $("nnAbtn")?.classList.toggle("active", state.nnA);
+  $("nnBbtn")?.classList.toggle("active", state.nnB);
 }
 
 function persistNN() {
   LS("cmp.nnOn", state.nnOn ? "1" : "0");
+  LS("cmp.nnA", state.nnA ? "1" : "0");
+  LS("cmp.nnB", state.nnB ? "1" : "0");
   LS("cmp.nnIntensity", String(state.nnIntensity));
+}
+
+function setAllNN(on) {
+  state.nnOn = state.nnA = state.nnB = on;
 }
 
 /* ---------- datasets ---------- */
@@ -805,7 +827,7 @@ function buildGrid() {
         <span class="pname">${v.label}</span>
         <span class="pdims">${v.width}×${v.height}</span>
       </div>
-      <div class="wrap"><div class="holder"><img class="layer" alt="" draggable="false" loading="lazy" decoding="async"><img class="layer nnlayer" alt="" draggable="false" loading="lazy" decoding="async"></div></div>`;
+      <div class="wrap"><div class="holder"><img class="layer" alt="" draggable="false" loading="lazy" decoding="async"><img class="layer nnlayer" data-side="all" alt="" draggable="false" loading="lazy" decoding="async"></div></div>`;
     inner.appendChild(paneEl);
     const wrap = paneEl.querySelector(".wrap");
     const holder = paneEl.querySelector(".holder");
@@ -923,11 +945,22 @@ function init(manifest) {
 
   document.querySelectorAll("#nnSeg button").forEach((b) =>
     b.addEventListener("click", () => {
-      state.nnOn = b.dataset.nn === "on";
+      setAllNN(b.dataset.nn === "on");
       persistNN();
       refreshLayers();
       refreshRowStates();
     }));
+
+  // per-side NN toggles (split view): compare NN on one side vs off on the other
+  for (const [btnId, side] of [["nnAbtn", "A"], ["nnBbtn", "B"]]) {
+    $(btnId).addEventListener("click", () => {
+      if (side === "A") state.nnA = !state.nnA; else state.nnB = !state.nnB;
+      state.nnOn = state.nnA && state.nnB;
+      persistNN();
+      refreshLayers();
+      refreshRowStates();
+    });
+  }
 
   // denoise intensity slider (opacity of the Restormer overlay)
   const nnSlider = $("nnIntensity"), nnVal = $("nnIntensityVal");
@@ -936,7 +969,7 @@ function init(manifest) {
   nnSlider.addEventListener("input", () => {
     state.nnIntensity = Number(nnSlider.value);
     nnVal.textContent = `${state.nnIntensity}%`;
-    if (!state.nnOn && state.nnIntensity > 0) state.nnOn = true;
+    if (state.nnIntensity > 0 && !state.nnOn && !state.nnA && !state.nnB) setAllNN(true);
     persistNN();
     applyNNOpacity();
     refreshRowStates();
@@ -1022,7 +1055,7 @@ function init(manifest) {
     else if (e.key === "2") setMode("split");
     else if (e.key === "3") setMode("grid");
     else if (e.key === "n" || e.key === "N") {
-      state.nnOn = !state.nnOn;
+      setAllNN(!(state.nnA && state.nnB));
       persistNN(); refreshLayers(); refreshRowStates();
     } else if (e.key === " " && tag !== "BUTTON") {
       setBlink(true); e.preventDefault();

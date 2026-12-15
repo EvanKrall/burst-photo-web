@@ -341,7 +341,10 @@ class Pane {
     wrap.scrollTop = clamp(f.y, 0, 1) * full.h + holder.offsetTop - wrap.clientHeight / 2;
   }
   resizeKeepCenter() {
-    const key = `${this.wrap.clientWidth}x${this.wrap.clientHeight}`;
+    // include scene dims in the key: a dataset switch changes the fit
+    // even when the wrap size is unchanged
+    const s = scene();
+    const key = `${this.wrap.clientWidth}x${this.wrap.clientHeight}@${s.width}x${s.height}`;
     if (key === this._sizeKey) return;
     this._sizeKey = key;
     const c = this.centerFractions();
@@ -350,6 +353,16 @@ class Pane {
     this.centerAt(c);
   }
   initSize() { this._sizeKey = ""; this.resizeKeepCenter(); }
+  /* Dataset switch: scene dims changed but wrap size didn't, so the
+     ResizeObserver never fires — refit explicitly (and recenter on the
+     shared state.center). Without this the holder keeps the previous
+     dataset's pixel size and the 100%x100% layers stretch to it. */
+  refitForScene() {
+    this._sizeKey = "";
+    this.baseScale = this.baseScaleFor();
+    this.applySize();
+    this.centerAt(state.center);
+  }
 
   /* inspector setZoom: keep the anchor's content point at the same
      viewport position across the resize (holder offset term covers the
@@ -793,7 +806,12 @@ function applyDataset(dsId, { resetView = true } = {}) {
   buildSidebar();
   fillSplitSelects();
   if (state.mode === "grid") setMode("grid");
-  else refreshLayers();
+  else {
+    // refit the holder to the new scene BEFORE swapping image srcs, so the
+    // new images never render stretched into the old dataset's box
+    singlePane?.refitForScene();
+    refreshLayers();
+  }
 }
 
 function syncSplitSelects() {

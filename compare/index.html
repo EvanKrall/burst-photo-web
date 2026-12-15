@@ -23,6 +23,12 @@
     background: #0c0e11; border: 1px solid #22272e; border-radius: 0 12px 12px 0; padding: 0.75rem;
   }
   #sidebar h1 { font-size: 1.05rem; font-weight: 600; margin: 0; }
+  .backbtn {
+    align-self: flex-start; display: inline-flex; align-items: center; gap: 4px;
+    background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 8px;
+    padding: 0.35rem 0.6rem; font-size: 0.8rem; text-decoration: none; cursor: pointer;
+  }
+  .backbtn:hover { background: #2a333f; color: #fff; }
   #sidebar .sub { font-size: 0.72rem; color: #8a929c; line-height: 1.45; margin: 0; }
   .vgroup { font-size: 0.62rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #5a626b; margin-top: 0.5rem; }
   .vrow { display: flex; align-items: center; gap: 8px; padding: 5px; border-radius: 8px; cursor: pointer; border: 1px solid transparent; }
@@ -142,6 +148,7 @@
 <body>
 <div id="app">
   <aside id="sidebar">
+    <a class="backbtn" href="../index.html">← Back to tool</a>
     <h1>Merge comparison</h1>
     <div id="datasetSelWrap">
       <select id="datasetSel" title="Dataset (burst + frame count)"></select>

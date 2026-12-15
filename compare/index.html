@@ -40,9 +40,10 @@
   /* ---------- main column / toolbar ---------- */
   #main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #0c0e11; border: 1px solid #22272e; border-radius: 12px; overflow: hidden; }
   #toolbar {
-    display: flex; align-items: center; gap: 0.9rem; flex-wrap: wrap; flex: none;
+    display: flex; align-items: center; gap: 0.9rem; flex-wrap: nowrap; overflow-x: auto; flex: none;
     padding: 0.5rem 0.75rem; background: #181d24; border-bottom: 1px solid #22272e;
   }
+  #toolbar > * { flex: none; }
   .seg { display: inline-flex; border: 1px solid #3a4149; border-radius: 8px; overflow: hidden; }
   .seg button { background: #222a33; color: #d8dde4; border: none; border-radius: 0; padding: 0.3rem 0.7rem; font-size: 0.8rem; cursor: pointer; border-right: 1px solid #3a4149; }
   .seg button:last-child { border-right: none; }
@@ -55,7 +56,7 @@
   .ctl { display: flex; align-items: center; gap: 0.4rem; font-size: 0.78rem; color: #8a929c; }
   .ctl input[type="checkbox"] { accent-color: #4a9eff; }
   .lab { font-size: 0.62rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: #8a929c; }
-  #statusText { font-size: 0.72rem; color: #8a929c; margin-left: auto; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+  #statusText { font-size: 0.72rem; color: #8a929c; margin-left: auto; font-family: ui-monospace, "SF Mono", Menlo, monospace; flex: 1 1 auto !important; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
   /* ---------- viewer (zoom/scroll copied from the alignment inspector) ----------
      #wrap is the scroller (flex, so the holder centers with margin:auto while it
      fits), #holder spans the whole scene extent at the current zoom, <img>
@@ -99,12 +100,15 @@
   .paneHead .pname { flex: 1; min-width: 0; font-size: 0.78rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .paneHead .pdims { font-size: 0.62rem; color: #5a626b; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
   .pane .wrap { height: 300px; flex: none; }
-  /* ---------- info bar ---------- */
+  /* ---------- info bar (fixed height: switching variants must not
+     resize the viewer; rows are single-line with ellipsis) ---------- */
   #infoBar {
-    flex: none; display: flex; gap: 1.2rem; flex-wrap: wrap; align-items: baseline;
+    flex: none; display: flex; flex-direction: column; justify-content: center; gap: 2px;
+    height: 54px; box-sizing: border-box; overflow: hidden;
     padding: 0.45rem 0.75rem; border-top: 1px solid #22272e; background: #101317;
     font-size: 0.72rem; color: #8a929c;
   }
+  .inforow { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.35; }
   #infoBar .infoname { color: #d8dde4; font-weight: 600; font-size: 0.78rem; }
   #infoBar code { font-family: ui-monospace, "SF Mono", Menlo, monospace; color: #aab4bf; }
   @media (max-width: 820px) {
@@ -649,7 +653,8 @@ function updateBadge(pane, prospectiveZoom) {
 function variantInfoHTML(v) {
   if (!v) return "";
   const effM = effectiveModel();
-  const st = effM !== "off" ? (v[`${effM}_stats`] || v.scunet_stats) : null;
+  // No per-model stats segment: it made the bar wrap to two lines on some
+  // variants, resizing the viewer on switch. Stats live in the manifest.
   const cm = v.color_match;
   const cmMax = cm?.max_deviation_linear ? Math.max(...cm.max_deviation_linear) : 0;
   const bits = [
@@ -657,20 +662,18 @@ function variantInfoHTML(v) {
     `<code>${v.width}×${v.height}</code>`,
     v.source_file ? `<code>${v.source_file}</code> [${v.source_profile || "?"}]` : "",
     cmMax > 0.01 ? `colour-matched to ${cm.anchor} (LUT max Δ ${cmMax.toFixed(3)} linear)` : "",
-    st ? `${NN_LABELS[effM]}${st.device ? ` ${st.device}` : ""}${st.seconds != null ? `, ${st.seconds}s` : ""}${st.how ? `, ${st.how}` : ""}${st.raw_frac_over_1 ? `; raw &gt;1 per channel ${st.raw_frac_over_1.map((x) => Math.round(x * 1000) / 10 + "%").join("/")}` : ""}${st.guard_pixels_touched != null ? `; clipped-white guard ${st.guard_pixels_touched} px` : ""}` : "",
   ].filter(Boolean);
   return bits.join(" &nbsp;·&nbsp; ");
 }
 
 function updateInfoBar() {
   const bar = els.info;
-  if (state.mode === "split") {
-    bar.innerHTML = `${variantInfoHTML(byId(state.splitA))}<br>${variantInfoHTML(byId(state.splitB))}`;
-  } else if (state.mode === "grid") {
-    bar.innerHTML = `<span class="infoname">Grid</span> &nbsp;·&nbsp; all ${state.variants.length} variants, synced viewport — zoom/pan in any pane moves them all.`;
-  } else {
-    bar.innerHTML = variantInfoHTML(byId(state.selected));
-  }
+  const rows = state.mode === "split"
+    ? [variantInfoHTML(byId(state.splitA)), variantInfoHTML(byId(state.splitB))]
+    : state.mode === "grid"
+      ? [`<span class="infoname">Grid</span> &nbsp;·&nbsp; all ${state.variants.length} variants, synced viewport — zoom/pan in any pane moves them all.`]
+      : [variantInfoHTML(byId(state.selected))];
+  bar.innerHTML = rows.map((h) => `<div class="inforow">${h}</div>`).join("");
   // per-source magnification for the lead variant
   const lead = state.mode === "split" ? byId(state.splitA) : byId(state.selected);
   if (lead && singlePane && state.mode !== "grid") {

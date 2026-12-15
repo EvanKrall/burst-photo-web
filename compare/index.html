@@ -149,7 +149,7 @@
     <div id="variantList"></div>
     <div id="help">
       <b>Zoom/pan (same as the inspector):</b> wheel zooms at the cursor, trackpad pinch zooms,
-      drag pans, double-click resets. <b>←/→</b> cycle variants · <b>+/-</b> zoom · <b>0</b> fit ·
+      drag pans, double-click resets. <b>↑/↓</b> cycle variants · <b>←/→</b> toggle NN (split: A/B sides) · <b>+/-</b> zoom · <b>0</b> fit ·
       <b>1/2/3</b> Single/Split/Grid · <b>n</b> toggle Additional neural denoise ·
       hold <b>Space</b> or the blink button to flash the NN version · <b>Shift+click</b> a row sets split-B.
     </div>
@@ -1040,8 +1040,20 @@ function init(manifest) {
       if (e.key !== " ") return;
     }
     if (e.metaKey || e.ctrlKey || e.altKey) return;
-    if (e.key === "ArrowRight" || e.key === "ArrowDown") { cycleSelected(1); e.preventDefault(); }
-    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") { cycleSelected(-1); e.preventDefault(); }
+    else if (e.key === "ArrowDown") { cycleSelected(1); e.preventDefault(); }
+    else if (e.key === "ArrowUp") { cycleSelected(-1); e.preventDefault(); }
+    else if (e.key === "ArrowLeft") {
+      // left toggle: NN off (single/grid) or A-side NN toggle (split)
+      if (state.mode === "split") { state.nnA = !state.nnA; state.nnOn = state.nnA && state.nnB; }
+      else setAllNN(false);
+      persistNN(); refreshLayers(); refreshRowStates(); e.preventDefault();
+    }
+    else if (e.key === "ArrowRight") {
+      // right toggle: NN on (single/grid) or B-side NN toggle (split)
+      if (state.mode === "split") { state.nnB = !state.nnB; state.nnOn = state.nnA && state.nnB; }
+      else setAllNN(true);
+      persistNN(); refreshLayers(); refreshRowStates(); e.preventDefault();
+    }
     else if (e.key === "+" || e.key === "=") {
       const p = state.mode === "grid" ? gridPanes[0]?.pane : singlePane; p?.setZoom(state.zoom * 1.4);
       if (state.mode === "grid") for (const gp of gridPanes) gp.pane.adoptView();

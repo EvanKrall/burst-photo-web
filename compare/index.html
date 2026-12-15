@@ -75,6 +75,7 @@
   .wrap.fit { touch-action: pan-y pan-x; }
   .holder { position: relative; margin: auto; flex-shrink: 0; background: #000; }
   .holder img.layer { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; user-select: none; -webkit-user-drag: none; }
+  .holder video.vidlayer { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; background: #000; }
   .holder img.nnlayer { opacity: 0; }
   .nnlabwrap { position: relative; display: inline-flex; align-items: center; gap: 4px; }
   .infobtn {
@@ -161,7 +162,8 @@
       <b>Zoom/pan (same as the inspector):</b> wheel zooms at the cursor, trackpad pinch zooms,
       drag pans, double-click resets. <b>↑/↓</b> cycle variants · <b>←/→</b> toggle NN (split: A/B sides) · <b>+/-</b> zoom · <b>0</b> fit ·
       <b>1/2/3</b> Single/Split/Grid · <b>n</b> toggle Additional neural denoise ·
-      hold <b>Space</b> (or the Hold button) to momentarily invert neural denoise on/off at the slider intensity · <b>Shift+click</b> a row sets split-B.
+      hold <b>Space</b> (or the Hold button) to momentarily invert neural denoise on/off at the slider intensity · <b>Shift+click</b> a row sets split-B ·
+      <b>Input frames</b> row plays the stabilized input burst video.
     </div>
   </aside>
   </div>
@@ -201,6 +203,7 @@
             <img class="layer nnlayer" id="imgBnn" data-side="B" alt="" draggable="false" style="z-index:2">
             <img class="layer" id="imgA" alt="" draggable="false" style="z-index:3">
             <img class="layer nnlayer" id="imgAnn" data-side="A" alt="" draggable="false" style="z-index:4">
+            <video id="vid" class="vidlayer" muted loop playsinline controls preload="metadata" hidden style="z-index:6"></video>
             <div id="divider" hidden><div id="dividerHandle">⇔</div></div>
           </div>
         </div>
@@ -233,6 +236,7 @@ const state = {
   splitA: LS("cmp.splitA") || "spatial-nr23",
   splitB: LS("cmp.splitB") || "sr2x-nr23",
   divider: 0.5,
+  showVideo: false,         // single view shows the input-frames video instead of a still
   // Additional neural denoise (Restormer): on/off + intensity (opacity %).
   // Migrates the old cmp.nnModel/cmp.nnOn toggles: on iff either was on.
   nnOn: LS("cmp.nnModel") ? LS("cmp.nnModel") !== "off" : LS("cmp.nnOn") === "1",
@@ -252,6 +256,7 @@ if (LS("cmp.nnA") !== null) state.nnA = LS("cmp.nnA") === "1";
 if (LS("cmp.nnB") !== null) state.nnB = LS("cmp.nnB") === "1";
 
 const byId = (id) => state.variants.find((v) => v.id === id);
+const datasetVideo = () => state.datasets.find((d) => d.id === state.datasetId)?.video || null;
 const hasNN = (v) => !!(v && v.restormer_png);
 /* Effective NN on/off per side: split view uses per-side toggles,
    single/grid the global toggle. Holding Space (blink) momentarily
@@ -682,8 +687,33 @@ function refreshSingleLayers() {
     $("chipA").hidden = $("chipB").hidden = true;
   }
   singlePane.updatePixelated();
+  refreshVideoLayer();
   updateInfoBar();
   refreshRowStates();
+}
+
+/* Input-frames video layer (single view only): shown when the sidebar
+   video row is selected; pauses/hides in split/grid or when a still
+   variant is selected again. Src is (re)set only on dataset change so a
+   user-paused video is not restarted by unrelated refreshes. */
+function refreshVideoLayer() {
+  const vid = $("vid");
+  const info = datasetVideo();
+  const show = state.showVideo && state.mode === "single" && !!info;
+  if (!show) {
+    if (!vid.hidden) vid.pause();
+    vid.hidden = true;
+    return;
+  }
+  if (vid.dataset.file !== info.file) {
+    vid.dataset.file = info.file;
+    const ref = byId("reference");
+    if (ref) vid.poster = `img/${ref.png}`;
+    vid.src = `img/${info.file}`;
+    vid.load();
+    vid.play().catch(() => {});
+  }
+  vid.hidden = false;
 }
 
 function applyDivider() {
@@ -699,7 +729,7 @@ function refreshGridLayers() {
 }
 
 function refreshLayers() {
-  if (state.mode === "grid") refreshGridLayers();
+  if (state.mode === "grid") { refreshVideoLayer(); refreshGridLayers(); }
   else refreshSingleLayers();
   applyNNOpacity();
 }
@@ -733,7 +763,9 @@ function updateInfoBar() {
     ? [variantInfoHTML(byId(state.splitA), "A"), variantInfoHTML(byId(state.splitB), "B")]
     : state.mode === "grid"
       ? [`<span class="infoname">Grid</span> &nbsp;·&nbsp; all ${state.variants.length} variants, synced viewport — zoom/pan in any pane moves them all.`]
-      : [variantInfoHTML(byId(state.selected))];
+      : (state.showVideo && datasetVideo())
+        ? [`<span class="infoname">Input frames (video)</span> &nbsp;·&nbsp; <code>${datasetVideo().frames} frames</code> &nbsp;·&nbsp; stabilized to ${datasetVideo().reference || "reference frame"} by per-frame medoid shift (in-crop tiles), no denoise &nbsp;·&nbsp; <code>${datasetVideo().file}</code>`]
+        : [variantInfoHTML(byId(state.selected))];
   bar.innerHTML = rows.map((h) => `<div class="inforow">${h}</div>`).join("");
 }
 
@@ -759,12 +791,37 @@ function buildSidebar() {
         <div class="vdims">${v.width}×${v.height} · ${v.scale}×</div>
       </div>`;
     row.addEventListener("click", (e) => {
+      state.showVideo = false;
       if (e.shiftKey && state.mode === "split") {
         state.splitB = v.id; LS("cmp.splitB", v.id); syncSplitSelects();
       } else {
         state.selected = v.id; LS("cmp.selected", v.id);
         if (state.mode === "split") { state.splitA = v.id; LS("cmp.splitA", v.id); syncSplitSelects(); }
       }
+      refreshLayers();
+      refreshRowStates();
+    });
+    list.appendChild(row);
+  }
+  // input-frames video row (per dataset; single view only)
+  const dv = datasetVideo();
+  if (dv) {
+    const g = document.createElement("div");
+    g.className = "vgroup"; g.textContent = "Input burst";
+    list.appendChild(g);
+    const ref = byId("reference");
+    const row = document.createElement("div");
+    row.className = "vrow"; row.id = "videoRow"; row.dataset.id = "__video__";
+    row.innerHTML = `
+      <img class="vthumb" loading="lazy" decoding="async" src="${ref ? `img/${ref.thumb}` : ""}" alt="">
+      <div class="vmeta">
+        <div class="vname">Input frames · video</div>
+        <div class="vfile">${dv.frames} frames · stabilized, no denoise</div>
+        <div class="vdims">${dv.width}×${dv.height} · ${dv.fps} fps</div>
+      </div>`;
+    row.addEventListener("click", () => {
+      if (state.mode !== "single") setMode("single");
+      state.showVideo = true;
       refreshLayers();
       refreshRowStates();
     });
@@ -777,10 +834,11 @@ function refreshRowStates() {
   document.querySelectorAll(".vrow").forEach((row) => {
     const id = row.dataset.id;
     const v = byId(id);
-    row.classList.toggle("selected", state.mode !== "split" && id === state.selected);
+    row.classList.toggle("selected", state.mode !== "split" && !state.showVideo && id === state.selected);
     row.classList.toggle("isA", state.mode === "split" && id === state.splitA);
     row.classList.toggle("isB", state.mode === "split" && id === state.splitB);
   });
+  $("videoRow")?.classList.toggle("selected", state.showVideo && state.mode === "single");
   // toggles show the *effective* state: while Space/Hold is held (blink
   // invert) the seg + per-side buttons flip to the inverted side
   document.querySelectorAll("#nnSeg button").forEach((b) => {
@@ -886,6 +944,7 @@ function destroyGrid() {
 function setMode(mode, keepView = true) {
   const prevCenter = state.center, prevZoom = state.zoom;
   state.mode = mode;
+  if (mode !== "single") state.showVideo = false;
   LS("cmp.mode", mode);
   document.querySelectorAll("#modeSeg button").forEach((b) =>
     b.classList.toggle("active", b.dataset.mode === mode));
@@ -909,6 +968,7 @@ function setMode(mode, keepView = true) {
 }
 
 function cycleSelected(delta) {
+  state.showVideo = false;
   const ids = state.variants.map((v) => v.id);
   const cur = state.mode === "split" ? state.splitA : state.selected;
   let i = ids.indexOf(cur);
@@ -1045,6 +1105,10 @@ function init(manifest) {
     state.scrollToZoom = e.target.checked;
     LS("cmp.scrollToZoom", state.scrollToZoom ? "1" : "0");
   });
+
+  /* video surface owns its pointer (native controls); keep pan/pinch on
+     the wrap handler from hijacking control clicks (zoom wheel still works) */
+  $("vid").addEventListener("pointerdown", (e) => e.stopPropagation());
 
   /* split divider drag */
   const divider = $("divider");

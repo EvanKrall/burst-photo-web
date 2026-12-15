@@ -25,6 +25,22 @@ https://www.evankrall.com/burst-photo-web/compare/index.html works. The
 hosted set is lossy 8-bit (local 16-bit PNGs remain the pixel-peeping
 reference); regenerate it after any re-prepare/denoise run and commit it.
 
+**Input-frame videos:** `make_assets.py video` develops every input NEF
+through the clean template full-frame (no denoise), then extracts the
+dataset crop window from each frame at its medoid alignment shift within
+the crop (geometric medoid of per-tile phase-correlation shifts vs the
+reference frame, coarse-to-fine at 4× downscale — the same medoid
+definition as `medoidShift` in `src/viz.js`; integer offset, no
+resampling), and encodes `<dataset>-input.mp4` (H.264 via
+VideoToolbox at 60M — measured equal noise retention to libx264 CRF 12
+at ~40% of the size and a fraction of the encode time; `--video-encoder
+libx264` falls back to CRF 12 slow — 10 fps, looping; a 1-px border is
+dropped for even yuv420p dims). The
+per-dataset `video` manifest entry records the shift + extraction offset
+per frame. On the page, the
+sidebar's *Input frames · video* row plays it in Single view; `web`
+copies the MP4 across unchanged.
+
 Regenerate the images (one-time, or after re-exporting from darktable):
 
 ```bash

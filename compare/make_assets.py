@@ -31,6 +31,13 @@ Subcommands:
            luminance. Saturated-but-unclipped colours (e.g. the owl's yellow
            eye, input min-channel ~0.2) are untouched.
 
+  video     Encode each dataset's *input* burst frames as a stabilized
+            video (img/<dataset>-input.mp4): every NEF developed through
+            the clean template at the dataset crop (no denoise), shifted
+            by its per-frame medoid alignment shift within the crop
+            (geometric medoid of tile phase-correlation shifts vs the
+            reference frame, cf. medoidShift in src/viz.js), H.264 CRF 12
+            so the input noise survives encoding.
   regenerate  Re-merge each dataset's burst from scratch (headless Chrome
            harness compare/regen_merge.mjs driving the app's own
            mergeBurst/writeDNG: spatial NR23 + frequency NR23 + sr2x NR0,
@@ -375,6 +382,7 @@ def cmd_prepare(args):
     man = load_manifest(out)
     prev = {(ds["id"], v["id"]): v
             for ds in _manifest_datasets(man) for v in ds.get("variants", [])}
+    prev_video = {ds["id"]: ds.get("video") for ds in _manifest_datasets(man)}
     datasets_out = []
     for ds in DATASETS:
         src_ds = _dataset_src(src, ds["id"])
@@ -424,8 +432,13 @@ def cmd_prepare(args):
                   + (f" PQ-conv median {check['median_codes']} codes"
                      if check else "")
                   + f" colour-match maxdev {match_info['max_deviation_linear']}")
-        datasets_out.append({"id": ds["id"], "label": ds["label"],
-                             "scene": scene, "variants": entries})
+        ds_out = {"id": ds["id"], "label": ds["label"],
+                  "scene": scene, "variants": entries}
+        # carry the input-frame video entry over (built by `video`)
+        vid_info = prev_video.get(ds["id"])
+        if vid_info and os.path.exists(os.path.join(out, vid_info.get("file", ""))):
+            ds_out["video"] = vid_info
+        datasets_out.append(ds_out)
     man["datasets"] = datasets_out
     man["scene"] = datasets_out[0]["scene"]
     man["variants"] = datasets_out[0]["variants"]
@@ -718,6 +731,250 @@ def _patched_template(template_path, fractions, dst_path):
     return dst_path
 
 
+# ------------------------------------------------- input-frame videos
+# Each input NEF is developed full-frame through the clean Bayer template
+# (no denoise). Its medoid alignment shift within the dataset crop — the
+# geometric medoid (src/viz.js medoidShift) of per-tile phase-correlation
+# shifts vs the reference frame, coarse-to-fine (whole-crop correlation,
+# then tile medoid of the residual) on 4x-downscaled crops — gives the
+# offset at which the crop window is extracted from that frame (integer
+# px, real pixels only), holding the video steady. Residual medoid after
+# alignment is recomputed and logged as a sanity check.
+
+def _medoid_shift(shifts):
+    """Geometric medoid of [dx, dy] samples (port of medoidShift in
+    src/viz.js): the actual sample minimizing total Euclidean distance."""
+    pts = {}
+    for dx, dy in shifts:
+        if not (np.isfinite(dx) and np.isfinite(dy)):
+            continue
+        e = pts.setdefault((dx, dy), [dx, dy, 0])
+        e[2] += 1
+    vals = list(pts.values())
+    if not vals:
+        return None
+    best, best_sum = vals[0], float("inf")
+    for cand in vals:
+        s = 0.0
+        for other in vals:
+            s += other[2] * float(np.hypot(cand[0] - other[0], cand[1] - other[1]))
+            if s >= best_sum:
+                break
+        if s < best_sum:
+            best_sum, best = s, cand
+    return (best[0], best[1])
+
+
+def _tile_medoid_shift(ref_ds, frame_ds, tile=64):
+    """Medoid tile shift (downscaled px) of frame_ds vs ref_ds plus counts.
+    phaseCorrelate(ref, frame) returns the frame content's displacement
+    vs the reference."""
+    hann = cv2.createHanningWindow((tile, tile), cv2.CV_32F)
+    shifts = []
+    total = 0
+    for y in range(0, ref_ds.shape[0] - tile + 1, tile):
+        for x in range(0, ref_ds.shape[1] - tile + 1, tile):
+            total += 1
+            # NOTE: phaseCorrelate applies the window in-place — pass copies,
+            # never views into ref_ds/frame_ds (that cumulatively Hann-tapers
+            # the reference and destroys the estimates after ~30 frames)
+            (dx, dy), resp = cv2.phaseCorrelate(
+                ref_ds[y:y + tile, x:x + tile].copy(),
+                frame_ds[y:y + tile, x:x + tile].copy(), hann)
+            if resp >= 0.15 and abs(dx) <= 8 and abs(dy) <= 8:
+                shifts.append((float(dx), float(dy)))
+    return _medoid_shift(shifts), len(shifts), total
+
+
+def _medoid_shift_ds(ref_ds, frame_ds):
+    """Total displacement (DS-scale px) of frame_ds vs ref_ds, coarse-to-fine:
+    whole-crop phase correlation at half resolution (captures the tens-of-px
+    reframing in the owlet burst), then the tile medoid of the residual.
+    Returns ((dx, dy), good_tiles, total_tiles)."""
+    r2 = cv2.resize(ref_ds, (ref_ds.shape[1] // 2, ref_ds.shape[0] // 2),
+                    interpolation=cv2.INTER_AREA)
+    f2 = cv2.resize(frame_ds, (frame_ds.shape[1] // 2, frame_ds.shape[0] // 2),
+                    interpolation=cv2.INTER_AREA)
+    hann = cv2.createHanningWindow((r2.shape[1], r2.shape[0]), cv2.CV_32F)
+    (cx, cy), _resp = cv2.phaseCorrelate(r2, f2, hann)
+    lim_x, lim_y = min(64, r2.shape[1] // 4), min(64, r2.shape[0] // 4)
+    if abs(cx) > lim_x or abs(cy) > lim_y:
+        cx, cy = 0.0, 0.0
+    coarse = (cx * 2, cy * 2)  # -> DS-scale px
+    warped = cv2.warpAffine(
+        frame_ds, np.float32([[1, 0, -coarse[0]], [0, 1, -coarse[1]]]),
+        (frame_ds.shape[1], frame_ds.shape[0]), borderMode=cv2.BORDER_REPLICATE)
+    resid, ngood, ntot = _tile_medoid_shift(ref_ds, warped)
+    if resid is None:
+        resid = (0.0, 0.0)
+    return (coarse[0] + resid[0], coarse[1] + resid[1]), ngood, ntot
+
+
+def _develop_input_frame(dt, tmpl_path, nef_path, cache_path, cfgdir, cachedir):
+    """darktable-develop one NEF to the cache EXR (skipped if present)."""
+    import glob as _glob
+    import shutil as _shutil
+    import subprocess as _subprocess
+    if os.path.exists(cache_path):
+        return cache_path
+    stem = os.path.splitext(os.path.basename(nef_path))[0]
+    outdir = os.path.join(os.path.dirname(cache_path), stem + "_out")
+    os.makedirs(outdir, exist_ok=True)
+    for stale in _glob.glob(os.path.join(outdir, "*.exr")):
+        os.remove(stale)
+    _subprocess.run([dt, nef_path, tmpl_path, outdir, "--out-ext", "exr",
+                     "--hq", "true", "--core", "--library", ":memory:",
+                     "--configdir", cfgdir, "--cachedir", cachedir],
+                    check=True, stdout=_subprocess.DEVNULL,
+                    stderr=_subprocess.STDOUT)
+    exrs = sorted(_glob.glob(os.path.join(outdir, "*.exr")))
+    if len(exrs) != 1:
+        raise SystemExit(f"{stem}: expected one EXR in {outdir}, got {exrs}")
+    _shutil.move(exrs[0], cache_path)
+    _shutil.rmtree(outdir, ignore_errors=True)
+    return cache_path
+
+
+def cmd_video(args):
+    """Encode each dataset's input frames as a stabilized video."""
+    import shutil
+    import subprocess
+
+    burst_dir = os.path.expanduser(args.burst_dir)
+    workdir = args.workdir
+    os.makedirs(workdir, exist_ok=True)
+    dt = _find_darktable_cli()
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise SystemExit("ffmpeg not found (brew install ffmpeg)")
+    encoders = subprocess.run([ffmpeg, "-hide_banner", "-encoders"],
+                              capture_output=True, text=True).stdout
+    have_vt = "h264_videotoolbox" in encoders
+    if args.video_encoder == "videotoolbox" and not have_vt:
+        raise SystemExit("h264_videotoolbox not available in this ffmpeg")
+    use_vt = have_vt and args.video_encoder in ("auto", "videotoolbox")
+    enc_args = (["-c:v", "h264_videotoolbox", "-b:v", str(args.video_bitrate)]
+                if use_vt else
+                ["-c:v", "libx264", "-crf", str(args.video_crf), "-preset", "slow"])
+    enc_label = (f"VideoToolbox {args.video_bitrate}" if use_vt
+                 else f"libx264 CRF {args.video_crf}")
+    cfgdir = os.path.join(workdir, "dtconfig")
+    cachedir = os.path.join(workdir, "dtcache")
+    os.makedirs(cfgdir, exist_ok=True)
+    os.makedirs(cachedir, exist_ok=True)
+    cache_root = os.path.join(workdir, "input_full_exr")
+    os.makedirs(cache_root, exist_ok=True)
+    os.makedirs(args.out, exist_ok=True)
+    DS = 4  # alignment estimation downscale
+
+    def load_rgb(path):
+        im = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+        if im is None:
+            raise SystemExit(f"cv2 could not read EXR {path}")
+        return np.clip(im[:, :, ::-1].astype(np.float32), 0, 1)
+
+    def gray_ds(rgb):
+        g = rgb.mean(axis=2).astype(np.float32)
+        return cv2.resize(g, (g.shape[1] // DS, g.shape[0] // DS),
+                          interpolation=cv2.INTER_AREA)
+
+    man = load_manifest(args.out)
+    man_ds = {d["id"]: d for d in _manifest_datasets(man)}
+    for ds in DATASETS:
+        if args.datasets and ds["id"] not in args.datasets:
+            continue
+        names = ds["frames"]
+        missing = [n for n in names
+                   if not os.path.exists(os.path.join(burst_dir, n))]
+        if missing:
+            raise SystemExit(f"{ds['id']}: missing burst frames {missing[:5]} "
+                             f"({len(missing)} of {len(names)}) in {burst_dir}")
+        os.makedirs(os.path.join(workdir, ds["id"]), exist_ok=True)
+        # develop FULL frames (crop fractions 0..1); the dataset crop window
+        # is extracted per frame at a shifted offset below, so large
+        # alignment shifts still sample real pixels (no border smear)
+        tmpl = _patched_template(
+            os.path.join(HERE, "templates", "bayer_clean.xmp"), (0.0, 0.0, 1.0, 1.0),
+            os.path.join(workdir, ds["id"], "template_full.xmp"))
+        x0, y0, x1, y1 = ds["crop"]
+        sx, sy = round(x0 * 6064), round(y0 * 4040)
+        cw, ch = round(x1 * 6064) - sx, round(y1 * 4040) - sy
+
+        def exr_for(name):
+            stem = os.path.splitext(name)[0]
+            cache = os.path.join(cache_root, f"{stem}.exr")
+            return _develop_input_frame(
+                dt, tmpl, os.path.join(burst_dir, name), cache, cfgdir, cachedir)
+
+        def crop_ds(name):
+            full = load_rgb(exr_for(name))
+            return gray_ds(full[sy:sy + ch, sx:sx + cw])
+
+        ref_ds = crop_ds(ds["ref"])
+        # pass 1: per-frame medoid displacement (full-res px) vs reference
+        shifts = []
+        for name in names:
+            fd = crop_ds(name)
+            m, ngood, ntot = _medoid_shift_ds(ref_ds, fd)
+            warped = cv2.warpAffine(
+                fd, np.float32([[1, 0, -m[0]], [0, 1, -m[1]]]),
+                (fd.shape[1], fd.shape[0]), borderMode=cv2.BORDER_REPLICATE)
+            rm, _, _ = _tile_medoid_shift(ref_ds, warped)
+            resid = float(np.hypot(rm[0], rm[1]) * DS) if rm else float("nan")
+            full = (m[0] * DS, m[1] * DS)
+            shifts.append(full)
+            print(f"[{ds['id']}] {name}: medoid shift ({full[0]:+.2f}, {full[1]:+.2f}) "
+                  f"full-res px, tiles {ngood}/{ntot}, residual {resid:.2f} px")
+        # pass 2: extract the crop window at the shifted offset (integer px,
+        # no resampling — preserves per-pixel noise) and pipe to ffmpeg
+        ew, eh = cw // 2 * 2, ch // 2 * 2  # even dims for yuv420p
+        applied = []
+        out_mp4 = os.path.join(args.out, f"{ds['id']}-input.mp4")
+        log_path = os.path.join(workdir, ds["id"], "ffmpeg-input.log")
+        print(f"[{ds['id']}] encoding {len(names)} frames {ew}x{eh} "
+              f"@ {args.video_fps} fps {enc_label} -> {out_mp4}")
+        with open(log_path, "w") as log:
+            proc = subprocess.Popen(
+                [ffmpeg, "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                 "-s", f"{ew}x{eh}", "-r", str(args.video_fps), "-i", "-",
+                 "-an", *enc_args, "-pix_fmt", "yuv420p",
+                 "-movflags", "+faststart", out_mp4],
+                stdin=subprocess.PIPE, stdout=log, stderr=log)
+            try:
+                for name, (dx, dy) in zip(names, shifts):
+                    rgb = load_rgb(exr_for(name))
+                    ox = min(max(sx + round(dx), 0), rgb.shape[1] - cw)
+                    oy = min(max(sy + round(dy), 0), rgb.shape[0] - ch)
+                    applied.append([int(ox - sx), int(oy - sy)])
+                    win = rgb[oy:oy + ch, ox:ox + cw]
+                    frame = np.round(np.clip(win, 0, 1) * 255).astype(np.uint8)[:eh, :ew]
+                    proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+            finally:
+                proc.stdin.close()
+            rc = proc.wait()
+        if rc != 0:
+            raise SystemExit(f"[{ds['id']}] ffmpeg failed (rc {rc}); see {log_path}")
+        size_mb = os.path.getsize(out_mp4) / 1e6
+        print(f"[{ds['id']}] video {size_mb:.1f} MB")
+        info = {
+            "file": os.path.basename(out_mp4),
+            "frames": len(names), "fps": args.video_fps,
+            "encoder": "h264_videotoolbox" if use_vt else "libx264",
+            "crf": None if use_vt else args.video_crf,
+            "bitrate": str(args.video_bitrate) if use_vt else None,
+            "width": ew, "height": eh, "reference": ds["ref"],
+            "medoid_shift_px": [[round(dx, 2), round(dy, 2)] for dx, dy in shifts],
+            "extract_offset_px": applied,
+        }
+        if ds["id"] in man_ds:
+            man_ds[ds["id"]]["video"] = info
+        else:
+            print(f"[{ds['id']}] WARNING: no manifest entry, video info not recorded "
+                  "(run prepare first)")
+    save_manifest(args.out, man)
+    print(f"video done (manifest updated in {args.out})")
+
+
 def cmd_regenerate(args):
     """Re-merge every dataset's burst from scratch and re-develop everything
     through one clean darktable chain, then run prepare + denoise.
@@ -874,7 +1131,19 @@ def cmd_web(args):
                 shutil.copyfile(thumb_src, os.path.join(webdir, v["thumb"]))
             web_variants.append(nv)
             count += 1
-        web_datasets.append({**ds, "variants": web_variants})
+        nds = {**ds, "variants": web_variants}
+        # input-frame video: copy as-is (already web-encoded H.264)
+        vid_info = ds.get("video")
+        if vid_info:
+            vidsrc = os.path.join(args.out, vid_info.get("file", ""))
+            if os.path.exists(vidsrc):
+                shutil.copyfile(vidsrc, os.path.join(webdir, vid_info["file"]))
+                print(f"  video {vid_info['file']} "
+                      f"({os.path.getsize(vidsrc) / 1e6:.1f} MB) copied")
+            else:
+                print(f"  skip video (missing {vidsrc})")
+                nds["video"] = None
+        web_datasets.append(nds)
     webman = {**man, "datasets": web_datasets,
               "scene": web_datasets[0]["scene"], "variants": web_datasets[0]["variants"]}
     with open(os.path.join(webdir, "manifest.json"), "w") as f:
@@ -886,7 +1155,7 @@ def cmd_web(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("cmd", choices=["prepare", "scunet", "denoise", "all", "regenerate", "web"])
+    ap.add_argument("cmd", choices=["prepare", "scunet", "denoise", "all", "regenerate", "web", "video"])
     ap.add_argument("--src", default=DEFAULT_SRC)
     ap.add_argument("--out", default=DEFAULT_OUT)
     ap.add_argument("--model", default=DEFAULT_MODEL)
@@ -898,6 +1167,15 @@ def main():
     ap.add_argument("--datasets", default=None,
                     help="comma-separated dataset ids to regenerate "
                          "(owl-10,owlet-10,owlet-79; default all)")
+    ap.add_argument("--video-fps", type=int, default=10)
+    ap.add_argument("--video-crf", type=int, default=12,
+                    help="H.264 CRF for input-frame videos (libx264 path; "
+                         "lower = noisier/preserved)")
+    ap.add_argument("--video-encoder", default="auto",
+                    choices=["auto", "videotoolbox", "libx264"],
+                    help="auto = VideoToolbox if ffmpeg offers it, else libx264")
+    ap.add_argument("--video-bitrate", default="60M",
+                    help="VideoToolbox target bitrate (e.g. 60M)")
     ap.add_argument("--tile", type=int, default=32)
     ap.add_argument("--search", type=int, default=64)
     ap.add_argument("--force-merges", action="store_true",
@@ -922,6 +1200,8 @@ def main():
         cmd_web(args)
     if args.cmd == "regenerate":
         cmd_regenerate(args)
+    if args.cmd == "video":
+        cmd_video(args)
     if args.cmd in ("prepare", "all"):
         cmd_prepare(args)
     if args.cmd == "scunet":

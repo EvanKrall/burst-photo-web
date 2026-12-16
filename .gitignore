@@ -9,3 +9,4 @@ vendor/
 compare/img/
 compare/regen/
 __pycache__/
+.tls/

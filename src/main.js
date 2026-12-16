@@ -36,8 +36,15 @@ const inspectFirst = document.getElementById('inspectFirst');
 const autoDownload = document.getElementById('autoDownload');
 const compressDng = document.getElementById('compressDng');
 const appEl = document.getElementById('app');
+const panel = document.getElementById('panel');
 const panelToggle = document.getElementById('panelToggle');
+const panelHead = document.getElementById('panelHead');
+const inspToolbar = document.getElementById('inspToolbar');
 const actionBtn = document.getElementById('actionBtn'); // the single bottom-right Merge/Re-process/Download button
+const actionMenuBtn = document.getElementById('actionMenuBtn'); // the ▾ half of the split button
+const actionMenu = document.getElementById('actionMenu');
+const actionDownloadCropped = document.getElementById('actionDownloadCropped');
+let croppedDownloadPending = false; // one-shot: download the DNG right after the menu's cropped merge
 const progressFill = document.getElementById('progressFill');
 const progressText = document.getElementById('progressText');
 
@@ -216,14 +223,36 @@ let panelAutoCollapseDone = false; // the settings panel auto-collapses once per
 // and anytime via the panel header toggle. The toggle state is not persisted.
 function setPanelCollapsed(collapsed) {
   appEl.classList.toggle('panel-collapsed', collapsed);
-  panelToggle.textContent = collapsed ? '»' : '«';
+  // the chevron SVG rotates with aria-expanded (CSS): down = open, up = stow
   panelToggle.title = collapsed ? 'Show the settings panel' : 'Collapse the settings panel';
   panelToggle.setAttribute('aria-label', panelToggle.title);
   panelToggle.setAttribute('aria-expanded', String(!collapsed));
+  placePanelToggle();
 }
 panelToggle.addEventListener('click', () => {
   setPanelCollapsed(!appEl.classList.contains('panel-collapsed'));
 });
+
+/** Where the panel toggle lives: collapsed with the inspector up, it moves to
+ *  the left edge of the inspector toolbar (the floating panel box is hidden —
+ *  its only content would be the toggle); otherwise it sits in the panel
+ *  header. Same node, so listeners persist across the moves. */
+function placePanelToggle() {
+  const inToolbar = !inspectorPane.hidden && appEl.classList.contains('panel-collapsed');
+  if (inToolbar) {
+    if (panelToggle.parentElement !== inspToolbar) {
+      inspToolbar.prepend(panelToggle);
+      panelToggle.classList.add('in-insp-toolbar');
+    }
+    panel.hidden = true;
+  } else {
+    if (panelToggle.parentElement !== panelHead) {
+      panelHead.appendChild(panelToggle);
+      panelToggle.classList.remove('in-insp-toolbar');
+    }
+    panel.hidden = false;
+  }
+}
 
 /** Collapse the panel by default once per stack, after processing finishes. */
 function maybeAutoCollapsePanel() {
@@ -265,6 +294,7 @@ fileInput.addEventListener('change', () => loadFiles(fileInput.files));
 const panes = { intro: introPane, progress: progressPane, inspector: inspectorPane };
 function showPane(name) {
   for (const key of Object.keys(panes)) panes[key].hidden = key !== name;
+  placePanelToggle(); // the collapsed panel's toggle parks in the inspector toolbar
 }
 
 // Extensions flashraw is documented to decode (docs/formats.md); DNG subsumes
@@ -710,10 +740,8 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     // "Merged" view instead of replacing the whole inspection.
     const mergeIncluded = (includedIndices) => {
       const reuse = alignmentReuse();
-      // crop mode: merge only the subject area (inspector toggle + box)
-      const cropRoi = inspector?.cropMergeRoi() ?? null;
       showPane('progress');
-      return processBurst(includedIndices, { reuse, returnToInspector: true, cropRoi });
+      return processBurst(includedIndices, { reuse, returnToInspector: true });
     };
     inspector = new InspectorUI(session, {
       // frame inclusion / crop / subject-area changes refresh the action button
@@ -1224,6 +1252,15 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     lastDngBlob = blob;
     lastDngName = outName;
     if (autoDownload?.checked) downloadBlob(blob, outName);
+    // one-shot cropped merge from the action menu: the merge above existed to
+    // produce this DNG — save it now unless auto-download already did
+    if (croppedDownloadPending) {
+      croppedDownloadPending = false;
+      if (!autoDownload?.checked) {
+        downloadBlob(blob, outName);
+        log(`Cropped DNG saved to your downloads (${outName}).`);
+      }
+    }
 
     // hand the result to the inspection view (extra "Merged" tab) or finish on the intro
     // panel. The developed RGB preview is no longer rendered here: the Merged view
@@ -1245,6 +1282,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     log(`ERROR: ${err.message}`);
     console.error(err);
     setProgress(0, 'failed');
+    croppedDownloadPending = false;
   } finally {
     processing = false;
     updateActionButton();
@@ -1302,18 +1340,16 @@ function mergedSettingsMismatch() {
   return false;
 }
 
-/** Frame selection + crop region of the last merge vs now. */
+/** Frame selection of the last merge vs now. Crop merges are one-shot (the
+ *  action menu's "Download cropped DNG"): the current mode always merges the
+ *  full frame, so a cropped last merge counts as a selection mismatch. */
 function mergedSelectionMismatch() {
   const ctx = lastMergeContext;
   if (!ctx) return false;
   const included = inspector ? inspector.includedFrames().map((f) => f.idx) : loadedFrames.map((_, i) => i);
   const mergedSet = new Set(ctx.frameIndices);
   if (included.length !== mergedSet.size || included.some((i) => !mergedSet.has(i))) return true;
-  const cropRoi = inspector?.cropMergeRoi() ?? null;
-  const mergedCrop = ctx.cropRoi ?? null;
-  if (!cropRoi !== !mergedCrop) return true;
-  if (cropRoi && (cropRoi.x0 !== mergedCrop.x0 || cropRoi.y0 !== mergedCrop.y0
-    || cropRoi.x1 !== mergedCrop.x1 || cropRoi.y1 !== mergedCrop.y1)) return true;
+  if (ctx.cropRoi) return true;
   return false;
 }
 
@@ -1344,6 +1380,12 @@ function updateActionButton() {
       : included < 2
         ? 'Select at least 2 images to merge'
         : 'Merge the checked images with the current settings';
+  // the ▾ menu's cropped-DNG item: usable whenever a subject area exists
+  const roi = inspector?.subjectRoi ?? null;
+  actionDownloadCropped.disabled = decoding || processing || !roi || included < 2;
+  actionDownloadCropped.title = roi
+    ? 'Merge just the subject area and download the cropped DNG (the inspection alignment is not reused)'
+    : 'Drag a box on the image (or “Set subject from autofocus point”) to choose the crop region';
 }
 
 actionBtn.addEventListener('click', () => {
@@ -1352,7 +1394,66 @@ actionBtn.addEventListener('click', () => {
     return;
   }
   processBurst(inspector ? inspector.includedFrames().map((f) => f.idx) : null,
-    { reuse: inspectionReuse ? inspectionReuse() : null, returnToInspector: !!inspector, cropRoi: inspector?.cropMergeRoi() ?? null });
+    { reuse: inspectionReuse ? inspectionReuse() : null, returnToInspector: !!inspector });
+});
+
+// ---- the action button's ▾ menu ----
+// One item today: "Download cropped DNG" — a one-shot merge of just the
+// subject area (drawn with the inspector's subject tools) whose DNG
+// downloads as soon as the merge finishes.
+const closeActionMenu = () => {
+  actionMenu.hidden = true;
+  actionMenuBtn.setAttribute('aria-expanded', 'false');
+};
+actionMenuBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  actionMenu.hidden = !actionMenu.hidden;
+  actionMenuBtn.setAttribute('aria-expanded', String(!actionMenu.hidden));
+});
+document.addEventListener('click', (e) => {
+  if (!actionMenu.hidden && !e.target.closest('#actionSplit')) closeActionMenu();
+});
+
+/** True when lastDngBlob is exactly the cropped merge the menu would re-run
+ *  (same settings, same frames, same region) — it can download as-is. */
+function croppedMergeMatchesCurrent(roi) {
+  const ctx = lastMergeContext;
+  if (!lastDngBlob || !ctx?.cropRoi) return false;
+  if (mergedSettingsMismatch()) return false;
+  const included = inspector ? inspector.includedFrames().map((f) => f.idx) : loadedFrames.map((_, i) => i);
+  const mergedSet = new Set(ctx.frameIndices);
+  if (included.length !== mergedSet.size || included.some((i) => !mergedSet.has(i))) return false;
+  const c = ctx.cropRoi;
+  return c.x0 === roi.x0 && c.y0 === roi.y0 && c.x1 === roi.x1 && c.y1 === roi.y1;
+}
+
+function downloadCroppedDng() {
+  const roi = inspector?.subjectRoi ?? null;
+  if (!roi) {
+    log('No subject area — drag a box on the image (or use “Set subject from autofocus point”) first.');
+    return;
+  }
+  if (decoding || processing) {
+    log('Still working — wait for the current operation to finish first.');
+    return;
+  }
+  const included = inspector ? inspector.includedFrames().map((f) => f.idx) : null;
+  if (included && included.length < 2) {
+    log('At least 2 images must be checked to merge.');
+    return;
+  }
+  if (croppedMergeMatchesCurrent(roi)) {
+    downloadBlob(lastDngBlob, lastDngName);
+    return;
+  }
+  croppedDownloadPending = true;
+  log('Merging the subject area only — the cropped DNG downloads when the merge finishes.');
+  processBurst(included, { reuse: null, returnToInspector: true, cropRoi: roi });
+}
+
+actionDownloadCropped.addEventListener('click', () => {
+  closeActionMenu();
+  downloadCroppedDng();
 });
 
 // ---- persisted settings ----

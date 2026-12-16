@@ -51,13 +51,6 @@
     }
     .license-note a { color: #7aa7cc; text-decoration: none; }
     .license-note a:hover { text-decoration: underline; }
-    @media (max-width: 760px) {
-      #app { flex-direction: column; }
-      /* stacked layout: cap the panel at part of the height (it scrolls
-         internally) and let the stage take the rest */
-      #panel { flex: none; width: auto; max-height: 45dvh; }
-      #stage { flex: 1 1 auto; width: 100%; }
-    }
 
     #drop {
       border: 2px dashed #3a4149; border-radius: 12px; padding: 2.5rem;
@@ -94,16 +87,27 @@
       padding: 0.75rem; height: 180px; overflow-y: auto; white-space: pre-wrap;
     }
     /* collapsible left panel: the toggle lives in the panel's own header row.
-       Collapsed, the same dark panel box shrinks to just the toggle (contents
-       hidden) so it stays reachable after auto-collapse (see src/main.js) */
+       Collapsed, the same dark panel box shrinks to just the toggle so it
+       stays reachable; while the inspector is visible the toggle moves into
+       the inspector toolbar instead (src/main.js placePanelToggle) and the
+       floating box is hidden entirely. The chevron SVG rotates with
+       aria-expanded: down = open the panel, up = stow it. */
     #panelHead { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
-    #panelToggle { flex: none; width: 26px; height: 28px; padding: 0; cursor: pointer; font-size: 0.85rem; }
-    /* collapsed: the box (still flush against the viewport edge, via body)
-       shrinks to just the expand button, with a little padding around it */
-    #app.panel-collapsed #panel { flex: 0 0 auto; width: auto; height: auto; align-self: flex-start; padding: 0.5rem; }
+    #panelToggle { flex: none; width: 26px; height: 28px; padding: 0; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+    #panelToggle svg { display: block; transition: transform 0.15s; }
+    #panelToggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+    /* collapsed: the box shrinks to just the expand button and hangs from the
+       viewport's top edge (body's top padding compensated), rounded downward */
+    #app.panel-collapsed #panel {
+      flex: 0 0 auto; width: auto; height: auto; align-self: flex-start; padding: 0.45rem 0.55rem;
+      margin-top: -1.5rem; border-radius: 0 0 12px 12px;
+    }
     #app.panel-collapsed #panel > *:not(#panelHead) { display: none; }
     #app.panel-collapsed #panelHead { justify-content: center; }
     #app.panel-collapsed #panelHead h1 { display: none; }
+    /* while the toggle is parked in the inspector toolbar: blend in with the
+       other toolbar controls */
+    #panelToggle.in-insp-toolbar { width: auto; height: auto; padding: 0.3rem 0.5rem; }
     #panel h2 { font-size: 0.9rem; margin: 0; color: #8a929c; }
     .hint { color: #8a929c; font-size: 0.85rem; margin-top: 0.75rem; }
     .error { color: #ff6b6b; }
@@ -121,6 +125,10 @@
       padding: 0.5rem 0.75rem; background: #181d24; border-bottom: 1px solid #22272e;
     }
     .seg { display: inline-flex; border: 1px solid #3a4149; border-radius: 8px; overflow: hidden; }
+    /* the mode tabs scroll horizontally within their own segment (the active
+       tab is scrolled into view by src/inspector.js on mode change) */
+    #inspModes { overflow-x: auto; overflow-y: hidden; flex: 0 1 auto; min-width: 140px; }
+    #inspModes button { white-space: nowrap; }
     .seg button {
       background: #222a33; color: #d8dde4; border: none; border-radius: 0;
       padding: 0.3rem 0.7rem; font-size: 0.8rem; cursor: pointer; border-right: 1px solid #3a4149;
@@ -154,7 +162,27 @@
     #inspSidebar {
       flex: 0 0 252px; display: flex; flex-direction: column; min-height: 0;
       background: #111418; border-right: 1px solid #22272e;
+      position: relative;
     }
+    /* ---- sidebar resize/collapse handle (drag logic in src/inspector.js):
+       a grip tab centered on the sidebar's edge (right edge on desktop, top
+       edge on phones where the sidebar sits below the image). Drag resizes,
+       click collapses to a thin strip / restores the previous size. ---- */
+    #inspSbResize {
+      position: absolute; z-index: 5; cursor: col-resize; touch-action: none;
+      top: 50%; right: -5px; width: 10px; height: 48px; transform: translateY(-50%);
+    }
+    #inspSbResize::before {
+      content: ""; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      width: 3px; height: 26px; border-radius: 2px; background: #2e353d;
+    }
+    #inspSbResize::after { content: ""; position: absolute; inset: -8px; } /* generous hit area */
+    #inspSbResize:hover::before,
+    body.sb-resizing-col #inspSbResize::before,
+    body.sb-resizing-row #inspSbResize::before { background: #4a9eff; }
+    #inspSidebar.sb-collapsed > :not(#inspSbResize) { display: none; }
+    body.sb-resizing-col, body.sb-resizing-row { cursor: col-resize; user-select: none; }
+    body.sb-resizing-row { cursor: row-resize; }
     /* sortable table header — column boxes match .insp-row's (14px check, 44px thumb,
        flex meta, three 40px right-aligned score cells, 6px gaps, 0.4rem+4px side padding) */
     #inspColHead {
@@ -237,7 +265,7 @@
       image-rendering: pixelated;
     }
     .insp-meta { flex: 1; min-width: 0; line-height: 1.25; }
-    .insp-name { font-size: 0.72rem; font-weight: 500; white-space: nowrap; }
+    .insp-name { font-size: 0.72rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .insp-refbadge {
       font-size: 0.55rem; font-weight: 700; background: #1c4e80; color: #fff;
       border-radius: 3px; padding: 0 3px; vertical-align: 1px;
@@ -281,11 +309,86 @@
     }
     #inspMergeText { font-size: 0.75rem; color: #8a929c; flex: 1; }
     /* the single bottom-right action button (Merge / Re-process burst /
-       Download DNG — src/main.js owns its label and behaviour) */
-    #actionBtn { font-size: 0.85rem; padding: 0.35rem 1rem; cursor: pointer; }
+       Download DNG — src/main.js owns its label and behaviour), split with a
+       ▾ that opens the action menu (cropped DNG download) */
+    #actionSplit { position: relative; display: inline-flex; flex: none; }
+    #actionSplit > button { font-size: 0.85rem; padding: 0.35rem 1rem; cursor: pointer; }
+    #actionSplit > #actionBtn { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+    #actionSplit > #actionBtn:disabled { opacity: 0.4; cursor: default; }
+    #actionMenuBtn {
+      border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: 1px solid #14304f;
+      padding: 0.35rem 0.55rem; display: inline-flex; align-items: center; cursor: pointer;
+    }
+    #actionMenuBtn svg { display: block; transition: transform 0.15s; }
+    #actionMenuBtn[aria-expanded="true"] svg { transform: rotate(180deg); }
+    /* popover opens upward from the bar; closed with an outside click */
+    #actionMenu {
+      position: absolute; right: 0; bottom: calc(100% + 8px); min-width: 250px; z-index: 30;
+      display: flex; flex-direction: column; gap: 2px;
+      background: #161b22; border: 1px solid #2b333d; border-radius: 10px; padding: 6px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+    }
+    #actionMenu[hidden] { display: none; }
+    #actionMenu button {
+      background: none; border: none; border-radius: 7px; text-align: left;
+      padding: 0.45rem 0.6rem; font-size: 0.78rem; color: #d8dde4; cursor: pointer; white-space: nowrap;
+    }
+    #actionMenu button:hover:not(:disabled) { background: #1c4e80; color: #fff; }
+    #actionMenu button:disabled { opacity: 0.4; cursor: default; }
     #actionBtn:disabled { opacity: 0.4; cursor: default; }
     #inspMakeRef { font-size: 0.75rem; padding: 0.3rem 0.8rem; cursor: pointer; }
     #inspMakeRef:disabled { opacity: 0.4; cursor: default; }
+    /* phones: "Make reference" is moved into the frame list by JS (a
+       full-width row under the column header) — keep the normal button size */
+    #inspSidebar > #inspMakeRef { align-self: stretch; margin: 0 0.4rem 0.4rem; }
+
+    /* ---- responsive layout (last so it wins the cascade over the base rules above) ---- */
+    /* small screens (phones, portrait tablets): the two panes stack — the
+       settings panel is capped at part of the height (it scrolls internally)
+       and the stage takes the rest */
+    @media (max-width: 760px), (max-width: 1024px) and (orientation: portrait) {
+      #app { flex-direction: column; }
+      #panel { flex: none; width: auto; max-height: 45dvh; }
+      #stage { flex: 1 1 auto; width: 100%; }
+      /* slimmer page padding; the panel box stays flush against the left edge */
+      body { padding: 1rem 1rem 1rem 0; }
+      #app.panel-collapsed #panel { margin-top: -1rem; }
+      /* 16px menus: iOS Safari zooms the page on <select> focus below that */
+      select { font-size: 1rem; }
+      #planControls select { font-size: 1rem; }
+      /* a taller log on mobile: the panel scrolls internally, and long
+         progress/crash logs are unreadable in the 180px desktop box.
+         flex:none matters — as a shrinkable flex item the log collapses
+         to 0 in the height-capped panel instead of scrolling it */
+      #log { height: min(320px, 38dvh); flex: none; }
+    }
+    /* narrow screens: the inspector's sidebar (frame list + tool panels)
+       moves below the image so the photo keeps most of the pane — with the
+       desktop side-by-side layout a 390px viewport leaves ~100px for it */
+    @media (max-width: 560px) {
+      #inspMain { flex-direction: column; }
+      #inspImageWrap { order: -1; }
+      #inspSidebar {
+        flex: 0 1 auto; width: auto; min-height: 0; max-height: 48%;
+        border-right: none; border-top: 1px solid #22272e;
+      }
+      /* the resize handle moves to the sidebar's top edge (sidebar sits
+         below the image) */
+      #inspSbResize {
+        top: -5px; right: auto; left: 50%; transform: translateX(-50%);
+        width: 48px; height: 10px; cursor: row-resize;
+      }
+      #inspSbResize::before { width: 26px; height: 3px; }
+    }
+    /* cramped viewports (portrait tablets, phones, short landscape phones):
+       the toolbar can't wrap without eating the image — one scrollable row
+       instead; the merge bar wraps its buttons and ellipsizes its text */
+    @media (max-width: 1024px) and (orientation: portrait), (max-width: 700px), (max-height: 500px) {
+      #inspToolbar { flex-wrap: nowrap; overflow-x: auto; }
+      #inspMergeBar { flex-wrap: wrap; row-gap: 0.4rem; column-gap: 0.6rem; }
+      #inspMergeText { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #actionSplit { white-space: nowrap; }
+    }
   </style>
 </head>
 <body>
@@ -293,7 +396,7 @@
     <aside id="panel">
       <div id="panelHead">
         <h1>Burst Photo Web</h1>
-        <button id="panelToggle" title="Collapse the settings panel" aria-label="Collapse the settings panel" aria-expanded="true">«</button>
+        <button id="panelToggle" title="Collapse the settings panel" aria-label="Collapse the settings panel" aria-expanded="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
       </div>
 
       <div class="controls">
@@ -413,7 +516,7 @@
         <h2>Instructions</h2>
         <ol>
           <li>Drag multiple raw files representing one burst of photos into the box above — once they're loaded, processing starts automatically</li>
-          <li>To reprocess with different settings, adjust them and click the "Re-process burst" button at the bottom-right of the inspector (it appears once the settings differ from the last merge), or drag-and-drop the same photos again. The settings panel collapses itself when processing finishes — reopen it with the « » button at the edge.</li>
+          <li>To reprocess with different settings, adjust them and click the "Re-process burst" button at the bottom-right of the inspector (it appears once the settings differ from the last merge), or drag-and-drop the same photos again. The settings panel collapses itself when processing finishes — reopen it with the chevron button at the edge of the screen (or at the left of the inspector toolbar).</li>
           <li>If you're happy with the result, the same bottom-right button reads "Download DNG" — click it to save the merged DNG.</li>
         </ol>
         <h1>Examples</h1>
@@ -637,6 +740,7 @@
               </div>
               </div>
             </div>
+          <div id="inspSbResize" role="separator" title="Drag to resize the frame list; click to collapse it or bring it back"></div>
           </div>
           <div id="inspImageWrap">
             <div id="inspCanvasHolder">
@@ -650,10 +754,14 @@
         </div>
         <div id="inspMergeBar">
           <span id="inspMergeText"></span>
-          <label class="insp-ctl" id="inspCropWrap" title="Merge only the subject area (drag a box on the image first; “Set subject from autofocus point” also places one) instead of the whole frame. LK-Reloaded's solve time scales with the pixel count, so a small crop iterates many times faster. The result and its DNG cover just that region; the inspection alignment is not reused (its grids describe the whole frames). The Merged view updates only when you open it after the merge.">
-            <input type="checkbox" id="inspCrop"> Crop to subject</label>
           <button id="inspMakeRef" title="Designate the selected frame as the reference frame and re-align the burst against it (r)">Make reference</button>
-          <button id="actionBtn" class="primary" title="Merge the checked images" data-action="merge">Merge</button>
+          <span id="actionSplit">
+            <button id="actionBtn" class="primary" title="Merge the checked images" data-action="merge">Merge</button>
+            <button id="actionMenuBtn" class="primary" aria-haspopup="menu" aria-expanded="false" title="More actions"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+            <span id="actionMenu" role="menu" hidden>
+              <button id="actionDownloadCropped" role="menuitem" title="Merge just the subject area and download the cropped DNG (the inspection alignment is not reused)">Download cropped DNG</button>
+            </span>
+          </span>
         </div>
       </section>
     </main>

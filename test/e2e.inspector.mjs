@@ -3304,12 +3304,13 @@ try {
   });
 
   // ---- crop-to-subject merge (the pass-2 burst is still loaded) ----
-  // Tick "Crop to subject" (the subject area is still the default centered half →
-  // sensor rect 64..192 on the 256px frames) and merge: the crop geometry must
-  // propagate to the merged payload, the DNG log line + filename, and the Merged
-  // view's info label.
-  await page.click('#inspCrop');
-  await page.click('#actionBtn');
+  // The subject area is still the default centered half → sensor rect 64..192
+  // on the 256px frames. The action menu's "Download cropped DNG" runs a
+  // one-shot merge of just that region: the crop geometry must propagate to
+  // the merged payload, the DNG log line + filename, and the Merged view's
+  // info label (and the DNG downloads on completion).
+  await page.click('#actionMenuBtn');
+  await page.click('#actionDownloadCropped');
   await page.waitForFunction(() =>
     document.getElementById('log').textContent.includes('Crop: merging'), { timeout: 180000 });
   await page.waitForFunction(() => {

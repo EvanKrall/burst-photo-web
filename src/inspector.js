@@ -146,7 +146,6 @@ export class InspectorUI {
       srGamma: $('inspSrGamma'),
       setAfRoi: $('inspSetAfRoi'),
       clearRoi: $('inspClearRoi'),
-      crop: $('inspCrop'),
       roiColor: $('inspRoiColor'),
       colorSettings: $('inspColorSettings'),
       colorPopover: $('inspColorPopover'),
@@ -334,7 +333,6 @@ export class InspectorUI {
           };
         } catch { return dflt; }
       })(),
-      cropMerge: false, // "Crop to subject": merge only the subject area (needs a box)
     };
     this.refining = false; // a segment refinement is running (button disabled meanwhile)
     this._refineUndo = []; // stack of {frames: before-snapshots, after: after-snapshots, rect, auto} for Undo / Before-After
@@ -730,25 +728,17 @@ export class InspectorUI {
   updateMergeBar() {
     const included = this.includedFrames().length;
     const total = this.session.frameList.length;
-    // crop mode needs a subject box; reflect that in the checkbox and the hint
-    const hasRoi = !!this.state.roi;
-    this.el.crop.disabled = !hasRoi;
-    this.el.crop.checked = hasRoi && this.state.cropMerge;
-    this.el.crop.parentElement.title = hasRoi
-      ? 'Merge only the subject area instead of the whole frame (LK-Reloaded iterates many times faster on a small crop). The result and its DNG cover just that region; the inspection alignment is not reused. The Merged view updates only when you open it after the merge.'
-      : 'Drag a box on the image (or “Set subject from autofocus point”) to choose the region to merge.';
-    this.el.mergeText.textContent = hasRoi && this.state.cropMerge
-      ? 'Crop mode: only the subject area is merged (fast); the DNG covers that region only and the inspection alignment is not reused.'
-      : included === total
-        ? 'Merging runs the pipeline on the checked images and reuses the inspection alignment; the result appears as the "Merged" view.'
-        : 'Unchecked images are excluded from the merge; the inspection reference stays the reference and its alignment is reused.';
-    // the single bottom-right action button (main.js) tracks inclusion/crop/roi
+    this.el.mergeText.textContent = included === total
+      ? ''
+      : 'Unchecked images are excluded from the merge; the inspection reference stays the reference and its alignment is reused.';
+    // the single bottom-right action button (main.js) tracks inclusion/subject changes
     this.onMergeStateChange?.();
   }
 
-  /** Normalized subject-area rect to merge when crop mode is on (else null). */
-  cropMergeRoi() {
-    return this.state.cropMerge && this.state.roi ? { ...this.state.roi } : null;
+  /** Normalized subject-area rect (else null) — main.js offers it as the
+   *  region for the action menu's one-shot "Download cropped DNG". */
+  get subjectRoi() {
+    return this.state.roi ? { ...this.state.roi } : null;
   }
 
   // ------------------------------------------------------------------ events
@@ -925,7 +915,6 @@ export class InspectorUI {
       this.rebuildOrder();
     }, { signal });
     el.clearRoi.addEventListener('click', () => this.clearSubject(), { signal });
-    el.crop.addEventListener('change', () => { this.state.cropMerge = el.crop.checked; this.updateMergeBar(); }, { signal });
     // re-apply the AF-area-derived subject area (hidden until detection reports one)
     el.setAfRoi.addEventListener('click', () => {
       if (!this.afRoi) return;
@@ -983,6 +972,17 @@ export class InspectorUI {
       } else if (select && tool === 'lasso') {
         drag = { startX: pos.x, startY: pos.y, inside: true, lasso: true, viaRefine: !!select.viaRefine, modOp };
         this._lassoPoints = [{ u, v }];
+      } else if (e.pointerType === 'touch' && this.state.zoom > 1) {
+        // Touch pan: with no panel owning the pointer, one finger pans the
+        // zoomed image (the overlay has touch-action:none, so native
+        // panning never runs; the wrap's scroll handler re-renders around
+        // the new area, same as wheel panning). At fit zoom there is
+        // nothing to scroll, so the gesture is left to the browser.
+        drag = {
+          panTouch: true,
+          startX: e.clientX, startY: e.clientY,
+          sl: el.imageWrap.scrollLeft, st: el.imageWrap.scrollTop,
+        };
       } else {
         // Generic press: a subject Box/SlimSAM drag while a subject-editing
         // panel (Select or Refinement) is open — in Refinement a plain Box
@@ -996,6 +996,11 @@ export class InspectorUI {
       e.preventDefault();
     }, { signal });
     overlay.addEventListener('pointermove', (e) => {
+      if (drag?.panTouch) {
+        el.imageWrap.scrollLeft = drag.sl - (e.clientX - drag.startX);
+        el.imageWrap.scrollTop = drag.st - (e.clientY - drag.startY);
+        return;
+      }
       const rect = this.fittedRect();
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
@@ -1065,6 +1070,7 @@ export class InspectorUI {
     }, { signal });
     overlay.addEventListener('pointerup', (e) => {
       if (!drag) return;
+      if (drag.panTouch) { drag = null; return; } // touch pan: no click/selection semantics
       if (drag.toolMode === 'none') { drag = null; return; } // all panels collapsed: clicks do nothing
       if (drag.robustBrush) {
         drag = null;
@@ -1689,6 +1695,8 @@ export class InspectorUI {
     this.state.mode = mode;
     this.refreshToolbar();
     this.scheduleRender();
+    // keep the active tab in view when the tab strip scrolls (narrow screens)
+    this.el.modes.querySelector('button.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     // entering the Merged tab flushes a deferred region update: the refinement that
     // queued it happened while another view was up. Runs in the background — the view
     // keeps showing the old merge until the patched image is ready (no blanking).
@@ -4568,3 +4576,103 @@ export class InspectorUI {
       + `  — ↑/↓ frame · ←/→ mode · space = check · r = make reference · ${actionsShown} · wheel = zoom${dblReset ? ', double-click reset' : ''}`;
   }
 }
+
+/* ==================== persistent inspector chrome ====================
+   The sidebar resize handle and "Make reference"'s phone placement belong
+   to the static page markup, not to a session: they are bound once at
+   import time (main.js imports this module), never re-bound per
+   inspection, and they work before any burst is loaded. */
+
+function initInspectorChrome() {
+  if (typeof document === 'undefined') return; // node-side imports (tests)
+  const $ = (id) => document.getElementById(id);
+  const sidebar = $('inspSidebar');
+  const sbResize = $('inspSbResize');
+  const inspMain = $('inspMain');
+  if (!sidebar || !sbResize || !inspMain) return;
+
+  /** Sidebar size/collapse preferences. Dragging the handle resizes the
+   *  sidebar (width on desktop, height on phones where it sits below the
+   *  image); a click without drag toggles a thin collapsed strip, and the
+   *  next click restores the previous size. Sizes are persisted per
+   *  orientation so a saved desktop width is never applied as a phone
+   *  height. The pane's ResizeObserver re-renders the image for the new
+   *  size, exactly as for a window resize. */
+  const mqMobile = window.matchMedia('(max-width: 560px)');
+  const store = {
+    get collapsed() { try { return localStorage.getItem('bpw.sbCollapsed') === '1'; } catch { return false; } },
+    set collapsed(v) { try { localStorage.setItem('bpw.sbCollapsed', v ? '1' : '0'); } catch { /* ignore */ } },
+    get size() {
+      try { return Number(localStorage.getItem(mqMobile.matches ? 'bpw.sbSizeRow' : 'bpw.sbSizeCol')) || 0; } catch { return 0; }
+    },
+    set size(v) { try { localStorage.setItem(mqMobile.matches ? 'bpw.sbSizeRow' : 'bpw.sbSizeCol', String(Math.round(v))); } catch { /* ignore */ } },
+  };
+  const applySidebarPrefs = () => {
+    sidebar.classList.toggle('sb-collapsed', store.collapsed);
+    if (store.collapsed) sidebar.style.flexBasis = '14px';
+    else sidebar.style.flexBasis = store.size ? `${store.size}px` : '';
+  };
+  applySidebarPrefs();
+  mqMobile.addEventListener?.('change', applySidebarPrefs);
+
+  let drag = null;
+  sbResize.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    try { sbResize.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    drag = {
+      x: e.clientX, y: e.clientY, moved: false,
+      start: mqMobile.matches ? sidebar.offsetHeight : sidebar.offsetWidth,
+    };
+    document.body.classList.add(mqMobile.matches ? 'sb-resizing-row' : 'sb-resizing-col');
+  });
+  sbResize.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+    drag.moved = true;
+    if (store.collapsed) { // drag on the collapsed strip: bring it back first
+      store.collapsed = false;
+      sidebar.classList.remove('sb-collapsed');
+      drag.start = mqMobile.matches ? sidebar.offsetHeight : sidebar.offsetWidth;
+    }
+    const max = mqMobile.matches
+      ? Math.max(180, inspMain.clientHeight - 140)
+      : Math.max(220, inspMain.clientWidth - 140);
+    const size = Math.round(clamp(drag.start + (mqMobile.matches ? -dy : dx), 96, max));
+    store.size = size;
+    sidebar.style.flexBasis = `${size}px`;
+  });
+  const finishResize = () => {
+    if (!drag) return;
+    if (!drag.moved) { // plain click: collapse the sidebar / restore it
+      store.collapsed = !store.collapsed;
+      applySidebarPrefs();
+    }
+    document.body.classList.remove('sb-resizing-col', 'sb-resizing-row');
+    drag = null;
+  };
+  sbResize.addEventListener('pointerup', finishResize);
+  sbResize.addEventListener('pointercancel', finishResize);
+
+  /** "Make reference" sits in the merge bar on desktop; on phones it moves
+   *  into the frame list (the bottom bar is too cramped) as its own
+   *  full-width row under the column header. */
+  const placeMakeRef = () => {
+    const makeRef = $('inspMakeRef');
+    if (!makeRef) return;
+    makeRef.textContent = 'Make reference';
+    if (mqMobile.matches) {
+      // directly below the column header, above the frame list
+      if (makeRef.previousElementSibling !== $('inspColHead')) {
+        $('inspColHead').after(makeRef);
+      }
+    } else if (makeRef.parentElement !== $('inspMergeBar')) {
+      $('inspMergeBar').insertBefore(makeRef, $('actionSplit'));
+    }
+  };
+  placeMakeRef();
+  mqMobile.addEventListener?.('change', placeMakeRef);
+}
+
+initInspectorChrome();

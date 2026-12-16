@@ -98,6 +98,9 @@
   .chip {
     position: absolute; font-size: 0.72rem; font-weight: 600; color: #fff;
     background: rgba(0,0,0,0.55); border-radius: 4px; padding: 3px 8px; pointer-events: none; z-index: 3;
+    /* long A/B labels must not collide on narrow viewers */
+    max-width: min(46%, 320px); box-sizing: border-box;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .chip.A { left: 10px; top: 10px; box-shadow: inset 3px 0 0 #4a9eff; }
   .chip.B { right: 10px; top: 10px; box-shadow: inset -3px 0 0 #ffb84a; }
@@ -139,12 +142,57 @@
   .inforow { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.35; }
   #infoBar .infoname { color: #d8dde4; font-weight: 600; font-size: 0.78rem; }
   #infoBar code { font-family: ui-monospace, "SF Mono", Menlo, monospace; color: #aab4bf; }
+  /* ---- stacked layout: phones and portrait tablets ---- */
   @media (max-width: 820px) {
     body { padding: 0.75rem; }
     #app { flex-direction: column; gap: 0.75rem; }
     #leftCol { flex: 0 0 auto; }
     #sidebar { flex: none; max-height: 38dvh; border-radius: 12px; }
     #main { flex: 1; }
+    /* wrap the toolbar instead of scrolling it sideways: with the viewer
+       this small, off-screen controls (Fit, 100%) are too easy to miss */
+    #toolbar { flex-wrap: wrap; row-gap: 0.4rem; }
+    .vrow { max-width: 520px; }
+    /* 16px menus: iOS Safari zooms the page on <select> focus below that */
+    select { font-size: 1rem; }
+  }
+  /* phone portrait: viewer on top, the variant list docked below it —
+     picking a variant updates the image that stays in view */
+  @media (max-width: 560px) and (min-height: 500px) {
+    #leftCol { display: contents; }
+    .backlink { order: -2; margin-left: 0.25rem; }
+    #main { order: -1; }
+    #sidebar { order: 1; max-height: 34dvh; }
+  }
+  /* phone details: compact variant rows, one variant per grid row */
+  @media (max-width: 560px) {
+    .vrow { gap: 6px; padding: 4px; }
+    .vthumb { width: 48px; height: 36px; }
+    /* 2×2 panes are ~160px tall here — stack them into a scrollable column */
+    #gridInner {
+      grid-template-columns: 1fr; grid-template-rows: none;
+      grid-auto-rows: minmax(280px, 58dvh); height: auto;
+    }
+    /* let the split A/B selects and the NN controls wrap inside their own
+       group instead of one long clipped line (#toolbar > * is flex:none,
+       so re-allow shrinking for these two groups) */
+    #splitControls { display: inline-flex; flex-wrap: wrap; align-items: center; row-gap: 0.3rem; flex: 0 1 auto; max-width: 100%; }
+    #splitControls select { max-width: 38vw; }
+    .ctl { flex-wrap: wrap; row-gap: 0.3rem; }
+  }
+  /* short landscape viewports (phones sideways): no room for a 38dvh
+     sidebar AND a viewer — keep the desktop two-pane layout instead */
+  @media (max-width: 820px) and (max-height: 500px) {
+    #app { flex-direction: row; }
+    body { padding: 0.75rem 0.75rem 0.75rem 0; }
+    #leftCol { flex: 0 0 240px; }
+    #sidebar { max-height: none; border-radius: 0 12px 12px 0; }
+    #main { flex: 1; }
+    #toolbar { flex-wrap: nowrap; overflow-x: auto; }
+  }
+  /* touch devices have no wheel — drop the toggle from the toolbar */
+  @media (hover: none) and (pointer: coarse) {
+    #scrollZoomCtl { display: none; }
   }
 </style>
 </head>
@@ -192,7 +240,7 @@
       <button id="blinkBtn" class="tbtn" title="Hold to momentarily invert Additional neural denoise on/off (at slider intensity) (Space)">Hold: invert</button>
       <button id="fitBtn" title="Fit whole scene (0)">Fit</button>
       <button id="zoom100Btn" title="One scene pixel per display pixel">100%</button>
-      <label class="ctl" title="Mouse wheel over the image zooms it (trackpad pinch always zooms)"><input type="checkbox" id="scrollToZoom" checked> Scroll wheel zooms</label>
+      <label class="ctl" id="scrollZoomCtl" title="Mouse wheel over the image zooms it (trackpad pinch always zooms)"><input type="checkbox" id="scrollToZoom" checked> Scroll wheel zooms</label>
     </div>
 
     <div id="viewerHost">

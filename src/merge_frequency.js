@@ -534,7 +534,7 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
     timings.mergeMs += res.timings.mergeMs;
     timings.finalizeMs += res.timings.finalizeMs;
     res.timings.iterationsMs?.forEach((ms, i) => { timings.iterationsMs[i] += ms; });
-    onProgress?.({ stage: 'align+merge', frame: metas.length, total: metas.length });
+    onProgress?.({ stage: 'align+merge', frame: Math.floor(y0 / CORE) + 1, total: Math.ceil(H / CORE) });
     // free this band's buffers explicitly before the next band decodes
     // (GC timing on iOS is lazy; peak overlap kills the tab)
     res.pixels = null;

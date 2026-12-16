@@ -314,7 +314,7 @@ async function alignMergeSpatialStriped(gpu, frames, options, onProgress) {
     timings.alignMergeMs += res.timings.alignMergeMs;
     timings.finalizeMs += res.timings.finalizeMs;
     timings.frames.push(...res.timings.frames);
-    onProgress?.({ stage: 'align+merge', frame: frames.length, total: frames.length });
+    onProgress?.({ stage: 'align+merge', frame: Math.floor(y0 / CORE) + 1, total: Math.ceil(H / CORE) });
     // let the GPU drain so destroyed strip buffers are reclaimed before the
     // next strip allocates
     await gpu.device.queue.onSubmittedWorkDone();

@@ -1164,8 +1164,8 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     edgeMap = frames[0].data ? await computeEdgeMap(frames[0], {
       useDepth: document.getElementById('depthEdgePrior')?.checked ?? false,
       onProgress: quiet ? null : (p) => {
-        if (p?.stage === 'edge-grid' && p.total > 1) setProgress(p.points / p.total, `semantic edge map… ${p.points}/${p.total}`);
-        else if (p?.status === 'progress' && p.progress != null) setProgress(0, `downloading segmentation/depth model… ${Math.round(p.progress)}%`);
+        if (p?.stage === 'edge-grid' && p.total > 1) setProgress(stageProgress('alignMerge', 0.02 + 0.08 * clamp01(p.points / p.total)), `semantic edge map… ${p.points}/${p.total}`);
+        else if (p?.status === 'progress' && p.progress != null) setProgress(stageProgress('alignMerge', 0.02 + 0.03 * clamp01(p.progress / 100)), `downloading segmentation/depth model… ${Math.round(p.progress)}%`);
       },
     }) : null;
     if (!edgeMap) {
@@ -1225,8 +1225,10 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
 
   const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, ...(edgeMap ? { edgeMap } : {}), ...(frameLoader ? { frameLoader } : {}), ...(wantStreaming && frameCacheDir && (plan.merge === 'sr-gather' || plan.merge === 'freq-wiener') ? { outDir: frameCacheDir } : {}) }, (p) => {
     if (quiet) return;
-    const inner = p.total > 1 ? p.frame / p.total : 1;
-    setProgress(stageProgress('alignMerge', inner), `${p.stage} ${p.frame}/${p.total}`);
+    // Per-pipeline event sequences differ (frequency restarts its frame
+    // counter per iteration; striped wrappers report per band): fold them
+    // into one monotonic inner fraction of the merge stage.
+    setProgress(stageProgress('alignMerge', mergeStageInner(p)), `${p.stage} ${p.frame}/${p.total}`);
     const t = p.timings;
     log(`${p.stage} ${p.frame}/${p.total}${t ? ` — prepare ${t.prepareMs.toFixed(0)} ms, ${t.reused ? 'warp' : 'align'} ${t.alignMs.toFixed(0)} ms, merge ${t.mergeMs.toFixed(0)} ms` : ''}`);
   });
@@ -1266,14 +1268,16 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   }
   // Per-shot pipeline cost for the bar's width estimate (per algorithm — the
   // frequency-domain merge and super-resolution are substantially slower than
-  // the spatial one). totalMs is used deliberately: the CPU-side loop finishes
-  // enqueueing long before the GPU drains, and the drain lands in the final
-  // readBack.
+  // the spatial one), normalized to zoom=1 for SR/LKR so the estimate stays
+  // zoom-agnostic (planProgressStages re-applies zoomWorkFactor).
+  // totalMs is used deliberately: the CPU-side loop finishes enqueueing
+  // long before the GPU drains, and the drain lands in the final readBack.
   const timingKey = logAlgo === 'hq' ? 'alignMergePerShotHQ'
     : logAlgo === 'sr' ? 'alignMergePerShotSR'
     : logAlgo === 'lkr' ? 'alignMergePerShotLKR'
     : 'alignMergePerShot';
-  recordTiming(timingKey, result.timings.totalMs / frames.length);
+  const recordZoomF = (logAlgo === 'sr' || logAlgo === 'lkr') ? zoomWorkFactor(zoom) : 1;
+  recordTiming(timingKey, result.timings.totalMs / frames.length / recordZoomF);
 
   // ---- inspector payload (DNG write + download link stay with the UI-flow caller) ----
   const refMeta = frames[0];
@@ -1464,7 +1468,13 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
   // merge's GPU buffers (peak memory is what kills iOS tabs mid-merge)
   try { inspector?.session?.releaseImageCaches?.(); } catch { /* older session shape */ }
   updateActionButton(); // disabled while merging
-  if (!inspectorPane.hidden || !mergedPane.hidden) showPane('progress'); // merging from the inspector / merged pane
+  if (!inspectorPane.hidden || !mergedPane.hidden) {
+    // A fresh merge launched from the inspector/merged pane restarts the
+    // bar at the merge slice (the auto-merge right after inspection does
+    // NOT come through here — its bar continues from the inspect slice).
+    resetProgress(stageProgress('alignMerge', 0));
+    showPane('progress');
+  }
   try {
     const payload = await computeMergedPayload({ frameIndices: indices, reuse, cropRoi });
     payload.wallMs = performance.now() - tAll;
@@ -1509,7 +1519,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       dngSize = dngBytes.length;
       blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
     }
-    recordTiming('dng', performance.now() - tDng);
+    recordTiming('dng', (performance.now() - tDng) / mpScaleOf((payload.width * payload.height) / 1e6));
     const rawMB = (((payload.pixels ? payload.pixels.length : payload.width * payload.height * (payload.linear ? 3 : 1))) * 2 / 1e6).toFixed(1);
     log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngSize / 1e6).toFixed(1)} MB${payload.linear ? (compression === 'ljpeg' ? `, LJPEG-compressed from ${rawMB} MB raw` : ', uncompressed') : ''})${payload.linear ? ` — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, ${compression === 'ljpeg' ? 'lossless-JPEG' : 'uncompressed'} raw)` : ''}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
     // Output name: <reference base>_<merge>[_<zoom>x]_nr<noise reduction>.dng
@@ -1549,18 +1559,24 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       log(`Merged result added to the inspector as the "Merged" view (${(merged.wallMs / 1000).toFixed(2)} s wall)${autoDownload?.checked ? ' — DNG saved to your downloads' : ' — download it with the bottom-right button'}.`);
     } else {
       // no inspector session (bare merge): show the minimal merged-result
-      // pane so the DNG is downloadable even without auto-download
+      // pane so the DNG is downloadable even without auto-download. The
+      // full-res preview develop inside showMergedPane is the preview
+      // stage's work — time it (MP-normalized) and only then complete it;
+      // streamed outputs skip the develop entirely (no timing recorded).
       showPane('merged');
+      setProgress(stageProgress('preview', 0.15), 'developing preview…');
+      const tPreview = performance.now();
+      await showMergedPane(merged);
+      if (merged.pixels) recordTiming('preview', (performance.now() - tPreview) / mpScaleOf((merged.width * merged.height) / 1e6));
       setProgress(stageProgress('preview', 1), 'done');
       log(`Done in ${((performance.now() - tAll) / 1000).toFixed(2)} s (wall)${autoDownload?.checked ? ' — merged DNG saved to your downloads' : ' — the merged DNG is ready to download'}.`);
-      await showMergedPane(merged);
     }
     maybeAutoCollapsePanel(); // processing this stack finished with a merge
     return merged;
   } catch (err) {
     log(`ERROR: ${err.message}`);
     console.error(err);
-    setProgress(0, 'failed');
+    failProgress('failed');
     croppedDownloadPending = false;
   } finally {
     processing = false;

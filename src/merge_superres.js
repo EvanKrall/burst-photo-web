@@ -736,7 +736,7 @@ export async function alignMergeSuperresStriped(gpu, metas, loadFrame, options, 
     timings.alignMs += res.timings.alignMs;
     timings.finalizeMs += res.timings.finalizeMs;
     console.warn(`[sr-stream] strip done; gpu live: ${gpu.liveMemory?.() ?? 'n/a'}`);
-    onProgress?.({ stage: 'align+merge', frame: metas.length, total: metas.length });
+    onProgress?.({ stage: 'align+merge', frame: Math.floor(y0 / CORE) + 1, total: Math.ceil(H / CORE) });
     // free this band's buffers explicitly before the next band decodes
     // (GC timing on iOS is lazy; peak overlap kills the tab)
     res.pixels = null;

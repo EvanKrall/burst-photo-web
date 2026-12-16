@@ -416,7 +416,8 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
     const coreH = Math.min(CORE, H - y0);
     const srcY0 = Math.max(0, y0 - HALO);
     const srcY1 = Math.min(H, y0 + coreH + HALO);
-    console.warn(`[freq-stream] strip rows ${srcY0}..${srcY1} (core ${y0}..${y0 + coreH} of ${H})`);
+    const heapNote = performance.memory ? `js heap ${Math.round(performance.memory.usedJSHeapSize / 1048576)} MB` : 'js heap n/a';
+    console.warn(`[freq-stream] strip rows ${srcY0}..${srcY1} (core ${y0}..${y0 + coreH} of ${H}); gpu live: ${gpu.liveMemory?.() ?? 'n/a'}; ${heapNote}`);
     const bandFrames = [];
     for (let slot = 0; slot < metas.length; slot++) {
       let full = await loadFrame(slot);
@@ -432,6 +433,18 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
       // object — just the local binding.
       full = null;
     }
+    // Stage-transition logging (persisted across an iOS jetsam via the
+    // crash-surviving log): if the tab dies mid-band, the last stage
+    // line says whether it was still loading frames, aligning, or in
+    // merge iteration k — and the live GPU total at that point.
+    console.warn(`[freq-stream] strip rows ${srcY0}..${srcY1}: frames loaded`);
+    let lastStage = '';
+    const bandProgress = (p) => {
+      if (p.stage !== lastStage || p.frame >= p.total) {
+        console.warn(`[freq-stream] strip rows ${srcY0}..${srcY1}: ${p.stage} ${p.frame}/${p.total}; gpu live: ${gpu.liveMemory?.() ?? 'n/a'}; ${heapNote}`);
+        lastStage = p.stage;
+      }
+    };
     let res = await alignMergeFrequencyDomain(gpu, bandFrames, {
       ...options,
       _stripInner: true,
@@ -443,7 +456,7 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
       frameLoader: null,
       prealigned: null,
       robustnessOverrides: null,
-    }, undefined);
+    }, bandProgress);
     first ??= res;
     const row0 = y0 - srcY0;
     pixels.set(res.pixels.subarray(row0 * W, (row0 + coreH) * W), y0 * W);

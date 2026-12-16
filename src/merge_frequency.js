@@ -418,26 +418,27 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
   const roundTo = (v, m) => Math.max(m, Math.round(v / m) * m);
   const roundUpTo = (v, m) => Math.max(m, Math.ceil(v / m) * m);
   // Band sizing follows SR's strip budget, not a fixed row count: cap
-  // the BAND PIXELS (core + both halos) at ~4.7 MP — at 6064 wide that's
-  // ~768 band rows (384 core + 2×192 halo at the default search setting).
+  // the BAND PIXELS (core + both halos) at ~3 MP — at 6064 wide that's
+  // ~480 band rows (96 core + 2×192 halo at the default search setting).
   // The FT planes are ~8 B/px with three live per iteration, on top of
   // the retained JS band slices, so band AREA — not height — is the
   // budgeted quantity. Halo covers the alignment search window
   // (level-0 tile + ±2-tile search, scaled by the searchDistance
   // setting), floored at 192 rows.
-  // History: at ~3 MP/~480 rows this merge completed on iOS only with
+  // History (iOS, 6064×4040): ~480-row bands complete the merge with
   // GPU buffer/bind-group pooling bounding per-band allocation churn
   // (18k buffers / 38k bind groups over 43 tiny bands jetsam'd despite
-  // live memory returning to zero between bands). With pooling in
-  // place the binding constraint is peak live memory again, and
-  // ~768-row bands peak at roughly 200 MB accounted — comparable to
-  // the SR striped path's working set — while cutting band count
-  // ~4× (less halo recompute, fewer per-band alignment passes).
+  // live memory returning to zero between bands, until pooling
+  // landed). Raising the budget to ~768-row bands jetsam'd again in
+  // band 3 even with pooling (peak + per-band slice churn at that
+  // size), so ~3 MP is the proven budget on this device class — do
+  // not raise it casually; the failure returns within the first
+  // few bands.
   const HALO = roundUpTo(options._stripHalo ?? Math.max(192, 2 * (options.searchDistance ?? 64) + 64), period);
   const CORE = options._stripCore != null
     ? roundTo(options._stripCore, period)
-    : Math.min(roundTo(384, period),
-        Math.max(period, Math.floor(((options._stripTargetPx ?? 4_700_000) / W - 2 * HALO) / period) * period));
+    : Math.min(roundTo(256, period),
+        Math.max(period, Math.floor(((options._stripTargetPx ?? 3_000_000) / W - 2 * HALO) / period) * period));
   if (options.prealigned || options.robustnessOverrides?.some(Boolean)) {
     console.warn('[freq-stream] strip mode (memory-constrained device): alignment recomputed per strip; inspector grids and painted robustness overrides are not reused');
   }

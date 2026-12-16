@@ -24,6 +24,7 @@ import {
   sampleFrameSharpness, analyzeReferenceSharpness, sharpestIdx,
 } from './reference_frame.js';
 import { writeDNG, writeDNGFromOpfs } from './dng_writer.js';
+import { planProgressStages, stageFraction, mergeStageInner, inspectStageInner, clamp01, zoomWorkFactor, mpScaleOf } from './progress.js';
 
 const logEl = document.getElementById('log');
 const drop = document.getElementById('drop');
@@ -168,43 +169,55 @@ async function readCachedFrameRange(idx, byteStart, byteEnd) {
   return new Uint16Array(await file.slice(byteStart, byteEnd).arrayBuffer());
 }
 
+let progressHighWater = 0; // monotonic guard: the bar never runs backwards within a run
+
 function setProgress(fraction, text) {
-  progressFill.style.width = `${Math.round(fraction * 100)}%`;
+  const f = Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : progressHighWater;
+  progressHighWater = Math.max(progressHighWater, f);
+  progressFill.style.width = `${Math.round(progressHighWater * 100)}%`;
   if (text) progressText.textContent = text;
 }
 
+/** Restart the monotonic run at `fraction` (new burst, re-inspection, or a
+ *  fresh merge launched from the inspector/merged pane). */
+function resetProgress(fraction = 0) {
+  progressHighWater = Math.min(1, Math.max(0, fraction));
+  progressFill.style.width = `${Math.round(progressHighWater * 100)}%`;
+}
+
+/** Failure: keep the bar where it died (never rewind to 0), just label it. */
+function failProgress(text) {
+  progressText.textContent = text;
+}
+
 // ---- progress-bar stage allocation ----
-// Each named stage maps its inner 0..1 progress linearly onto the
-// [start, end] fraction of the overall bar (see stageProgress).
-//
-// Widths are re-planned per burst (planStageWidths) from duration estimates:
-// decode and align+merge scale with the shot count, the DNG write and the
-// preview develop are treated as constant-cost stages. Estimates are EWMA
-// averages of measured durations persisted in localStorage, so the bar
-// converges to this machine's real speeds after a few runs.
+// ONE bar for the whole process: decode → inspection prep → inspection
+// alignment → merge → DNG → preview, as contiguous slices weighted by
+// expected duration (planProgressStages in src/progress.js). Widths are
+// re-planned per burst (planStageWidths) from duration estimates: decode,
+// inspection and align+merge scale with the shot count (merge also with
+// the SR/LKR zoom factor), DNG/preview with output megapixels. Estimates
+// are EWMA averages persisted in localStorage, so the bar converges to
+// this machine's real speeds after a few runs. Every setProgress call maps
+// through stageProgress() — raw 0..1 fractions only ever appear as a
+// stage's INNER progress, never on the bar itself.
 const TIMINGS_KEY = 'burst-photo-web-timings-v1';
 const EWMA_ALPHA = 0.3; // weight of a new measurement in the running average
 const DEFAULT_TIMINGS = { // ms, used until localStorage has real measurements
   decodePerShot: 120,
+  inspectPrep: 4000,      // AF-area detect + optional segmentation/edge prep, once per stack
+  inspectPerShot: 700,    // pyramid alignment search per comparison frame
   alignMergePerShot: 900,
   alignMergePerShotHQ: 3600,
   alignMergePerShotSR: 2600,
   alignMergePerShotLKR: 1400,
-  dng: 500,
-  preview: 500,
+  dng: 500,               // per 24 MP (recorded normalized — see processBurst)
+  preview: 500,           // per 24 MP
 };
 
-let PROGRESS_STAGES = {
-  decode:     [0.00, 0.50], // RAW decode of the dropped files
-  alignMerge: [0.50, 0.90], // GPU pipeline (prepare / align+merge / accumulate-ref callbacks)
-  dng:        [0.90, 0.95], // merged-DNG serialization
-  preview:    [0.95, 1.00], // flashraw develop + canvas render
-};
+let PROGRESS_STAGES = planProgressStages({ estimates: DEFAULT_TIMINGS });
 
-const stageProgress = (stage, inner) => {
-  const [start, end] = PROGRESS_STAGES[stage];
-  return start + (end - start) * Math.min(1, Math.max(0, inner));
-};
+const stageProgress = (stage, inner) => stageFraction(PROGRESS_STAGES, stage, inner);
 
 function loadTimingEstimates() {
   try {
@@ -226,27 +239,17 @@ function recordTiming(key, ms) {
   }
 }
 
-// Re-weight the bar for a burst of nShots: scale the per-shot stages by shot
-// count, keep the constant stages fixed, normalize the widths to [0, 1].
-// algorithm: 'fast' | 'hq' | 'sr' | 'lkr' (zoom levels share one estimate each)
-function planStageWidths(nShots, algorithm = 'fast') {
-  const est = loadTimingEstimates();
-  const weight = {
-    decode: est.decodePerShot * nShots,
-    alignMerge: (algorithm === 'hq' ? est.alignMergePerShotHQ
-      : algorithm === 'sr' ? est.alignMergePerShotSR
-      : algorithm === 'lkr' ? est.alignMergePerShotLKR
-      : est.alignMergePerShot) * nShots,
-    dng: est.dng,
-    preview: est.preview,
-  };
-  const total = weight.decode + weight.alignMerge + weight.dng + weight.preview || 1;
-  let acc = 0;
-  for (const stage of Object.keys(PROGRESS_STAGES)) {
-    const end = acc + weight[stage] / total;
-    PROGRESS_STAGES[stage] = [acc, end];
-    acc = end;
-  }
+// Re-weight the bar for a burst: per-shot stages scale with shot count,
+// the merge with the SR/LKR zoom factor, DNG/preview with output
+// megapixels (known only after decode — call again then; the monotonic
+// guard in setProgress keeps the bar from ever running backwards when
+// the slices shift). algorithm: 'fast' | 'hq' | 'sr' | 'lkr' | 'custom'
+// (per-shot merge estimates are zoom-normalized at record time).
+function planStageWidths(nShots, algorithm = 'fast', { zoom = 1, outMP = null, inspect = false, inspectPrep = false } = {}) {
+  PROGRESS_STAGES = planProgressStages({
+    nShots, algorithm, zoom, outMP, inspect, inspectPrep,
+    estimates: loadTimingEstimates(),
+  });
 }
 
 // Merge-algorithm select value → the keys used for planning/timings/logging.
@@ -454,10 +457,22 @@ async function loadFiles(fileList) {
   panelAutoCollapseDone = false; // a new stack: the panel may auto-collapse again when done
   disposeInspector();
   updateActionButton(); // clears the previous burst's Download state
+  resetProgress(0); // new burst: the single bar starts over
   showPane('progress');
 
-  // size the bar for this burst (the selected algorithm's per-shot merge cost)
-  planStageWidths(files.length, algorithmSetting().algorithm);
+  // Size the bar for this burst (per-shot merge cost for the selected
+  // algorithm/zoom; inspection stages included when the flow will run
+  // them — constrained devices skip the inspector entirely). Output MP
+  // is unknown until the first decode lands, so DNG/preview weights are
+  // re-planned after decode below.
+  const willInspect = !isConstrainedDevice();
+  planStageWidths(files.length, algorithmSetting().algorithm, {
+    zoom: algorithmSetting().zoom,
+    inspect: willInspect,
+    inspectPrep: willInspect && (document.getElementById('segmentSubject')?.checked
+      || effectiveAligner() === 'pyramid+edgePrior'
+      || referenceModeSetting() !== 'center'),
+  });
 
   let decodeMsTotal = 0;
   try {
@@ -575,11 +590,21 @@ async function loadFiles(fileList) {
       }
     }
     recordTiming('decodePerShot', decodeMsTotal / files.length);
+    // Re-plan with the real output size now known (DNG/preview weights
+    // scale with megapixels; the monotonic guard absorbs any slice shift).
+    planStageWidths(loadedFrames.length, algorithmSetting().algorithm, {
+      zoom: algorithmSetting().zoom,
+      outMP: (loadedFrames[0].width * loadedFrames[0].height) / 1e6,
+      inspect: willInspect,
+      inspectPrep: willInspect && (document.getElementById('segmentSubject')?.checked
+        || effectiveAligner() === 'pyramid+edgePrior'
+        || referenceModeSetting() !== 'center'),
+    });
     setProgress(stageProgress('decode', 1), 'decoding complete');
   } catch (err) {
     log(`ERROR: ${err.message}`);
     console.error(err);
-    setProgress(0, 'decode failed');
+    failProgress('decode failed');
     return;
   } finally {
     decoding = false;
@@ -671,7 +696,12 @@ let remergePending = null;
 // merged result is added to it.
 async function runInspection(refIdxOverride = null, carried = null, autoMerge = false) {
   if (decoding || processing || loadedFrames.length < 2) return;
-  setProgress(0, 'aligning…');
+  const prepT0 = performance.now();
+  // Restart the bar at the inspection-prep slice (a no-op jump for the
+  // initial inspection right after decode; a real restart on
+  // re-inspection, where the previous run may have completed the bar).
+  resetProgress(stageProgress('inspectPrep', 0));
+  setProgress(stageProgress('inspectPrep', 0), 'aligning…');
   const centerIdx = Math.floor(loadedFrames.length / 2);
   const explicitRef = Number.isInteger(refIdxOverride) ? refIdxOverride : null;
   const refMode = referenceModeSetting();
@@ -713,7 +743,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
   // subject: sharpness ranks inside it, the trial crops to its bbox.
   const wantSegment = document.getElementById('segmentSubject')?.checked ?? false;
   if (explicitRef == null && !roiForPick && (autoSharp || wantAlignTrial || wantSegment)) {
-    setProgress(0, 'detecting AF area…');
+    setProgress(stageProgress('inspectPrep', 0.05), 'detecting AF area…');
     const { roi: afRoi } = await afFor(centerIdx);
     // Fixed 12% box centered on the AF point for the subject ranking only
     // (the inspector's subject box stays the maker-note box); the recorded AF box
@@ -732,7 +762,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
   let subjectMask = null;
   if (explicitRef == null && roiForPick && wantSegment) {
     try {
-      setProgress(0, 'segmenting subject…');
+      setProgress(stageProgress('inspectPrep', 0.15), 'segmenting subject…');
       const dev = await developBayer(loadedFrames[centerIdx], { demosaic: 'half-size' });
       const segW = 1024;
       const segH = Math.max(1, Math.round(segW * dev.height / dev.width));
@@ -744,7 +774,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
         { cx: promptCx, cy: promptCy, box: roiForPick },
         {
           onProgress: (e) => {
-            if (e?.status === 'progress' && e.progress != null) setProgress(0, `downloading SlimSAM model… ${Math.round(e.progress)}%`);
+            if (e?.status === 'progress' && e.progress != null) setProgress(stageProgress('inspectPrep', 0.15 + 0.1 * clamp01(e.progress / 100)), `downloading SlimSAM model… ${Math.round(e.progress)}%`);
           },
         });
       if (subjectMask) {
@@ -834,12 +864,12 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       searchDistance: Number(document.getElementById('searchDistance').value),
       ...(edgeAligner ? {
         edgePriorProvider: async (idx) => {
-          setProgress(0, 'computing semantic edge map…');
+          setProgress(stageProgress('inspect', 0.02), 'computing semantic edge map…');
           const m = await computeEdgeMap(loadedFrames[idx], {
             useDepth: document.getElementById('depthEdgePrior')?.checked ?? false,
             onProgress: (p) => {
-              if (p?.stage === 'edge-grid' && p.total > 1) setProgress(p.points / p.total, `semantic edge map… ${p.points}/${p.total}`);
-              else if (p?.status === 'progress' && p.progress != null) setProgress(0, `downloading segmentation/depth model… ${Math.round(p.progress)}%`);
+              if (p?.stage === 'edge-grid' && p.total > 1) setProgress(stageProgress('inspect', 0.02 + 0.1 * clamp01(p.points / p.total)), `semantic edge map… ${p.points}/${p.total}`);
+              else if (p?.status === 'progress' && p.progress != null) setProgress(stageProgress('inspect', 0.02 + 0.05 * clamp01(p.progress / 100)), `downloading segmentation/depth model… ${Math.round(p.progress)}%`);
             },
           });
           if (m) log(`Semantic edge map (${m.sources?.sam ? 'SlimSAM' : ''}${m.sources?.sam && m.sources?.depth ? ' + ' : ''}${m.sources?.depth ? 'Depth Anything v3' : ''}): ${m.width}×${m.height}${m.kept != null ? `, ${m.kept} kept masks` : ''} — aligning with the edge prior at every pyramid level.`);
@@ -856,8 +886,9 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
         : { refCandidates, ...(trialPickSeed != null ? { refAlignTrial: { roi: alignTrialRoi } } : {}) }),
     };
     log(`Aligning ${loadedFrames.length} frames for inspection (tile=${options.tileSize}, search=${options.searchDistance})…`);
+    recordTiming('inspectPrep', performance.now() - prepT0);
     const session = await performInspection(gpu, loadedFrames, options, (p) => {
-      setProgress(p.total > 1 ? p.frame / p.total : 1, `aligning ${p.frame}/${p.total}`);
+      setProgress(stageProgress('inspect', inspectStageInner(p)), `aligning ${p.frame}/${p.total}`);
       if (p.ms !== undefined) log(`aligned ${p.frame}/${p.total} — ${p.ms.toFixed(0)} ms`);
     });
     if (subjectMask) session.subjectMask = subjectMask; // inspector scores/overlay use it (most-recent subject)
@@ -875,8 +906,9 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
         log(`Align trial skipped (${trialSel.skipped}) — using ${loadedFrames[session.refIdx].name} instead.`);
       }
     }
-    setProgress(1, 'inspection ready');
+    setProgress(stageProgress('inspect', 1), 'inspection ready');
     const at = session.timings;
+    if (at.frames > 0) recordTiming('inspectPerShot', at.totalMs / at.frames);
     const avg = at.frames > 0 ? at.totalMs / at.frames : 0;
     log(`Inspection ready: ${session.tileInfo.w}×${session.tileInfo.h} tile grid, shared alignment scale ${session.alignmentScale} l0-px — alignment took ${(at.totalMs / 1000).toFixed(2)} s (${avg.toFixed(0)} ms/frame). Background calibration measures the shared difference scale.`);
     showPane('inspector'); // pane must be visible before the UI measures its canvas area
@@ -974,7 +1006,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
   } catch (err) {
     log(`ERROR: ${err.message}`);
     console.error(err);
-    setProgress(0, 'inspection failed');
+    failProgress('inspection failed');
   }
 }
 

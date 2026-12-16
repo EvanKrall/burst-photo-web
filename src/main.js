@@ -393,8 +393,29 @@ fileInput.addEventListener('change', () => loadFiles(fileInput.files));
 
 // The right pane shows exactly one of: intro / progress / inspector / preview.
 const panes = { intro: introPane, progress: progressPane, inspector: inspectorPane, merged: mergedPane };
+
+/** Scroll the settings panel so the log's bottom edge is visible inside it
+ *  (streaming merges: the panel shows controls at the top and the log far
+ *  below them in its internal scroll — the long crash/diagnostic logs are
+ *  the whole point of the no-inspector screen). */
+function scrollPanelToLog() {
+  requestAnimationFrame(() => {
+    const delta = logEl.getBoundingClientRect().bottom - panel.getBoundingClientRect().bottom;
+    if (delta > 0) panel.scrollBy({ top: delta, behavior: 'smooth' });
+  });
+}
+
 function showPane(name) {
   for (const key of Object.keys(panes)) panes[key].hidden = key !== name;
+  // Streaming merges (constrained devices: no inspector, direct merge):
+  // bottom-pin the progress bar and give the log panel the screen
+  // (CSS: #app.streaming rules in index.html).
+  const streaming = name === 'progress' && isConstrainedDevice();
+  appEl.classList.toggle('streaming', streaming);
+  if (streaming) {
+    if (appEl.classList.contains('panel-collapsed')) setPanelCollapsed(false);
+    scrollPanelToLog();
+  }
   placePanelToggle(); // the collapsed panel's toggle parks in the inspector toolbar
 }
 
@@ -1142,6 +1163,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     && ((plan.merge === 'spatial-pairwise' && plan.align === 'pyramid')
       || (plan.merge === 'freq-wiener' && plan.align === 'pyramid')
       || (plan.merge === 'sr-gather' && plan.align === 'pyramid+srLK'));
+  if (wantStreaming) scrollPanelToLog(); // merge start: logs front and center (see showPane)
   if (!wantStreaming && frames[0].data == null) await materializeFrames();
   // Optional second argument {y0, y1}: a ROW RANGE of the frame to return
   // (height/data cover only those rows). Band-streaming merges that pass

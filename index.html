@@ -77,6 +77,11 @@
     button.primary:hover { background: #245d9a; }
     button.primary:disabled { opacity: 0.4; cursor: default; }
     #progressWrap { margin: 1rem 0; }
+    /* streaming (constrained-device, no-inspector) merges: pin the progress
+       bar to the bottom of the stage so the panel gets the screen for the
+       log (the stage is otherwise empty vertical space under the panel) */
+    #app.streaming #progressPane { display: flex; flex-direction: column; height: 100%; }
+    #app.streaming #progressWrap { margin-top: auto; }
     #progressBar { height: 8px; background: #222a33; border-radius: 4px; overflow: hidden; }
     #progressFill { height: 100%; width: 0%; background: #4a9eff; }
     #progressText { font-size: 0.8rem; color: #8a929c; margin-top: 0.35rem; }
@@ -381,6 +386,10 @@
          flex:none matters — as a shrinkable flex item the log collapses
          to 0 in the height-capped panel instead of scrolling it */
       #log { height: min(320px, 38dvh); flex: none; }
+      /* streaming merges have no inspector to show: give the panel (and
+         its log) most of the screen; the progress bar pins to the bottom
+         of the remaining stage space (see #app.streaming rules above) */
+      #app.streaming #panel { max-height: 62dvh; }
     }
     /* narrow screens: the inspector's sidebar (frame list + tool panels)
        moves below the image so the photo keeps most of the pane — with the

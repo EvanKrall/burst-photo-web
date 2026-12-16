@@ -190,10 +190,12 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
   // returning to zero between bands.
   if (options._stripInner) {
     gpu.setBatching(true);
+    gpu.setPooling(true);
     try {
       return await alignMergeFrequencyDomainImpl(gpu, frames, options, onProgress);
     } finally {
-      gpu.setBatching(false);
+      gpu.setBatching(false); // flush first: deferred releases pool buffers while pooling is on
+      gpu.setPooling(false);
     }
   }
   return alignMergeFrequencyDomainImpl(gpu, frames, options, onProgress);

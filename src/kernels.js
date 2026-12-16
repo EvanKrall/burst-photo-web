@@ -4895,4 +4895,16 @@ fn robustness_mismatch(@builtin(global_invocation_id) gid3: vec3<u32>) {
     rbm_mismatch[i] = 0.2 + (1.0 - w2) / 10.0;
 }
 
+// Generic zero-fill for recycled pooled buffers (GPUContext buffer pooling):
+// n f32 elements, stride = gridDim.x * workgroup_size for >65535 groups.
+struct ClParams { n: u32, stride: u32, _p0: u32, _p1: u32, };
+@group(0) @binding(0) var<storage, read_write> cl_buf: array<f32>;
+@group(0) @binding(1) var<uniform>            cl_p:   ClParams;
+@compute @workgroup_size(256)
+fn clear_buffer(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = gid3.x + gid3.y * cl_p.stride;
+    if (i >= cl_p.n) { return; }
+    cl_buf[i] = 0.0;
+}
+
 `;

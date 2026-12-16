@@ -23,7 +23,7 @@ import { detectAfAreaRoi, fixedAfBox } from './af_area.js';
 import {
   sampleFrameSharpness, analyzeReferenceSharpness, sharpestIdx,
 } from './reference_frame.js';
-import { writeDNG } from './dng_writer.js';
+import { writeDNG, writeDNGFromOpfs } from './dng_writer.js';
 
 const logEl = document.getElementById('log');
 const drop = document.getElementById('drop');
@@ -126,6 +126,36 @@ function isConstrainedDevice() {
   const ua = navigator.userAgent ?? '';
   return /iPhone|iPad|iPod/.test(ua)
     || (ua.includes('Macintosh') && (navigator.maxTouchPoints ?? 0) > 1);
+}
+
+/* OPFS frame cache (constrained loads): decoded frames are written to
+   origin-private storage during the sequential load pass and read back
+   per band during streaming merges — each frame decodes exactly once,
+   instead of once per strip (hundreds of flashraw decodes grow the
+   WASM heap by fragmentation and eventually jetsam the tab). */
+let frameCacheDir = null;
+async function initFrameCache() {
+  if (frameCacheDir !== null) return frameCacheDir;
+  frameCacheDir = undefined;
+  try {
+    if (navigator.storage?.getDirectory) frameCacheDir = await navigator.storage.getDirectory();
+  } catch { frameCacheDir = undefined; }
+  return frameCacheDir;
+}
+async function cacheFrameData(idx, data) {
+  if (!frameCacheDir) return false;
+  try {
+    const handle = await frameCacheDir.getFileHandle(`frame-${idx}.bin`, { create: true });
+    const writable = await handle.createWritable();
+    await writable.write(data);
+    await writable.close();
+    return true;
+  } catch { return false; }
+}
+async function readCachedFrame(idx) {
+  const handle = await frameCacheDir.getFileHandle(`frame-${idx}.bin`);
+  const file = await handle.getFile();
+  return new Uint16Array(await file.arrayBuffer());
 }
 
 function setProgress(fraction, text) {
@@ -422,8 +452,18 @@ async function loadFiles(fileList) {
     // every frame's pixels (~49 MB each at 24 MP) jetsams iOS Safari at
     // ~6 frames. The merge later re-decodes per frame (streaming path).
     const constrainedLoad = isConstrainedDevice();
+    if (constrainedLoad) await initFrameCache();
     const decoded = constrainedLoad
-      ? await (async () => { const out = []; for (const f of files) out.push(await decodeOne(f)); return out; })()
+      ? await (async () => {
+          const out = [];
+          for (let idx = 0; idx < files.length; idx++) {
+            const r = await decodeOne(files[idx]);
+            if (frameCacheDir) await cacheFrameData(idx, r.frame.data);
+            out.push(r);
+          }
+          if (frameCacheDir) log('Decoded frames cached to local storage — the merge reads bands from there instead of re-decoding per strip.');
+          return out;
+        })()
       : await Promise.all(files.map(decodeOne));
     for (const { f, frame, ms } of decoded) {
       if (loadedFrames.length > 0) {
@@ -1075,13 +1115,22 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   // merges only): frames stay metadata-only in JS; the pipeline loads each
   // frame by slot, strips it, and drops it. Other plans materialize.
   const wantStreaming = isConstrainedDevice() && !inspector && !cropRoi && !blockRect && !prealigned && !edgeMap
-    && plan.merge === 'spatial-pairwise' && plan.align === 'pyramid';
+    && ((plan.merge === 'spatial-pairwise' && plan.align === 'pyramid')
+      || (plan.merge === 'sr-gather' && plan.align === 'pyramid+srLK'));
   if (!wantStreaming && frames[0].data == null) await materializeFrames();
   const frameLoader = wantStreaming
-    ? async (slot) => decodeRaw(loadedFrames[ordered[slot]].file, loadedFrames[ordered[slot]].file.name)
+    ? async (slot) => {
+        const ci = ordered[slot];
+        if (frameCacheDir) {
+          try { return { ...loadedFrames[ci], data: await readCachedFrame(ci) }; }
+          catch { /* cache miss (e.g. reprocess after reload): decode below */ }
+        }
+        const f = loadedFrames[ci].file;
+        return decodeRaw(f, f.name);
+      }
     : null;
 
-  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, ...(edgeMap ? { edgeMap } : {}), ...(frameLoader ? { frameLoader } : {}) }, (p) => {
+  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, ...(edgeMap ? { edgeMap } : {}), ...(frameLoader ? { frameLoader } : {}), ...(wantStreaming && frameCacheDir && plan.merge === 'sr-gather' ? { outDir: frameCacheDir } : {}) }, (p) => {
     if (quiet) return;
     const inner = p.total > 1 ? p.frame / p.total : 1;
     setProgress(stageProgress('alignMerge', inner), `${p.stage} ${p.frame}/${p.total}`);
@@ -1163,6 +1212,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   if (!quiet && totalExposure) log(`metadata: exposure ${totalExposure.toFixed(3)} s (Σ ${n} frames), ISO ≈ ${Math.round(exif.iso)} (ref ${refIso} / ${n})`);
   return {
     pixels: result.pixels,
+    outputFile: result.outputFile ?? null, // streamed SR output (OPFS): pixels stay on disk
     width: result.width,
     height: result.height,
     blackLevel: isLinear ? srBlack3 : refMeta.blackLevel,
@@ -1335,7 +1385,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     // ---- DNG output (metadata follows Google's HDR+ convention) ----
     setProgress(stageProgress('dng', 0), 'writing DNG');
     const tDng = performance.now();
-    const dngBytes = await writeDNG(payload.pixels, {
+    const dngMeta = {
       width: payload.width,
       height: payload.height,
       blackLevel: payload.blackLevel,
@@ -1349,11 +1399,26 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       make: payload.make,
       model: payload.model,
       exif: payload.exif,
-    }, { compression });
+    };
+    let blob;
+    let dngBytes = null;
+    let dngSize;
+    if (payload.outputFile) {
+      // streamed output: pixels live in OPFS; assemble the DNG as
+      // [header, rawFile] without materializing either in JS
+      const rawTempHandle = frameCacheDir
+        ? await frameCacheDir.getFileHandle('sr-raw.ljpeg', { create: true })
+        : null;
+      blob = await writeDNGFromOpfs(payload.outputFile, dngMeta, { compression, rawTempHandle });
+      dngSize = blob.size;
+    } else {
+      dngBytes = await writeDNG(payload.pixels, dngMeta, { compression });
+      dngSize = dngBytes.length;
+      blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
+    }
     recordTiming('dng', performance.now() - tDng);
-    const rawMB = (payload.pixels.length * 2 / 1e6).toFixed(1);
-    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngBytes.length / 1e6).toFixed(1)} MB${payload.linear ? (compression === 'ljpeg' ? `, LJPEG-compressed from ${rawMB} MB raw` : ', uncompressed') : ''})${payload.linear ? ` — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, ${compression === 'ljpeg' ? 'lossless-JPEG' : 'uncompressed'} raw)` : ''}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
-    const blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
+    const rawMB = (((payload.pixels ? payload.pixels.length : payload.width * payload.height * (payload.linear ? 3 : 1))) * 2 / 1e6).toFixed(1);
+    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngSize / 1e6).toFixed(1)} MB${payload.linear ? (compression === 'ljpeg' ? `, LJPEG-compressed from ${rawMB} MB raw` : ', uncompressed') : ''})${payload.linear ? ` — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, ${compression === 'ljpeg' ? 'lossless-JPEG' : 'uncompressed'} raw)` : ''}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
     // Output name: <reference base>_<merge>[_<zoom>x]_nr<noise reduction>.dng
     // (the reference's own extension is stripped — the output is always a DNG).
     const ctx = payload.mergeContext;
@@ -1426,6 +1491,17 @@ async function showMergedPane(merged) {
   mergedInfo.textContent = `${merged.downloadName} · ${merged.width}×${merged.height} · ${n} frames · developing preview…`;
   mergedDownloadBtn.disabled = !lastDngBlob;
   try {
+    if (merged.outputFile && !merged.pixels) {
+      // streamed SR output lives in OPFS: a faithful in-app preview would
+      // need the full developed image resident again (the memory this path
+      // exists to avoid), and an approximate one isn't worth the code path.
+      // The pane is download-first; clear any stale canvas from a prior result.
+      mergedSourceCanvas = null;
+      mergedCanvas.width = 0;
+      mergedCanvas.height = 0;
+      mergedInfo.textContent = `${merged.downloadName} · ${merged.width}×${merged.height} · ${n} frames · no preview for streamed merges — download the DNG to view it`;
+      return;
+    }
     const frame = {
       data: merged.pixels, width: merged.width, height: merged.height,
       blackLevel: merged.blackLevel, whiteLevel: merged.whiteLevel,
@@ -1444,7 +1520,7 @@ async function showMergedPane(merged) {
     mergedInfo.textContent = `${merged.downloadName} · ${merged.width}×${merged.height} · ${n} frames · full-res preview${merged.crop ? ` · crop ${merged.crop.x1 - merged.crop.x0}×${merged.crop.y1 - merged.crop.y0} of ${merged.crop.fullWidth}×${merged.crop.fullHeight} at (× ${merged.crop.x0}, y ${merged.crop.y0})` : ''}`;
   } catch (err) {
     console.error('merged preview development failed:', err);
-    mergedInfo.textContent = `${merged.downloadName} · ${merged.width}×${merged.height} · preview unavailable — the DNG itself is ready to download`;
+    mergedInfo.textContent = `${merged.downloadName} · ${merged.width}×${merged.height} · preview unavailable (${String(err?.message ?? err).slice(0, 80)}) — the DNG itself is ready to download`;
   }
 }
 

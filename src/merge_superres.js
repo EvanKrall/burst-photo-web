@@ -255,6 +255,11 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const { width: W, height: H } = frames[0];
   if (W % 2 || H % 2) throw new Error(`super-resolution needs even frame dimensions, got ${W}×${H}`);
   const zoom = Math.max(1, Math.min(3, Math.round(options.zoom ?? 1)));
+  // Streaming entry (memory-constrained devices): opts.frameLoader decodes
+  // frames on demand per band; see alignMergeSuperresStriped below.
+  if (options.frameLoader && !options._stripInner) {
+    return alignMergeSuperresStriped(gpu, frames, options.frameLoader, options, onProgress);
+  }
   const { tileSize, searchDistance } = options;
 
   // CFA repeat-cell width: 2 (Bayer) or 6 (X-Trans) — scales the pyramid base
@@ -388,15 +393,21 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     diagPrevNum = numRaw;
     diagPrevDen = denRaw;
   };
-  const stripH = Math.max(diagD, Math.floor(Math.max(32, Math.floor(192e6 / (outW * 32))) / diagD) * diagD);
+  const stripBudget = options._stripInner ? 96e6 : 192e6; // strip-inner: one strip's accumulators at a time — keep them small
+  const stripH = Math.max(diagD, Math.floor(Math.max(32, Math.floor(stripBudget / (outW * 32))) / diagD) * diagD);
   const strips = [];
+  const stripRanges = []; // strip-inner (streaming) mode: ranges only — accumulators are allocated one strip at a time in the finalize phase
   for (let y0 = 0; y0 < outH; y0 += stripH) {
     const y1 = Math.min(outH, y0 + stripH);
-    strips.push({
-      y0, y1,
-      num: new Plane(gpu.zeros(`sr-num-${y0}`, (y1 - y0) * outW * 16), outW, y1 - y0),
-      den: new Plane(gpu.zeros(`sr-den-${y0}`, (y1 - y0) * outW * 16), outW, y1 - y0),
-    });
+    if (options._stripInner) {
+      stripRanges.push({ y0, y1 });
+    } else {
+      strips.push({
+        y0, y1,
+        num: new Plane(gpu.zeros(`sr-num-${y0}`, (y1 - y0) * outW * 16), outW, y1 - y0),
+        den: new Plane(gpu.zeros(`sr-den-${y0}`, (y1 - y0) * outW * 16), outW, y1 - y0),
+      });
+    }
   }
   const zeroGrid = new Plane(gpu.zeros('sr-zero-grid', nTilesX * nTilesY * 8), nTilesX, nTilesY);
   const mergeCommon = {
@@ -414,13 +425,14 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
         { ...mergeCommon, isRef: 1 }, strip);
     }
     await device.queue.onSubmittedWorkDone();
-    await collectSrDiag();   // slot 0: the reference's own contribution/weights
+    if (!options._stripInner) await collectSrDiag();   // slot 0: the reference's own contribution/weights
     onProgress?.({ stage: 'merge-ref', frame: 1, total: nImages, timings: { prepareMs: 0, alignMs: 0, mergeMs: performance.now() - tFrame, totalMs: performance.now() - tFrame } });
   }
-  refPadded.buf.destroy();
+  if (!options._stripInner) refPadded.buf.destroy(); // strip-inner: kept for the strip-major gather phase below
 
   // ---- comparison frames: subpixel align (LK), robustness, gather-merge ------
   const flows = [];
+  const streamRobByFrame = new Map(); // strip-inner: per-frame robustness texels stashed for the strip-major gather
   const gridBytes = nTilesX * nTilesY * 8;
   for (let f = 1; f < nImages; f++) {
     const tf0 = performance.now();
@@ -471,14 +483,27 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     }
     await device.queue.onSubmittedWorkDone();
     const tRob = performance.now();
+    if (options._stripInner) {
+      // stash robustness texels on the CPU; the strip-major gather phase
+      // re-uploads them per strip instead of retaining GPU planes.
+      // Weights are in [0,1] — stash quantized to Uint8 (4x smaller than
+      // the Float32 readback; at 24 MP the f32 stash alone was ~140 MB).
+      const robF32 = new Float32Array(await gpu.readBack(robEroded.buf, gw * gh * 16));
+      const robU8 = new Uint8Array(robF32.length);
+      for (let i = 0; i < robF32.length; i++) {
+        robU8[i] = Math.round(Math.min(1, Math.max(0, robF32[i])) * 255);
+      }
+      streamRobByFrame.set(f, robU8);
+    }
 
-    // gather-merge into the strip accumulators
+    // gather-merge into the strip accumulators (strip-inner: deferred to the
+    // strip-major phase below — `strips` is empty there)
     for (const strip of strips) {
       srMergeDispatch(gpu, compPadded, flow, omega, robEroded, strip.num, strip.den,
         { ...mergeCommon, isRef: 0 }, strip);
     }
     // snapshot this frame's merge accumulators (before the next frame adds to them)
-    await collectSrDiag();
+    if (!options._stripInner) await collectSrDiag();
     // retain the final flow grid (small) for diagnostics/tests before freeing
     const texels = new Float32Array(await gpu.readBack(flow.buf, gridBytes));
     flows.push({ texels, w: nTilesX, h: nTilesY, initial: initialTexels });
@@ -502,21 +527,59 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   // ---- finalize: normalize per channel → 16-bit RGB --------------------------
   const tFinalize = performance.now();
   const pixels = new Uint16Array(outW * outH * 3);
-  for (const strip of strips) {
-    const out = new Plane(gpu.zeros(`sr-out-${strip.y0}`, (strip.y1 - strip.y0) * outW * 12), outW, strip.y1 - strip.y0);
-    gpu.dispatch('sr_finalize',
-      [{ buffer: strip.num.buf }, { buffer: strip.den.buf }, { buffer: out.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'f32'], [outW, strip.y0, strip.y1, white]) }],
-      groups(outW, strip.y1 - strip.y0));
-    const raw = await gpu.readBack(out.buf, (strip.y1 - strip.y0) * outW * 12);
-    out.buf.destroy();
-    const u32 = new Uint32Array(raw);
-    const base = strip.y0 * outW * 3;
-    pixels.set(u32.subarray(0, (strip.y1 - strip.y0) * outW * 3).map((v) => v & 0xffff), base);
-    strip.num.buf.destroy();
-    strip.den.buf.destroy();
+  if (options._stripInner) {
+    // Strip-major gather+finalize: one internal strip's accumulators live
+    // at a time (bounded by the stripH budget), instead of retaining every
+    // strip's num/den across all frames (~784 MB at 24 MP/1x otherwise).
+    for (const range of stripRanges) {
+      const num = new Plane(gpu.zeros(`sr-num-${range.y0}`, (range.y1 - range.y0) * outW * 16), outW, range.y1 - range.y0);
+      const den = new Plane(gpu.zeros(`sr-den-${range.y0}`, (range.y1 - range.y0) * outW * 16), outW, range.y1 - range.y0);
+      const strip = { y0: range.y0, y1: range.y1, num, den };
+      srMergeDispatch(gpu, refPadded, zeroGrid, omega, zeroGrid, num, den, { ...mergeCommon, isRef: 1 }, strip);
+      for (let f = 1; f < nImages; f++) {
+        const compPadded2 = await prepareFrame(gpu, frames[f], padX, padY);
+        const flowPlane = new Plane(gpu.storageFromData(`sr-grid-${f}`, flows[f - 1].texels), nTilesX, nTilesY, 'vec2f');
+        const robU8 = streamRobByFrame.get(f);
+        const robF32 = new Float32Array(robU8.length);
+        for (let i = 0; i < robU8.length; i++) robF32[i] = robU8[i] / 255;
+        const robPlane = new Plane(gpu.storageFromData(`sr-rob-${f}`, robF32), gw, gh, 'vec4f');
+        srMergeDispatch(gpu, compPadded2, flowPlane, omega, robPlane, num, den, { ...mergeCommon, isRef: 0 }, strip);
+        compPadded2.buf.destroy();
+        flowPlane.buf.destroy();
+        robPlane.buf.destroy();
+      }
+      const out = new Plane(gpu.zeros(`sr-out-${range.y0}`, (range.y1 - range.y0) * outW * 12), outW, range.y1 - range.y0);
+      gpu.dispatch('sr_finalize',
+        [{ buffer: num.buf }, { buffer: den.buf }, { buffer: out.buf },
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'f32'], [outW, range.y0, range.y1, white]) }],
+        groups(outW, range.y1 - range.y0));
+      const raw = await gpu.readBack(out.buf, (range.y1 - range.y0) * outW * 12);
+      out.buf.destroy();
+      const u32 = new Uint32Array(raw);
+      pixels.set(u32.subarray(0, (range.y1 - range.y0) * outW * 3).map((v) => v & 0xffff), range.y0 * outW * 3);
+      num.buf.destroy();
+      den.buf.destroy();
+      await device.queue.onSubmittedWorkDone();
+    }
+    refPadded.buf.destroy();
+  } else {
+    for (const strip of strips) {
+      const out = new Plane(gpu.zeros(`sr-out-${strip.y0}`, (strip.y1 - strip.y0) * outW * 12), outW, strip.y1 - strip.y0);
+      gpu.dispatch('sr_finalize',
+        [{ buffer: strip.num.buf }, { buffer: strip.den.buf }, { buffer: out.buf },
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'f32'], [outW, strip.y0, strip.y1, white]) }],
+        groups(outW, strip.y1 - strip.y0));
+      const raw = await gpu.readBack(out.buf, (strip.y1 - strip.y0) * outW * 12);
+      out.buf.destroy();
+      const u32 = new Uint32Array(raw);
+      const base = strip.y0 * outW * 3;
+      pixels.set(u32.subarray(0, (strip.y1 - strip.y0) * outW * 3).map((v) => v & 0xffff), base);
+      strip.num.buf.destroy();
+      strip.den.buf.destroy();
+    }
   }
   zeroGrid.buf.destroy();
+  refL0.buf.destroy(); // was leaked per call (one guide-res plane; ~3.9 MB × 32 bands in strip mode)
   refMeans.buf.destroy();
   refVars.buf.destroy();
   refGrad.buf.destroy();
@@ -561,5 +624,114 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     flows,
     srDiagnostics,
     debug: options.debug ? { omega: debugOmega, gat: debugGat, guideW: gw, guideH: gh, padX, padY, tileSize: tileSensor, nTilesX, nTilesY } : undefined,
+  };
+}
+
+/** Strip-wise streaming SR for memory-constrained devices: for each
+ *  output band (sensor-row core + halo), decode every frame via
+ *  `loadFrame(slot)`, slice its band, run the ordinary SR pipeline on
+ *  the band, and composite the core output rows. Peak memory scales
+ *  with band height (the full-frame num/den vec4 accumulators are the
+ *  dominant cost at ~784 MB for 24 MP otherwise). Trade-offs vs the
+ *  full-frame path: frames decode once per band, the noise/kernel fit
+ *  is per-band, and inspector grids/painted robustness overrides are
+ *  not reused. `metas` need only dims/black/white/mosaic/cfa. */
+export async function alignMergeSuperresStriped(gpu, metas, loadFrame, options, onProgress) {
+  const mosaic = metas[0].mosaic ?? 2;
+  const W = metas[0].width, H = metas[0].height;
+  const zoom = Math.max(1, Math.min(3, Math.round(options.zoom ?? 1)));
+  const outW = W * zoom, outH = H * zoom;
+  const roundTo = (v, m) => Math.max(m, Math.round(v / m) * m);
+  const CORE = roundTo(options._stripCore ?? Math.max(64, Math.round(512 / (zoom * zoom))), mosaic);
+  const HALO = roundTo(options._stripHalo ?? 256, mosaic);
+  if (options.prealigned || options.robustnessOverrides?.some(Boolean)) {
+    console.warn('[sr-stream] strip mode (memory-constrained device): alignment recomputed per strip; inspector grids and painted robustness overrides are not reused');
+  }
+  // Streaming output: when an OPFS directory is supplied (options.outDir),
+  // core rows are appended to sr-out.bin strip by strip instead of being
+  // composited into a full-frame Uint16Array (588 MB at 24 MP/2x — itself
+  // enough to jetsam iOS). The caller writes the DNG from the file.
+  let outWritable = null, outHandle = null;
+  if (options.outDir) {
+    try {
+      outHandle = await options.outDir.getFileHandle('sr-out.bin', { create: true });
+      outWritable = await outHandle.createWritable();
+    } catch { outWritable = null; outHandle = null; }
+  }
+  const pixels = outWritable ? null : new Uint16Array(outW * outH * 3);
+  const timings = { prepareMs: 0, alignMs: 0, finalizeMs: 0, totalMs: 0, frames: [] };
+  let first = null;
+  const t0 = performance.now();
+  for (let y0 = 0; y0 < H; y0 += CORE) {
+    const coreH = Math.min(CORE, H - y0);
+    const srcY0 = Math.max(0, y0 - HALO);
+    const srcY1 = Math.min(H, y0 + coreH + HALO);
+    console.warn(`[sr-stream] strip rows ${srcY0}..${srcY1} (core ${y0}..${y0 + coreH} of ${H})`);
+    const bandFrames = [];
+    for (let slot = 0; slot < metas.length; slot++) {
+      const full = await loadFrame(slot);
+      bandFrames.push({
+        ...full,
+        height: srcY1 - srcY0,
+        data: full.data.slice(srcY0 * W, srcY1 * W),
+      });
+      // `full` goes out of scope next iteration (loader returns a fresh
+      // decode per call in production; never mutate the caller's object)
+    }
+    let res = await alignMergeSuperres(gpu, bandFrames, {
+      ...options,
+      _stripInner: true,
+      frameLoader: null,
+      prealigned: null,
+      robustnessOverrides: null,
+    }, undefined);
+    first ??= res;
+    const row0 = (y0 - srcY0) * zoom;
+    const coreOutH = coreH * zoom;
+    if (outWritable) {
+      // exact-length copy: Safari's OPFS write() ignores TypedArray view
+      // bounds (writes from the underlying buffer), which would scramble
+      // strip placement in the output file
+      const start = row0 * outW * 3 * 2;
+      await outWritable.write(res.pixels.buffer.slice(start, start + coreOutH * outW * 3 * 2));
+    } else {
+      for (let y = 0; y < coreOutH; y++) {
+        pixels.set(
+          res.pixels.subarray((row0 + y) * outW * 3, (row0 + y + 1) * outW * 3),
+          (y0 * zoom + y) * outW * 3);
+      }
+    }
+    timings.alignMs += res.timings.alignMs;
+    timings.finalizeMs += res.timings.finalizeMs;
+    console.warn(`[sr-stream] strip done; gpu live: ${gpu.liveMemory?.() ?? 'n/a'}`);
+    onProgress?.({ stage: 'align+merge', frame: metas.length, total: metas.length });
+    // free this band's buffers explicitly before the next band decodes
+    // (GC timing on iOS is lazy; peak overlap kills the tab)
+    res.pixels = null;
+    res = null;
+    for (const bf of bandFrames) bf.data = null;
+    bandFrames.length = 0;
+    await gpu.device.queue.onSubmittedWorkDone();
+  }
+  timings.totalMs = performance.now() - t0;
+  let outputFile = null;
+  if (outWritable) {
+    await outWritable.close();
+    outputFile = await outHandle.getFile();
+    const expectBytes = outW * outH * 3 * 2;
+    if (outputFile.size !== expectBytes) {
+      console.warn(`[sr-stream] output size mismatch: ${outputFile.size} bytes, expected ${expectBytes}`);
+    }
+  }
+  return {
+    ...first,
+    width: outW,
+    height: outH,
+    pixels,
+    outputFile,
+    timings,
+    flows: [],
+    srDiagnostics: undefined,
+    debug: undefined,
   };
 }

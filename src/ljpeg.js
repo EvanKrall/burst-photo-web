@@ -693,6 +693,108 @@ function makeHeader(width, height, components, precision, pred, restartRows, tab
 // buffer that starts at the band's first row. Emits an RST marker after every
 // interval except the image's final one, so bands concatenate directly. This is
 // the unit the workers run; the sync encoder calls it once for the whole image.
+/**
+ * Streaming variant of encodeLosslessJPEG: rows are pulled on demand via
+ * `readRows(y0, y1)` (restart-interval-aligned chunks, returned as
+ * Uint16Array of (y1-y0)*width*components samples) and entropy bands are
+ * handed to `onBand(uint8Chunk)` as they are produced — the full pixel
+ * array and the full encoded stream are never resident at once. Restart
+ * intervals are independently decodable, so the output is byte-identical
+ * to encodeLosslessJPEG given the same resolved predictor/tables (the
+ * predictor auto-pick and histogram sampling replicate the sync path on
+ * streamed chunks). `opts.onHead(headBytes)` fires before the first band.
+ * Returns { head, encodedLength } (head + bands + EOI).
+ */
+export async function encodeLosslessJPEGStreamed(readRows, opts = {}, onBand) {
+  const { width, height, components = 1, precision = 16, predictor = 1, restartRows: restartRowsOpt, profile = null } = opts;
+  if (!(width > 0) || !(height > 0) || !(components >= 1)) {
+    throw new Error(`ljpeg streamed: bad geometry ${width}x${height}x${components}`);
+  }
+  const restartRows = restartRowsFor(width, height, restartRowsOpt);
+  const totalIntervals = Math.ceil(height / restartRows);
+  const chunkPixels = async (y0, y1) => {
+    const px = await readRows(y0, y1);
+    if (px.length !== (y1 - y0) * width * components) {
+      throw new Error(`ljpeg streamed: readRows(${y0}, ${y1}) returned ${px.length} samples, expected ${(y1 - y0) * width * components}`);
+    }
+    return px;
+  };
+
+  // predictor (auto replicates pickPredictor's band cost scan)
+  let pred = predictor;
+  if (pred === 'auto') {
+    if (height < 2 || width < 2) {
+      pred = 1;
+    } else {
+      const band = Math.min(64, height - 1);
+      const y0 = Math.max(1, Math.min(height - band, height >> 2));
+      const y1 = Math.min(height, y0 + band);
+      const chunk = await chunkPixels(y0, y1);
+      const hist = makeScanHistory(width, components);
+      let best = 1, bestCost = Infinity;
+      for (let p = 1; p <= 7; p++) {
+        const sink = new HistSink(components);
+        scanPass(chunk, width, components, p, precision, 0, y1 - y0, sink, hist);
+        const { lengths } = (() => { const t = []; for (let c = 0; c < components; c++) t.push(buildHuffmanTable(sink.freqs[c])); return { lengths: t.map((x) => x.lengths) }; })();
+        let cost = 0;
+        for (let c = 0; c < components; c++) {
+          const freq = sink.freqs[c];
+          const len = lengths[c];
+          for (let s = 0; s < 17; s++) cost += freq[s] * (len[s] + s);
+        }
+        if (cost < bestCost) { bestCost = cost; best = p; }
+      }
+      pred = best;
+    }
+  }
+
+  // histogram (same interval sampling as measureHistogram, streamed)
+  const hist = new HistSink(components);
+  const scanHist = makeScanHistory(width, components);
+  const intervalStride = Math.max(1, Math.floor(totalIntervals / HISTOGRAM_INTERVALS));
+  const measureInterval = async (iv) => {
+    const y = iv * restartRows;
+    const y1 = Math.min(height, y + restartRows);
+    const chunk = await chunkPixels(y, y1);
+    if (precision < 16) checkPrecisionRange(chunk, precision);
+    scanPass(chunk, width, components, pred, precision, 0, y1 - y, hist, scanHist);
+  };
+  if (intervalStride > 1) {
+    const last = totalIntervals - 1;
+    for (let iv = 0; iv < totalIntervals; iv += intervalStride) await measureInterval(iv);
+    if (last % intervalStride !== 0) await measureInterval(last);
+    for (let c = 0; c < components; c++) {
+      const freq = hist.freqs[c];
+      for (let s = 0; s <= 16; s++) if (freq[s] === 0) freq[s] = 1;
+    }
+  } else {
+    for (let iv = 0; iv < totalIntervals; iv++) await measureInterval(iv);
+  }
+
+  const { tables, codes, lengths } = buildTables(hist, components);
+  const head = Uint8Array.from(makeHeader(width, height, components, precision, pred, restartRows, tables));
+  await opts.onHead?.(head);
+
+  let bodyLen = 0;
+  const intervalsPerChunk = Math.max(1, Math.floor(4_000_000 / (width * components * restartRows)));
+  for (let iv0 = 0; iv0 < totalIntervals; iv0 += intervalsPerChunk) {
+    const iv1 = Math.min(totalIntervals, iv0 + intervalsPerChunk);
+    const y0 = iv0 * restartRows;
+    const y1 = Math.min(height, iv1 * restartRows);
+    const chunk = await chunkPixels(y0, y1);
+    if (precision < 16) checkPrecisionRange(chunk, precision);
+    const bw = encodeEntropyBand(chunk, {
+      width, components, precision, predictor: pred, restartRows,
+      startInterval: iv0, endInterval: iv1, totalIntervals,
+      codes, lengths, sizeHint: chunk.length + 4096, profile,
+    });
+    const bytes = bw.buf.slice(0, bw.len); // exact copy: some OPFS writers ignore TypedArray view bounds
+    bodyLen += bytes.byteLength;
+    await onBand(bytes);
+  }
+  return { head, encodedLength: head.length + bodyLen + 2 };
+}
+
 export function encodeEntropyBand(pixels, {
   width, components, precision, predictor, restartRows,
   startInterval, endInterval, totalIntervals, codes, lengths, sizeHint, profile = null,

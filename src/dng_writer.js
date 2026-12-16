@@ -48,7 +48,7 @@
 // @returns {Promise<Uint8Array>} DNG file bytes
 
 import { developPreview } from './raw.js'; // lazy cycle: raw.js needs writeDNG for developBayer
-import { encodeLosslessJPEG, encodeLosslessJPEGParallel } from './ljpeg.js';
+import { encodeLosslessJPEG, encodeLosslessJPEGParallel, encodeLosslessJPEGStreamed } from './ljpeg.js';
 
 // TIFF field types
 const BYTE = 1, ASCII = 2, SHORT = 3, LONG = 4, RATIONAL = 5, UNDEFINED = 7, SRATIONAL = 10;
@@ -204,6 +204,159 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
   return buildDng(pixels, meta, thumb, { compression: rawCompression, predictor, restartRows, profile, rawStream });
 }
 
+/** Streamed thumbnail development for writeDNGFromOpfs: box-pool linear RGB
+ *  rows straight from the row source (never materializing the full image),
+ *  then run the same flashraw develop chain as developThumbnail. */
+async function developThumbnailFromRows(readRows, meta, profile = null) {
+  const mosaic = Array.isArray(meta.cfa) && Number.isInteger(Math.sqrt(meta.cfa.length))
+    ? Math.sqrt(meta.cfa.length) : 2;
+  const target = THUMB_MAX_PX;
+  const f = Math.max(mosaic, Math.ceil(Math.max(meta.width, meta.height) / target));
+  const factor = f + ((mosaic - (f % mosaic)) % mosaic);
+  const sw = Math.max(2, Math.floor(meta.width / factor));
+  const sh = Math.max(2, Math.floor(meta.height / factor));
+  const small = new Uint16Array(sw * sh * 3);
+  await timedAsync(profile, 'thumbnail.pool', async () => {
+    for (let by = 0; by < sh; by++) {
+      const ry0 = by * factor;
+      const ry1 = Math.min(meta.height, ry0 + factor);
+      const rows = await readRows(ry0, ry1);
+      const rowCount = ry1 - ry0;
+      for (let bx = 0; bx < sw; bx++) {
+        const rx0 = bx * factor;
+        const cols = Math.min(factor, meta.width - rx0);
+        let r = 0, g = 0, b = 0;
+        for (let dy = 0; dy < rowCount; dy++) {
+          let i = (dy * meta.width + rx0) * 3;
+          for (let dx = 0; dx < cols; dx++, i += 3) {
+            r += rows[i]; g += rows[i + 1]; b += rows[i + 2];
+          }
+        }
+        const n = rowCount * cols;
+        const o = (by * sw + bx) * 3;
+        small[o] = Math.round(r / n);
+        small[o + 1] = Math.round(g / n);
+        small[o + 2] = Math.round(b / n);
+      }
+    }
+  });
+  const temp = timed(profile, 'thumbnail.tempDng', () =>
+    buildDng(small, { ...meta, width: sw, height: sh }, ONE_PIXEL_THUMB, { compression: 'none', profile }));
+  const dev = await timed(profile, 'thumbnail.develop', () =>
+    developPreview(temp, { demosaic: 'bilinear' }));
+  const out = new Uint8Array(dev.width * dev.height * 3);
+  for (let i = 0, j = 0; i < dev.rgba.length; i += 4) {
+    out[j++] = dev.rgba[i];
+    out[j++] = dev.rgba[i + 1];
+    out[j++] = dev.rgba[i + 2];
+  }
+  return { width: dev.width, height: dev.height, bytes: out };
+}
+
+async function timedAsync(profile, key, fn) {
+  if (!profile) return fn();
+  const t = performance.now();
+  try { return await fn(); } finally { profile[key] = (profile[key] || 0) + (performance.now() - t); }
+}
+
+/**
+ * Streamed twin of writeDNG for pixel data that lives in a File (typically
+ * OPFS) instead of a resident Uint16Array: rows are read on demand for the
+ * thumbnail pool and the LJPEG encode (written band-by-band to a temp OPFS
+ * file), and the returned Blob is [header, rawFile] — no full-image or
+ * full-file buffer is ever allocated. Linear RGB only (the SR streaming
+ * path); Bayer falls back to a placeholder thumbnail.
+ *
+ * @param {File|Blob} file  interleaved 16-bit samples, row-major
+ * @param {object} meta     same shape as writeDNG's meta
+ * @param {object} opts     { compression, predictor, restartRows, profile,
+ *   rawTempHandle } — rawTempHandle is an OPFS file handle for the encoded
+ *   stream temp file (required when compressing or baking black level).
+ * @returns {Promise<Blob>} the complete DNG
+ */
+export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predictor, restartRows, profile = null, rawTempHandle = null, thumbnail = true } = {}) {
+  const linear = meta.linear === true;
+  const components = linear ? 3 : 1;
+  const rawCompression = compression === 'auto'
+    ? (linear ? 'ljpeg' : 'none')
+    : compression;
+  if (rawCompression !== 'ljpeg' && rawCompression !== 'none') {
+    throw new Error(`writeDNGFromOpfs: compression must be 'auto' | 'ljpeg' | 'none', got ${compression}`);
+  }
+  // mirror writeDNG's uniform-black bake for linear output (per row chunk)
+  let meta2 = meta;
+  let bakeBl = 0;
+  if (linear
+    && Array.isArray(meta.blackLevel) && meta.blackLevel.length === 3
+    && meta.blackLevel.every((b) => Number.isFinite(b) && b === meta.blackLevel[0] && b > 0)) {
+    bakeBl = meta.blackLevel[0];
+    const white = Number.isFinite(meta.whiteLevel) && meta.whiteLevel > 0 ? meta.whiteLevel : 65535;
+    meta2 = { ...meta, blackLevel: [0, 0, 0], whiteLevel: white - bakeBl };
+  }
+  const rowBytes = meta.width * components * 2;
+  const readRows = async (y0, y1) => {
+    const buf = await file.slice(y0 * rowBytes, y1 * rowBytes).arrayBuffer();
+    const px = new Uint16Array(buf);
+    if (bakeBl > 0) {
+      for (let i = 0; i < px.length; i++) {
+        const v = px[i] - bakeBl;
+        px[i] = v < 0 ? 0 : v;
+      }
+    }
+    return px;
+  };
+
+  let thumb = ONE_PIXEL_THUMB;
+  try {
+    thumb = thumbnail === false ? ONE_PIXEL_THUMB : linear
+      ? await developThumbnailFromRows(readRows, meta2, profile)
+      : ONE_PIXEL_THUMB;
+  } catch (err) {
+    console.warn(`[dng_writer] streamed thumbnail failed (${err.message}) — embedding a placeholder`);
+  }
+
+  let rawBlob;
+  let rawLength;
+  if (rawCompression === 'ljpeg') {
+    if (!rawTempHandle) throw new Error('writeDNGFromOpfs: ljpeg compression needs a rawTempHandle (OPFS temp file)');
+    const writable = await rawTempHandle.createWritable();
+    try {
+      const enc = await encodeLosslessJPEGStreamed(readRows, {
+        width: meta.width, height: meta.height, components, precision: 16,
+        predictor: predictor ?? 1, restartRows, profile,
+        onHead: async (head) => { await writable.write(head); },
+      }, async (chunk) => { await writable.write(chunk); });
+      await writable.write(new Uint8Array([0xff, 0xd9]));
+      rawLength = enc.encodedLength;
+    } finally {
+      await writable.close();
+    }
+    rawBlob = await rawTempHandle.getFile();
+    rawLength = rawBlob.size;
+  } else if (bakeBl > 0) {
+    if (!rawTempHandle) throw new Error('writeDNGFromOpfs: black-level bake needs a rawTempHandle (OPFS temp file)');
+    const writable = await rawTempHandle.createWritable();
+    try {
+      for (let y0 = 0; y0 < meta.height; y0 += 64) {
+        await writable.write(await readRows(y0, Math.min(meta.height, y0 + 64)));
+      }
+    } finally {
+      await writable.close();
+    }
+    rawBlob = await rawTempHandle.getFile();
+    rawLength = rawBlob.size;
+  } else {
+    rawBlob = file;
+    rawLength = meta.width * meta.height * components * 2;
+  }
+
+  const { head } = buildDng(null, meta2, thumb, {
+    compression: rawCompression, predictor, restartRows, profile,
+    rawStream: new Uint8Array(0), rawLengthOverride: rawLength, skipRawCopy: true,
+  });
+  return new Blob([head, rawBlob], { type: 'image/x-adobe-dng' });
+}
+
 // Pool the CFA mosaic down by a factor f that is a MULTIPLE of the mosaic cell width
 // m (2 Bayer / 6 X-Trans): output site (x, y) averages the input sites of the SAME CFA
 // position inside its f×f block. f ≡ 0 (mod m) is what preserves the phase — input site
@@ -307,7 +460,7 @@ async function developThumbnail(pixels, meta, profile = null) {
   return { width: dev.width, height: dev.height, bytes };
 }
 
-function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restartRows, profile = null, rawStream = null } = {}) {
+function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restartRows, profile = null, rawStream = null, rawLengthOverride = null, skipRawCopy = false } = {}) {
   const thumbW = thumb.width;
   const thumbH = thumb.height;
   const thumbBytes = thumb.bytes;
@@ -340,7 +493,7 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
         profile,
       })))
     : null;
-  const rawByteCount = ljpeg ? jpegBytes.length : width * height * bytesPerPixel;
+  const rawByteCount = skipRawCopy ? rawLengthOverride : ljpeg ? jpegBytes.length : width * height * bytesPerPixel;
 
   const blackLevels = Array.isArray(meta.blackLevel) ? meta.blackLevel : [meta.blackLevel];
   // CFA repeat-cell width: 4 entries → 2x2 Bayer, 36 → 6x6 X-Trans (generic m×m).
@@ -476,7 +629,7 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
   const pixelOffset = align2(thumbOffset + thumbBytes.length);
   const fileLength = pixelOffset + rawByteCount;
 
-  const buf = timed(profile, 'mux.alloc', () => new ArrayBuffer(fileLength));
+  const buf = timed(profile, 'mux.alloc', () => new ArrayBuffer(skipRawCopy ? pixelOffset : fileLength));
   const dv = new DataView(buf);
   const u8 = new Uint8Array(buf);
 
@@ -529,6 +682,11 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
   // ---- pixel data: the raw strip — a lossless JPEG stream when compressed,
   //      otherwise little-endian 16-bit samples (Bayer, or interleaved RGB
   //      for linear DNG output) ----
+  if (skipRawCopy) {
+    // streamed assembly: caller appends the raw blob after this header;
+    // all absolute offsets above already account for rawLengthOverride
+    return { head: new Uint8Array(buf), rawOffset: pixelOffset };
+  }
   if (ljpeg) {
     timed(profile, 'mux.copyRaw', () => u8.set(jpegBytes, pixelOffset));
   } else {

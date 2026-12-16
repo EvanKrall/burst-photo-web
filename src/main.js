@@ -1523,8 +1523,9 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     const rawMB = (((payload.pixels ? payload.pixels.length : payload.width * payload.height * (payload.linear ? 3 : 1))) * 2 / 1e6).toFixed(1);
     const compressionLabel = compression === 'ljpeg' ? `, LJPEG-compressed from ${rawMB} MB raw`
       : compression === 'jxl' ? `, JPEG XL-compressed (lossy) from ${rawMB} MB raw`
+      : compression === 'jxl-lossless' ? `, JPEG XL-compressed (lossless) from ${rawMB} MB raw`
       : ', uncompressed';
-    const compressionDetail = payload.linear ? ` — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, ${compression === 'ljpeg' ? 'lossless-JPEG' : compression === 'jxl' ? 'lossy JPEG XL' : 'uncompressed'} raw)` : '';
+    const compressionDetail = payload.linear ? ` — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, ${compression === 'ljpeg' ? 'lossless-JPEG' : compression === 'jxl' ? 'lossy JPEG XL' : compression === 'jxl-lossless' ? 'lossless JPEG XL' : 'uncompressed'} raw)` : '';
     log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngSize / 1e6).toFixed(1)} MB${payload.linear ? compressionLabel : ''})${compressionDetail}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
     // Output name: <reference base>_<merge>[_<zoom>x]_nr<noise reduction>.dng
     // (the reference's own extension is stripped — the output is always a DNG).
@@ -1699,7 +1700,7 @@ function robustnessStamp() {
 /** Raw compression a linear DNG would be written with under the current setting. */
 function linearCompression() {
   const v = dngCompression?.value;
-  return v === 'none' || v === 'jxl' ? v : 'ljpeg'; // tolerate stale/unknown saved values
+  return v === 'none' || v === 'jxl' || v === 'jxl-lossless' ? v : 'ljpeg'; // tolerate stale/unknown saved values
 }
 
 function currentSettingsSnapshot() {

@@ -3124,10 +3124,10 @@ try {
     `before=${JSON.stringify(dispBefore)} after=${JSON.stringify(dispAfter)}`);
   await page.select('#mergeAlgorithm', 'fast');
 
-  // ---- DNG compression dropdown: lossless (default) → uncompressed → lossy.
-  // Switching compression marks the last merge stale (Download -> Re-process)
-  // instead of silently serving the old blob, and the lossy JPEG XL run must
-  // log itself and shrink the DNG versus lossless. ----
+  // ---- DNG compression dropdown: lossless (default) → uncompressed → lossy →
+  // lossless JPEG XL. Switching compression marks the last merge stale
+  // (Download -> Re-process) instead of silently serving the old blob, and
+  // each compressed run must log itself and shrink the DNG accordingly. ----
   await expandPanel();
   await page.select('#mergeAlgorithm', 'sr2');
   const mergedCount = () => page.evaluate(() =>
@@ -3178,6 +3178,24 @@ try {
   check('lossy super-res DNG is the smallest and logged as JPEG XL-compressed',
     jxlInfo.len > 0 && jxlInfo.len < compressedLen && jxlLine.includes('JPEG XL-compressed'),
     `len=${jxlInfo.len} vs lossless=${compressedLen} — ${jxlLine.slice(0, 120)}`);
+
+  // lossless JPEG XL: bit-exact like LJPEG but smaller (libjxl lossless in the
+  // browser worker pool; the container→bare-codestream strip runs there too).
+  await page.select('#dngCompression', 'jxl-lossless');
+  const mergedBeforeJxlL = await mergedCount();
+  await page.click('#actionBtn');
+  await page.waitForFunction((prev) =>
+    (document.getElementById('log').textContent.match(/Merged result added/g) || []).length > prev,
+    { timeout: 300000 }, mergedBeforeJxlL);
+  const jxlLosslessInfo = await page.evaluate(() => ({
+    len: window.__inspector.mergedResult?.dngBytes?.length ?? 0,
+    dngLines: document.getElementById('log').textContent.split('\n').filter((l) => l.includes('DNG written')),
+  }));
+  const jxlLosslessLine = jxlLosslessInfo.dngLines[jxlLosslessInfo.dngLines.length - 1] || '';
+  check('lossless-JXL super-res DNG beats lossless JPEG in size and logs itself as lossless JPEG XL',
+    jxlLosslessInfo.len > 0 && jxlLosslessInfo.len < compressedLen
+      && jxlLosslessLine.includes('JPEG XL-compressed (lossless)') && jxlLosslessLine.includes('lossless JPEG XL'),
+    `len=${jxlLosslessInfo.len} vs lossless-JPEG=${compressedLen} — ${jxlLosslessLine.slice(0, 120)}`);
   await expandPanel();
   await page.select('#dngCompression', 'ljpeg'); // restore the default for the sections below
   await page.select('#mergeAlgorithm', 'fast');

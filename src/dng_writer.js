@@ -32,17 +32,19 @@
 // with lossless JPEG (ISO/IEC 14495-1, Compression tag 259 = 7, src/ljpeg.js)
 // — the same raw compression Adobe DNG Converter, Google's HDR+ linear DNGs
 // and the Burst Photo desktop app use — typically halving the download size,
-// or with lossy JPEG XL (DNG 1.7, Compression 52546, src/jxl.js) when the
-// smallest download matters more than universal reader support: the image is
-// tiled (1024 px, TIFF tiling tags) and each tile is an independent JXL bare
-// codestream at a butteraugli distance scaled to the white level (max error
-// ~0.5–1% of white), which lands near 5–15% of the raw size. JXL requires
-// DNGVersion/DNGBackwardVersion 1.7.0.0 and a 1.7 reader (Adobe, LibRaw,
-// flashraw — the in-app decoder — decode it; darktable/RawSpeed still reject
-// Compression 52546 and drop the image). flashraw decodes both compressions,
-// so the in-app Merged view and thumbnails develop the compressed bytes
-// unchanged. Bayer DNGs stay uncompressed (phone-DNG style); pass
-// compression: 'ljpeg' | 'jxl' | 'none' to override.
+// or with JPEG XL (DNG 1.7, Compression 52546, src/jxl.js) when the smallest
+// download (lossy) or the tightest lossless encoding matters more than
+// universal reader support: the image is tiled (1024 px, TIFF tiling tags) and
+// each tile is an independent JXL bare codestream — lossy at a butteraugli
+// distance scaled to the white level (max error ~0.5–1% of white, near 5–15%
+// of the raw size) or lossless (bit-exact, usually smaller than the LJPEG
+// encoding). JXL requires DNGVersion/DNGBackwardVersion 1.7.0.0 and a 1.7
+// reader (Adobe, LibRaw, flashraw — the in-app decoder — decode it;
+// darktable/RawSpeed still reject Compression 52546 and drop the image).
+// flashraw decodes all of this, so the in-app Merged view and thumbnails
+// develop the compressed bytes unchanged. Bayer DNGs stay uncompressed
+// (phone-DNG style); pass compression: 'ljpeg' | 'jxl' | 'jxl-lossless' |
+// 'none' to override.
 //
 // @param {Uint16Array} pixels CFA mosaic (Bayer 2x2 / X-Trans 6x6), width*height
 // @param {object} meta {
@@ -134,11 +136,11 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
   const rawCompression = compression === 'auto'
     ? (meta.linear === true ? 'ljpeg' : 'none')
     : compression;
-  if (rawCompression !== 'ljpeg' && rawCompression !== 'jxl' && rawCompression !== 'none') {
-    throw new Error(`writeDNG: compression must be 'auto' | 'ljpeg' | 'jxl' | 'none', got ${compression}`);
+  if (rawCompression !== 'ljpeg' && rawCompression !== 'jxl' && rawCompression !== 'jxl-lossless' && rawCompression !== 'none') {
+    throw new Error(`writeDNG: compression must be 'auto' | 'ljpeg' | 'jxl' | 'jxl-lossless' | 'none', got ${compression}`);
   }
-  if (rawCompression === 'jxl' && meta.linear !== true) {
-    throw new Error("writeDNG: compression 'jxl' applies to linear RGB DNGs only (Bayer output stays uncompressed)");
+  if ((rawCompression === 'jxl' || rawCompression === 'jxl-lossless') && meta.linear !== true) {
+    throw new Error("writeDNG: JPEG XL compression applies to linear RGB DNGs only (Bayer output stays uncompressed)");
   }
   // Linear RGB only: bake a uniform black level into the sample data and retag
   // BlackLevel=0 / WhiteLevel−black. darktable/RawSpeed never subtracts
@@ -195,13 +197,13 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
     );
   }
   let jxlResult = null;
-  if (rawCompression === 'jxl') {
+  if (rawCompression === 'jxl' || rawCompression === 'jxl-lossless') {
     const t = profile ? performance.now() : 0;
     const encode = encodeJxlTilesParallel(pixels, {
       width: meta.width,
       height: meta.height,
       components: 3,
-      lossless: false,
+      lossless: rawCompression === 'jxl-lossless',
       distance: jxlDistanceForWhite(meta.whiteLevel),
       profile,
       workers,
@@ -341,11 +343,11 @@ export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predi
   const rawCompression = compression === 'auto'
     ? (linear ? 'ljpeg' : 'none')
     : compression;
-  if (rawCompression !== 'ljpeg' && rawCompression !== 'jxl' && rawCompression !== 'none') {
-    throw new Error(`writeDNGFromOpfs: compression must be 'auto' | 'ljpeg' | 'jxl' | 'none', got ${compression}`);
+  if (rawCompression !== 'ljpeg' && rawCompression !== 'jxl' && rawCompression !== 'jxl-lossless' && rawCompression !== 'none') {
+    throw new Error(`writeDNGFromOpfs: compression must be 'auto' | 'ljpeg' | 'jxl' | 'jxl-lossless' | 'none', got ${compression}`);
   }
-  if (rawCompression === 'jxl' && !linear) {
-    throw new Error("writeDNGFromOpfs: compression 'jxl' applies to linear RGB DNGs only (Bayer output stays uncompressed)");
+  if ((rawCompression === 'jxl' || rawCompression === 'jxl-lossless') && !linear) {
+    throw new Error("writeDNGFromOpfs: JPEG XL compression applies to linear RGB DNGs only (Bayer output stays uncompressed)");
   }
   // mirror writeDNG's uniform-black bake for linear output (per row chunk)
   let meta2 = meta;
@@ -397,7 +399,7 @@ export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predi
     }
     rawBlob = await rawTempHandle.getFile();
     rawLength = rawBlob.size;
-  } else if (rawCompression === 'jxl') {
+  } else if (rawCompression === 'jxl' || rawCompression === 'jxl-lossless') {
     // one tile-row of pixels is resident at a time; tiles stream to the temp
     // file in row-major order as they are encoded, so the tile offsets the
     // header records (cumulative sums of the tile byte counts) match the file
@@ -406,7 +408,7 @@ export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predi
     try {
       const encoded = await encodeJxlTilesStreamed(readRows, {
         width: meta.width, height: meta.height, components,
-        lossless: false,
+        lossless: rawCompression === 'jxl-lossless',
         distance: jxlDistanceForWhite(meta2.whiteLevel),
         profile,
       }, async (bytes) => { await writable.write(bytes); });
@@ -555,7 +557,9 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
   const linear = meta.linear === true;
   const bytesPerPixel = linear ? 6 : 2; // interleaved RGB16 vs single-channel Bayer
   const ljpeg = compression === 'ljpeg';
-  const jxl = compression === 'jxl'; // DNG 1.7: tiled, one bare JXL codestream per tile
+  // DNG 1.7: tiled, one bare JXL codestream per tile (Compression 52546 covers
+  // lossy and lossless alike — the tiles themselves carry that distinction)
+  const jxl = compression === 'jxl' || compression === 'jxl-lossless';
   const tiled = jxl;
   // Tile geometry (TIFF tiling: TileWidth/TileLength are the FULL tile; edge
   // tiles store their partial extent). Row-major order everywhere — the

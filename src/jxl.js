@@ -1,4 +1,4 @@
-// JPEG XL tile encoder behind the lossy linear-DNG option (DNG 1.7,
+// JPEG XL tile encoder behind the JPEG XL linear-DNG options (DNG 1.7,
 // Compression tag 259 = 52546). Each tile of the raw image is encoded as an
 // independent JXL bare codestream (the DNG spec's recommended shape for
 // multi-tile images), so tiles can be produced in parallel and assembled in
@@ -6,16 +6,17 @@
 // libjxl build that exposes raw 16-bit 1-/3-sample encoding with distance and
 // effort controls (the sRGB-oriented packs take ImageData and clamp to 8 bit).
 //
-// Why lossy JXL: a super-resolution merge output is linear RGB, 6 bytes per
-// pixel — lossless JPEG (the default) roughly halves it, while JXL at the
+// Why JXL: a super-resolution merge output is linear RGB, 6 bytes per pixel —
+// lossless JPEG (the default) roughly halves it, while lossy JXL at the
 // distance this module ships (see jxlDistanceForWhite) lands near 5–15% of the
 // raw size at a maximum error of ~0.5–1% of the white level (calibrated on
-// merged-like content; see test/jxl.mjs for the round-trip bounds). The trade
-// is compatibility: JPEG XL DNGs need DNG 1.7 readers — darktable/RawSpeed
-// still rejects Compression 52546, while Adobe, LibRaw and flashraw (the
-// in-app decoder) decode it. That is what the dropdown's "lossy" option means;
-// "lossless" keeps LJPEG for maximum compatibility, "uncompressed" the phone-
-// DNG layout.
+// merged-like content; see test/jxl.mjs for the round-trip bounds), and
+// lossless JXL (`lossless: true`, no distance) is bit-exact and usually
+// encodes smaller than the LJPEG stream. The trade is compatibility: JPEG XL
+// DNGs need DNG 1.7 readers — darktable/RawSpeed still rejects Compression
+// 52546, while Adobe, LibRaw and flashraw (the in-app decoder) decode it.
+// That is what the dropdown's two JPEG XL options mean; "Lossless (JPEG)"
+// keeps LJPEG for maximum compatibility, "Uncompressed" the phone-DNG layout.
 //
 // Distance semantics: libjxl's butteraugli distance is anchored to an 8-bit
 // full range, so the SAME distance produces roughly the same ABSOLUTE error in
@@ -26,10 +27,16 @@
 // Cornerstone buffers are plain byte views over WASM memory: 16-bit samples
 // cross the boundary as raw bytes and must be copied out with explicit byte
 // views (Uint8Array over the buffer) — TypedArray.set on the embind views
-// would truncate. The module is loaded through the same fallback chain as
-// flashraw in src/raw.js (bare specifier under Node/tests, vendored copy for
-// static hosting, dev-server path, CDN last), and the encoder runs in module
-// workers exactly like the LJPEG encoder (src/jxl_worker.js).
+// would truncate. One quirk: libjxl wraps LOSSLESS codestreams in the JXL
+// container format (ISO-BMFF signature + ftyp + jxll level box + jxlc data
+// box, because uses_original_profile with >12-bit samples pushes the
+// codestream to level 10, and level ≠ 5 forces the container) — the DNG spec
+// allows both shapes, but recommends bare codestreams for tiles, so the
+// container is stripped back down to the codestream inside the jxlc box
+// (see bareJxlCodestream). The module is loaded through the same fallback
+// chain as flashraw in src/raw.js (bare specifier under Node/tests, vendored
+// copy for static hosting, dev-server path, CDN last), and the encoder runs in
+// module workers exactly like the LJPEG encoder (src/jxl_worker.js).
 
 const ENCODER_PACKAGE = '@cornerstonejs/codec-libjxl';
 const ENCODER_JS = 'dist/jpegxlwasm_encode.js';
@@ -168,10 +175,32 @@ export async function encodeJxlTile(pixels, opts = {}) {
     enc.setDecodingSpeed(decodingSpeed);
     enc.encode();
     const out = enc.getEncodedBuffer();
-    return new Uint8Array(out.buffer, out.byteOffset, out.byteLength).slice();
+    const encoded = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+    return lossless ? bareJxlCodestream(encoded) : encoded.slice();
   } finally {
     enc.delete?.();
   }
+}
+
+/**
+ * Strips the ISO-BMFF container libjxl wraps lossless codestreams in down to
+ * the bare FF 0A codestream inside the jxlc box — the shape the DNG spec
+ * recommends for tiles (each container box would cost ~49 bytes of per-tile
+ * overhead). The container is also valid DNG, so a box walk that finds no
+ * jxlc (a future encoder shape) keeps the whole output rather than failing.
+ */
+function bareJxlCodestream(bytes) {
+  let off = 0;
+  while (off + 8 <= bytes.length) {
+    const size = ((bytes[off] << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3]) >>> 0;
+    if (bytes[off + 4] === 0x6a && bytes[off + 5] === 0x78 && bytes[off + 6] === 0x6c && bytes[off + 7] === 0x63) { // 'jxlc'
+      return bytes.slice(off + 8);
+    }
+    if (size < 8) break; // extended/invalid size — outside the shapes libjxl writes
+    off += size;
+  }
+  console.warn('[jxl.js] no jxlc box in the lossless output — keeping the container format (valid, but larger)');
+  return bytes.slice();
 }
 
 /**

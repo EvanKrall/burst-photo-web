@@ -1,9 +1,10 @@
-// Headless tests for the lossy JPEG XL linear-DNG option (DNG 1.7, Compression
+// Headless tests for the JPEG XL linear-DNG options (DNG 1.7, Compression
 // tag 259 = 52546, src/jxl.js). The independent flashraw decoder is the
 // oracle: every case goes through writeDNG → FlashRaw.open →
-// decode('raw-u16') and must come back within the calibrated error bounds —
-// unlike the lossless paths, lossy JXL decodes are compared against the source
-// with a tolerance, not bit-exactly. Structure checks: TIFF tiling tags
+// decode('raw-u16'). Lossy tiles must come back within the calibrated error
+// bounds (unlike the lossless paths, lossy decodes are compared against the
+// source with a tolerance, not bit-exactly); lossless JXL tiles must come
+// back bit-exact. Structure checks: TIFF tiling tags
 // (TileWidth/TileLength/TileOffsets/TileByteCounts, strip tags absent), one
 // bare JXL codestream (FF 0A) per tile, DNGVersion/DNGBackwardVersion 1.7.0.0.
 // The streamed OPFS path (writeDNGFromOpfs) must assemble byte-identical DNGs
@@ -90,13 +91,16 @@ function longArray(dv, tag) {
   return out;
 }
 
-// ---- full-path round trip: pixels → writeDNG(jxl) → structure → flashraw
-// decode → error bounds. Returns { dng, ratio, maxDiff, rmsDiff, ljpegRatio }. ----
+// ---- full-path round trip: pixels → writeDNG(jxl | jxl-lossless) →
+// structure → flashraw decode → error bounds / exactness. Returns
+// { dng, ratio, maxDiff, rmsDiff, ljpegRatio }. ----
 async function roundtrip(label, pixels, meta, opts = {}) {
   const { width: W, height: H } = meta;
   const white = meta.whiteLevel;
   const rawBytes = pixels.length * 2;
-  const dng = await writeDNG(pixels, meta, { thumbnail: null, compression: 'jxl', ...opts });
+  const mode = opts.compression === 'jxl-lossless' ? 'jxl-lossless' : 'jxl';
+  const lossless = mode === 'jxl-lossless';
+  const dng = await writeDNG(pixels, meta, { thumbnail: null, compression: mode, ...opts });
   const dv = new DataView(dng.buffer, dng.byteOffset, dng.byteLength);
   const { ifd0, raw: rawTags } = parseSubIfd(dv);
 
@@ -133,13 +137,16 @@ async function roundtrip(label, pixels, meta, opts = {}) {
   check(`${label}: file ends after the last tile`, off === dng.length, `${off} vs ${dng.length}`);
 
   const ratio = dng.length / rawBytes;
-  // the lossless JPEG reference on the same content (lossy must beat it on
-  // real-shaped content; tiny images are header-dominated)
+  // the lossless JPEG reference on the same content: lossy must beat it on
+  // real-shaped content, lossless JXL is scored against it by the caller
+  // (tiny images are header-dominated)
   let ljpegRatio = null;
   if (rawBytes >= 1 << 16) {
     ljpegRatio = encodeLosslessJPEG(pixels, { width: W, height: H, components: 3, predictor: 1 }).length / rawBytes;
-    check(`${label}: smaller than the lossless-JPEG reference`, ratio < ljpegRatio,
-      `${(ratio * 100).toFixed(1)}% vs LJPEG ${(ljpegRatio * 100).toFixed(1)}% of raw`);
+    if (!lossless) {
+      check(`${label}: smaller than the lossless-JPEG reference`, ratio < ljpegRatio,
+        `${(ratio * 100).toFixed(1)}% vs LJPEG ${(ljpegRatio * 100).toFixed(1)}% of raw`);
+    }
   }
 
   const raw = await FlashRaw.open(dng);
@@ -153,25 +160,34 @@ async function roundtrip(label, pixels, meta, opts = {}) {
     const data = frame.zeroCopy ? frame.detach() : frame.data;
     check(`${label}: decoded frame is full-size`, frame.width === W && frame.height === H,
       `${frame.width}×${frame.height}`);
-    // lossy: bounded error, not exactness. Calibrated max ≈0.5–0.9%W and rms
-    // ≈0.15%W at the shipped distance; generous bounds leave room for decoder
-    // (flashraw vs libjxl) rounding differences while still catching an
-    // encoder-regression-level breakage.
-    let sum2 = 0, maxDiff = 0, overTol = 0;
-    const tol = white * 0.01;
-    for (let i = 0; i < pixels.length; i++) {
-      const d = Math.abs(data[i] - pixels[i]);
-      if (d > maxDiff) maxDiff = d;
-      if (d > tol) overTol++;
-      sum2 += d * d;
+    let maxDiff = 0, rmsDiff = 0;
+    if (lossless) {
+      // lossless JXL: bit-exact — the whole point of the mode
+      let bad = 0;
+      for (let i = 0; i < pixels.length; i++) if (data[i] !== pixels[i]) bad++;
+      check(`${label}: lossless decode is bit-exact`, bad === 0,
+        `diffs=${bad}, ${(ratio * 100).toFixed(1)}% of raw${ljpegRatio !== null ? ` (LJPEG ${(ljpegRatio * 100).toFixed(1)}%)` : ''}`);
+    } else {
+      // lossy: bounded error, not exactness. Calibrated max ≈0.5–0.9%W and rms
+      // ≈0.15%W at the shipped distance; generous bounds leave room for decoder
+      // (flashraw vs libjxl) rounding differences while still catching an
+      // encoder-regression-level breakage.
+      let sum2 = 0, overTol = 0;
+      const tol = white * 0.01;
+      for (let i = 0; i < pixels.length; i++) {
+        const d = Math.abs(data[i] - pixels[i]);
+        if (d > maxDiff) maxDiff = d;
+        if (d > tol) overTol++;
+        sum2 += d * d;
+      }
+      rmsDiff = Math.sqrt(sum2 / pixels.length);
+      check(`${label}: max error ≤ 2% of white`, maxDiff <= white * 0.02,
+        `maxDiff=${maxDiff} (${(maxDiff / white * 100).toFixed(2)}%W of ${white})`);
+      check(`${label}: rms error ≤ 0.5% of white`, rmsDiff <= white * 0.005,
+        `rms=${rmsDiff.toFixed(1)} (${(rmsDiff / white * 100).toFixed(3)}%W)`);
+      check(`${label}: ≥99.9% of samples within 1% of white`, overTol / pixels.length < 0.001,
+        `${overTol}/${pixels.length} over ${(tol).toFixed(0)}`);
     }
-    const rmsDiff = Math.sqrt(sum2 / pixels.length);
-    check(`${label}: max error ≤ 2% of white`, maxDiff <= white * 0.02,
-      `maxDiff=${maxDiff} (${(maxDiff / white * 100).toFixed(2)}%W of ${white})`);
-    check(`${label}: rms error ≤ 0.5% of white`, rmsDiff <= white * 0.005,
-      `rms=${rmsDiff.toFixed(1)} (${(rmsDiff / white * 100).toFixed(3)}%W)`);
-    check(`${label}: ≥99.9% of samples within 1% of white`, overTol / pixels.length < 0.001,
-      `${overTol}/${pixels.length} over ${(tol).toFixed(0)}`);
     return { dng, ratio, maxDiff, rmsDiff, ljpegRatio };
   } finally {
     raw.close();
@@ -232,6 +248,19 @@ await roundtrip('full-range image (white 65535)', (() => {
   }
 }
 
+// ---- lossless JXL: same tiled 52546 layout, bit-exact round trips ----
+{
+  const W = 1300, H = 900; // 2 tiles: 1024×900 + 276×900 (partial edge column)
+  const px = mkLinearRGB(W, H, { noise: 8, seed: 2 });
+  await roundtrip(`lossless ${W}×${H} (2 tiles, partial edge column)`, px, LIN_META(W, H), { compression: 'jxl-lossless' });
+}
+await roundtrip('lossless single tile', mkLinearRGB(500, 400, { seed: 4 }), LIN_META(500, 400), { compression: 'jxl-lossless' });
+await roundtrip('lossless 1 px wide', mkLinearRGB(1, 40, { seed: 5 }), LIN_META(1, 40), { compression: 'jxl-lossless' });
+await roundtrip('lossless single pixel', new Uint16Array([7, 8, 9]), LIN_META(1, 1), { compression: 'jxl-lossless' });
+await roundtrip('lossless full-range image (white 65535)',
+  mkLinearRGB(300, 200, { white: 65535, noise: 40, seed: 7 }), { ...LIN_META(300, 200), whiteLevel: 65535 },
+  { compression: 'jxl-lossless' });
+
 // ---- linear black-level baking (same convention as the LJPEG path) ----
 {
   const W = 200, H = 150, BL = 1008;
@@ -264,6 +293,20 @@ await roundtrip('full-range image (white 65535)', (() => {
   } finally {
     raw.close();
   }
+
+  // and the lossless variant decodes EXACTLY to source − black (the bake is
+  // byte-level: JXL lossless must round-trip the baked samples untouched)
+  const dngLL = await writeDNG(px, { ...LIN_META(W, H), blackLevel: [BL, BL, BL], whiteLevel: 16383 }, { thumbnail: null, compression: 'jxl-lossless' });
+  const rawLL = await FlashRaw.open(dngLL);
+  try {
+    const frame = await rawLL.decode({ backend: 'cpu', output: 'raw-u16', crop: 'active' });
+    const data = frame.zeroCopy ? frame.detach() : frame.data;
+    let bad = 0;
+    for (let i = 0; i < px.length; i++) if (data[i] !== px[i] - BL) bad++;
+    check('baked black (lossless): decoded samples are exactly source − black', bad === 0, `diffs=${bad}, ${dngLL.length} B`);
+  } finally {
+    rawLL.close();
+  }
 }
 
 // ---- worker-parallel encoding is byte-identical to the sync path ----
@@ -271,15 +314,17 @@ await roundtrip('full-range image (white 65535)', (() => {
   const W = 1300, H = 900;
   const px = mkLinearRGB(W, H, { seed: 12 });
   const d = jxlDistanceForWhite(4000);
-  const sync = await encodeJxlTilesParallel(px, { width: W, height: H, distance: d, workers: 0 });
-  const par = await encodeJxlTilesParallel(px, { width: W, height: H, distance: d, workers: 3 });
-  let same = sync.tiles.length === par.tiles.length;
-  for (let i = 0; same && i < sync.tiles.length; i++) {
-    const a = sync.tiles[i].bytes, b = par.tiles[i].bytes;
-    if (a.length !== b.length) { same = false; break; }
-    for (let j = 0; j < a.length; j++) if (a[j] !== b[j]) { same = false; break; }
+  for (const [suffix, settings] of [['', { distance: d }], [' (lossless)', { lossless: true }]]) {
+    const sync = await encodeJxlTilesParallel(px, { width: W, height: H, ...settings, workers: 0 });
+    const par = await encodeJxlTilesParallel(px, { width: W, height: H, ...settings, workers: 3 });
+    let same = sync.tiles.length === par.tiles.length;
+    for (let i = 0; same && i < sync.tiles.length; i++) {
+      const a = sync.tiles[i].bytes, b = par.tiles[i].bytes;
+      if (a.length !== b.length) { same = false; break; }
+      for (let j = 0; j < a.length; j++) if (a[j] !== b[j]) { same = false; break; }
+    }
+    check(`parallel tile encode (workers=3) is byte-identical${suffix}`, same, `${sync.tiles.length} tiles`);
   }
-  check('parallel tile encode (workers=3) is byte-identical', same, `${sync.tiles.length} tiles`);
   // determinism: encoding the same tile twice produces the same bytes
   const tileBuf = px.subarray(0, 800 * 512 * 3);
   const again1 = await encodeJxlTile(tileBuf, { width: 800, height: 512, distance: d });
@@ -294,7 +339,6 @@ await roundtrip('full-range image (white 65535)', (() => {
   const W = 1300, H = 900;
   const px = mkLinearRGB(W, H, { noise: 8, seed: 13 });
   const meta = LIN_META(W, H);
-  const resident = await writeDNG(px, meta, { thumbnail: null, compression: 'jxl' });
 
   // in-memory OPFS-handle stand-in (createWritable / getFile contract)
   const makeHandle = () => {
@@ -311,25 +355,29 @@ await roundtrip('full-range image (white 65535)', (() => {
     };
   };
   const file = new Blob([px.buffer]);
-  const blob = await writeDNGFromOpfs(file, meta, { compression: 'jxl', rawTempHandle: makeHandle(), thumbnail: false });
-  const streamed = new Uint8Array(await blob.arrayBuffer());
-  let same = streamed.length === resident.length;
-  for (let i = 0; same && i < streamed.length; i++) {
-    if (streamed[i] !== resident[i]) { same = false; break; }
-  }
-  check('streamed (OPFS) DNG is byte-identical to the resident DNG', same,
-    `${streamed.length} B vs ${resident.length} B`);
+  for (const mode of ['jxl', 'jxl-lossless']) {
+    const resident = await writeDNG(px, meta, { thumbnail: null, compression: mode });
+    const blob = await writeDNGFromOpfs(file, meta, { compression: mode, rawTempHandle: makeHandle(), thumbnail: false });
+    const streamed = new Uint8Array(await blob.arrayBuffer());
+    let same = streamed.length === resident.length;
+    for (let i = 0; same && i < streamed.length; i++) {
+      if (streamed[i] !== resident[i]) { same = false; break; }
+    }
+    check(`streamed (OPFS) DNG is byte-identical to the resident DNG (${mode})`, same,
+      `${streamed.length} B vs ${resident.length} B`);
 
-  // and the streamed file decodes within bounds too (decode the streamed one)
-  const raw = await FlashRaw.open(streamed);
-  try {
-    const frame = await raw.decode({ backend: 'cpu', output: 'raw-u16', crop: 'active' });
-    const data = frame.zeroCopy ? frame.detach() : frame.data;
-    let max = 0;
-    for (let i = 0; i < px.length; i++) { const d = Math.abs(data[i] - px[i]); if (d > max) max = d; }
-    check('streamed DNG decodes within the error budget', max <= 4000 * 0.02, `maxDiff=${max}`);
-  } finally {
-    raw.close();
+    // and the streamed file decodes within bounds too (decode the streamed one)
+    const raw = await FlashRaw.open(streamed);
+    try {
+      const frame = await raw.decode({ backend: 'cpu', output: 'raw-u16', crop: 'active' });
+      const data = frame.zeroCopy ? frame.detach() : frame.data;
+      let max = 0;
+      for (let i = 0; i < px.length; i++) { const d = Math.abs(data[i] - px[i]); if (d > max) max = d; }
+      check(`streamed DNG decodes within the error budget (${mode})`,
+        mode === 'jxl-lossless' ? max === 0 : max <= 4000 * 0.02, `maxDiff=${max}`);
+    } finally {
+      raw.close();
+    }
   }
 }
 
@@ -364,6 +412,10 @@ await roundtrip('full-range image (white 65535)', (() => {
   catch (e) { threw = e; }
   check('Bayer (non-linear) + jxl rejected', threw !== null, threw?.message);
   threw = null;
+  try { await writeDNG(new Uint16Array(64), { width: 8, height: 8, blackLevel: 200, whiteLevel: 4000, cfa: [0, 1, 1, 2] }, { thumbnail: null, compression: 'jxl-lossless' }); }
+  catch (e) { threw = e; }
+  check('Bayer (non-linear) + jxl-lossless rejected', threw !== null, threw?.message);
+  threw = null;
   try { await encodeJxlTile(new Uint16Array(6), { width: 2, height: 2, components: 3, distance: 0.05 }); }
   catch (e) { threw = e; }
   check('sample count mismatch rejected', threw !== null, threw?.message);
@@ -391,6 +443,12 @@ await roundtrip('full-range image (white 65535)', (() => {
   check(`${W}×${H}: meaningful compression`, ratio < 0.5 && ratio < ljpegRatio,
     `${(ratio * 100).toFixed(1)}% of raw (LJPEG ${(ljpegRatio * 100).toFixed(1)}%)`);
   check(`${W}×${H}: encodes fast enough`, ms < 30000, `${ms.toFixed(0)} ms (write + flashraw decode)`);
+
+  // lossless JXL: bit-exact AND smaller than the LJPEG encoding of the same
+  // content (measured ~10–15% relative on merged-like content)
+  const ll = await roundtrip(`${W}×${H} realistic image (lossless)`, px, LIN_META(W, H), { compression: 'jxl-lossless' });
+  check(`${W}×${H}: lossless JXL beats lossless JPEG`, ll.ratio < ljpegRatio,
+    `${(ll.ratio * 100).toFixed(1)}% of raw vs LJPEG ${(ljpegRatio * 100).toFixed(1)}%`);
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

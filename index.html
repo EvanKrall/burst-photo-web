@@ -515,10 +515,11 @@
         <label style="flex-direction:row; align-items:center;" title="Save the merged DNG to your Downloads folder as soon as the merge finishes. Your browser may ask permission for automatic downloads.">Auto-download when done
           <input type="checkbox" id="autoDownload" checked style="accent-color:#4a9eff;">
         </label>
-        <label style="flex-direction:row; align-items:center;" title="How linear RGB DNGs (super-resolution / LK-Reloaded output) store their raw data. Uncompressed has the best compatibility — every DNG reader handles it, at full size. Lossy (JPEG XL, DNG 1.7) has the best size — typically 5–15% of the raw bytes at a very slight image penalty (max error ≲1% of the white level) — but needs a DNG 1.7 reader: Adobe and LibRaw decode it, darktable does not. Lossless (JPEG) has good compatibility — Adobe, darktable, LibRaw — but less good compression (typically ~half). Applies to linear RGB DNGs only; Bayer DNGs are always uncompressed. Encoding a lossy DNG takes some extra time.">DNG compression
+        <label style="flex-direction:row; align-items:center;" title="How linear RGB DNGs (super-resolution / LK-Reloaded output) store their raw data. Uncompressed has the best compatibility — every DNG reader handles it, at full size. Lossless (JPEG) has good compatibility — Adobe, darktable, LibRaw — but less good compression (typically ~half). Lossless (JPEG XL) is bit-exact too and usually smaller still; Lossy (JPEG XL) is the smallest — typically 5–15% of the raw bytes at a very slight image penalty (max error ≲1% of the white level). Both JPEG XL options need a DNG 1.7 reader: Adobe and LibRaw decode them, darktable does not. Applies to linear RGB DNGs only; Bayer DNGs are always uncompressed. Compressed options take some extra encoding time.">DNG compression
           <select id="dngCompression">
             <option value="none">Uncompressed</option>
             <option value="ljpeg" selected>Lossless (JPEG)</option>
+            <option value="jxl-lossless">Lossless (JPEG XL)</option>
             <option value="jxl">Lossy (JPEG XL)</option>
           </select>
         </label>

@@ -830,6 +830,50 @@ try {
       nnErr /= srN;
       t15.zoom2 = { srErr, nnErr };
 
+      // T15d2: fractional zooms (1.4× / 1.5×) — dims are round(W·z), the
+      // merge still tracks the true scene at (o+0.5)/z−0.5 and beats NN
+      t15.fracZoom = {};
+      for (const zf of [1.4, 1.5]) {
+        const rsZ = await alignMergeSuperres(gpu, [mkShiftFrame(0, 0), mkShiftFrame(0.5, 0.5)], { ...srOpts, zoom: zf }, null);
+        const ow = rsZ.width, oh = rsZ.height;
+        let e = 0, ne = 0, n = 0, nf = 0;
+        for (let y = 16; y < oh - 16; y++) {
+          for (let x = 16; x < ow - 16; x += 2) {
+            const sx = (x + 0.5) / zf - 0.5, sy = (y + 0.5) / zf - 0.5;
+            const v = rsZ.pixels[(y * ow + x) * 3 + 1];
+            if (!Number.isFinite(v)) nf++;
+            e += Math.abs(v - BLACK[1] - scene(sx, sy)); n++;
+            const nx = Math.min(W - 1, Math.max(0, Math.round(sx))), ny = Math.min(H - 1, Math.max(0, Math.round(sy)));
+            ne += Math.abs(refS.data[ny * W + nx] - BLACK[cellOf(nx, ny)] - scene(sx, sy));
+          }
+        }
+        t15.fracZoom[zf] = { w: ow, h: oh, expW: Math.round(W * zf), expH: Math.round(H * zf), srErr: e / n, nnErr: ne / n, nonFinite: nf, zoomEcho: rsZ.zoom };
+      }
+
+      // T15d3: striped streaming (frameLoader) at a fractional zoom — dims
+      // round(W·z)×round(H·z), finite, and accurate AT the band seams (the
+      // yPhase lattice correction), not just in band interiors
+      {
+        const zf = 1.4;
+        const framesSt = [mkShiftFrame(0, 0), mkShiftFrame(0.5, 0.5)];
+        const rsSt = await alignMergeSuperres(gpu, framesSt,
+          { ...srOpts, zoom: zf, _stripCore: 32, _stripHalo: 16, frameLoader: async (slot) => framesSt[slot] }, null);
+        const ow = rsSt.width, oh = rsSt.height;
+        const seamRow = Math.round(32 * zf); // first output row of band 2's core
+        let e = 0, n = 0, se = 0, sn = 0, nf2 = 0;
+        for (let y = 16; y < oh - 16; y++) {
+          for (let x = 16; x < ow - 16; x += 2) {
+            const sx = (x + 0.5) / zf - 0.5, sy = (y + 0.5) / zf - 0.5;
+            const v = rsSt.pixels[(y * ow + x) * 3 + 1];
+            if (!Number.isFinite(v)) nf2++;
+            const d = Math.abs(v - BLACK[1] - scene(sx, sy));
+            e += d; n++;
+            if (Math.abs(y - seamRow) <= 3) { se += d; sn++; }
+          }
+        }
+        t15.fracStriped = { w: ow, h: oh, expW: Math.round(W * zf), expH: Math.round(H * zf), srErr: e / n, seamErr: sn ? se / sn : null, nonFinite: nf2, len: rsSt.pixels.length, expLen: ow * oh * 3 };
+      }
+
       // T15e: a wildly noisy comparison frame must not poison the merge (finite output)
       const noisy = mkFrame(2, 1);
       for (let i = 0; i < noisy.data.length; i++) {
@@ -2049,6 +2093,12 @@ try {
     check('T15 2× merge beats nearest-neighbor upscale against the true sub-pixel scene',
       out.t15.zoom2.srErr < out.t15.zoom2.nnErr,
       `SR err=${out.t15.zoom2.srErr?.toFixed(2)} vs NN err=${out.t15.zoom2.nnErr?.toFixed(2)}`);
+    check('T15 fractional zooms (1.4×/1.5×): dims round(W·z), zoom echoed, beats NN vs true scene',
+      [1.4, 1.5].every((z) => { const r = out.t15.fracZoom?.[z]; return r && r.w === r.expW && r.h === r.expH && r.zoomEcho === z && r.nonFinite === 0 && r.srErr < r.nnErr; }),
+      JSON.stringify(out.t15.fracZoom, (k, v) => typeof v === 'number' ? +v.toFixed(3) : v));
+    check('T15 striped fractional zoom: dims/length exact, finite, accurate at band seams (yPhase)',
+      (() => { const r = out.t15.fracStriped; return r && r.w === r.expW && r.h === r.expH && r.len === r.expLen && r.nonFinite === 0 && r.seamErr !== null && r.seamErr < 2 * r.srErr + 1; })(),
+      JSON.stringify(out.t15.fracStriped, (k, v) => typeof v === 'number' ? +v.toFixed(3) : v));
     check('T15 noisy comparison frame keeps the merge finite', out.t15.noisyFinite === 0,
       `nonFinite=${out.t15.noisyFinite}`);
     check('T15 super-res: fresh alignment == inspection-grid reuse (bit-identical)', out.t15.reuseIdentical);

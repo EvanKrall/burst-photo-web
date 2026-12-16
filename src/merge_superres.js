@@ -2,7 +2,7 @@
 // (Wronski et al., ACM TOG 38(4), SIGGRAPH 2019) — the algorithm behind
 // Google's Super-Res Zoom / Night Sight merge. Produces a full RGB image
 // straight from a burst of raw Bayer frames (no demosaic step), optionally on
-// an upscaled target grid (zoom 1× / 2× / 3×).
+// an upscaled target grid (any zoom in [1, 3] — 1× / 1.4× / 1.5× / 2× / 3× …).
 //
 // Alignment: this repo's pyramid block matcher (shared with the spatial and
 // frequency pipelines, so inspection alignment grids are reusable) refined to
@@ -47,14 +47,14 @@
 //            0..23 (scales all merge-kernel widths by 2^((NR−13)/10); 13 = the
 //            paper's tuned values, 23 ≈ heavy denoise; 0 ≈ 0.41× widths, clamped
 //            from below by KERNEL_SIGMA_MIN — nearest-sample rendering),
-//            zoom: 1|2|3, prealigned?: [{texels, w, h}|null] } — prealigned
+//            zoom: any finite value in [1, 3] (clamped), prealigned?: [{texels, w, h}|null] } — prealigned
 //            integer grids from an inspection session (entry 0 = ref = null).
 //            Tuning/experiment knobs: gatherRadius (1 = paper's 3×3 Bayer
 //            gather; 2 = 5×5 as in the CUDA reference), kernelScale (multiplies
 //            both kernel widths, overriding noiseReduction), debug (Ω and mask
 //            readbacks).
 //
-// returns { width: W·zoom, height: H·zoom, pixels: Uint16Array (interleaved
+// returns { width: round(W·zoom), height: round(H·zoom), pixels: Uint16Array (interleaved
 //          RGB), timings, zoom, noise: {alpha, beta, snr}, kernelParams,
 //          flows: [Float32Array per comparison frame], srDiagnostics } — output is
 //          LINEAR RGB in raw units (black pedestal retained), NOT a Bayer mosaic.
@@ -183,6 +183,14 @@ function srDiagWhite(planes, p = 0.995) {
   return Math.max(1e-6, samples.length ? samples[Math.min(samples.length - 1, Math.floor(samples.length * p))] : 1);
 }
 
+// Output-grid zoom: any finite factor in [1, 3] (the kernel evaluates the
+// reconstruction at (o+0.5)/zoom − 0.5, so fractional factors are native, not
+// a resample). Non-finite/missing → 1.
+export function srZoomOf(options) {
+  const z = Number(options?.zoom ?? 1);
+  return Number.isFinite(z) ? Math.max(1, Math.min(3, z)) : 1;
+}
+
 // ---- thin GPU-stage wrappers ------------------------------------------------
 // blurRGBA lives in src/burst/trust.js (phase 3).
 
@@ -195,11 +203,11 @@ export function srMergeDispatch(gpu, plane, grid, omega, rob, num, den, p, strip
     [{ buffer: plane.buf }, { buffer: grid.buf }, { buffer: omega.buf }, { buffer: rob.buf },
      { buffer: num.buf }, { buffer: den.buf },
      { buffer: packUniforms(
-       [...Array(17).fill('i32'), ...Array(3).fill('i32'), ...Array(36).fill('i32'), 'i32', 'i32', 'i32', 'f32', 'f32', ...Array(3).fill('i32')],
+       [...Array(7).fill('i32'), 'f32', ...Array(9).fill('i32'), ...Array(3).fill('i32'), ...Array(36).fill('i32'), 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', ...Array(2).fill('i32')],
        [p.W, p.H, p.padX, p.padY, p.outW, strip.y0, strip.y1, p.zoom,
         p.nTilesX, p.nTilesY, p.tileSensor, p.downscale, p.guideW, p.guideH, p.isRef,
         p.mosaic, p.guideBlock ?? p.mosaic, 0, 0, 0, ...Array.from({ length: 36 }, (_, i) => p.cfa[i % p.cfa.length] | 0),
-        p.radius, p.x0, p.x1, p.areaMin ?? SR_AREA_MIN, p.areaMax ?? SR_AREA_MAX, 0, 0, 0]) }],
+        p.radius, p.x0, p.x1, p.areaMin ?? SR_AREA_MIN, p.areaMax ?? SR_AREA_MAX, p.yPhase ?? 0, 0, 0]) }],
     groups(p.x1 - p.x0, strip.y1 - strip.y0));
 }
 
@@ -254,7 +262,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const nImages = frames.length;
   const { width: W, height: H } = frames[0];
   if (W % 2 || H % 2) throw new Error(`super-resolution needs even frame dimensions, got ${W}×${H}`);
-  const zoom = Math.max(1, Math.min(3, Math.round(options.zoom ?? 1)));
+  const zoom = srZoomOf(options);
   // Streaming entry (memory-constrained devices): opts.frameLoader decodes
   // frames on demand per band; see alignMergeSuperresStriped below.
   if (options.frameLoader && !options._stripInner) {
@@ -353,7 +361,11 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const refPyramid = prealigned ? null : buildPyramid(gpu, refPadded, alignment.downscaleFactorArray, blackMean(frames[0]));
 
   // ---- output accumulators, strip-tiled to bound memory ----------------------
-  const outW = W * zoom, outH = H * zoom;
+  // _bandOutH: striped streaming renders a band as a slice of the global
+  // output lattice (see alignMergeSuperresStriped) — its row count is the
+  // global rows spanned by the band, which can differ by one from
+  // round(bandH·zoom) at fractional zooms.
+  const outW = Math.round(W * zoom), outH = options._bandOutH ?? Math.round(H * zoom);
   // ---- per-frame merge diagnostics (inspector Contribution / Weights / Σ Weights)
   // After each frame's merge dispatches (including the reference), a sr_diag pass
   // box-downsamples BOTH strip accumulators by D and reads them back; successive
@@ -415,6 +427,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     guideW: gw, guideH: gh, mosaic, guideBlock, cfa,
     radius: options.gatherRadius ?? GATHER_RADIUS,
     x0: 0, x1: outW,
+    yPhase: options._yPhase ?? 0, // striped bands only (sensor px)
   };
 
   // reference frame joins with flow 0 and full confidence (paper: R̂ = 1)
@@ -639,8 +652,9 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
 export async function alignMergeSuperresStriped(gpu, metas, loadFrame, options, onProgress) {
   const mosaic = metas[0].mosaic ?? 2;
   const W = metas[0].width, H = metas[0].height;
-  const zoom = Math.max(1, Math.min(3, Math.round(options.zoom ?? 1)));
-  const outW = W * zoom, outH = H * zoom;
+  const zoom = srZoomOf(options);
+  const outW = Math.round(W * zoom), outH = Math.round(H * zoom);
+  const outRow = (y) => Math.round(y * zoom); // global output row of sensor row y
   const roundTo = (v, m) => Math.max(m, Math.round(v / m) * m);
   const CORE = roundTo(options._stripCore ?? Math.max(64, Math.round(512 / (zoom * zoom))), mosaic);
   const HALO = roundTo(options._stripHalo ?? 256, mosaic);
@@ -678,16 +692,26 @@ export async function alignMergeSuperresStriped(gpu, metas, loadFrame, options, 
       // `full` goes out of scope next iteration (loader returns a fresh
       // decode per call in production; never mutate the caller's object)
     }
+    // The band renders the GLOBAL output lattice clipped to its rows: band
+    // row r sits at global outRow(srcY0)+r. At fractional zooms that lattice
+    // is offset from the band-local one by (outRow(srcY0) − srcY0·zoom)/zoom
+    // sensor px — passed to sr_merge as yPhase so every output pixel still
+    // samples its exact global scene point, and _bandOutH gives the band
+    // the global rows it spans (round(bandH·zoom) can be one short). Core
+    // boundaries are differences of outRow()s, so bands tile [0, outH)
+    // exactly at any zoom.
     let res = await alignMergeSuperres(gpu, bandFrames, {
       ...options,
       _stripInner: true,
+      _yPhase: (outRow(srcY0) - srcY0 * zoom) / zoom,
+      _bandOutH: outRow(srcY1) - outRow(srcY0),
       frameLoader: null,
       prealigned: null,
       robustnessOverrides: null,
     }, undefined);
     first ??= res;
-    const row0 = (y0 - srcY0) * zoom;
-    const coreOutH = coreH * zoom;
+    const row0 = outRow(y0) - outRow(srcY0);
+    const coreOutH = outRow(y0 + coreH) - outRow(y0);
     if (outWritable) {
       // exact-length copy: Safari's OPFS write() ignores TypedArray view
       // bounds (writes from the underlying buffer), which would scramble
@@ -698,7 +722,7 @@ export async function alignMergeSuperresStriped(gpu, metas, loadFrame, options, 
       for (let y = 0; y < coreOutH; y++) {
         pixels.set(
           res.pixels.subarray((row0 + y) * outW * 3, (row0 + y + 1) * outW * 3),
-          (y0 * zoom + y) * outW * 3);
+          (outRow(y0) + y) * outW * 3);
       }
     }
     timings.alignMs += res.timings.alignMs;

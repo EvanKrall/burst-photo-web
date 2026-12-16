@@ -2846,15 +2846,19 @@ fn sr_erode(@builtin(global_invocation_id) gid3: vec3<u32>) {
 //         (y % mosaic)*mosaic + x % mosaic), radius (gather window half-size),
 //         x0, x1 (output-pixel WINDOW: this dispatch merges only ox ∈ [x0, x1)
 //         into a (y1−y0)×(x1−x0) buffer — the full merge passes 0/out_w; the
-//         diagnostics recompute (inspect.js) passes the visible band's range)
+//         diagnostics recompute (inspect.js) passes the visible band's range),
+//         y_phase (sensor px added to sy: the striped streaming path renders
+//         bands whose global output-row lattice is offset by a fraction of an
+//         output pixel from the band-local one; 0 for full-frame merges)
 struct MgParams {
     w: i32, h: i32, pad_x: i32, pad_y: i32,
-    out_w: i32, strip_y0: i32, strip_y1: i32, zoom: i32,
+    out_w: i32, strip_y0: i32, strip_y1: i32, zoom: f32,
     n_tiles_x: i32, n_tiles_y: i32, tile_s: i32, downscale: i32,
     guide_w: i32, guide_h: i32, is_ref: i32,
     mosaic: i32, guide_block: i32, cfa: array<vec4<i32>, 9>,
     radius: i32, x0: i32, x1: i32,
     area_min: f32, area_max: f32,     // Jacobian (local input-area) clamp for the gather weights
+    y_phase: f32,
 };
 @group(0) @binding(0) var<storage, read>       mg_plane: array<f32>;
 @group(0) @binding(1) var<storage, read>       mg_align: array<vec2<f32>>;
@@ -2871,9 +2875,10 @@ fn sr_merge(@builtin(global_invocation_id) gid3: vec3<u32>) {
     if (ox >= mg_p.x1 || oy >= mg_p.strip_y1) { return; }  // exact-dispatch guard
 
     // output grid point → scene position in base-frame sensor coordinates
-    let zf = f32(mg_p.zoom);
+    // (y_phase nonzero only for striped bands — see MgParams)
+    let zf = mg_p.zoom;
     let sx = (f32(ox) + 0.5) / zf - 0.5;
-    let sy = (f32(oy) + 0.5) / zf - 0.5;
+    let sy = (f32(oy) + 0.5) / zf - 0.5 + mg_p.y_phase;
 
     // tile flow (level-0 px → sensor px); zero for the reference frame. Also the
     // flow's LOCAL GRADIENT from the bilinear grid (exact derivative, per axis),

@@ -23,6 +23,11 @@ check('preset hq = pyramid + freqMismatch + freq-wiener/mosaic',
 check('preset sr2 zoom scaling + sr-gather/linearRGB',
   PRESETS.sr2.zoom === 2 && PRESETS.sr2.merge === 'sr-gather' && PRESETS.sr2.output === 'linearRGB'
   && PRESETS.sr2.align === 'pyramid+srLK' && PRESETS.sr2.trust === 'srRhat');
+check('preset sr15 fractional zoom + sr-gather/linearRGB',
+  PRESETS.sr15.zoom === 1.5 && PRESETS.sr15.merge === 'sr-gather' && PRESETS.sr15.output === 'linearRGB');
+check('planForAlgorithm sr passes fractional zoom through (clamped to 1..3)',
+  planForAlgorithm('sr', 1.5).zoom === 1.5 && planForAlgorithm('sr', 1.37).zoom === 1.37
+  && planForAlgorithm('sr', 0.5).zoom === 1);
 check('preset lk1 = affineLocal seed + lkrIterative + lkr-hqs/linearRGB',
   PRESETS.lk1.align === 'pyramid+affineLocal' && PRESETS.lk1.trust === 'lkrIterative'
   && PRESETS.lk1.merge === 'lkr-hqs' && PRESETS.lk1.output === 'linearRGB');
@@ -67,6 +72,14 @@ check('reject: foreign trust into freq-wiener (multi-role mismatch)',
   throws(() => makePlan({ align: 'pyramid', trust: 'srRhat', merge: 'freq-wiener' })));
 check('reject: zoom out of operator range',
   throws(() => makePlan({ align: 'pyramid+srLK', trust: 'srRhat', merge: 'sr-gather', zoom: 4 })));
+check('valid: sr-gather accepts fractional zoom anywhere in 1..3',
+  makePlan({ align: 'pyramid+srLK', trust: 'srRhat', merge: 'sr-gather', zoom: 1.4 }).zoom === 1.4
+  && makePlan({ align: 'pyramid+srLK', trust: 'srRhat', merge: 'sr-gather', zoom: 2.71 }).zoom === 2.71);
+check('reject: fractional zoom below 1 / NaN for sr-gather',
+  throws(() => makePlan({ align: 'pyramid+srLK', trust: 'srRhat', merge: 'sr-gather', zoom: 0.9 }))
+  && throws(() => makePlan({ align: 'pyramid+srLK', trust: 'srRhat', merge: 'sr-gather', zoom: NaN })));
+check('reject: fractional zoom for integer-only operators (lkr-hqs)',
+  throws(() => makePlan({ align: 'pyramid+affineLocal', trust: 'lkrIterative', merge: 'lkr-hqs', zoom: 1.5 })));
 check('reject: weighted-average zoom > 1',
   throws(() => makePlan({ align: 'pyramid', trust: 'spatial', merge: 'weighted-average', zoom: 2 })));
 check('reject: output domain mismatching the operator',

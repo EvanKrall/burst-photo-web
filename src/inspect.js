@@ -2124,7 +2124,7 @@ export class InspectionSession {
     st = {
       ...st,
       W: this.width, H: this.height, padX: this.padX, padY: this.padY,
-      outW: m.width, zoom: m.mergeContext.zoom ?? m.width / this.width,
+      outW: m.width, zoom: diag.zoom ?? m.mergeContext.zoom ?? m.width / this.width,
       nTilesX: this.tileInfo.w, nTilesY: this.tileInfo.h,
       tileSensor: (this.alignmentSetup?.tileSizeArray?.[0] ?? this.tileInfo.tileSize) * mosaic / 2,
       downscale: this.tileInfo.downscale,

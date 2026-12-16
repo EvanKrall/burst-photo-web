@@ -29,6 +29,8 @@ const MERGE_OUTPUT = {
   'lkr-hqs': 'linearRGB',
   'weighted-average': 'mosaic',
 };
+// sr-gather accepts any (fractional) zoom in range; the others are
+// integer-only (their output grids are sensor-aligned by construction).
 const MERGE_ZOOM = {
   'spatial-pairwise': [1, 1],
   'freq-wiener': [1, 1],
@@ -46,7 +48,7 @@ const FLOAT_OK_MERGES = ['sr-gather', 'lkr-hqs', 'weighted-average', 'spatial-pa
 
 /**
  * A preset plan for one of the UI's algorithm values:
- * fast | hq | sr (zoom 1-3) | lkr (zoom 1-2). Pure data, no GPU work.
+ * fast | hq | sr (any zoom 1-3) | lkr (zoom 1-2). Pure data, no GPU work.
  */
 export function planForAlgorithm(algorithm, zoom = 1) {
   switch (algorithm) {
@@ -67,6 +69,8 @@ export const PRESETS = Object.freeze({
   fast: planForAlgorithm('fast'),
   hq: planForAlgorithm('hq'),
   sr1: planForAlgorithm('sr', 1),
+  sr14: planForAlgorithm('sr', 1.4),
+  sr15: planForAlgorithm('sr', 1.5),
   sr2: planForAlgorithm('sr', 2),
   sr3: planForAlgorithm('sr', 3),
   lk1: planForAlgorithm('lkr', 1),
@@ -92,8 +96,9 @@ export function validatePlan(plan) {
     throw new Error(`merge '${merge}' produces ${MERGE_OUTPUT[merge]} output, not '${output}' (cross-domain plans need a demosaic/remosaic adapter)`);
   }
   const [zLo, zHi] = MERGE_ZOOM[merge];
-  if (!Number.isInteger(zoom) || zoom < zLo || zoom > zHi) {
-    throw new Error(`merge '${merge}' supports zoom ${zLo}..${zHi}, got ${zoom}`);
+  const fractionalZoom = merge === 'sr-gather';
+  if (!Number.isFinite(zoom) || zoom < zLo || zoom > zHi || (!fractionalZoom && !Number.isInteger(zoom))) {
+    throw new Error(`merge '${merge}' supports zoom ${zLo}..${zHi}${fractionalZoom ? ' (any value)' : ' (integer)'}, got ${zoom}`);
   }
   if (FLOAT_ALIGNERS.includes(align) && !FLOAT_OK_MERGES.includes(merge)) {
     throw new Error(`aligner '${align}' produces a float field, which cannot drive '${merge}' (materializing it on the mosaic plane mixes CFA colors); use 'pyramid', or a gather/forward-model merge`);

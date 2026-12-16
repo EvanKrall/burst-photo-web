@@ -7,7 +7,7 @@
     "start": "node server.mjs",
     "dev": "node server.mjs",
     "build": "node scripts/build.mjs",
-    "test": "node test/roundtrip.mjs && node test/preview.mjs && node test/downsample.mjs && node test/formats.mjs && node test/ljpeg.mjs && node test/lkr.mjs && node test/plan.mjs && node test/progress.mjs && node test/reference.mjs",
+    "test": "node test/roundtrip.mjs && node test/preview.mjs && node test/downsample.mjs && node test/formats.mjs && node test/ljpeg.mjs && node test/jxl.mjs && node test/lkr.mjs && node test/plan.mjs && node test/progress.mjs && node test/reference.mjs",
     "vendor": "node scripts/vendor.mjs",
     "postinstall": "node scripts/vendor.mjs",
     "smoke": "node test/smoke.browser.mjs",
@@ -17,6 +17,7 @@
     "test:lkr": "node test/lkr.gpu.mjs"
   },
   "dependencies": {
+    "@cornerstonejs/codec-libjxl": "^1.2.0",
     "@uswriting/exiftool": "^1.0.9",
     "flashraw": "^0.5.3"
   },

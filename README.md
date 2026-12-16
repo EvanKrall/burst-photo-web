@@ -32,7 +32,7 @@ generalized the same way (see below). Super-res
 merges the raw burst straight to a full RGB image —
 no demosaic step — at 1×, 2× or 3× the input resolution, and downloads as a
 **linear DNG** (PhotometricInterpretation 34892, pre-demosaicked RGB raw,
-lossless-JPEG compressed raw data) instead of a Bayer DNG. The reference frame
+lossless-JPEG or lossy JPEG XL compressed raw data) instead of a Bayer DNG. The reference frame
 can be designated freely from the alignment inspector (its integer alignment
 grids seed the super-res pipeline's Lucas-Kanade subpixel refinement), and by
 default it is auto-selected for sharpness (see "Automatic reference selection"
@@ -115,7 +115,9 @@ The flashraw integration and the DNG writer are verified headlessly
 metadata round-trip, plus the same for a linear RGB DNG — including its
 lossless-JPEG raw compression, verified against flashraw's independent decoder
 across restart-interval boundaries, full-range samples and flashraw's
-parallel-decode paths — and a synthetic 6×6-CFA X-Trans DNG round-trip with
+parallel-decode paths — and the lossy JPEG XL option, whose tiled Compression
+52546 output flashraw decodes within calibrated error bounds at every white
+level — and a synthetic 6×6-CFA X-Trans DNG round-trip with
 36 per-position black levels and the app's demosaic modes — 300+ checks). The
 WGSL kernels are verified on a real GPU
 (`npm run smoke`: opens a Chrome window, compiles the shader module, then runs
@@ -216,8 +218,9 @@ dist/
 ├── index.html
 ├── src/                    # the JS modules, unchanged
 ├── vendor/flashraw/dist/   # flashraw JS glue + .wasm binaries
+├── vendor/libjxl/          # JPEG XL encoder glue + .wasm (lossy DNG option)
 └── compare/                # merge-comparison page + lightweight AVIF assets
-                            # (only when compare/web/ is generated; see
+                            # (only when compare/web/ is generated; see 
                             # compare/README.md)
 ```
 
@@ -264,8 +267,12 @@ DNG is saved to your downloads folder as soon as the merge finishes — the
 browser may ask permission for automatic downloads on repeat merges. Uncheck
 the box to merge automatically instead. Linear RGB DNGs (super-res /
 LK-Reloaded output) are lossless-JPEG compressed by default (typically about
-half the file size); uncheck **Compress DNG (lossless JPEG)** in the settings
-to write them uncompressed instead. Linear DNGs also bake the black level into
+half the file size); the **DNG compression** setting in the panel switches
+between *Uncompressed* (best compatibility, full size), *Lossless (JPEG)*
+(good compatibility, typically ~half) and *Lossy (JPEG XL)* (best size —
+typically 5–15% of the raw bytes at a very slight image penalty, but it needs
+a DNG 1.7 reader: Adobe and LibRaw decode it, darktable does not). Linear DNGs
+also bake the black level into
 the sample data (`BlackLevel` 0) — darktable doesn't subtract `BlackLevel` from
 LinearRaw samples and would otherwise render them with a pink cast; every other
 converter reads both layouts identically. Afterwards the bottom-right button
@@ -301,7 +308,12 @@ image from all frames' RAW measurements directly (half-quadratic splitting
 with per-tile affine motion refinement and an optional sliding-DCT prior).
 Super-res and LK-Reloaded output download as a linear DNG (RGB raw — no
 demosaic needed downstream; the raw SubIFD is lossless-JPEG compressed,
-ISO/IEC 14495-1, typically 60–75% of the uncompressed size). While an
+ISO/IEC 14495-1, typically 60–75% of the uncompressed size, or tiled
+lossy JPEG XL under the *DNG compression: Lossy* setting — DNG 1.7
+Compression 52546, one bare codestream per 1024 px tile at a white-level-
+scaled butteraugli distance, max error ≲1% of white, typically 5–15% of the
+uncompressed size; needs a DNG 1.7 reader such as Adobe or LibRaw —
+darktable/RawSpeed still reject it). While an
 LK-Reloaded algorithm is selected the
 inspector drops its grid-dependent views (Alignment, Robustness, manual
 refinement): the solver performs its own affine alignment and robustness
@@ -412,8 +424,10 @@ are attempted as fallback but are best-effort.
 
 `npm install` (or `npm run vendor`) also materializes `vendor/exiftool/` from
 the `@uswriting/exiftool` package — the lazy-loaded WASM exiftool used for
-AF-area detection. `npm start` serves it from the repo root; `npm run build`
-copies it into `dist/`.
+AF-area detection — and `vendor/libjxl/` from `@cornerstonejs/codec-libjxl`,
+the WASM libjxl encoder behind the lossy JPEG XL DNG option (its decoder half
+is not shipped; flashraw decodes JPEG XL DNGs). `npm start` serves both from
+the repo root; `npm run build` copies them into `dist/`.
 
 Headless check of the DNG writer + flashraw integration (no browser needed,
 flashraw also runs in Node):
@@ -492,8 +506,15 @@ src/dng_writer.js     minimal 16-bit DNG writer — uncompressed CFA
                       (Bayer 2×2 / X-Trans 6×6, phone-DNG style) and linear RGB
                       (PhotometricInterpretation 34892) variants; linear raw is
                       lossless-JPEG compressed (ISO/IEC 14495-1, src/ljpeg.js,
-                      one worker per restart-interval band)
+                      one worker per restart-interval band) or tiled lossy
+                      JPEG XL (DNG 1.7 Compression 52546, src/jxl.js, one bare
+                      codestream per tile)
 src/ljpeg_worker.js   entropy-encodes one band for the parallel DNG encoder
+                      (browser module worker or Node worker_threads)
+src/jxl.js            JPEG XL tile encoder for the lossy linear-DNG option
+                      (loads the vendored WASM libjxl, parallel tile workers,
+                      streamed variant for OPFS-backed output)
+src/jxl_worker.js     encodes one band of tiles for the parallel JXL encoder
                       (browser module worker or Node worker_threads)
 server.mjs            zero-dependency static server
 ```
@@ -813,7 +834,8 @@ and the estimated SNR selects the kernel tuning (§7.2). Output accumulation
 is strip-tiled so the num/den buffers stay bounded even at 3× zoom on 24 MP
 bursts. The result is interleaved 16-bit linear RGB in raw units, written as
 a linear DNG (PhotometricInterpretation 34892, one black level per channel,
-ColorMatrix1/AsShotNeutral preserved, lossless-JPEG compressed raw) that
+ColorMatrix1/AsShotNeutral preserved, lossless-JPEG compressed raw — or tiled
+lossy JPEG XL under the *DNG compression* setting) that
 both flashraw (in-app preview) and desktop RAW converters decode directly.
 
 ### LK-Reloaded merge (29 new WGSL kernels, `lk_*` prefix + sliding-DCT prior)

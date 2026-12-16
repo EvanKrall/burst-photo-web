@@ -8,6 +8,8 @@
 //   dist/src/*.js                       (app modules, ES modules — relative imports)
 //   dist/vendor/flashraw/dist/**        (flashraw JS glue + .wasm binaries;
 //                                        resolved relative to dist/src/raw.js)
+//   dist/vendor/libjxl/**               (JPEG XL encoder glue + .wasm; resolved
+//                                        relative to dist/src/jxl.js)
 //
 // Serve dist/ over HTTPS with .wasm mapped to application/wasm. For a local
 // check of exactly this layout: ROOT=dist npm start
@@ -48,6 +50,17 @@ async function main() {
   }
   await cp(flashrawDist, join(dist, 'vendor', 'flashraw', 'dist'), { recursive: true });
 
+  // JPEG XL encoder (vendored by scripts/vendor.mjs: glue + .wasm are
+  // import.meta.url assets and must sit side by side relative to dist/src/jxl.js)
+  const libjxlVendor = join(root, 'vendor', 'libjxl');
+  try {
+    await stat(join(libjxlVendor, 'jpegxlwasm_encode.wasm'));
+  } catch {
+    console.error('vendor/libjxl not found — run `npm run vendor` (npm install does this automatically).');
+    process.exit(1);
+  }
+  await cp(libjxlVendor, join(dist, 'vendor', 'libjxl'), { recursive: true });
+
   // exiftool (vendored: the bare '@6over3/zeroperl-ts' specifier is rewritten to a
   // relative path by scripts/vendor.mjs; the 25 MB WASM Perl interpreter is a lazy
   // dynamic import from src/af_area.js and must sit next to the rewritten module)
@@ -76,7 +89,7 @@ async function main() {
 
   // summary
   console.log('dist/ built:');
-  const summary = ['index.html', 'src', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'vendor/flashraw/dist', 'vendor/exiftool'];
+  const summary = ['index.html', 'src', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'vendor/flashraw/dist', 'vendor/libjxl', 'vendor/exiftool'];
   if (compareBuilt) summary.push('compare');
   for (const entry of summary) {
     console.log(`  ${entry.padEnd(28)} ${await sizeKB(join(dist, entry))}`);

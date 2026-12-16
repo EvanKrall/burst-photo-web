@@ -35,7 +35,7 @@ const inspectorPane = document.getElementById('inspectorPane');
 const fileInput = document.getElementById('fileInput');
 const inspectFirst = document.getElementById('inspectFirst');
 const autoDownload = document.getElementById('autoDownload');
-const compressDng = document.getElementById('compressDng');
+const dngCompression = document.getElementById('dngCompression');
 const appEl = document.getElementById('app');
 const panel = document.getElementById('panel');
 const panelToggle = document.getElementById('panelToggle');
@@ -1510,7 +1510,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       // streamed output: pixels live in OPFS; assemble the DNG as
       // [header, rawFile] without materializing either in JS
       const rawTempHandle = frameCacheDir
-        ? await frameCacheDir.getFileHandle('sr-raw.ljpeg', { create: true })
+        ? await frameCacheDir.getFileHandle('sr-raw.bin', { create: true })
         : null;
       blob = await writeDNGFromOpfs(payload.outputFile, dngMeta, { compression, rawTempHandle });
       dngSize = blob.size;
@@ -1521,7 +1521,11 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     }
     recordTiming('dng', (performance.now() - tDng) / mpScaleOf((payload.width * payload.height) / 1e6));
     const rawMB = (((payload.pixels ? payload.pixels.length : payload.width * payload.height * (payload.linear ? 3 : 1))) * 2 / 1e6).toFixed(1);
-    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngSize / 1e6).toFixed(1)} MB${payload.linear ? (compression === 'ljpeg' ? `, LJPEG-compressed from ${rawMB} MB raw` : ', uncompressed') : ''})${payload.linear ? ` — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, ${compression === 'ljpeg' ? 'lossless-JPEG' : 'uncompressed'} raw)` : ''}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
+    const compressionLabel = compression === 'ljpeg' ? `, LJPEG-compressed from ${rawMB} MB raw`
+      : compression === 'jxl' ? `, JPEG XL-compressed (lossy) from ${rawMB} MB raw`
+      : ', uncompressed';
+    const compressionDetail = payload.linear ? ` — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, ${compression === 'ljpeg' ? 'lossless-JPEG' : compression === 'jxl' ? 'lossy JPEG XL' : 'uncompressed'} raw)` : '';
+    log(`DNG written in ${(performance.now() - tDng).toFixed(0)} ms (${(dngSize / 1e6).toFixed(1)} MB${payload.linear ? compressionLabel : ''})${compressionDetail}${payload.crop ? ` — crop ${payload.width}×${payload.height} of ${payload.crop.fullWidth}×${payload.crop.fullHeight} at (x ${payload.crop.x0}, y ${payload.crop.y0})` : ''}`);
     // Output name: <reference base>_<merge>[_<zoom>x]_nr<noise reduction>.dng
     // (the reference's own extension is stripped — the output is always a DNG).
     const ctx = payload.mergeContext;
@@ -1694,7 +1698,8 @@ function robustnessStamp() {
 
 /** Raw compression a linear DNG would be written with under the current setting. */
 function linearCompression() {
-  return compressDng?.checked === false ? 'none' : 'ljpeg';
+  const v = dngCompression?.value;
+  return v === 'none' || v === 'jxl' ? v : 'ljpeg'; // tolerate stale/unknown saved values
 }
 
 function currentSettingsSnapshot() {
@@ -1849,7 +1854,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'compressDng', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior'];
 
 function loadSettings() {
   let saved;
@@ -1859,6 +1864,12 @@ function loadSettings() {
     saved = {}; // corrupted entry — keep the HTML defaults
   }
   if (!saved || typeof saved !== 'object') saved = {};
+  // migration: the compression checkbox became a dropdown (uncompressed /
+  // lossless / lossy) — an unchecked checkbox meant 'none'
+  if (saved.compressDng === false && saved.dngCompression === undefined) {
+    saved.dngCompression = 'none';
+    delete saved.compressDng;
+  }
   for (const id of SETTING_IDS) {
     const el = document.getElementById(id);
     const value = saved[id];
@@ -1940,9 +1951,9 @@ document.getElementById('lkrPrior')?.addEventListener('change', () => {
   updateActionButton();
 });
 // Compression only changes the written bytes, not the merge itself: persist +
-// refresh the button, so toggling after a linear merge flips Download ->
+// refresh the button, so changing it after a linear merge flips Download ->
 // Re-process burst instead of silently re-downloading the old blob.
-document.getElementById('compressDng')?.addEventListener('change', () => {
+document.getElementById('dngCompression')?.addEventListener('change', () => {
   saveSettings();
   updateActionButton();
 });

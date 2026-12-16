@@ -3124,9 +3124,10 @@ try {
     `before=${JSON.stringify(dispBefore)} after=${JSON.stringify(dispAfter)}`);
   await page.select('#mergeAlgorithm', 'fast');
 
-  // ---- uncompressed linear DNG option: unchecking "Compress DNG" writes the
-  // next linear merge uncompressed, and the toggle marks the last merge stale
-  // (Download -> Re-process) instead of silently serving the old blob ----
+  // ---- DNG compression dropdown: lossless (default) → uncompressed → lossy.
+  // Switching compression marks the last merge stale (Download -> Re-process)
+  // instead of silently serving the old blob, and the lossy JPEG XL run must
+  // log itself and shrink the DNG versus lossless. ----
   await expandPanel();
   await page.select('#mergeAlgorithm', 'sr2');
   const mergedCount = () => page.evaluate(() =>
@@ -3138,13 +3139,13 @@ try {
     { timeout: 300000 }, mergedBeforeSr);
   const compressedLen = await page.evaluate(() => window.__inspector.mergedResult?.dngBytes?.length ?? 0);
   check('baseline super-res merge writes a compressed linear DNG', compressedLen > 0, `${compressedLen} B`);
-  await page.click('#compressDng'); // uncheck: uncompressed linear output
+  await page.select('#dngCompression', 'none'); // uncompressed linear output
   const afterToggle = await page.evaluate(() => ({
-    checked: document.getElementById('compressDng').checked,
+    value: document.getElementById('dngCompression').value,
     action: document.getElementById('actionBtn').textContent,
   }));
-  check('unchecking Compress DNG marks the last (compressed) merge stale',
-    !afterToggle.checked && afterToggle.action === 'Re-process burst', JSON.stringify(afterToggle));
+  check('switching compression to uncompressed marks the last (lossless) merge stale',
+    afterToggle.value === 'none' && afterToggle.action === 'Re-process burst', JSON.stringify(afterToggle));
   const mergedBeforeRaw = await mergedCount();
   await page.click('#actionBtn'); // re-process with the current (uncompressed) setting
   await page.waitForFunction((prev) =>
@@ -3160,8 +3161,25 @@ try {
     rawInfo.linear && rawInfo.len > compressedLen * 1.25
       && lastDngLine.includes('uncompressed raw') && !lastDngLine.includes('LJPEG-compressed'),
     `len=${rawInfo.len} vs compressed=${compressedLen} — ${lastDngLine.slice(0, 120)}`);
+
+  // lossy JPEG XL: same merge, smallest output, logged as JPEG XL-compressed.
+  // Exercises the in-browser worker pool + the vendored encoder WASM.
+  await page.select('#dngCompression', 'jxl');
+  const mergedBeforeJxl = await mergedCount();
+  await page.click('#actionBtn');
+  await page.waitForFunction((prev) =>
+    (document.getElementById('log').textContent.match(/Merged result added/g) || []).length > prev,
+    { timeout: 300000 }, mergedBeforeJxl);
+  const jxlInfo = await page.evaluate(() => ({
+    len: window.__inspector.mergedResult?.dngBytes?.length ?? 0,
+    dngLines: document.getElementById('log').textContent.split('\n').filter((l) => l.includes('DNG written')),
+  }));
+  const jxlLine = jxlInfo.dngLines[jxlInfo.dngLines.length - 1] || '';
+  check('lossy super-res DNG is the smallest and logged as JPEG XL-compressed',
+    jxlInfo.len > 0 && jxlInfo.len < compressedLen && jxlLine.includes('JPEG XL-compressed'),
+    `len=${jxlInfo.len} vs lossless=${compressedLen} — ${jxlLine.slice(0, 120)}`);
   await expandPanel();
-  await page.click('#compressDng'); // restore the default for the sections below
+  await page.select('#dngCompression', 'ljpeg'); // restore the default for the sections below
   await page.select('#mergeAlgorithm', 'fast');
 
   // ---- pass 2: refinement + deferred Merged-view region update ----

@@ -31,10 +31,18 @@
 // zero-black convention. Linear raw data is compressed
 // with lossless JPEG (ISO/IEC 14495-1, Compression tag 259 = 7, src/ljpeg.js)
 // — the same raw compression Adobe DNG Converter, Google's HDR+ linear DNGs
-// and the Burst Photo desktop app use — typically halving the download size.
-// flashraw decodes it, so the in-app Merged view and thumbnails develop the
-// compressed bytes unchanged. Bayer DNGs stay uncompressed (phone-DNG style);
-// pass compression: 'ljpeg' | 'none' to override.
+// and the Burst Photo desktop app use — typically halving the download size,
+// or with lossy JPEG XL (DNG 1.7, Compression 52546, src/jxl.js) when the
+// smallest download matters more than universal reader support: the image is
+// tiled (1024 px, TIFF tiling tags) and each tile is an independent JXL bare
+// codestream at a butteraugli distance scaled to the white level (max error
+// ~0.5–1% of white), which lands near 5–15% of the raw size. JXL requires
+// DNGVersion/DNGBackwardVersion 1.7.0.0 and a 1.7 reader (Adobe, LibRaw,
+// flashraw — the in-app decoder — decode it; darktable/RawSpeed still reject
+// Compression 52546 and drop the image). flashraw decodes both compressions,
+// so the in-app Merged view and thumbnails develop the compressed bytes
+// unchanged. Bayer DNGs stay uncompressed (phone-DNG style); pass
+// compression: 'ljpeg' | 'jxl' | 'none' to override.
 //
 // @param {Uint16Array} pixels CFA mosaic (Bayer 2x2 / X-Trans 6x6), width*height
 // @param {object} meta {
@@ -49,6 +57,7 @@
 
 import { developPreview } from './raw.js'; // lazy cycle: raw.js needs writeDNG for developBayer
 import { encodeLosslessJPEG, encodeLosslessJPEGParallel, encodeLosslessJPEGStreamed } from './ljpeg.js';
+import { encodeJxlTilesParallel, encodeJxlTilesStreamed, jxlDistanceForWhite, JXL_TILE } from './jxl.js';
 
 // TIFF field types
 const BYTE = 1, ASCII = 2, SHORT = 3, LONG = 4, RATIONAL = 5, UNDEFINED = 7, SRATIONAL = 10;
@@ -125,8 +134,11 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
   const rawCompression = compression === 'auto'
     ? (meta.linear === true ? 'ljpeg' : 'none')
     : compression;
-  if (rawCompression !== 'ljpeg' && rawCompression !== 'none') {
-    throw new Error(`writeDNG: compression must be 'auto' | 'ljpeg' | 'none', got ${compression}`);
+  if (rawCompression !== 'ljpeg' && rawCompression !== 'jxl' && rawCompression !== 'none') {
+    throw new Error(`writeDNG: compression must be 'auto' | 'ljpeg' | 'jxl' | 'none', got ${compression}`);
+  }
+  if (rawCompression === 'jxl' && meta.linear !== true) {
+    throw new Error("writeDNG: compression 'jxl' applies to linear RGB DNGs only (Bayer output stays uncompressed)");
   }
   // Linear RGB only: bake a uniform black level into the sample data and retag
   // BlackLevel=0 / WhiteLevel−black. darktable/RawSpeed never subtracts
@@ -182,6 +194,31 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
       },
     );
   }
+  let jxlResult = null;
+  if (rawCompression === 'jxl') {
+    const t = profile ? performance.now() : 0;
+    const encode = encodeJxlTilesParallel(pixels, {
+      width: meta.width,
+      height: meta.height,
+      components: 3,
+      lossless: false,
+      distance: jxlDistanceForWhite(meta.whiteLevel),
+      profile,
+      workers,
+    });
+    // settle errors into a value so an early rejection is not reported as
+    // unhandled while the thumbnail below is being developed
+    jxlResult = encode.then(
+      (result) => {
+        if (profile) profile['jxl.total'] = (profile['jxl.total'] || 0) + (performance.now() - t);
+        return { tiles: result.tiles };
+      },
+      (error) => {
+        if (profile) profile['jxl.total'] = (profile['jxl.total'] || 0) + (performance.now() - t);
+        return { error };
+      },
+    );
+  }
 
   let thumb = ONE_PIXEL_THUMB;
   if (thumbnail === 'auto') {
@@ -201,7 +238,13 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
     if (result.error) throw result.error;
     rawStream = result.bytes;
   }
-  return buildDng(pixels, meta, thumb, { compression: rawCompression, predictor, restartRows, profile, rawStream });
+  let jxlTiles = null;
+  if (jxlResult) {
+    const result = await jxlResult;
+    if (result.error) throw result.error;
+    jxlTiles = result.tiles;
+  }
+  return buildDng(pixels, meta, thumb, { compression: rawCompression, predictor, restartRows, profile, rawStream, jxlTiles });
 }
 
 /** Streamed thumbnail development for writeDNGFromOpfs: box-pool rows
@@ -298,8 +341,11 @@ export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predi
   const rawCompression = compression === 'auto'
     ? (linear ? 'ljpeg' : 'none')
     : compression;
-  if (rawCompression !== 'ljpeg' && rawCompression !== 'none') {
-    throw new Error(`writeDNGFromOpfs: compression must be 'auto' | 'ljpeg' | 'none', got ${compression}`);
+  if (rawCompression !== 'ljpeg' && rawCompression !== 'jxl' && rawCompression !== 'none') {
+    throw new Error(`writeDNGFromOpfs: compression must be 'auto' | 'ljpeg' | 'jxl' | 'none', got ${compression}`);
+  }
+  if (rawCompression === 'jxl' && !linear) {
+    throw new Error("writeDNGFromOpfs: compression 'jxl' applies to linear RGB DNGs only (Bayer output stays uncompressed)");
   }
   // mirror writeDNG's uniform-black bake for linear output (per row chunk)
   let meta2 = meta;
@@ -334,6 +380,7 @@ export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predi
 
   let rawBlob;
   let rawLength;
+  let jxlTiles = null;
   if (rawCompression === 'ljpeg') {
     if (!rawTempHandle) throw new Error('writeDNGFromOpfs: ljpeg compression needs a rawTempHandle (OPFS temp file)');
     const writable = await rawTempHandle.createWritable();
@@ -345,6 +392,25 @@ export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predi
       }, async (chunk) => { await writable.write(chunk); });
       await writable.write(new Uint8Array([0xff, 0xd9]));
       rawLength = enc.encodedLength;
+    } finally {
+      await writable.close();
+    }
+    rawBlob = await rawTempHandle.getFile();
+    rawLength = rawBlob.size;
+  } else if (rawCompression === 'jxl') {
+    // one tile-row of pixels is resident at a time; tiles stream to the temp
+    // file in row-major order as they are encoded, so the tile offsets the
+    // header records (cumulative sums of the tile byte counts) match the file
+    if (!rawTempHandle) throw new Error('writeDNGFromOpfs: jxl compression needs a rawTempHandle (OPFS temp file)');
+    const writable = await rawTempHandle.createWritable();
+    try {
+      const encoded = await encodeJxlTilesStreamed(readRows, {
+        width: meta.width, height: meta.height, components,
+        lossless: false,
+        distance: jxlDistanceForWhite(meta2.whiteLevel),
+        profile,
+      }, async (bytes) => { await writable.write(bytes); });
+      jxlTiles = encoded.tiles;
     } finally {
       await writable.close();
     }
@@ -369,7 +435,7 @@ export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predi
 
   const { head } = buildDng(null, meta2, thumb, {
     compression: rawCompression, predictor, restartRows, profile,
-    rawStream: new Uint8Array(0), rawLengthOverride: rawLength, skipRawCopy: true,
+    rawStream: new Uint8Array(0), rawLengthOverride: rawLength, skipRawCopy: true, jxlTiles,
   });
   return new Blob([head, rawBlob], { type: 'image/x-adobe-dng' });
 }
@@ -477,7 +543,7 @@ async function developThumbnail(pixels, meta, profile = null) {
   return { width: dev.width, height: dev.height, bytes };
 }
 
-function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restartRows, profile = null, rawStream = null, rawLengthOverride = null, skipRawCopy = false } = {}) {
+function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restartRows, profile = null, rawStream = null, jxlTiles = null, rawLengthOverride = null, skipRawCopy = false } = {}) {
   const thumbW = thumb.width;
   const thumbH = thumb.height;
   const thumbBytes = thumb.bytes;
@@ -489,10 +555,25 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
   const linear = meta.linear === true;
   const bytesPerPixel = linear ? 6 : 2; // interleaved RGB16 vs single-channel Bayer
   const ljpeg = compression === 'ljpeg';
+  const jxl = compression === 'jxl'; // DNG 1.7: tiled, one bare JXL codestream per tile
+  const tiled = jxl;
+  // Tile geometry (TIFF tiling: TileWidth/TileLength are the FULL tile; edge
+  // tiles store their partial extent). Row-major order everywhere — the
+  // offsets/byte-counts arrays and the mux both follow the grid.
+  const tileW = tiled ? Math.min(JXL_TILE, width) : 0;
+  const tileH = tiled ? Math.min(JXL_TILE, height) : 0;
+  const tilesDown = tiled ? Math.ceil(height / tileH) : 0;
+  const tilesAcross = tiled ? Math.ceil(width / tileW) : 0;
+  const tileCount = tiled ? tilesAcross * tilesDown : 0;
+  if (jxlTiles && jxlTiles.length !== tileCount) {
+    throw new Error(`buildDng: expected ${tileCount} JXL tiles for ${width}×${height}, got ${jxlTiles.length}`);
+  }
+  const tileLen = (t) => (t.bytes ? t.bytes.length : t.length); // resident vs streamed-table entries
+  const tileCounts = tiled ? jxlTiles.map(tileLen) : null;
   // Compress up front: the JPEG stream length feeds the IFD layout (strip byte
   // count and file length) below. Single-component for Bayer, 3 for linear RGB.
-  // writeDNG pre-encodes (possibly on workers) and passes rawStream; the temp
-  // thumbnail DNGs call buildDng directly and use the sync encoder here.
+  // writeDNG pre-encodes (possibly on workers) and passes rawStream / jxlTiles;
+  // the temp thumbnail DNGs call buildDng directly and use the sync encoder here.
   const jpegBytes = ljpeg
     ? (rawStream ?? timed(profile, 'ljpeg.total', () => encodeLosslessJPEG(pixels, {
         width,
@@ -510,7 +591,10 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
         profile,
       })))
     : null;
-  const rawByteCount = skipRawCopy ? rawLengthOverride : ljpeg ? jpegBytes.length : width * height * bytesPerPixel;
+  const rawByteCount = skipRawCopy ? rawLengthOverride
+    : ljpeg ? jpegBytes.length
+    : jxl ? tileCounts.reduce((s, n) => s + n, 0)
+    : width * height * bytesPerPixel;
 
   const blackLevels = Array.isArray(meta.blackLevel) ? meta.blackLevel : [meta.blackLevel];
   // CFA repeat-cell width: 4 entries → 2x2 Bayer, 36 → 6x6 X-Trans (generic m×m).
@@ -546,8 +630,12 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
     new IFDEntry(296, SHORT, [2]),                       // ResolutionUnit: inch
     new IFDEntry(305, ASCII, strBytes('burst-photo-web (Burst Photo PoC)')), // Software
     new IFDEntry(330, LONG, [0]),                        // SubIFDs (patched → raw IFD)
-    new IFDEntry(50706, BYTE, [1, 4, 0, 0]),             // DNGVersion
-    new IFDEntry(50707, BYTE, [1, 1, 0, 0]),             // DNGBackwardVersion
+    // JPEG XL compressed raw requires DNG 1.7 readers, so both version tags
+    // move up (spec appendix, Compatibility Issue 18: DNGBackwardVersion ≥
+    // 1.7.0.0 when the main image IFD uses Compression 52546). Everything else
+    // the file uses exists since 1.4/1.1.
+    new IFDEntry(50706, BYTE, jxl ? [1, 7, 0, 0] : [1, 4, 0, 0]),  // DNGVersion
+    new IFDEntry(50707, BYTE, jxl ? [1, 7, 0, 0] : [1, 1, 0, 0]),  // DNGBackwardVersion
     new IFDEntry(50708, ASCII, strBytes(cameraName)),    // UniqueCameraModel
   ];
 
@@ -558,15 +646,24 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
     new IFDEntry(256, LONG, [width]),                    // ImageWidth
     new IFDEntry(257, LONG, [height]),                   // ImageLength
     new IFDEntry(258, SHORT, linear ? [16, 16, 16] : [16]), // BitsPerSample
-    new IFDEntry(259, SHORT, [ljpeg ? 7 : 1]),              // Compression: lossless JPEG (ISO 14495-1) / none
+    new IFDEntry(259, SHORT, [jxl ? 52546 : ljpeg ? 7 : 1]), // Compression: JPEG XL (DNG 1.7) / lossless JPEG (ISO 14495-1) / none
     new IFDEntry(262, SHORT, [linear ? 34892 : 32803]),  // PhotometricInterpretation: LinearRaw / CFA
     new IFDEntry(274, SHORT, [orientation]),             // Orientation
-    new IFDEntry(273, LONG, [0]),                        // StripOffsets (patched)
     new IFDEntry(277, SHORT, [linear ? 3 : 1]),          // SamplesPerPixel
-    new IFDEntry(278, LONG, [height]),                   // RowsPerStrip
-    new IFDEntry(279, LONG, [rawByteCount]),             // StripByteCounts (JPEG stream when compressed)
     new IFDEntry(284, SHORT, [1]),                       // PlanarConfiguration: chunky
   ];
+  if (tiled) {
+    // TIFF tiling replaces the strip tags entirely (TileOffsets/TileByteCounts
+    // take precedence; StripOffsets/RowsPerStrip/StripByteCounts must be absent).
+    rawEntries.push(new IFDEntry(322, SHORT, [tileW]));              // TileWidth
+    rawEntries.push(new IFDEntry(323, SHORT, [tileH]));              // TileLength
+    rawEntries.push(new IFDEntry(324, LONG, Array(tileCount).fill(0))); // TileOffsets (filled during mux)
+    rawEntries.push(new IFDEntry(325, LONG, tileCounts));            // TileByteCounts
+  } else {
+    rawEntries.push(new IFDEntry(273, LONG, [0]),        // StripOffsets (patched)
+      new IFDEntry(278, LONG, [height]),                 // RowsPerStrip
+      new IFDEntry(279, LONG, [rawByteCount]));          // StripByteCounts (JPEG stream when compressed)
+  }
   if (linear) {
     // LinearRaw: one black level per channel (BlackLevelRepeatDim [1,1] × 3 samples)
     const bl3 = blackLevels.length === 3 && blackLevels.every((b) => Number.isFinite(b))
@@ -691,14 +788,30 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
   patchLong(entries, ifd0Off, 273, thumbOffset);      // thumbnail StripOffsets
   patchLong(entries, ifd0Off, 330, rawIfdOff);        // SubIFDs → raw IFD
   if (hasExif) patchLong(entries, ifd0Off, TAG_EXIF_IFD_POINTER, exifIfdOff);
-  patchLong(rawEntries, rawIfdOff, 273, pixelOffset); // raw StripOffsets
+  if (tiled) {
+    // TileOffsets: cumulative sums from pixelOffset (single tile → the value is
+    // inline and patched like a strip offset; larger tables are out-of-line).
+    let off = pixelOffset;
+    if (tileCount === 1) {
+      patchLong(rawEntries, rawIfdOff, 324, off);
+    } else {
+      const tileEntry = rawEntries.find((x) => x.tag === 324);
+      for (let i = 0; i < tileCount; i++) {
+        dv.setUint32(tileEntry.outOfLineOffset + i * 4, off, true);
+        off += tileCounts[i];
+      }
+    }
+  } else {
+    patchLong(rawEntries, rawIfdOff, 273, pixelOffset); // raw StripOffsets
+  }
 
   // ---- thumbnail pixels: RGB8, display-oriented (flashraw applied the orientation) ----
   u8.set(thumbBytes, thumbOffset);
 
   // ---- pixel data: the raw strip — a lossless JPEG stream when compressed,
-  //      otherwise little-endian 16-bit samples (Bayer, or interleaved RGB
-  //      for linear DNG output) ----
+  //      independent JXL codestreams per tile for Compression 52546, otherwise
+  //      little-endian 16-bit samples (Bayer, or interleaved RGB for linear
+  //      DNG output) ----
   if (skipRawCopy) {
     // streamed assembly: caller appends the raw blob after this header;
     // all absolute offsets above already account for rawLengthOverride
@@ -706,6 +819,14 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
   }
   if (ljpeg) {
     timed(profile, 'mux.copyRaw', () => u8.set(jpegBytes, pixelOffset));
+  } else if (jxl) {
+    timed(profile, 'mux.copyRaw', () => {
+      let p = pixelOffset;
+      for (const t of jxlTiles) {
+        u8.set(t.bytes, p);
+        p += t.bytes.length;
+      }
+    });
   } else {
     timed(profile, 'mux.writeUncompressed', () => {
       let p = pixelOffset;

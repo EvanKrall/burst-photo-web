@@ -515,8 +515,12 @@
         <label style="flex-direction:row; align-items:center;" title="Save the merged DNG to your Downloads folder as soon as the merge finishes. Your browser may ask permission for automatic downloads.">Auto-download when done
           <input type="checkbox" id="autoDownload" checked style="accent-color:#4a9eff;">
         </label>
-        <label style="flex-direction:row; align-items:center;" title="Compress linear RGB DNGs (super-resolution / LK-Reloaded output) with lossless JPEG — typically about half the file size, at some encoding time. Uncheck to write uncompressed linear DNGs instead. Bayer DNGs are always uncompressed.">Compress DNG (lossless JPEG)
-          <input type="checkbox" id="compressDng" checked style="accent-color:#4a9eff;">
+        <label style="flex-direction:row; align-items:center;" title="How linear RGB DNGs (super-resolution / LK-Reloaded output) store their raw data. Uncompressed has the best compatibility — every DNG reader handles it, at full size. Lossy (JPEG XL, DNG 1.7) has the best size — typically 5–15% of the raw bytes at a very slight image penalty (max error ≲1% of the white level) — but needs a DNG 1.7 reader: Adobe and LibRaw decode it, darktable does not. Lossless (JPEG) has good compatibility — Adobe, darktable, LibRaw — but less good compression (typically ~half). Applies to linear RGB DNGs only; Bayer DNGs are always uncompressed. Encoding a lossy DNG takes some extra time.">DNG compression
+          <select id="dngCompression">
+            <option value="none">Uncompressed</option>
+            <option value="ljpeg" selected>Lossless (JPEG)</option>
+            <option value="jxl">Lossy (JPEG XL)</option>
+          </select>
         </label>
         <label style="flex-direction:row; align-items:center;" title="Segment the subject at the autofocus point with SlimSAM (in-browser, ~14 MB model downloaded once from Hugging Face and cached): the mask becomes the default subject area (diff/align scores run inside it) and the reference selection uses it — “Sharpest frame” ranks sharpness over patches inside the mask instead of a fixed AF box, “Best alignment (trial)” crops the trial to the mask's bounding box. Falls back to the AF box if segmentation is unavailable. Runs whenever this is checked and the frame carries an AF area/point, independent of the reference mode.">Segment subject (SlimSAM)
           <input type="checkbox" id="segmentSubject" checked style="accent-color:#4a9eff;">

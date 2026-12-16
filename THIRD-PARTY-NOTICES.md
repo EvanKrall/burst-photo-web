@@ -55,6 +55,20 @@ file.
   `vendor/flashraw/dist/` (materialized from the `flashraw` npm package by
   `scripts/vendor.mjs`).
 
+## @cornerstonejs/codec-libjxl (JPEG XL encoder via libjxl)
+
+- **Upstream:** <https://github.com/cornerstonejs/codecs>
+  (packages/libjxl), MIT License, © 2019 Open Health Imaging Foundation
+- **libjxl:** <https://github.com/libjxl/libjxl>, BSD 3-Clause "New" or
+  "Revised" License, © the JPEG XL Project Authors
+- **Used as:** the WASM libjxl encoder behind the lossy JPEG XL linear-DNG
+  option (DNG 1.7 Compression 52546, src/jxl.js) — each raw tile is encoded as
+  an independent JXL codestream at a distance scaled to the white level. The
+  encoder glue and `.wasm` are vendored as `vendor/libjxl/` (materialized from
+  the `@cornerstonejs/codec-libjxl` npm package by `scripts/vendor.mjs`); the
+  package's decoder half is not shipped — flashraw decodes JPEG XL DNGs. Both
+  license texts are reproduced below (MIT; BSD 3-Clause).
+
 ## ExifTool (embedded via @uswriting/exiftool + zeroperl)
 
 - **ExifTool:** <https://exiftool.org>
@@ -413,3 +427,39 @@ ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+## BSD 3-Clause "New" or "Revised" License
+
+Applies to: libjxl inside @cornerstonejs/codec-libjxl (see
+“@cornerstonejs/codec-libjxl” above). The MIT License text above also applies
+to the @cornerstonejs/codec-libjxl wrapper (packages/libjxl).
+
+Copyright (c) the JPEG XL Project Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.

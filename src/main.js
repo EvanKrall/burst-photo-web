@@ -12,7 +12,7 @@ import { WGSL } from './kernels.js';
 import { planForAlgorithm, makePlan, mergeBurst } from './burst/orchestrator.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
-import { decodeRaw, cropBayerFrame, developBayer } from './raw.js';
+import { decodeRaw, disposeFlashrawWorkers, cropBayerFrame, developBayer } from './raw.js';
 import { downsampleRGBA } from './viz.js';
 import { segmentSubject } from './segment.js';
 import { edgeMapForFrame } from './edge_prior.js';
@@ -477,7 +477,14 @@ async function loadFiles(fileList) {
             r.frame.data = null;
             out.push(r);
           }
-          if (frameCacheDir) log('Decoded frames cached to local storage — the merge reads bands from there instead of re-decoding per strip.');
+          if (frameCacheDir) {
+            log('Decoded frames cached to local storage — the merge reads bands from there instead of re-decoding per strip.');
+            // Free the decode workers' retained WASM heaps before the
+            // merge allocates its working set on top (iOS jetsam margin).
+            // The merge reads bands from the cache; a cache-miss decode
+            // respawns the pool lazily.
+            await disposeFlashrawWorkers();
+          }
           return out;
         })()
       : await Promise.all(files.map(decodeOne));

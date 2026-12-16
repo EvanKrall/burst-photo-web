@@ -146,6 +146,22 @@ function getWorkerPool() {
   return workerPoolPromise;
 }
 
+/** Terminate the decode worker pool and forget it (a later decodeRaw
+ *  respawns lazily). Each worker's WASM heap stays at its decode
+ *  high-water mark for as long as the pool lives; on memory-constrained
+ *  devices that retained baseline sits under the whole merge working
+ *  set, so the constrained load path disposes the pool once every
+ *  frame is decoded and safely in the OPFS cache. */
+export async function disposeFlashrawWorkers() {
+  const pending = workerPoolPromise;
+  workerPoolPromise = null;
+  if (!pending) return;
+  try {
+    const pool = await pending;
+    pool?.terminate?.();
+  } catch { /* pool never came up; nothing to release */ }
+}
+
 export async function decodeRaw(input, name = 'frame') {
   // Works for every format flashraw supports (DNG, NEF, ARW, CR3, RAF, …) —
   // decoding is format-agnostic; flashraw normalizes metadata into the same shape.

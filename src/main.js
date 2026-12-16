@@ -158,6 +158,16 @@ async function readCachedFrame(idx) {
   return new Uint16Array(await file.arrayBuffer());
 }
 
+// Read only a byte range of a cached frame (band streaming: a 512-row band
+// of a 24 MP frame is ~6 MB, not the full ~49 MB — reading whole frames
+// per band per slot churned the JS heap into jetsam on iOS, where the
+// band-2 load died after band 1 had already completed cleanly).
+async function readCachedFrameRange(idx, byteStart, byteEnd) {
+  const handle = await frameCacheDir.getFileHandle(`frame-${idx}.bin`);
+  const file = await handle.getFile();
+  return new Uint16Array(await file.slice(byteStart, byteEnd).arrayBuffer());
+}
+
 function setProgress(fraction, text) {
   progressFill.style.width = `${Math.round(fraction * 100)}%`;
   if (text) progressText.textContent = text;
@@ -1126,15 +1136,29 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
       || (plan.merge === 'freq-wiener' && plan.align === 'pyramid')
       || (plan.merge === 'sr-gather' && plan.align === 'pyramid+srLK'));
   if (!wantStreaming && frames[0].data == null) await materializeFrames();
+  // Optional second argument {y0, y1}: a ROW RANGE of the frame to return
+  // (height/data cover only those rows). Band-streaming merges that pass
+  // it get a band slice straight from the OPFS cache (range read) or a
+  // decode+slice; loaders that pass no range get the full frame, as the
+  // spatial/SR paths do.
   const frameLoader = wantStreaming
-    ? async (slot) => {
+    ? async (slot, range = null) => {
         const ci = ordered[slot];
         if (frameCacheDir) {
-          try { return { ...loadedFrames[ci], data: await readCachedFrame(ci) }; }
+          try {
+            const W = loadedFrames[ci].width;
+            const data = range
+              ? await readCachedFrameRange(ci, range.y0 * W * 2, range.y1 * W * 2)
+              : await readCachedFrame(ci);
+            return { ...loadedFrames[ci], ...(range ? { height: range.y1 - range.y0 } : {}), data };
+          }
           catch { /* cache miss (e.g. reprocess after reload): decode below */ }
         }
         const f = loadedFrames[ci].file;
-        return decodeRaw(f, f.name);
+        const full = await decodeRaw(f, f.name);
+        return range
+          ? { ...full, height: range.y1 - range.y0, data: full.data.slice(range.y0 * full.width, range.y1 * full.width) }
+          : full;
       }
     : null;
 

@@ -529,11 +529,20 @@ try {
 
       // T14b: striped streaming (frameLoader; CORE 32 / HALO 16 forced) on the
       // (2,1)-shifted burst — dims/length exact, tracks like the full merge,
-      // and accurate AT the core seam (y=32), not just in band interiors
+      // and accurate AT the core seam (y=32), not just in band interiors.
+      // The loader honours the {y0,y1} range (like main.js's OPFS range
+      // read) and counts ranged loads; T17 below covers the full-frame
+      // loader fallback path.
       {
         const framesSt = [mkFrame(), mkFrame(2, 1)];
+        let rangedLoads = 0;
         const rSt = await alignMergeFrequencyDomain(gpu, framesSt,
-          { ...opts, _stripCore: 32, _stripHalo: 16, frameLoader: async (slot) => framesSt[slot] }, null);
+          { ...opts, _stripCore: 32, _stripHalo: 16, frameLoader: async (slot, range) => {
+            if (!range) return framesSt[slot];
+            rangedLoads++;
+            const f = framesSt[slot];
+            return { ...f, height: range.y1 - range.y0, data: f.data.slice(range.y0 * W, range.y1 * W) };
+          } }, null);
         let sum = 0, n = 0, max = 0, seamSum = 0, seamN = 0;
         for (let y = 8; y < H - 8; y++) for (let x = 8; x < W - 8; x++) {
           const d = Math.abs(rSt.pixels[y * W + x] - framesSt[0].data[y * W + x]);
@@ -546,6 +555,7 @@ try {
           unalignedMean: noAlign(2, 1),
           timingsOk: Array.isArray(rSt.timings.iterationsMs) && rSt.timings.iterationsMs.length === 4,
           freqOk: !!rSt.freq && rSt.freq.canvasW % 16 === 0,
+          rangedLoads,
         };
       }
     }
@@ -2090,7 +2100,8 @@ try {
       out.t10.striped.w === 64 && out.t10.striped.h === 64 && out.t10.striped.len === 64 * 64
       && out.t10.striped.mean < out.t10.striped.unalignedMean * 0.5
       && out.t10.striped.seamMean < 2 * out.t10.striped.mean + 1
-      && out.t10.striped.timingsOk && out.t10.striped.freqOk,
+      && out.t10.striped.timingsOk && out.t10.striped.freqOk
+      && out.t10.striped.rangedLoads === 4, // 2 bands × 2 slots, all ranged
       JSON.stringify(out.t10.striped));
     console.log('T10 details:', JSON.stringify(out.t10, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
 

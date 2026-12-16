@@ -683,14 +683,22 @@ export async function alignMergeSuperresStriped(gpu, metas, loadFrame, options, 
     console.warn(`[sr-stream] strip rows ${srcY0}..${srcY1} (core ${y0}..${y0 + coreH} of ${H})`);
     const bandFrames = [];
     for (let slot = 0; slot < metas.length; slot++) {
-      const full = await loadFrame(slot);
-      bandFrames.push({
-        ...full,
-        height: srcY1 - srcY0,
-        data: full.data.slice(srcY0 * W, srcY1 * W),
-      });
-      // `full` goes out of scope next iteration (loader returns a fresh
-      // decode per call in production; never mutate the caller's object)
+      // Ranged load when the loader supports it (main.js OPFS range read):
+      // only the band rows cross into JS instead of the full ~49 MB frame
+      // per slot per band — whole-frame reads churned the iOS heap into
+      // jetsam in the freq striped path. Fallback: slice a full frame.
+      let full = await loadFrame(slot, { y0: srcY0, y1: srcY1 });
+      const bandH = srcY1 - srcY0;
+      if (full.height === bandH && full.data.length === W * bandH) {
+        bandFrames.push(full);
+      } else {
+        bandFrames.push({
+          ...full,
+          height: bandH,
+          data: full.data.slice(srcY0 * W, srcY1 * W),
+        });
+      }
+      full = null; // drop the loader's full-frame pixels explicitly (see above)
     }
     // The band renders the GLOBAL output lattice clipped to its rows: band
     // row r sits at global outRow(srcY0)+r. At fractional zooms that lattice

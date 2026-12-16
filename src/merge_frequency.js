@@ -420,17 +420,28 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
     console.warn(`[freq-stream] strip rows ${srcY0}..${srcY1} (core ${y0}..${y0 + coreH} of ${H}); gpu live: ${gpu.liveMemory?.() ?? 'n/a'}; ${heapNote}`);
     const bandFrames = [];
     for (let slot = 0; slot < metas.length; slot++) {
-      let full = await loadFrame(slot);
-      bandFrames.push({
-        ...full,
-        height: srcY1 - srcY0,
-        data: full.data.slice(srcY0 * W, srcY1 * W),
-      });
-      // Drop the loader's full-frame pixels explicitly: `full` is a fresh
-      // ~49 MB decode/cache read per slot at 24 MP, and leaving it to
-      // scope/GC timing lets a whole burst's worth of full frames pile
-      // up behind the band slices on iOS. Never mutate the caller's
-      // object — just the local binding.
+      // Prefer a ranged load: loaders that accept {y0, y1} return only the
+      // band rows (an OPFS range read of ~6 MB at 24 MP instead of the
+      // full ~49 MB frame). Reading whole frames per band per slot
+      // churned the iOS JS heap until jetsam killed the tab during the
+      // SECOND band's loads (band 1 completes cleanly, GPU live 0 MB).
+      // Loaders that ignore the range return the full frame — slice here.
+      let full = await loadFrame(slot, { y0: srcY0, y1: srcY1 });
+      const bandH = srcY1 - srcY0;
+      if (full.height === bandH && full.data.length === W * bandH) {
+        bandFrames.push(full);
+      } else {
+        bandFrames.push({
+          ...full,
+          height: bandH,
+          data: full.data.slice(srcY0 * W, srcY1 * W),
+        });
+      }
+      // Drop the loader's full-frame pixels explicitly (the ranged path
+      // already returns only the band): leaving a fresh ~49 MB decode/
+      // cache read per slot to scope/GC timing lets a whole burst's
+      // worth of full frames pile up behind the band slices on iOS.
+      // Never mutate the caller's object — just the local binding.
       full = null;
     }
     // Stage-transition logging (persisted across an iOS jetsam via the

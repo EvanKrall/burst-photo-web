@@ -338,6 +338,26 @@
     #actionBtn:disabled { opacity: 0.4; cursor: default; }
     #inspMakeRef { font-size: 0.75rem; padding: 0.3rem 0.8rem; cursor: pointer; }
     #inspMakeRef:disabled { opacity: 0.4; cursor: default; }
+    /* ---- minimal merged-result pane (no-inspector merges, e.g. mobile) ---- */
+    #mergedPane {
+      display: flex; flex-direction: column; height: 100%; min-height: 0; box-sizing: border-box;
+      background: #0c0e11; border: 1px solid #22272e; border-radius: 12px; overflow: hidden;
+    }
+    #mergedToolbar {
+      display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; flex: none;
+      padding: 0.5rem 0.75rem; background: #181d24; border-bottom: 1px solid #22272e;
+    }
+    #mergedTitle { font-size: 0.82rem; font-weight: 600; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+    #mergedToolbar button { font-size: 0.78rem; padding: 0.3rem 0.7rem; cursor: pointer; }
+    #mergedToolbar button:disabled { opacity: 0.4; cursor: default; }
+    #mergedDownload { background: #1c4e80; border-color: #2b6cb0; font-weight: 600; }
+    #mergedDownload:hover { background: #245d9a; }
+    #mergedWrap { flex: 1; min-height: 0; overflow: auto; background: #000; display: flex; overscroll-behavior: contain; }
+    #mergedCanvas { margin: auto; flex-shrink: 0; display: block; background: #000; }
+    #mergedInfo {
+      flex: none; padding: 0.45rem 0.75rem; border-top: 1px solid #22272e; background: #101317;
+      font-size: 0.72rem; color: #8a929c; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
     /* phones: "Make reference" is moved into the frame list by JS (a
        full-width row under the column header) — keep the normal button size */
     #inspSidebar > #inspMakeRef { align-self: stretch; margin: 0 0.4rem 0.4rem; }
@@ -763,6 +783,23 @@
             </span>
           </span>
         </div>
+      </section>
+
+      <!-- minimal merged-result view for merges that ran without an
+           inspector session (memory-constrained devices): developed
+           preview + Download / Re-process actions. Wired in src/main.js. -->
+      <section id="mergedPane" hidden>
+        <div id="mergedToolbar">
+          <span id="mergedTitle">Merged result</span>
+          <span class="seg small" id="mergedZoomSeg">
+            <button id="mergedZoomOut" title="Zoom out">−</button><button id="mergedZoomFit" title="Fit whole image (double-click resets)">Fit</button><button id="mergedZoomIn" title="Zoom in">+</button>
+          </span>
+          <button id="mergedReprocess" title="Merge again with the current settings (expand the settings panel to change them)">Re-process</button>
+          <button id="mergedNewBurst" title="Start over with a new burst">New burst</button>
+          <button id="mergedDownload" class="primary" title="Download the merged DNG">Download DNG</button>
+        </div>
+        <div id="mergedWrap"><canvas id="mergedCanvas"></canvas></div>
+        <div id="mergedInfo"></div>
       </section>
     </main>
   </div>

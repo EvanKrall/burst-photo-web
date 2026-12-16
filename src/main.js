@@ -44,6 +44,12 @@ const actionBtn = document.getElementById('actionBtn'); // the single bottom-rig
 const actionMenuBtn = document.getElementById('actionMenuBtn'); // the ▾ half of the split button
 const actionMenu = document.getElementById('actionMenu');
 const actionDownloadCropped = document.getElementById('actionDownloadCropped');
+const mergedPane = document.getElementById('mergedPane');
+const mergedWrap = document.getElementById('mergedWrap');
+const mergedCanvas = document.getElementById('mergedCanvas');
+const mergedTitle = document.getElementById('mergedTitle');
+const mergedInfo = document.getElementById('mergedInfo');
+const mergedDownloadBtn = document.getElementById('mergedDownload');
 let croppedDownloadPending = false; // one-shot: download the DNG right after the menu's cropped merge
 const progressFill = document.getElementById('progressFill');
 const progressText = document.getElementById('progressText');
@@ -62,9 +68,64 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
+/* ---- crash-surviving diagnostics ----
+   iOS Safari kills the tab (usually the jetsam OOM) with no chance to run
+   cleanup, and the on-screen log would die with it. Every log line is
+   therefore also appended to a localStorage ring buffer synchronously;
+   on the next load the previous session's log is restored at the top of
+   the panel, so the last stage reached before a crash/reload is visible
+   afterwards. Console errors and unhandled rejections are mirrored in. */
+const PERSISTED_LOG_KEY = 'bpw.persistedLog.v1';
+let persistedLogText = '';
+function persistLogLine(msg) {
+  persistedLogText = (persistedLogText + msg + '\n').slice(-60000);
+  try { localStorage.setItem(PERSISTED_LOG_KEY, persistedLogText); } catch { /* private mode / quota */ }
+}
 function log(msg) {
   logEl.textContent += msg + '\n';
   logEl.scrollTop = logEl.scrollHeight;
+  persistLogLine(msg);
+}
+
+function initDiagnostics() {
+  try {
+    const prev = localStorage.getItem(PERSISTED_LOG_KEY);
+    if (prev) {
+      logEl.textContent = `--- restored log from the previous session (the tab may have crashed/reloaded) ---\n${prev}--- new session ---\n`;
+      localStorage.removeItem(PERSISTED_LOG_KEY);
+    }
+  } catch { /* storage unavailable */ }
+  persistedLogText = '';
+  const fmt = (a) => {
+    try { return a instanceof Error ? `${a.name}: ${a.message}` : typeof a === 'string' ? a : JSON.stringify(a); }
+    catch { return String(a); }
+  };
+  for (const level of ['error', 'warn']) {
+    const orig = console[level].bind(console);
+    console[level] = (...args) => {
+      orig(...args);
+      try { log(`[console.${level}] ${args.map(fmt).join(' ').slice(0, 500)}`); } catch { /* ignore */ }
+    };
+  }
+  window.addEventListener('error', (e) => {
+    log(`[window.error] ${e.message}${e.filename ? ` @ ${e.filename}:${e.lineno}:${e.colno}` : ''}`);
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    log(`[unhandledrejection] ${fmt(e.reason)}`);
+  });
+  log(`session: ${navigator.userAgent} | secure=${window.isSecureContext} gpu=${!!navigator.gpu} ${location.protocol}//${location.host} viewport=${window.innerWidth}x${window.innerHeight}@${window.devicePixelRatio}`);
+}
+initDiagnostics();
+
+/** iOS-class devices: the tab's GPU/JS memory budget is small enough that
+ *  retaining an inspector session alongside a merge gets it killed
+ *  mid-merge (observed repeatedly at 24 MP). Used to skip the inspector
+ *  (and, in the pipeline, to trigger strip processing / calibration
+ *  skipping via the same heuristic family). */
+function isConstrainedDevice() {
+  const ua = navigator.userAgent ?? '';
+  return /iPhone|iPad|iPod/.test(ua)
+    || (ua.includes('Macintosh') && (navigator.maxTouchPoints ?? 0) > 1);
 }
 
 function setProgress(fraction, text) {
@@ -291,7 +352,7 @@ stage.addEventListener('drop', (e) => {
 fileInput.addEventListener('change', () => loadFiles(fileInput.files));
 
 // The right pane shows exactly one of: intro / progress / inspector / preview.
-const panes = { intro: introPane, progress: progressPane, inspector: inspectorPane };
+const panes = { intro: introPane, progress: progressPane, inspector: inspectorPane, merged: mergedPane };
 function showPane(name) {
   for (const key of Object.keys(panes)) panes[key].hidden = key !== name;
   placePanelToggle(); // the collapsed panel's toggle parks in the inspector toolbar
@@ -323,7 +384,9 @@ async function loadFiles(fileList) {
     return;
   }
   decoding = true;
-  logEl.textContent = '';
+  logEl.textContent = ''; // a new burst starts a fresh visible log — and a fresh persisted one
+  persistedLogText = '';
+  try { localStorage.removeItem(PERSISTED_LOG_KEY); } catch { /* ignore */ }
   loadedFrames = [];
   loadedRefAnalysis = null;
   loadedAlignPick = null; // the new burst has its own trial (if "Best alignment" is selected)
@@ -342,7 +405,7 @@ async function loadFiles(fileList) {
     // whole burst decodes concurrently while this thread stays free for the UI.
     const decodeT0 = performance.now();
     let done = 0;
-    const decoded = await Promise.all(files.map(async (f) => {
+    const decodeOne = async (f) => {
       const t = performance.now();
       const frame = await decodeRaw(f, f.name);
       const ms = Math.round(performance.now() - t);
@@ -354,7 +417,14 @@ async function loadFiles(fileList) {
       // parallel decode. Failures just leave the frame unscored (center default).
       try { frame.sharpSamples = sampleFrameSharpness(frame); } catch { /* unscored */ }
       return { f, frame, ms };
-    }));
+    };
+    // Constrained devices decode/score/discards sequentially: retaining
+    // every frame's pixels (~49 MB each at 24 MP) jetsams iOS Safari at
+    // ~6 frames. The merge later re-decodes per frame (streaming path).
+    const constrainedLoad = isConstrainedDevice();
+    const decoded = constrainedLoad
+      ? await (async () => { const out = []; for (const f of files) out.push(await decodeOne(f)); return out; })()
+      : await Promise.all(files.map(decodeOne));
     for (const { f, frame, ms } of decoded) {
       if (loadedFrames.length > 0) {
         const ref = loadedFrames[0];
@@ -365,7 +435,7 @@ async function loadFiles(fileList) {
           throw new Error(`${f.name}: sensor layout (${frame.mosaic === 6 ? 'X-Trans' : 'Bayer'}) differs from ${ref.name} (${ref.mosaic === 6 ? 'X-Trans' : 'Bayer'}) — burst frames must share the same CFA`);
         }
       }
-      loadedFrames.push({ name: f.name, file: f, ...frame });
+      loadedFrames.push({ name: f.name, file: f, ...frame, ...(constrainedLoad ? { data: null } : {}) });
       // summarize per-position black levels (X-Trans has 36 — don't dump them all on
       // one log line; Bayer keeps its 4 values verbatim)
       const bl = frame.blackLevel;
@@ -429,6 +499,16 @@ async function loadFiles(fileList) {
     return;
   } finally {
     decoding = false;
+  }
+  // Memory-constrained devices (iOS): the inspector session retains a
+  // full-frame reference plane and other GPU state that, combined with the
+  // merge's working set, gets the tab killed mid-merge. Skip the inspector
+  // entirely there and merge directly (strip-processed); reprocessing then
+  // means dropping the burst again with new settings.
+  if (isConstrainedDevice()) {
+    log('Memory-constrained device: skipping the alignment inspector (too much retained GPU memory on iOS) — merging directly.');
+    await processBurst(null, { reuse: null, returnToInspector: false });
+    return;
   }
   // With "Inspect alignment first" checked: align the burst and let the user review the
   // frames before merging. Unchecked (default): the alignment view still comes up — but
@@ -829,11 +909,19 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     ? frameIndices
     : loadedFrames.map((_, i) => i);
   if (indices.length < 2) throw new Error('at least 2 frames are needed to merge');
-  const { adapter, device } = await initGPU();
-  if (!quiet) log(`Adapter: ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''} — max buffer ${(device.limits.maxStorageBufferBindingSize / 1e6).toFixed(0)} MB`);
-
-  const gpu = new GPUContext(device);
-  gpu.setShaderModule(WGSL);
+  // Reuse the inspector session's GPU context when merging from the
+  // inspector: a second device doubles context overhead, which is exactly
+  // what memory-tight devices (iOS) cannot afford alongside the merge.
+  let gpu = inspector?.session?.gpu ?? null;
+  if (gpu?.device) {
+    if (!gpu.module) gpu.setShaderModule(WGSL);
+    if (!quiet) log(`Adapter: (inspector device) — max buffer ${(gpu.device.limits.maxStorageBufferBindingSize / 1e6).toFixed(0)} MB`);
+  } else {
+    const { adapter, device } = await initGPU();
+    if (!quiet) log(`Adapter: ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''} — max buffer ${(device.limits.maxStorageBufferBindingSize / 1e6).toFixed(0)} MB`);
+    gpu = new GPUContext(device);
+    gpu.setShaderModule(WGSL);
+  }
 
   // reference frame: when merging from the inspection view, keep the inspection's
   // reference (the alignment grids are relative to it, and it's the frame the user
@@ -858,6 +946,18 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   const ordered = [indices[refPos], ...indices.slice(0, refPos), ...indices.slice(refPos + 1)];
   let frames = ordered.map((i) => loadedFrames[i]);
 
+  // On constrained devices frames may be metadata-only (data == null,
+  // decoded on demand by the streaming merge). Paths that need every
+  // frame's pixels at once (crop, non-spatial operators) materialize them.
+  const materializeFrames = async () => {
+    for (const m of frames) {
+      if (m.data == null && m.file) {
+        const fr = await decodeRaw(m.file, m.name);
+        m.data = fr.data;
+      }
+    }
+  };
+
   // ---- optional crop: merge only the subject area (normalized rect on the
   // frame) for fast iteration on LK-Reloaded, whose solve time scales with
   // the pixel count. Frames are cropped to an even-phase, multiple-of-4 sensor
@@ -866,6 +966,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   // WHOLE frames and cannot be reused on a crop.
   let crop = null;
   if (cropRoi) {
+    await materializeFrames();
     const n = normalizeRoiForCrop(cropRoi);
     if (!n) throw new Error('crop rectangle is degenerate');
     const ref = frames[0];
@@ -944,13 +1045,13 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   // falls back to the plain pyramid aligner for this merge.
   let edgeMap = null;
   if (plan.align === 'pyramid+edgePrior' && !prealigned) {
-    edgeMap = await computeEdgeMap(frames[0], {
+    edgeMap = frames[0].data ? await computeEdgeMap(frames[0], {
       useDepth: document.getElementById('depthEdgePrior')?.checked ?? false,
       onProgress: quiet ? null : (p) => {
         if (p?.stage === 'edge-grid' && p.total > 1) setProgress(p.points / p.total, `semantic edge map… ${p.points}/${p.total}`);
         else if (p?.status === 'progress' && p.progress != null) setProgress(0, `downloading segmentation/depth model… ${Math.round(p.progress)}%`);
       },
-    });
+    }) : null;
     if (!edgeMap) {
       if (!quiet) log('Semantic edge map unavailable — falling back to the plain pyramid aligner for this merge.');
       plan = { ...plan, align: 'pyramid' };
@@ -970,7 +1071,17 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     if (prealigned) log(`reference: frame ${String(refIdxCapture).padStart(2, '0')} (inspection reference) — the per-frame pyramid search is skipped.`);
   }
 
-  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, ...(edgeMap ? { edgeMap } : {}) }, (p) => {
+  // Streaming decode-per-frame merge on constrained devices (bare spatial
+  // merges only): frames stay metadata-only in JS; the pipeline loads each
+  // frame by slot, strips it, and drops it. Other plans materialize.
+  const wantStreaming = isConstrainedDevice() && !inspector && !cropRoi && !blockRect && !prealigned && !edgeMap
+    && plan.merge === 'spatial-pairwise' && plan.align === 'pyramid';
+  if (!wantStreaming && frames[0].data == null) await materializeFrames();
+  const frameLoader = wantStreaming
+    ? async (slot) => decodeRaw(loadedFrames[ordered[slot]].file, loadedFrames[ordered[slot]].file.name)
+    : null;
+
+  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, ...(edgeMap ? { edgeMap } : {}), ...(frameLoader ? { frameLoader } : {}) }, (p) => {
     if (quiet) return;
     const inner = p.total > 1 ? p.frame / p.total : 1;
     setProgress(stageProgress('alignMerge', inner), `${p.stage} ${p.frame}/${p.total}`);
@@ -1202,8 +1313,15 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
   }
   const tAll = performance.now(); // wall time of the whole merge (for the final summary)
   processing = true;
+  // let background calibration finish first: it allocates full-frame planes
+  // on the inspector's own GPU device — running it concurrently with the
+  // merge doubles the live GPU working set (fatal on iOS)
+  try { await inspector?.session?.whenCalibrationIdle?.(); } catch { /* older session shape */ }
+  // reclaim the inspector's full-res image caches before allocating the
+  // merge's GPU buffers (peak memory is what kills iOS tabs mid-merge)
+  try { inspector?.session?.releaseImageCaches?.(); } catch { /* older session shape */ }
   updateActionButton(); // disabled while merging
-  if (!inspectorPane.hidden) showPane('progress'); // merging from the inspector pane
+  if (!inspectorPane.hidden || !mergedPane.hidden) showPane('progress'); // merging from the inspector / merged pane
   try {
     const payload = await computeMergedPayload({ frameIndices: indices, reuse, cropRoi });
     payload.wallMs = performance.now() - tAll;
@@ -1272,9 +1390,12 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       setProgress(stageProgress('preview', 1), 'done');
       log(`Merged result added to the inspector as the "Merged" view (${(merged.wallMs / 1000).toFixed(2)} s wall)${autoDownload?.checked ? ' — DNG saved to your downloads' : ' — download it with the bottom-right button'}.`);
     } else {
-      showPane('intro');
+      // no inspector session (bare merge): show the minimal merged-result
+      // pane so the DNG is downloadable even without auto-download
+      showPane('merged');
       setProgress(stageProgress('preview', 1), 'done');
       log(`Done in ${((performance.now() - tAll) / 1000).toFixed(2)} s (wall)${autoDownload?.checked ? ' — merged DNG saved to your downloads' : ' — the merged DNG is ready to download'}.`);
+      await showMergedPane(merged);
     }
     maybeAutoCollapsePanel(); // processing this stack finished with a merge
     return merged;
@@ -1289,6 +1410,88 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     pumpMergedRegionUpdate(); // a refinement queued a Merged-view update while this ran
   }
 }
+
+// ---- minimal merged-result pane (merges without an inspector session) ----
+// Shows the developed full-res preview with Download / Re-process actions;
+// the preview source is retained as an offscreen canvas so zoom redraws
+// don't re-develop. Backing store is capped so zooming a 24 MP preview
+// doesn't allocate a second full-res canvas at devicePixelRatio.
+let mergedSourceCanvas = null;
+let mergedZoom = 1;
+
+async function showMergedPane(merged) {
+  mergedZoom = 1;
+  const n = merged.mergeContext?.frameIndices?.length ?? merged.count ?? loadedFrames.length;
+  mergedTitle.textContent = merged.downloadName || 'Merged result';
+  mergedInfo.textContent = `${merged.downloadName} · ${merged.width}×${merged.height} · ${n} frames · developing preview…`;
+  mergedDownloadBtn.disabled = !lastDngBlob;
+  try {
+    const frame = {
+      data: merged.pixels, width: merged.width, height: merged.height,
+      blackLevel: merged.blackLevel, whiteLevel: merged.whiteLevel,
+      cfa: merged.cfa, linear: merged.linear,
+      colorMatrix: merged.colorMatrix, whiteBalance: merged.whiteBalance,
+      whiteBalanceApplied: merged.whiteBalanceApplied,
+      orientation: merged.orientation, make: merged.make, model: merged.model, exif: merged.exif,
+    };
+    const img = await developBayer(frame); // full-res preview (bilinear demosaic)
+    const src = document.createElement('canvas');
+    src.width = img.width; src.height = img.height;
+    src.getContext('2d').putImageData(
+      new ImageData(img.rgba instanceof Uint8ClampedArray ? img.rgba : new Uint8ClampedArray(img.rgba), img.width, img.height), 0, 0);
+    mergedSourceCanvas = src;
+    layoutMergedCanvas();
+    mergedInfo.textContent = `${merged.downloadName} · ${merged.width}×${merged.height} · ${n} frames · full-res preview${merged.crop ? ` · crop ${merged.crop.x1 - merged.crop.x0}×${merged.crop.y1 - merged.crop.y0} of ${merged.crop.fullWidth}×${merged.crop.fullHeight} at (× ${merged.crop.x0}, y ${merged.crop.y0})` : ''}`;
+  } catch (err) {
+    console.error('merged preview development failed:', err);
+    mergedInfo.textContent = `${merged.downloadName} · ${merged.width}×${merged.height} · preview unavailable — the DNG itself is ready to download`;
+  }
+}
+
+function layoutMergedCanvas() {
+  const src = mergedSourceCanvas;
+  if (!src?.width) return;
+  const cw = mergedWrap.clientWidth - 24, ch = mergedWrap.clientHeight - 24;
+  if (!(cw > 0) || !(ch > 0)) return;
+  const fit = Math.min(cw / src.width, ch / src.height);
+  const cssW = Math.max(1, Math.round(src.width * fit * mergedZoom));
+  const cssH = Math.max(1, Math.round(src.height * fit * mergedZoom));
+  mergedCanvas.style.width = `${cssW}px`;
+  mergedCanvas.style.height = `${cssH}px`;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (cssW * cssH * dpr * dpr > 16_000_000) dpr = Math.sqrt(16_000_000 / (cssW * cssH));
+  mergedCanvas.width = Math.max(1, Math.round(cssW * dpr));
+  mergedCanvas.height = Math.max(1, Math.round(cssH * dpr));
+  const ctx = mergedCanvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(src, 0, 0, mergedCanvas.width, mergedCanvas.height);
+}
+
+document.getElementById('mergedZoomIn').addEventListener('click', () => { mergedZoom = Math.min(8, mergedZoom * 1.5); layoutMergedCanvas(); });
+document.getElementById('mergedZoomOut').addEventListener('click', () => { mergedZoom = Math.max(0.2, mergedZoom / 1.5); layoutMergedCanvas(); });
+document.getElementById('mergedZoomFit').addEventListener('click', () => { mergedZoom = 1; layoutMergedCanvas(); });
+mergedWrap.addEventListener('dblclick', () => { mergedZoom = 1; layoutMergedCanvas(); });
+mergedDownloadBtn.addEventListener('click', () => { if (lastDngBlob) downloadBlob(lastDngBlob, lastDngName); });
+document.getElementById('mergedReprocess').addEventListener('click', () => {
+  processBurst(null, { reuse: null, returnToInspector: false });
+});
+document.getElementById('mergedNewBurst').addEventListener('click', () => showPane('intro'));
+new ResizeObserver(() => layoutMergedCanvas()).observe(mergedWrap);
+// mouse drag-to-scroll (touch uses native overflow scrolling)
+let mergedPan = null;
+mergedWrap.addEventListener('pointerdown', (e) => {
+  if (e.pointerType !== 'mouse' || e.button !== 0) return;
+  mergedPan = { x: e.clientX, y: e.clientY, sl: mergedWrap.scrollLeft, st: mergedWrap.scrollTop };
+  mergedWrap.setPointerCapture?.(e.pointerId);
+});
+mergedWrap.addEventListener('pointermove', (e) => {
+  if (!mergedPan) return;
+  mergedWrap.scrollLeft = mergedPan.sl - (e.clientX - mergedPan.x);
+  mergedWrap.scrollTop = mergedPan.st - (e.clientY - mergedPan.y);
+});
+const endMergedPan = () => { mergedPan = null; };
+mergedWrap.addEventListener('pointerup', endMergedPan);
+mergedWrap.addEventListener('pointercancel', endMergedPan);
 
 // ---- the single bottom-right action button ----
 // One button for the whole merge/download flow, its label driven by comparing

@@ -1893,6 +1893,29 @@ export class InspectionSession {
    * LRU-bounded: full-res RGBA is ~100 MB per entry at 24 MP, so only the last three
    * views are kept; failed develops are dropped so the next render can retry.
    */
+  /** Drop the full-res developed-image caches (~100 MB per entry). Called
+   *  before a merge so the inspector's cached views don't compete with the
+   *  merge's GPU buffers for the tab's memory budget (iOS kills the tab
+   *  outright when the GPU process OOMs). Views re-develop lazily after. */
+  releaseImageCaches() {
+    this._developCache?.clear();
+    this._rgbCache?.clear();
+    // retained reference planes are lazily rebuilt on next use — freeing
+    // them before a merge returns their GPU memory to the pool
+    this._refL0?.buf.destroy(); this._refL0 = null;
+    if (this._spatialRef) { this._spatialRef.refBlurred?.buf.destroy(); this._spatialRef = null; }
+    if (this._freqRef) {
+      this._freqRef.refRGBA?.buf.destroy();
+      this._freqRef.rms?.buf.destroy();
+      this._freqRef = null;
+    }
+    if (this._srRef) {
+      for (const p of [this._srRef.refL0, this._srRef.refGrad, this._srRef.hess,
+                       this._srRef.refMeans, this._srRef.refVars]) p?.buf.destroy();
+      this._srRef = null;
+    }
+  }
+
   developSourceCached(key, makeFrame) {
     const hit = this._developCache.get(key);
     if (hit) {

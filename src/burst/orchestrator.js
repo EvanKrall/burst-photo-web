@@ -8,7 +8,7 @@
 // why every rule exists: CFA phase under float warps, pairwise-vs-global
 // normalization, multi-role frequency mismatch, closed-loop LKR trust).
 
-import { alignMergeSpatial } from '../pipeline.js';
+import { alignMergeSpatial, alignMergeSpatialStreaming } from '../pipeline.js';
 import { alignMergeFrequencyDomain } from '../merge_frequency.js';
 import { alignMergeSuperres } from '../merge_superres.js';
 import { alignMergeLkr } from '../merge_lkreloaded.js';
@@ -163,9 +163,11 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
           }),
         };
       }
-      result = plan.merge === 'spatial-pairwise'
-        ? await alignMergeSpatial(gpu, frames, opOpts, onProgress)
-        : await alignMergeFrequencyDomain(gpu, frames, opOpts, onProgress);
+      result = plan.merge === 'spatial-pairwise' && opts.frameLoader && plan.align === 'pyramid' && !opts.prealigned
+        ? await alignMergeSpatialStreaming(gpu, frames, opts.frameLoader, opOpts, onProgress)
+        : plan.merge === 'spatial-pairwise'
+          ? await alignMergeSpatial(gpu, frames, opOpts, onProgress)
+          : await alignMergeFrequencyDomain(gpu, frames, opOpts, onProgress);
       break;
     }
     case 'sr-gather': {

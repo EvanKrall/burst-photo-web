@@ -15,6 +15,15 @@ export async function initGPU() {
     if (max > 128 * 1024 * 1024) requiredLimits[key] = max;
   }
   const device = await adapter.requestDevice({ requiredLimits });
+  // Surface device loss / validation errors in the console (mirrored into
+  // the persisted on-screen log by main.js) — on iOS a lost device is often
+  // the last warning before Safari kills the tab for GPU OOM.
+  device.lost?.then((info) => {
+    console.error(`[gpu] device lost: ${info.message} (reason: ${info.reason})`);
+  });
+  device.addEventListener?.('uncapturederror', (e) => {
+    console.error(`[gpu] uncaptured error: ${e.error?.message ?? e.error}`);
+  });
   return { adapter, device };
 }
 

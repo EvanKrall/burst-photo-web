@@ -4485,13 +4485,28 @@ export class InspectorUI {
   // -------------------------------------------------------------- calibration
 
   async startCalibration() {
+    // Memory-constrained devices (iOS): calibration allocates full-frame
+    // planes on the session device and can by itself push the tab over
+    // the jetsam limit before any merge runs. Skip it — difference views
+    // fall back to per-frame scales, scores stay uncalibrated (existing
+    // pre-calibration behavior).
+    {
+      const ua = navigator.userAgent ?? '';
+      const iosLike = /iPhone|iPad|iPod/.test(ua)
+        || (ua.includes('Macintosh') && (navigator.maxTouchPoints ?? 0) > 1);
+      const maxBuf = this.session?.gpu?.device?.limits?.maxBufferSize ?? Infinity;
+      if (iosLike || maxBuf <= 1100 * 1024 * 1024) {
+        console.warn('[inspector] background calibration skipped on this device (memory)');
+        return;
+      }
+    }
     this.calibrating = true;
     try {
       await this.session.calibrate(({ frame, total }) => {
         if (this.aborted) return true; // cancel the pass (session is being disposed)
         if (frame % 5 === 0 || frame === total) {
           this.refreshScores(); // diff scores appear frame by frame
-          this.el.infoLine.textContent = `measuring shared scale… ${frame}/${total}`;
+          if (this.el.infoLine) this.el.infoLine.textContent = `measuring shared scale… ${frame}/${total}`;
           this.scheduleRender();
         }
         return false;

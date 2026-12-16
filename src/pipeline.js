@@ -52,6 +52,13 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   const { width: W, height: H } = frames[0];
   const { tileSize, searchDistance, noiseReduction } = options;
 
+  // Memory-constrained devices (iOS Safari kills the tab when the GPU
+  // process OOMs at ~600 MB of live full-frame planes): run the merge in
+  // horizontal strips instead (see alignMergeSpatialStriped below).
+  if (!options._stripInner && !options.blockRect && spatialStripWorthwhile(gpu, W, H, options)) {
+    return alignMergeSpatialStriped(gpu, frames, options, onProgress);
+  }
+
   // ---- port of align_merge_spatial_domain parameter derivation -------------
   const robustness = spatialRobustnessFromNR(noiseReduction);
 
@@ -71,9 +78,12 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
 
   // reference pyramid (port of build_pyramid; see note on buildPyramid below)
   const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, refBlackMean);
+  refPadded.buf.destroy(); // the pyramid holds its own pooled copies (as in the frequency/super-res pipelines) — freeing ~1 full-res plane matters on memory-tight devices
+  if (options._stripInner) console.warn('[spatial] strip: reference pyramid ready');
 
   // noise estimate + blurred reference (spatial trust reference state)
   const spatialRef = await buildSpatialRefState(gpu, refCropped, mosaic);
+  if (options._stripInner) console.warn('[spatial] strip: reference state ready');
   const { refBlurred, noiseSd } = spatialRef;
 
   // ---- comparison frames ----------------------------------------------------
@@ -118,11 +128,20 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
       });
     }
     const aligned = crop(gpu, alignedPadded, padX, padY, blkWide);
+    // compPadded/alignedPadded are dead once the warp/crop above produced the
+    // cropped aligned plane — free both now instead of carrying ~2 full-res
+    // planes through the weight computation (peak-memory matters on iOS,
+    // where Safari kills the tab when the GPU process OOMs).
+    compPadded.buf.destroy();
+    alignedPadded.buf.destroy();
+    if (options._stripInner) console.warn(`[spatial] strip: frame ${f} warped`);
     await device.queue.onSubmittedWorkDone();
     const tAligned = performance.now();
 
     // robust spatial merge (port of robust_merge): per-cell trust weight
+    if (options._stripInner) console.warn(`[spatial] strip: frame ${f} computing weights`);
     const { weight } = computeSpatialWeight(gpu, spatialRef, aligned, noiseReduction, blk);
+    if (options._stripInner) console.warn(`[spatial] strip: frame ${f} weights ready`);
 
     // user-painted robustness override: blend the computed weights toward
     // the painted values over the same cell window the weight was computed
@@ -145,8 +164,8 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
     const merged = addWeighted(gpu, refCropped, aligned, weightUp, blk);
     accumulate(gpu, outPlane, merged, nImages, blk);
 
-    // free per-frame intermediates
-    for (const b of [compPadded.buf, alignedPadded.buf, aligned.buf,
+    // free per-frame intermediates (compPadded/alignedPadded already freed above)
+    for (const b of [aligned.buf,
                      weight.buf, weightUp.buf, merged.buf]) {
       b.destroy();
     }
@@ -209,6 +228,12 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
   }
   u16Plane.buf.destroy();
   outPlane.buf.destroy();
+  // free the retained reference state (previously leaked until GC — matters
+  // when strips run back-to-back on memory-tight devices)
+  refBlack4.destroy();
+  refCropped.buf.destroy();
+  refBlurred.buf.destroy();
+  for (const level of refPyramid) level.buf.destroy();
 
   const timings = {
     prepareMs: tAlign - t0,
@@ -218,6 +243,204 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
     frames: frameTimings,
   };
   return { width: W, height: H, pixels, timings, noiseSd, robustness };
+}
+
+/** Whether this device/frame should use strip processing: iOS-class
+ *  devices (small adapter buffers / touch Macs) with large frames, where
+ *  the full-frame live set (~8 planes) exceeds the tab's GPU budget.
+ *  `options.stripMode` forces on/off (tests). */
+function spatialStripWorthwhile(gpu, W, H, options) {
+  if (options.stripMode === false) return false;
+  const core = options._stripCore ?? 512;
+  if (options.stripMode !== true) {
+    if (W * H < 4_000_000 || H <= core) return false;
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    const iosLike = /iPhone|iPad|iPod/.test(ua)
+      || (ua.includes('Macintosh') && (navigator.maxTouchPoints ?? 0) > 1);
+    const maxBuf = gpu?.device?.limits?.maxBufferSize ?? Infinity;
+    if (!iosLike && maxBuf > 1100 * 1024 * 1024) return false;
+  }
+  return true;
+}
+
+/** Strip-wise spatial merge: slice each frame into horizontal bands with
+ *  a halo, run the ordinary pipeline per band (alignment recomputed on
+ *  the band — interior tiles see identical context within the halo), and
+ *  composite the core rows. Peak GPU memory scales with band height
+ *  instead of frame height. Prealigned inspector grids and painted
+ *  robustness overrides are dropped on this path (they are full-frame
+ *  indexed); the scalar noise estimate is the core-row-weighted mean of
+ *  the per-strip estimates. */
+async function alignMergeSpatialStriped(gpu, frames, options, onProgress) {
+  const mosaic = frames[0].mosaic ?? 2;
+  const { width: W, height: H } = frames[0];
+  const roundTo = (v, m) => Math.max(m, Math.round(v / m) * m);
+  const CORE = roundTo(options._stripCore ?? 512, mosaic);
+  const HALO = roundTo(options._stripHalo ?? 256, mosaic);
+  if (options.prealigned || options.robustnessOverrides?.some(Boolean)) {
+    console.warn('[spatial] strip mode (memory-constrained device): alignment recomputed per strip; inspector grids and painted robustness overrides are not reused');
+  }
+  const pixels = new Uint16Array(W * H);
+  const timings = { prepareMs: 0, alignMergeMs: 0, finalizeMs: 0, totalMs: 0, frames: [] };
+  let noiseSdWeighted = 0;
+  let robustness = null;
+  const t0 = performance.now();
+  for (let y0 = 0; y0 < H; y0 += CORE) {
+    const coreH = Math.min(CORE, H - y0);
+    const srcY0 = Math.max(0, y0 - HALO);
+    const srcY1 = Math.min(H, y0 + coreH + HALO);
+    const stripFrames = frames.map((f) => ({
+      ...f,
+      height: srcY1 - srcY0,
+      data: f.data.slice(srcY0 * W, srcY1 * W),
+    }));
+    // breadcrumb (mirrored into the persisted log by main.js): if the tab
+    // dies mid-strip, the last line names the strip that was running
+    console.warn(`[spatial] strip rows ${srcY0}..${srcY1} (core ${y0}..${y0 + coreH} of ${H})`);
+    const res = await alignMergeSpatial(gpu, stripFrames, {
+      ...options,
+      _stripInner: true,
+      prealigned: null,
+      blockRect: null,
+      robustnessOverrides: null,
+    }, undefined);
+    const row0 = y0 - srcY0;
+    for (let y = 0; y < coreH; y++) {
+      pixels.set(res.pixels.subarray((row0 + y) * W, (row0 + y + 1) * W), (y0 + y) * W);
+    }
+    noiseSdWeighted += (res.noiseSd ?? 0) * coreH;
+    robustness ??= res.robustness;
+    timings.prepareMs += res.timings.prepareMs;
+    timings.alignMergeMs += res.timings.alignMergeMs;
+    timings.finalizeMs += res.timings.finalizeMs;
+    timings.frames.push(...res.timings.frames);
+    onProgress?.({ stage: 'align+merge', frame: frames.length, total: frames.length });
+    // let the GPU drain so destroyed strip buffers are reclaimed before the
+    // next strip allocates
+    await gpu.device.queue.onSubmittedWorkDone();
+  }
+  timings.totalMs = performance.now() - t0;
+  return { width: W, height: H, pixels, timings, noiseSd: noiseSdWeighted / H, robustness };
+}
+
+/** Streaming spatial merge for memory-constrained devices: frames are
+ *  decoded one at a time via `loadFrame(slot)` (slot 0 = reference,
+ *  retained by the caller of this function only for the reference),
+ *  processed strip-by-strip, and dropped. JS heap stays O(1 frame)
+ *  instead of O(burst); GPU peak stays strip-bounded. Per-strip
+ *  accumulators (totaling one full-frame plane) are retained across
+ *  frames; the reference pyramid/blurred state is rebuilt per strip
+ *  from the retained reference frame and freed immediately — cheaper
+ *  than retaining it. `metas` are the ordered frame records (slot 0 =
+ *  reference) and need only dims/black/white/mosaic, not pixel data. */
+export async function alignMergeSpatialStreaming(gpu, metas, loadFrame, options, onProgress) {
+  const mosaic = metas[0].mosaic ?? 2;
+  const W = metas[0].width, H = metas[0].height;
+  const nImages = metas.length;
+  const { tileSize, searchDistance, noiseReduction } = options;
+  const robustness = spatialRobustnessFromNR(noiseReduction);
+  const roundTo = (v, m) => Math.max(m, Math.round(v / m) * m);
+  const CORE = roundTo(options._stripCore ?? 512, mosaic);
+  const HALO = roundTo(options._stripHalo ?? 256, mosaic);
+  const refBlack = metas[0].blackLevel;
+  const refBlackMean = Math.max(0, refBlack.reduce((a, b) => a + b, 0) / refBlack.length);
+  const refBlack4 = gpu.storageFromData('stream-ref-black4', new Float32Array(refBlack));
+  const whiteLevel = metas[0].whiteLevel > 0 ? metas[0].whiteLevel : 65535;
+
+  const strips = [];
+  for (let y0 = 0; y0 < H; y0 += CORE) {
+    const coreH = Math.min(CORE, H - y0);
+    const srcY0 = Math.max(0, y0 - HALO);
+    const srcY1 = Math.min(H, y0 + coreH + HALO);
+    const stripH = srcY1 - srcY0;
+    strips.push({
+      y0, coreH, srcY0, srcY1, stripH,
+      setup: deriveAlignmentSetup(W, stripH, tileSize, searchDistance, mosaic),
+      out: new Plane(gpu.zeros('stream-out', W * stripH * 4), W, stripH),
+    });
+  }
+  const sliceFrame = (f, s) => ({
+    ...f, height: s.stripH, data: f.data.slice(s.srcY0 * W, s.srcY1 * W),
+  });
+  const pixels = new Uint16Array(W * H);
+  const timings = { prepareMs: 0, alignMergeMs: 0, alignMs: 0, finalizeMs: 0, totalMs: 0, frames: [] };
+  let noiseSdWeighted = 0;
+  const t0 = performance.now();
+  let refFrame = null;
+
+  for (let slot = 0; slot < nImages; slot++) {
+    const tf0 = performance.now();
+    const frame = await loadFrame(slot);
+    if (slot === 0) refFrame = frame;
+    const compBlackMean = Math.max(0, frame.blackLevel.reduce((a, b) => a + b, 0) / frame.blackLevel.length);
+    for (const strip of strips) {
+      const { setup, out } = strip;
+      const { downscaleFactorArray, searchDistArray, tileSizeArray, nLevels, padX, padY } = setup;
+      if (slot === 0) {
+        console.warn(`[spatial-stream] strip rows ${strip.srcY0}..${strip.srcY1} (core ${strip.y0}..${strip.y0 + strip.coreH} of ${H})`);
+      }
+      // reference state for this strip (rebuilt per frame, freed after)
+      const refPadded = await prepareFrame(gpu, sliceFrame(refFrame, strip), padX, padY);
+      const refCropped = crop(gpu, refPadded, padX, padY);
+      const spatialRef = await buildSpatialRefState(gpu, refCropped, mosaic);
+      if (slot === 0) {
+        noiseSdWeighted += (spatialRef.noiseSd ?? 0) * strip.coreH;
+        accumulate(gpu, out, refCropped, nImages);
+      } else {
+        const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, refBlackMean);
+        refPadded.buf.destroy();
+        let band = sliceFrame(frame, strip);
+        const compPadded = await prepareFrame(gpu, band, padX, padY);
+        band = null;
+        const alignedPadded = alignTexture(gpu, refPyramid, compPadded, {
+          nLevels, downscaleFactorArray, tileSizeArray, compBlackMean,
+        });
+        compPadded.buf.destroy();
+        const aligned = crop(gpu, alignedPadded, padX, padY);
+        alignedPadded.buf.destroy();
+        const { weight } = computeSpatialWeight(gpu, spatialRef, aligned, noiseReduction, null);
+        const weightUp = upsampleBilinear(gpu, weight, W, strip.stripH, null);
+        const merged = addWeighted(gpu, refCropped, aligned, weightUp, null);
+        accumulate(gpu, out, merged, nImages, null);
+        for (const b of [aligned.buf, weight.buf, weightUp.buf, merged.buf]) b.destroy();
+        for (const level of refPyramid) level.buf.destroy();
+      }
+      if (slot === 0) refPadded.buf.destroy();
+      refCropped.buf.destroy();
+      spatialRef.refBlurred.buf.destroy();
+      await gpu.device.queue.onSubmittedWorkDone();
+    }
+    const frameMs = performance.now() - tf0;
+    timings.frames.push({ frame: slot, totalMs: frameMs });
+    timings.alignMergeMs += frameMs;
+    onProgress?.({ stage: 'align+merge', frame: slot + 1, total: nImages });
+  }
+
+  // finalize strips: convert + read back core rows
+  const tFin = performance.now();
+  for (const strip of strips) {
+    const u16Plane = new Plane(gpu.zeros('stream-u16', W * strip.stripH * 4), W, strip.stripH);
+    gpu.dispatch('convert_to_u16',
+      [{ buffer: strip.out.buf }, { buffer: refBlack4 }, { buffer: u16Plane.buf },
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+         [W, strip.stripH, whiteLevel, 1, mosaic, ...blkParams(null, W, strip.stripH)]) }],
+      groups(W, strip.stripH));
+    const raw = await gpu.readBack(u16Plane.buf, W * strip.stripH * 4);
+    const u32 = new Uint32Array(raw);
+    const row0 = strip.y0 - strip.srcY0;
+    for (let y = 0; y < strip.coreH; y++) {
+      pixels.set(u32.subarray((row0 + y) * W, (row0 + y + 1) * W), (strip.y0 + y) * W);
+    }
+    u16Plane.buf.destroy();
+    strip.out.buf.destroy();
+  }
+  refBlack4.destroy();
+  refFrame = null;
+  timings.prepareMs = timings.alignMergeMs;
+  timings.alignMs = timings.alignMergeMs;
+  timings.finalizeMs = performance.now() - tFin;
+  timings.totalMs = performance.now() - t0;
+  return { width: W, height: H, pixels, timings, noiseSd: noiseSdWeighted / H, robustness };
 }
 
 // ---------------------------------------------------------------------------

@@ -32,6 +32,13 @@ export class GPUContext {
     this.device = device;
     this.module = null;
     this.pipelines = new Map(); // entryPoint -> GPUComputePipeline
+    this.liveBytes = 0;         // accounted live buffer bytes (makeBuffer)
+    this.liveBuffers = 0;
+  }
+
+  /** Approximate live GPU buffer memory allocated through makeBuffer. */
+  liveMemory() {
+    return `${(this.liveBytes / 1048576).toFixed(0)} MB in ${this.liveBuffers} buffers`;
   }
 
   setShaderModule(wgslSource) {
@@ -59,7 +66,21 @@ export class GPUContext {
   }
 
   makeBuffer(label, byteSize, usage) {
-    return this.device.createBuffer({ label, size: byteSize, usage });
+    const buf = this.device.createBuffer({ label, size: byteSize, usage });
+    this.liveBytes += byteSize;
+    this.liveBuffers += 1;
+    try {
+      const origDestroy = buf.destroy.bind(buf);
+      let dead = false;
+      buf.destroy = () => {
+        if (dead) return;
+        dead = true;
+        this.liveBytes -= byteSize;
+        this.liveBuffers -= 1;
+        origDestroy();
+      };
+    } catch { /* non-extensible buffer object: accounting unavailable */ }
+    return buf;
   }
 
   // Create a storage buffer initialized from a typed array (aligned copy).

@@ -184,6 +184,22 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
   if (options.frameLoader && !options.prealigned && !options._stripInner) {
     return alignMergeFrequencyDomainStriped(gpu, frames, options.frameLoader, options, onProgress);
   }
+  // Strip-inner bands batch their dispatches into shared command buffers
+  // (see GPUContext.setBatching): ~900 per-kernel submits per band grew
+  // iOS driver-side memory until jetsam despite accounted live buffers
+  // returning to zero between bands.
+  if (options._stripInner) {
+    gpu.setBatching(true);
+    try {
+      return await alignMergeFrequencyDomainImpl(gpu, frames, options, onProgress);
+    } finally {
+      gpu.setBatching(false);
+    }
+  }
+  return alignMergeFrequencyDomainImpl(gpu, frames, options, onProgress);
+}
+
+async function alignMergeFrequencyDomainImpl(gpu, frames, options, onProgress) {
   const t0 = performance.now();
   const { device } = gpu;
   const nImages = frames.length;
@@ -231,6 +247,7 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
       compPadded.buf.destroy();
       gridBuffers.set(f, { buf: grid.buf, w: grid.w, h: grid.h });
     }
+    gpu.flushBatch(); // no-op unless strip-inner batching is on; the drain must cover batched work
     await device.queue.onSubmittedWorkDone();
   }
   const tAlignEnd = performance.now();
@@ -313,7 +330,7 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
       // buffers backing enqueued work alive) before the next frame
       // allocates its own — the queue would otherwise accumulate a
       // second frame's working set on top of this one's.
-      if (options._stripInner) await device.queue.onSubmittedWorkDone();
+      if (options._stripInner) { gpu.flushBatch(); await device.queue.onSubmittedWorkDone(); }
     }
 
     // mild deconvolution, then back to the image domain
@@ -333,6 +350,7 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
     accumulate(gpu, finalPlane, cropped, 1); // the four iterations are simply summed
     cropped.buf.destroy();
 
+    gpu.flushBatch();
     await device.queue.onSubmittedWorkDone();
     iterationMs.push(performance.now() - tIter);
     onProgress?.({ stage: `merge ${iter + 1}/4`, frame: nImages - 1, total: nImages - 1 });

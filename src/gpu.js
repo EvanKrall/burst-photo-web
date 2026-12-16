@@ -34,6 +34,50 @@ export class GPUContext {
     this.pipelines = new Map(); // entryPoint -> GPUComputePipeline
     this.liveBytes = 0;         // accounted live buffer bytes (makeBuffer)
     this.liveBuffers = 0;
+    this._batching = false;     // setBatching(): record dispatches into one encoder
+    this._batch = null;         // {encoder, uniforms} while a batch is open
+  }
+
+  /**
+   * Batched dispatch mode (opt-in, used by strip-inner pipelines on
+   * memory-constrained devices): dispatches record into a shared command
+   * encoder and submit only at flush points (readbacks, buffer uploads/
+   * copies, explicit flushBatch(), or setBatching(false)) instead of one
+   * submit per kernel. iOS Safari/Metal retains driver-side resources per
+   * submitted command buffer; tens of thousands of per-kernel submits in
+   * a strip-bounded merge grew process memory until jetsam even with
+   * accounted live buffers back at zero between bands. Queue ordering is
+   * unchanged: flushes submit in program order before any dependent
+   * queue operation (copyBuffer/readBack/storageFromData auto-flush).
+   * Callers that drain via device.queue.onSubmittedWorkDone() must
+   * flushBatch() first so the await actually covers the batched work.
+   */
+  setBatching(on) {
+    this._batching = !!on;
+    if (this._batching) {
+      if (!this._batch) this._startBatch();
+    } else {
+      this._flushBatch();
+    }
+  }
+
+  flushBatch() {
+    this._flushBatch();
+  }
+
+  _startBatch() {
+    this._batch = { encoder: this.device.createCommandEncoder(), uniforms: [], deferred: [] };
+  }
+
+  _flushBatch() {
+    if (!this._batch) return;
+    const batch = this._batch;
+    this._batch = null;
+    this.device.queue.submit([batch.encoder.finish()]);
+    // Destroying after submit is legal: enqueued work keeps the memory alive.
+    for (const ub of batch.uniforms) ub.destroy();
+    for (const destroy of batch.deferred) destroy();
+    if (this._batching) this._startBatch();
   }
 
   /** Approximate live GPU buffer memory allocated through makeBuffer. */
@@ -77,7 +121,11 @@ export class GPUContext {
         dead = true;
         this.liveBytes -= byteSize;
         this.liveBuffers -= 1;
-        origDestroy();
+        // While batching, commands referencing this buffer may be recorded
+        // in the open batch but not yet submitted — defer the actual
+        // destruction until that batch submits (see _flushBatch).
+        if (this._batch) this._batch.deferred.push(origDestroy);
+        else origDestroy();
       };
     } catch { /* non-extensible buffer object: accounting unavailable */ }
     return buf;
@@ -85,6 +133,7 @@ export class GPUContext {
 
   // Create a storage buffer initialized from a typed array (aligned copy).
   storageFromData(label, typedArray) {
+    this._flushBatch(); // queue-order: prior batched work must precede this upload's readers
     const buf = this.makeBuffer(
       label,
       Math.max(16, aligned4(typedArray.byteLength)),
@@ -111,6 +160,7 @@ export class GPUContext {
   // GPU-side buffer copy (byteSize must be a multiple of 4) — e.g. seeding the merged
   // frequency-domain accumulator with the reference spectrum.
   copyBuffer(label, src, byteSize) {
+    this._flushBatch(); // the copy reads src: batched producers must land first
     const dst = this.makeBuffer(
       label,
       byteSize,
@@ -130,6 +180,7 @@ export class GPUContext {
    * @param {[number, number, number]} groups workgroup count
    */
   dispatch(entryPoint, resources, groups) {
+    if (this._batching && !this._batch) this._startBatch();
     const tempUniforms = [];
     const entries = resources.map((r, i) => {
       let buf = r.buffer;
@@ -145,19 +196,26 @@ export class GPUContext {
       return { binding: i, resource: { buffer: buf } };
     });
     const bindGroup = this.device.createBindGroup({ layout: this.pipeline(entryPoint).getBindGroupLayout(0), entries });
-    const encoder = this.device.createCommandEncoder({ label: `dispatch:${entryPoint}` });
+    const batched = !!this._batch;
+    const encoder = batched ? this._batch.encoder : this.device.createCommandEncoder({ label: `dispatch:${entryPoint}` });
     const pass = encoder.beginComputePass({ label: entryPoint });
     pass.setPipeline(this.pipeline(entryPoint));
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(groups[0], groups[1] || 1, groups[2] || 1);
     pass.end();
-    this.device.queue.submit([encoder.finish()]);
-    // Destroying after submit is legal: enqueued work keeps the memory alive.
-    for (const ub of tempUniforms) ub.destroy();
+    if (batched) {
+      // Uniform buffers stay alive until the batch submits (see _flushBatch).
+      this._batch.uniforms.push(...tempUniforms);
+    } else {
+      this.device.queue.submit([encoder.finish()]);
+      // Destroying after submit is legal: enqueued work keeps the memory alive.
+      for (const ub of tempUniforms) ub.destroy();
+    }
   }
 
   // Copy a storage buffer's contents to a freshly mapped staging buffer.
   async readBack(buffer, byteSize) {
+    this._flushBatch(); // the copy must land after all batched producers
     const staging = this.device.createBuffer({
       label: 'staging-readback',
       size: Math.max(16, aligned4(byteSize)),
@@ -179,6 +237,7 @@ export class GPUContext {
    * bytes (row-major, no padding).
    */
   async readBackRect(buffer, { srcW, srcX, srcY, w, h, elemBytes = 4 }) {
+    this._flushBatch();
     const rowBytes = w * elemBytes;
     const staging = this.device.createBuffer({
       label: 'staging-readback-rect',

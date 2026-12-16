@@ -557,6 +557,26 @@ try {
           freqOk: !!rSt.freq && rSt.freq.canvasW % 16 === 0,
           rangedLoads,
         };
+
+        // OPFS streamed output (SR precedent): same striped merge with
+        // outDir — pixels stay on disk, bytes identical to the resident
+        // run, and writeDNGFromOpfs assembles a Bayer DNG from the file
+        const dir = await navigator.storage.getDirectory();
+        const framesOp = [mkFrame(), mkFrame(2, 1)];
+        const rOp = await alignMergeFrequencyDomain(gpu, framesOp,
+          { ...opts, _stripCore: 32, _stripHalo: 16, outDir: dir, frameLoader: async (slot) => framesOp[slot] }, null);
+        const opPx = new Uint16Array(await rOp.outputFile.arrayBuffer());
+        let mism = 0;
+        for (let i = 0; i < rSt.pixels.length; i++) if (opPx[i] !== rSt.pixels[i]) mism++;
+        const { writeDNGFromOpfs } = await import('/src/dng_writer.js');
+        const blob = await writeDNGFromOpfs(rOp.outputFile, {
+          width: W, height: H, blackLevel: BLACK, whiteLevel: WHITE, linear: false,
+          cfa: [0, 1, 1, 2], colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622],
+          whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'TestCam', model: 'PoC-1',
+        }, { compression: 'none' });
+        const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+        t10.striped.opfs = { pixelsNull: rOp.pixels === null, size: rOp.outputFile?.size, mismatches: mism };
+        t10.striped.streamedDng = { size: blob.size, magic: head[0] };
       }
     }
 
@@ -2101,7 +2121,9 @@ try {
       && out.t10.striped.mean < out.t10.striped.unalignedMean * 0.5
       && out.t10.striped.seamMean < 2 * out.t10.striped.mean + 1
       && out.t10.striped.timingsOk && out.t10.striped.freqOk
-      && out.t10.striped.rangedLoads === 4, // 2 bands × 2 slots, all ranged
+      && out.t10.striped.rangedLoads === 4 // 2 bands × 2 slots, all ranged
+      && out.t10.striped.opfs.pixelsNull && out.t10.striped.opfs.size === 64 * 64 * 2 && out.t10.striped.opfs.mismatches === 0
+      && out.t10.striped.streamedDng.size > 4096 && out.t10.striped.streamedDng.magic === 73, // 'I' of TIFF 'II'
       JSON.stringify(out.t10.striped));
     console.log('T10 details:', JSON.stringify(out.t10, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
 

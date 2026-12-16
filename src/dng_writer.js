@@ -204,9 +204,13 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
   return buildDng(pixels, meta, thumb, { compression: rawCompression, predictor, restartRows, profile, rawStream });
 }
 
-/** Streamed thumbnail development for writeDNGFromOpfs: box-pool linear RGB
- *  rows straight from the row source (never materializing the full image),
- *  then run the same flashraw develop chain as developThumbnail. */
+/** Streamed thumbnail development for writeDNGFromOpfs: box-pool rows
+ *  straight from the row source (never materializing the full image),
+ *  then run the same flashraw develop chain as developThumbnail.
+ *  Linear RGB pools triplets; Bayer pools same-CFA sites only (the
+ *  poolBayer contract: output (bx,by) averages block sites whose
+ *  global col/row mod mosaic equal bx/by mod mosaic — factor is a
+ *  mosaic multiple, so in-block offsets carry the global phase). */
 async function developThumbnailFromRows(readRows, meta, profile = null) {
   const mosaic = Array.isArray(meta.cfa) && Number.isInteger(Math.sqrt(meta.cfa.length))
     ? Math.sqrt(meta.cfa.length) : 2;
@@ -215,7 +219,8 @@ async function developThumbnailFromRows(readRows, meta, profile = null) {
   const factor = f + ((mosaic - (f % mosaic)) % mosaic);
   const sw = Math.max(2, Math.floor(meta.width / factor));
   const sh = Math.max(2, Math.floor(meta.height / factor));
-  const small = new Uint16Array(sw * sh * 3);
+  const linear = meta.linear === true;
+  const small = new Uint16Array(sw * sh * (linear ? 3 : 1));
   await timedAsync(profile, 'thumbnail.pool', async () => {
     for (let by = 0; by < sh; by++) {
       const ry0 = by * factor;
@@ -225,18 +230,31 @@ async function developThumbnailFromRows(readRows, meta, profile = null) {
       for (let bx = 0; bx < sw; bx++) {
         const rx0 = bx * factor;
         const cols = Math.min(factor, meta.width - rx0);
-        let r = 0, g = 0, b = 0;
-        for (let dy = 0; dy < rowCount; dy++) {
-          let i = (dy * meta.width + rx0) * 3;
-          for (let dx = 0; dx < cols; dx++, i += 3) {
-            r += rows[i]; g += rows[i + 1]; b += rows[i + 2];
+        if (linear) {
+          let r = 0, g = 0, b = 0;
+          for (let dy = 0; dy < rowCount; dy++) {
+            let i = (dy * meta.width + rx0) * 3;
+            for (let dx = 0; dx < cols; dx++, i += 3) {
+              r += rows[i]; g += rows[i + 1]; b += rows[i + 2];
+            }
           }
+          const n = rowCount * cols;
+          const o = (by * sw + bx) * 3;
+          small[o] = Math.round(r / n);
+          small[o + 1] = Math.round(g / n);
+          small[o + 2] = Math.round(b / n);
+        } else {
+          let sum = 0, n = 0;
+          for (let dy = 0; dy < rowCount; dy++) {
+            if ((ry0 + dy) % mosaic !== by % mosaic) continue;
+            const base = dy * meta.width + rx0;
+            for (let dx = 0; dx < cols; dx++) {
+              if ((rx0 + dx) % mosaic !== bx % mosaic) continue;
+              sum += rows[base + dx]; n++;
+            }
+          }
+          small[by * sw + bx] = n ? Math.round(sum / n) : 0;
         }
-        const n = rowCount * cols;
-        const o = (by * sw + bx) * 3;
-        small[o] = Math.round(r / n);
-        small[o + 1] = Math.round(g / n);
-        small[o + 2] = Math.round(b / n);
       }
     }
   });
@@ -264,8 +282,8 @@ async function timedAsync(profile, key, fn) {
  * OPFS) instead of a resident Uint16Array: rows are read on demand for the
  * thumbnail pool and the LJPEG encode (written band-by-band to a temp OPFS
  * file), and the returned Blob is [header, rawFile] — no full-image or
- * full-file buffer is ever allocated. Linear RGB only (the SR streaming
- * path); Bayer falls back to a placeholder thumbnail.
+ * full-file buffer is ever allocated. Used by the SR streaming path
+ * (linear RGB) and the frequency striped path (Bayer mosaic).
  *
  * @param {File|Blob} file  interleaved 16-bit samples, row-major
  * @param {object} meta     same shape as writeDNG's meta
@@ -308,9 +326,8 @@ export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predi
 
   let thumb = ONE_PIXEL_THUMB;
   try {
-    thumb = thumbnail === false ? ONE_PIXEL_THUMB : linear
-      ? await developThumbnailFromRows(readRows, meta2, profile)
-      : ONE_PIXEL_THUMB;
+    thumb = thumbnail === false ? ONE_PIXEL_THUMB
+      : await developThumbnailFromRows(readRows, meta2, profile);
   } catch (err) {
     console.warn(`[dng_writer] streamed thumbnail failed (${err.message}) — embedding a placeholder`);
   }

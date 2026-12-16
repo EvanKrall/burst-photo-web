@@ -382,7 +382,9 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
  *  overrides are not reused. Core boundaries and halos snap to
  *  lcm(2·TILE_MERGE, mosaic) so band slices keep both the global CFA
  *  phase and (via _freqGlobal) the global merge-tile phase; only the
- *  LAST band may end mid-period (at H). `metas` need only
+ *  LAST band may end mid-period (at H). With `options.outDir` the
+ *  output is streamed to OPFS (freq-out.bin) instead of a resident
+ *  pixels array, as in the SR striped path. `metas` need only
  *  dims/black/white/mosaic. */
 export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, options, onProgress) {
   const mosaic = metas[0].mosaic ?? 2;
@@ -395,12 +397,20 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
   })();
   const roundTo = (v, m) => Math.max(m, Math.round(v / m) * m);
   const roundUpTo = (v, m) => Math.max(m, Math.ceil(v / m) * m);
-  // 256-row cores (768-row bands with halo): the FT planes are ~8 B/px
-  // and three of them stay live per iteration, so bands stay smaller
-  // than the spatial/SR precedents (512) — iOS jetsam'd a 512 core at
-  // 6064×4040 in the first band.
-  const CORE = roundTo(options._stripCore ?? 256, period);
-  const HALO = roundUpTo(options._stripHalo ?? 256, period);
+  // Band sizing follows SR's strip budget, not a fixed row count: cap
+  // the BAND PIXELS (core + both halos) at ~3 MP — at 6064 wide that's
+  // ~480 band rows (the 512-row first band survived on iOS; the first
+  // 768-row interior band at a fixed 256 core + 256 halo jetsam'd in
+  // merge iteration 1). The FT planes are ~8 B/px with three live per
+  // iteration, on top of the retained JS band slices, so band AREA —
+  // not height — is the budgeted quantity. Halo covers the alignment
+  // search window (level-0 tile + ±2-tile search, scaled by the
+  // searchDistance setting), floored at 192 rows.
+  const HALO = roundUpTo(options._stripHalo ?? Math.max(192, 2 * (options.searchDistance ?? 64) + 64), period);
+  const CORE = options._stripCore != null
+    ? roundTo(options._stripCore, period)
+    : Math.min(roundTo(256, period),
+        Math.max(period, Math.floor(((options._stripTargetPx ?? 3_000_000) / W - 2 * HALO) / period) * period));
   if (options.prealigned || options.robustnessOverrides?.some(Boolean)) {
     console.warn('[freq-stream] strip mode (memory-constrained device): alignment recomputed per strip; inspector grids and painted robustness overrides are not reused');
   }
@@ -408,7 +418,20 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
   // _freqGlobal branch in alignMergeFrequencyDomain).
   const freqGlobal = deriveFrequencySetup(W, H,
     deriveAlignmentSetup(W, H, options.tileSize, options.searchDistance, mosaic));
-  const pixels = new Uint16Array(W * H);
+  // Streamed output (SR precedent): with options.outDir (an OPFS
+  // directory), core rows are appended to freq-out.bin per band instead
+  // of compositing into a resident full-frame Uint16Array (~49 MB at
+  // 24 MP held for the whole merge, on top of which main.js would also
+  // develop and discard a full-res preview). The caller writes the DNG
+  // from the file (writeDNGFromOpfs); pixels stays null.
+  let outWritable = null, outHandle = null;
+  if (options.outDir) {
+    try {
+      outHandle = await options.outDir.getFileHandle('freq-out.bin', { create: true });
+      outWritable = await outHandle.createWritable();
+    } catch { outWritable = null; outHandle = null; }
+  }
+  const pixels = outWritable ? null : new Uint16Array(W * H);
   const timings = { prepareMs: 0, alignMs: 0, mergeMs: 0, finalizeMs: 0, totalMs: 0, iterationsMs: [0, 0, 0, 0], frames: [] };
   let first = null;
   const t0 = performance.now();
@@ -470,7 +493,15 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
     }, bandProgress);
     first ??= res;
     const row0 = y0 - srcY0;
-    pixels.set(res.pixels.subarray(row0 * W, (row0 + coreH) * W), y0 * W);
+    if (outWritable) {
+      // exact-length copy: Safari's OPFS write() ignores TypedArray view
+      // bounds (writes from the underlying buffer), which would scramble
+      // strip placement in the output file (SR precedent)
+      const start = row0 * W * 2;
+      await outWritable.write(res.pixels.buffer.slice(start, start + coreH * W * 2));
+    } else {
+      pixels.set(res.pixels.subarray(row0 * W, (row0 + coreH) * W), y0 * W);
+    }
     timings.alignMs += res.timings.alignMs;
     timings.mergeMs += res.timings.mergeMs;
     timings.finalizeMs += res.timings.finalizeMs;
@@ -484,13 +515,27 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
     bandFrames.length = 0;
     await gpu.device.queue.onSubmittedWorkDone();
     console.warn(`[freq-stream] strip done; gpu live: ${gpu.liveMemory?.() ?? 'n/a'}`);
+    // Macrotask yield between bands: lets JSC GC / the compositor run
+    // before the next band allocates its working set (iOS GC timing is
+    // lazy; back-to-back bands otherwise stack heap high-water marks).
+    await new Promise((r) => setTimeout(r, 0));
   }
   timings.totalMs = performance.now() - t0;
+  let outputFile = null;
+  if (outWritable) {
+    await outWritable.close();
+    outputFile = await outHandle.getFile();
+    const expectBytes = W * H * 2;
+    if (outputFile.size !== expectBytes) {
+      console.warn(`[freq-stream] output size mismatch: ${outputFile.size} bytes, expected ${expectBytes}`);
+    }
+  }
   return {
     ...first,
     width: W,
     height: H,
     pixels,
+    outputFile,
     timings,
     freq: freqGlobal,
   };

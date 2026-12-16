@@ -1162,7 +1162,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
       }
     : null;
 
-  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, ...(edgeMap ? { edgeMap } : {}), ...(frameLoader ? { frameLoader } : {}), ...(wantStreaming && frameCacheDir && plan.merge === 'sr-gather' ? { outDir: frameCacheDir } : {}) }, (p) => {
+  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, ...(edgeMap ? { edgeMap } : {}), ...(frameLoader ? { frameLoader } : {}), ...(wantStreaming && frameCacheDir && (plan.merge === 'sr-gather' || plan.merge === 'freq-wiener') ? { outDir: frameCacheDir } : {}) }, (p) => {
     if (quiet) return;
     const inner = p.total > 1 ? p.frame / p.total : 1;
     setProgress(stageProgress('alignMerge', inner), `${p.stage} ${p.frame}/${p.total}`);

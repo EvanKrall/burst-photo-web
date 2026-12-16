@@ -515,12 +515,19 @@
         <label style="flex-direction:row; align-items:center;" title="Save the merged DNG to your Downloads folder as soon as the merge finishes. Your browser may ask permission for automatic downloads.">Auto-download when done
           <input type="checkbox" id="autoDownload" checked style="accent-color:#4a9eff;">
         </label>
-        <label style="flex-direction:row; align-items:center;" title="How linear RGB DNGs (super-resolution / LK-Reloaded output) store their raw data. Uncompressed has the best compatibility — every DNG reader handles it, at full size. Lossless (JPEG) has good compatibility — Adobe, darktable, LibRaw — but less good compression (typically ~half). Lossless (JPEG XL) is bit-exact too and usually smaller still; Lossy (JPEG XL) is the smallest — typically 5–15% of the raw bytes at a very slight image penalty (max error ≲1% of the white level). Both JPEG XL options need a DNG 1.7 reader: Adobe and LibRaw decode them, darktable does not. Applies to linear RGB DNGs only; Bayer DNGs are always uncompressed. Compressed options take some extra encoding time.">DNG compression
+        <label style="flex-direction:row; align-items:center;" title="How linear RGB DNGs (super-resolution / LK-Reloaded output) store their raw data. Uncompressed has the best compatibility — every DNG reader handles it, at full size. Lossless (JPEG) has good compatibility — Adobe, darktable, LibRaw — but less good compression (typically ~half). Lossless (JPEG XL) is bit-exact too and usually smaller still; Lossy (JPEG XL) is the smallest — typically 5–15% of the raw bytes at a very slight image penalty (max error ≲1% of the white level). Both JPEG XL options need a DNG 1.7 reader: Adobe and LibRaw decode them, darktable does not. Applies to linear RGB DNGs only; Bayer DNGs are always uncompressed. Compressed options take some extra encoding time; the lossy mode shows a JPEG XL quality select below.">DNG compression
           <select id="dngCompression">
             <option value="none">Uncompressed</option>
             <option value="ljpeg" selected>Lossless (JPEG)</option>
             <option value="jxl-lossless">Lossless (JPEG XL)</option>
             <option value="jxl">Lossy (JPEG XL)</option>
+          </select>
+        </label>
+        <label id="jxlQualityRow" hidden style="flex-direction:row; align-items:center; padding-left:20px;" title="Quality of the lossy JPEG XL encoding — a multiplier on the butteraugli distance that the calibration scales with the camera's white level. Standard is the calibrated default (max error ≲1% of white at the smallest size); High halves the distance and Maximum quarters it, trading file size (typically 1.2–4× Standard) for smaller error. The presets differ mainly on 14–16-bit cameras — on 10–12-bit the Standard distance already sits near the encoder's noise floor, so the higher presets change little there and cost little.">JPEG XL quality
+          <select id="jxlQuality">
+            <option value="1" selected>Standard</option>
+            <option value="0.5">High</option>
+            <option value="0.25">Maximum</option>
           </select>
         </label>
         <label style="flex-direction:row; align-items:center;" title="Segment the subject at the autofocus point with SlimSAM (in-browser, ~14 MB model downloaded once from Hugging Face and cached): the mask becomes the default subject area (diff/align scores run inside it) and the reference selection uses it — “Sharpest frame” ranks sharpness over patches inside the mask instead of a fixed AF box, “Best alignment (trial)” crops the trial to the mask's bounding box. Falls back to the AF box if segmentation is unavailable. Runs whenever this is checked and the frame carries an AF area/point, independent of the reference mode.">Segment subject (SlimSAM)

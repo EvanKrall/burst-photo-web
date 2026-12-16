@@ -49,13 +49,24 @@ export const JXL_TILE = 1024;
 
 // Compression settings for the "lossy" option. Effort 5 measures identical
 // error/size to effort 7 on merged-like content at roughly half the time;
-// distance scales with the white level (see the module comment).
+// distance scales with the white level (see the module comment), and the
+// quality presets in the UI are multipliers on that distance
+// (jxlDistanceForWhite's quality argument: 1 = calibrated Standard, 0.5 =
+// High, 0.25 = Maximum — measured in test/jxl.mjs: halving the distance
+// buys meaningfully smaller error mainly at 14–16-bit white levels, where
+// the absolute distance is larger; at 10–12-bit the Standard distance
+// already sits near the encoder's noise-rejection floor).
 export const JXL_EFFORT = 5;
 
-/** Butteraugli distance for a given raw white level (clamped 10–16 bit). */
-export function jxlDistanceForWhite(whiteLevel) {
+/**
+ * Butteraugli distance for a raw white level (clamped 10–16 bit) at a
+ * quality multiplier: 1 = the calibrated Standard preset, 0.5 = High, 0.25 =
+ * Maximum. The clamp applies first, so the presets scale whatever the
+ * white-level calibration produced.
+ */
+export function jxlDistanceForWhite(whiteLevel, quality = 1) {
   const white = Number.isFinite(whiteLevel) && whiteLevel > 0 ? whiteLevel : 65535;
-  return Math.min(0.12, Math.max(0.003, 0.2 * white / 65535));
+  return Math.min(0.12, Math.max(0.003, 0.2 * white / 65535)) * quality;
 }
 
 /** Tile grid (row-major) covering width×height with JXL_TILE tiles. */

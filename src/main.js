@@ -1481,7 +1481,9 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     // stamp the effective write-time compression so the action-button dirty
     // check notices a later toggle (only meaningful for linear output)
     const compression = payload.linear ? linearCompression() : 'none';
+    const jxlQuality = compression === 'jxl' ? jxlQualitySetting() : null;
     payload.mergeContext.compression = compression;
+    payload.mergeContext.jxlQuality = jxlQuality;
     payload.mergeContext.linear = !!payload.linear;
     lastMergeContext = payload.mergeContext;
 
@@ -1512,17 +1514,17 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
       const rawTempHandle = frameCacheDir
         ? await frameCacheDir.getFileHandle('sr-raw.bin', { create: true })
         : null;
-      blob = await writeDNGFromOpfs(payload.outputFile, dngMeta, { compression, rawTempHandle });
+      blob = await writeDNGFromOpfs(payload.outputFile, dngMeta, { compression, jxlQuality, rawTempHandle });
       dngSize = blob.size;
     } else {
-      dngBytes = await writeDNG(payload.pixels, dngMeta, { compression });
+      dngBytes = await writeDNG(payload.pixels, dngMeta, { compression, jxlQuality });
       dngSize = dngBytes.length;
       blob = new Blob([dngBytes], { type: 'image/x-adobe-dng' });
     }
     recordTiming('dng', (performance.now() - tDng) / mpScaleOf((payload.width * payload.height) / 1e6));
     const rawMB = (((payload.pixels ? payload.pixels.length : payload.width * payload.height * (payload.linear ? 3 : 1))) * 2 / 1e6).toFixed(1);
     const compressionLabel = compression === 'ljpeg' ? `, LJPEG-compressed from ${rawMB} MB raw`
-      : compression === 'jxl' ? `, JPEG XL-compressed (lossy) from ${rawMB} MB raw`
+      : compression === 'jxl' ? `, JPEG XL-compressed (lossy, ${jxlQualityLabel(jxlQuality)} quality) from ${rawMB} MB raw`
       : compression === 'jxl-lossless' ? `, JPEG XL-compressed (lossless) from ${rawMB} MB raw`
       : ', uncompressed';
     const compressionDetail = payload.linear ? ` — linear RGB (pre-demosaicked, PhotometricInterpretation 34892, ${compression === 'ljpeg' ? 'lossless-JPEG' : compression === 'jxl' ? 'lossy JPEG XL' : compression === 'jxl-lossless' ? 'lossless JPEG XL' : 'uncompressed'} raw)` : '';
@@ -1703,6 +1705,22 @@ function linearCompression() {
   return v === 'none' || v === 'jxl' || v === 'jxl-lossless' ? v : 'ljpeg'; // tolerate stale/unknown saved values
 }
 
+/** Lossy JPEG XL distance multiplier from the quality select (1 = Standard,
+ *  0.5 = High, 0.25 = Maximum; the values are the multipliers themselves). */
+function jxlQualitySetting() {
+  const v = parseFloat(document.getElementById('jxlQuality')?.value);
+  return Number.isFinite(v) && v > 0 && v <= 25 ? v : 1;
+}
+
+const JXL_QUALITY_LABELS = new Map([[1, 'standard'], [0.5, 'high'], [0.25, 'maximum']]);
+const jxlQualityLabel = (q) => JXL_QUALITY_LABELS.get(q) ?? `distance ×${q}`;
+
+/** The JPEG XL quality select applies to the lossy mode only. */
+function updateJxlQualityVisibility() {
+  const row = document.getElementById('jxlQualityRow');
+  if (row) row.hidden = dngCompression?.value !== 'jxl';
+}
+
 function currentSettingsSnapshot() {
   const algo = algorithmSetting();
   return {
@@ -1713,6 +1731,7 @@ function currentSettingsSnapshot() {
     searchDistance: Number(document.getElementById('searchDistance').value),
     dctPrior: document.getElementById('lkrPrior').checked,
     compression: linearCompression(),
+    jxlQuality: linearCompression() === 'jxl' ? jxlQualitySetting() : null,
     plan: (() => { const pl = planForCurrentSelectionOrNull(); return pl ? JSON.stringify([pl.align, pl.trust, pl.merge, pl.zoom]) : null; })(),
     robustness: robustnessStamp(),
   };
@@ -1728,7 +1747,9 @@ function mergedSettingsMismatch() {
   if (ctx.tileSize !== undefined && ctx.tileSize !== cur.tileSize) return true;
   if (ctx.searchDistance !== undefined && ctx.searchDistance !== cur.searchDistance) return true;
   if (ctx.algorithm === 'lkr' && ctx.dctPrior !== undefined && ctx.dctPrior !== cur.dctPrior) return true;
-  if (ctx.linear && ctx.compression !== undefined && ctx.compression !== cur.compression) return true; // linear-DNG compression toggled since the merge (Bayer output is always uncompressed)
+  if (ctx.linear && ctx.compression !== undefined
+    && (ctx.compression !== cur.compression
+      || (ctx.compression === 'jxl' && (ctx.jxlQuality ?? 1) !== (cur.jxlQuality ?? 1)))) return true; // linear-DNG compression or JPEG XL quality toggled since the merge (Bayer output is always uncompressed)
   if (ctx.plan && cur.plan && JSON.stringify([ctx.plan.align, ctx.plan.trust, ctx.plan.merge, ctx.plan.zoom]) !== cur.plan) return true;
   if (ctx.robustness !== undefined && ctx.robustness !== cur.robustness) return true; // painted overrides changed since the merge
   return false;
@@ -1855,7 +1876,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior'];
 
 function loadSettings() {
   let saved;
@@ -1911,6 +1932,7 @@ function updateLkrPriorVisibility() {
 
 loadSettings();
 updateLkrPriorVisibility(); // in case a saved LK-Reloaded algorithm was restored
+updateJxlQualityVisibility(); // in case a saved Lossy compression was restored
 for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm', 'planAlign', 'planTrust', 'planMerge', 'planZoom']) {
   document.getElementById(id)?.addEventListener('change', () => {
     saveSettings();
@@ -1955,6 +1977,12 @@ document.getElementById('lkrPrior')?.addEventListener('change', () => {
 // refresh the button, so changing it after a linear merge flips Download ->
 // Re-process burst instead of silently re-downloading the old blob.
 document.getElementById('dngCompression')?.addEventListener('change', () => {
+  updateJxlQualityVisibility();
+  saveSettings();
+  updateActionButton();
+});
+// Lossy JPEG XL quality: same deal — bytes-only change, stale-marks a lossy merge.
+document.getElementById('jxlQuality')?.addEventListener('change', () => {
   saveSettings();
   updateActionButton();
 });

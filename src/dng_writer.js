@@ -130,7 +130,7 @@ function timed(profile, name, fn) {
   return r;
 }
 
-export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression = 'auto', predictor, restartRows, profile = null, workers = 0 } = {}) {
+export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression = 'auto', predictor, restartRows, profile = null, workers = 0, jxlQuality = 1 } = {}) {
   // 'auto': lossless JPEG for linear RGB output (the big pre-demosaicked
   // downloads), uncompressed phone-DNG style Bayer otherwise.
   const rawCompression = compression === 'auto'
@@ -198,13 +198,17 @@ export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression =
   }
   let jxlResult = null;
   if (rawCompression === 'jxl' || rawCompression === 'jxl-lossless') {
+    const lossless = rawCompression === 'jxl-lossless';
+    if (!lossless && !(Number.isFinite(jxlQuality) && jxlQuality > 0 && jxlQuality <= 25)) {
+      throw new Error(`writeDNG: jxlQuality must be a distance multiplier in (0, 25], got ${jxlQuality}`);
+    }
     const t = profile ? performance.now() : 0;
     const encode = encodeJxlTilesParallel(pixels, {
       width: meta.width,
       height: meta.height,
       components: 3,
-      lossless: rawCompression === 'jxl-lossless',
-      distance: jxlDistanceForWhite(meta.whiteLevel),
+      lossless,
+      distance: lossless ? 0 : jxlDistanceForWhite(meta.whiteLevel, jxlQuality),
       profile,
       workers,
     });
@@ -337,7 +341,7 @@ async function timedAsync(profile, key, fn) {
  *   stream temp file (required when compressing or baking black level).
  * @returns {Promise<Blob>} the complete DNG
  */
-export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predictor, restartRows, profile = null, rawTempHandle = null, thumbnail = true } = {}) {
+export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predictor, restartRows, profile = null, rawTempHandle = null, thumbnail = true, jxlQuality = 1 } = {}) {
   const linear = meta.linear === true;
   const components = linear ? 3 : 1;
   const rawCompression = compression === 'auto'
@@ -403,13 +407,17 @@ export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predi
     // one tile-row of pixels is resident at a time; tiles stream to the temp
     // file in row-major order as they are encoded, so the tile offsets the
     // header records (cumulative sums of the tile byte counts) match the file
+    const lossless = rawCompression === 'jxl-lossless';
+    if (!lossless && !(Number.isFinite(jxlQuality) && jxlQuality > 0 && jxlQuality <= 25)) {
+      throw new Error(`writeDNGFromOpfs: jxlQuality must be a distance multiplier in (0, 25], got ${jxlQuality}`);
+    }
     if (!rawTempHandle) throw new Error('writeDNGFromOpfs: jxl compression needs a rawTempHandle (OPFS temp file)');
     const writable = await rawTempHandle.createWritable();
     try {
       const encoded = await encodeJxlTilesStreamed(readRows, {
         width: meta.width, height: meta.height, components,
-        lossless: rawCompression === 'jxl-lossless',
-        distance: jxlDistanceForWhite(meta2.whiteLevel),
+        lossless,
+        distance: lossless ? 0 : jxlDistanceForWhite(meta2.whiteLevel, jxlQuality),
         profile,
       }, async (bytes) => { await writable.write(bytes); });
       jxlTiles = encoded.tiles;

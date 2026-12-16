@@ -248,6 +248,43 @@ await roundtrip('full-range image (white 65535)', (() => {
   }
 }
 
+// ---- lossy quality presets: multipliers on the white-level-scaled distance.
+// Differentiation is measured at white=16383, where the absolute distance is
+// large enough for the encoder to respond; at 10–12-bit white levels all
+// presets sit near the noise floor (measured: size/error move ≤10%). ----
+{
+  check('quality multiplies the calibrated distance',
+    jxlDistanceForWhite(4095, 0.5) === jxlDistanceForWhite(4095) / 2
+      && jxlDistanceForWhite(4095, 0.25) === jxlDistanceForWhite(4095) / 4
+      && jxlDistanceForWhite(65535, 0.5) === 0.06,
+    `4095: ${jxlDistanceForWhite(4095).toFixed(4)} → ${jxlDistanceForWhite(4095, 0.5).toFixed(4)} / ${jxlDistanceForWhite(4095, 0.25).toFixed(4)}`);
+  const W = 800, H = 600, white = 16383;
+  const px = mkLinearRGB(W, H, { noise: 6, white, seed: 15 });
+  const runs = [];
+  for (const q of [1, 0.5, 0.25]) {
+    const { dng, maxDiff } = await roundtrip(`lossy quality ${q} (white=${white})`, px,
+      { ...LIN_META(W, H), whiteLevel: white }, { compression: 'jxl', jxlQuality: q });
+    runs.push({ q, len: dng.length, maxDiff });
+  }
+  const pct = (v) => (v / white * 100).toFixed(2);
+  check('quality ladder tightens the error', runs[0].maxDiff > runs[1].maxDiff && runs[1].maxDiff >= runs[2].maxDiff,
+    runs.map((r) => `q=${r.q}: max=${r.maxDiff} (${pct(r.maxDiff)}%W)`).join(', '));
+  check('quality ladder grows the file', runs[0].len < runs[1].len && runs[1].len < runs[2].len,
+    runs.map((r) => `q=${r.q}: ${(r.len / 1e3).toFixed(0)} kB`).join(', '));
+  for (const [q, bound] of [[1, 0.007], [0.5, 0.005], [0.25, 0.004]]) {
+    const r = runs.find((x) => x.q === q);
+    check(`quality ${q}: max error ≤ ${(bound * 100).toFixed(1)}% of white`, r.maxDiff <= white * bound,
+      `max=${r.maxDiff} (${pct(r.maxDiff)}%W)`);
+  }
+  let threw = null;
+  try { await writeDNG(new Uint16Array(24), { ...LIN_META(2, 4) }, { thumbnail: null, compression: 'jxl', jxlQuality: 0 }); }
+  catch (e) { threw = e; }
+  check('jxlQuality 0 rejected', threw !== null, threw?.message);
+  // quality is a lossy-only option: jxl-lossless must accept the null main.js sends
+  const dngNullQ = await writeDNG(mkLinearRGB(64, 48, { seed: 30 }), LIN_META(64, 48), { thumbnail: null, compression: 'jxl-lossless', jxlQuality: null });
+  check('jxl-lossless tolerates jxlQuality null (lossy-only option)', dngNullQ.length > 0, `${dngNullQ.length} B`);
+}
+
 // ---- lossless JXL: same tiled 52546 layout, bit-exact round trips ----
 {
   const W = 1300, H = 900; // 2 tiles: 1024×900 + 276×900 (partial edge column)

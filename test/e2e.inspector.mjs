@@ -3179,6 +3179,37 @@ try {
     jxlInfo.len > 0 && jxlInfo.len < compressedLen && jxlLine.includes('JPEG XL-compressed'),
     `len=${jxlInfo.len} vs lossless=${compressedLen} — ${jxlLine.slice(0, 120)}`);
 
+  // lossy JPEG XL quality presets: the select appears only for Lossy, changing
+  // it stale-marks the lossy merge, and the log names the preset. Size/error
+  // differentiation between presets is covered headlessly (test/jxl.mjs) —
+  // this burst's white=4000 sits near the encoder's noise floor.
+  const qualityRow = () => page.evaluate(() => ({
+    hidden: document.getElementById('jxlQualityRow').hidden,
+    value: document.getElementById('jxlQuality').value,
+    action: document.getElementById('actionBtn').textContent,
+  }));
+  check('JPEG XL quality select is visible (and Standard) while Lossy is selected',
+    (await qualityRow()).hidden === false && (await qualityRow()).value === '1', JSON.stringify(await qualityRow()));
+  await page.select('#jxlQuality', '0.25');
+  const afterQuality = await qualityRow();
+  check('changing JPEG XL quality marks the lossy merge stale',
+    afterQuality.action === 'Re-process burst' && !afterQuality.hidden && afterQuality.value === '0.25',
+    JSON.stringify(afterQuality));
+  const mergedBeforeQ = await mergedCount();
+  await page.click('#actionBtn');
+  await page.waitForFunction((prev) =>
+    (document.getElementById('log').textContent.match(/Merged result added/g) || []).length > prev,
+    { timeout: 300000 }, mergedBeforeQ);
+  const qInfo = await page.evaluate(() => ({
+    len: window.__inspector.mergedResult?.dngBytes?.length ?? 0,
+    dngLines: document.getElementById('log').textContent.split('\n').filter((l) => l.includes('DNG written')),
+  }));
+  const qLine = qInfo.dngLines[qInfo.dngLines.length - 1] || '';
+  check('maximum-quality lossy DNG is logged with the preset name',
+    qInfo.len > 0 && qLine.includes('maximum quality') && qLine.includes('JPEG XL-compressed'),
+    `len=${qInfo.len} — ${qLine.slice(0, 130)}`);
+  await page.select('#jxlQuality', '1'); // restore the default quality
+
   // lossless JPEG XL: bit-exact like LJPEG but smaller (libjxl lossless in the
   // browser worker pool; the container→bare-codestream strip runs there too).
   await page.select('#dngCompression', 'jxl-lossless');
@@ -3199,6 +3230,8 @@ try {
   await expandPanel();
   await page.select('#dngCompression', 'ljpeg'); // restore the default for the sections below
   await page.select('#mergeAlgorithm', 'fast');
+  check('JPEG XL quality select hides when Lossy is deselected',
+    (await qualityRow()).hidden === true, JSON.stringify(await qualityRow()));
 
   // ---- pass 2: refinement + deferred Merged-view region update ----
   // A fresh burst with "Inspect alignment first" on: merge all 4 frames with the

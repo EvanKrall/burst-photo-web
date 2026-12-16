@@ -1111,11 +1111,13 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     if (prealigned) log(`reference: frame ${String(refIdxCapture).padStart(2, '0')} (inspection reference) — the per-frame pyramid search is skipped.`);
   }
 
-  // Streaming decode-per-frame merge on constrained devices (bare spatial
-  // merges only): frames stay metadata-only in JS; the pipeline loads each
-  // frame by slot, strips it, and drops it. Other plans materialize.
+  // Streaming decode-per-frame merge on constrained devices (bare spatial /
+  // frequency / SR merges with their native aligners): frames stay
+  // metadata-only in JS; the pipeline loads each frame by slot, strips it,
+  // and drops it. Other plans materialize.
   const wantStreaming = isConstrainedDevice() && !inspector && !cropRoi && !blockRect && !prealigned && !edgeMap
     && ((plan.merge === 'spatial-pairwise' && plan.align === 'pyramid')
+      || (plan.merge === 'freq-wiener' && plan.align === 'pyramid')
       || (plan.merge === 'sr-gather' && plan.align === 'pyramid+srLK'));
   if (!wantStreaming && frames[0].data == null) await materializeFrames();
   const frameLoader = wantStreaming

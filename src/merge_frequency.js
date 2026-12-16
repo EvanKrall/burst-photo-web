@@ -41,8 +41,17 @@
 //            blackLevel: number[mosaic²], whiteLevel: number }] — all frames must share
 //          dimensions, reference first.
 // options: { tileSize: 8|16|32|64, searchDistance: 32|64|128, noiseReduction: 0..23,
-//            prealigned?: [{texels, w, h}|null] } — prealigned grids from an inspection
-//            session (entry 0 = the reference = null), as in alignMergeSpatial.
+//            prealigned?: [{texels, w, h}|null], frameLoader?: (slot) => Promise<frame> } —
+//            prealigned grids from an inspection session (entry 0 = the reference =
+//            null), as in alignMergeSpatial. With `frameLoader` (and no prealigned
+//            grids) the merge runs strip-by-strip (alignMergeFrequencyDomainStriped):
+//            frames are decoded per band and sliced, the ordinary pipeline runs on
+//            each band, and core rows are composited — peak GPU memory scales with
+//            band height instead of the full-frame FT/RGBA planes. Trade-offs (as in
+//            the SR striped path): alignment recomputes per band, the mismatch
+//            normalization is per-band, inspector grids and painted robustness
+//            overrides are not reused; the merge-tile phase is kept global (see
+//            _freqGlobal in the striped entry) so band seams don't shift the tiling.
 //
 // returns { width, height, pixels: Uint16Array, timings: {...} }
 
@@ -169,6 +178,12 @@ function accumulate(gpu, outPlane, plane, n) {
  * Same signature and return shape as alignMergeSpatial.
  */
 export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress) {
+  // Streaming entry (memory-constrained devices): opts.frameLoader decodes
+  // frames on demand per band; see alignMergeFrequencyDomainStriped below.
+  // Prealigned grids take precedence (they already imply materialized frames).
+  if (options.frameLoader && !options.prealigned && !options._stripInner) {
+    return alignMergeFrequencyDomainStriped(gpu, frames, options.frameLoader, options, onProgress);
+  }
   const t0 = performance.now();
   const { device } = gpu;
   const nImages = frames.length;
@@ -179,7 +194,8 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
   const alignment = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
   const freq = deriveFrequencySetup(W, H, alignment);
   const params = frequencyMergeParams(noiseReduction);
-  const nTiles = { x: freq.nTilesX, y: freq.nTilesY };
+  // nTiles is per-iteration: full-frame merges keep one canvas, but striped
+  // bands (_freqGlobal) size their canvas per iteration — see below.
   const blackMean = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
 
   // Warp geometry of the level-0 alignment grid — computed on the pyramid base, which
@@ -228,12 +244,32 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
   for (let iter = 0; iter < ITERATION_SHIFTS.length; iter++) {
     const tIter = performance.now();
     const shift = ITERATION_SHIFTS[iter];
-    const ox = freq.padMergeX + shift.left;  // content offset in the merge canvas (bayer px)
-    const oy = freq.padMergeY + shift.top;
+    let ox = freq.padMergeX + shift.left;  // content offset in the merge canvas (bayer px)
+    let oy = freq.padMergeY + shift.top;
+    let canvasW = freq.canvasW, canvasH = freq.canvasH;
+    // Striped bands (_freqGlobal = the FULL frame's geometry + this band's
+    // first sensor row): keep the merge-tile grid at its global phase —
+    // tile boundaries every 2·TILE_MERGE px from the full-frame canvas
+    // origin — by placing the band content at (ox, oy) ≡ (global offsets)
+    // (mod period) and sizing the band canvas to cover the band plus the
+    // full frame's per-iteration margins, rounded up to the period. The
+    // tile partition, FFT windows and border blending then match the
+    // full-frame merge exactly inside the band; only band-edge tiles see
+    // zero padding sooner (they sit in the halo).
+    const gf = options._freqGlobal ?? null;
+    if (gf) {
+      const P = 2 * TILE_MERGE;
+      const oxF = gf.padMergeX + shift.left, oyF = gf.padMergeY + shift.top;
+      ox = ((oxF % P) + P) % P;
+      oy = (((oyF + gf.srcY0) % P) + P) % P;
+      canvasW = Math.ceil((ox + W + (gf.canvasW - oxF - W)) / P) * P;
+      canvasH = Math.ceil((oy + H + (gf.canvasH - oyF - gf.height)) / P) * P;
+    }
+    const nTiles = { x: canvasW / (2 * TILE_MERGE), y: canvasH / (2 * TILE_MERGE) };
 
     // reference: prepare → place → rgba → per-tile noise → spectrum → accumulator seed
     const refPadded = await prepareFrame(gpu, frames[0], alignment.padX, alignment.padY);
-    const refCanvas = placeF32(gpu, refPadded, freq.canvasW, freq.canvasH, ox - alignment.padX, oy - alignment.padY);
+    const refCanvas = placeF32(gpu, refPadded, canvasW, canvasH, ox - alignment.padX, oy - alignment.padY);
     refPadded.buf.destroy();
     const refRGBA = convertToRGBA(gpu, refCanvas);
     refCanvas.buf.destroy();
@@ -250,7 +286,7 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
       const grid = gridBuffers.get(f);
       const alignedPadded = warpPlane(gpu, compPadded, grid, gridGeometry);
       compPadded.buf.destroy();
-      const compCanvas = placeF32(gpu, alignedPadded, freq.canvasW, freq.canvasH, ox - alignment.padX, oy - alignment.padY);
+      const compCanvas = placeF32(gpu, alignedPadded, canvasW, canvasH, ox - alignment.padX, oy - alignment.padY);
       alignedPadded.buf.destroy();
       const compRGBA = convertToRGBA(gpu, compCanvas);
       compCanvas.buf.destroy();
@@ -279,7 +315,7 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
     totalMismatch.buf.destroy();
     rms.buf.destroy();
     refFT.buf.destroy();
-    const outRGBA = backwardFft(gpu, finalFT, freq.rgbaW, nTiles, nImages);
+    const outRGBA = backwardFft(gpu, finalFT, canvasW / 2, nTiles, nImages);
     finalFT.buf.destroy();
     reduceArtifactsTileBorder(gpu, outRGBA, refRGBA, frames[0].blackLevel, nTiles,
       mosaic === 2 ? null : canvasChannelBlackLevels(frames[0].blackLevel, mosaic, ox, oy, alignment.padX, alignment.padY));
@@ -326,4 +362,97 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
     frames: [],
   };
   return { width: W, height: H, pixels, timings, params, freq };
+}
+
+/** Strip-wise streaming frequency merge for memory-constrained devices: for
+ *  each output band (sensor-row core + halo), decode every frame via
+ *  `loadFrame(slot)`, slice its band, run the ordinary pipeline on the
+ *  band, and composite the core output rows. Peak memory scales with band
+ *  height (the full-frame canvas/FT/RGBA planes are the dominant cost —
+ *  ~hundreds of MB at 24 MP otherwise). Trade-offs vs the full-frame
+ *  path: frames decode once per band (the caller's OPFS frame cache makes
+ *  that a read, not a decode), alignment and the mismatch interior-mean
+ *  normalization are per-band, and inspector grids / painted robustness
+ *  overrides are not reused. Core boundaries and halos snap to
+ *  lcm(2·TILE_MERGE, mosaic) so band slices keep both the global CFA
+ *  phase and (via _freqGlobal) the global merge-tile phase; only the
+ *  LAST band may end mid-period (at H). `metas` need only
+ *  dims/black/white/mosaic. */
+export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, options, onProgress) {
+  const mosaic = metas[0].mosaic ?? 2;
+  const W = metas[0].width, H = metas[0].height;
+  const period = (() => { // lcm(merge-tile period, CFA period)
+    const a = 2 * TILE_MERGE, b = mosaic;
+    let x = a, y = b;
+    while (y) { const t = x % y; x = y; y = t; }
+    return (a / x) * b;
+  })();
+  const roundTo = (v, m) => Math.max(m, Math.round(v / m) * m);
+  const roundUpTo = (v, m) => Math.max(m, Math.ceil(v / m) * m);
+  const CORE = roundTo(options._stripCore ?? 512, period);
+  const HALO = roundUpTo(options._stripHalo ?? 256, period);
+  if (options.prealigned || options.robustnessOverrides?.some(Boolean)) {
+    console.warn('[freq-stream] strip mode (memory-constrained device): alignment recomputed per strip; inspector grids and painted robustness overrides are not reused');
+  }
+  // Full-frame frequency geometry — bands keep its tile phase (see the
+  // _freqGlobal branch in alignMergeFrequencyDomain).
+  const freqGlobal = deriveFrequencySetup(W, H,
+    deriveAlignmentSetup(W, H, options.tileSize, options.searchDistance, mosaic));
+  const pixels = new Uint16Array(W * H);
+  const timings = { prepareMs: 0, alignMs: 0, mergeMs: 0, finalizeMs: 0, totalMs: 0, iterationsMs: [0, 0, 0, 0], frames: [] };
+  let first = null;
+  const t0 = performance.now();
+  for (let y0 = 0; y0 < H; y0 += CORE) {
+    const coreH = Math.min(CORE, H - y0);
+    const srcY0 = Math.max(0, y0 - HALO);
+    const srcY1 = Math.min(H, y0 + coreH + HALO);
+    console.warn(`[freq-stream] strip rows ${srcY0}..${srcY1} (core ${y0}..${y0 + coreH} of ${H})`);
+    const bandFrames = [];
+    for (let slot = 0; slot < metas.length; slot++) {
+      const full = await loadFrame(slot);
+      bandFrames.push({
+        ...full,
+        height: srcY1 - srcY0,
+        data: full.data.slice(srcY0 * W, srcY1 * W),
+      });
+      // `full` goes out of scope next iteration (loader returns a fresh
+      // decode per call in production; never mutate the caller's object)
+    }
+    let res = await alignMergeFrequencyDomain(gpu, bandFrames, {
+      ...options,
+      _stripInner: true,
+      _freqGlobal: {
+        canvasW: freqGlobal.canvasW, canvasH: freqGlobal.canvasH,
+        padMergeX: freqGlobal.padMergeX, padMergeY: freqGlobal.padMergeY,
+        height: H, srcY0,
+      },
+      frameLoader: null,
+      prealigned: null,
+      robustnessOverrides: null,
+    }, undefined);
+    first ??= res;
+    const row0 = y0 - srcY0;
+    pixels.set(res.pixels.subarray(row0 * W, (row0 + coreH) * W), y0 * W);
+    timings.alignMs += res.timings.alignMs;
+    timings.mergeMs += res.timings.mergeMs;
+    timings.finalizeMs += res.timings.finalizeMs;
+    res.timings.iterationsMs?.forEach((ms, i) => { timings.iterationsMs[i] += ms; });
+    onProgress?.({ stage: 'align+merge', frame: metas.length, total: metas.length });
+    // free this band's buffers explicitly before the next band decodes
+    // (GC timing on iOS is lazy; peak overlap kills the tab)
+    res.pixels = null;
+    res = null;
+    for (const bf of bandFrames) bf.data = null;
+    bandFrames.length = 0;
+    await gpu.device.queue.onSubmittedWorkDone();
+  }
+  timings.totalMs = performance.now() - t0;
+  return {
+    ...first,
+    width: W,
+    height: H,
+    pixels,
+    timings,
+    freq: freqGlobal,
+  };
 }

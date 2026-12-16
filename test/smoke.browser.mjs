@@ -526,6 +526,28 @@ try {
       for (let i = 0; i < rFresh.pixels.length; i++) reuseDelta = Math.max(reuseDelta, Math.abs(rFresh.pixels[i] - rReuse.pixels[i]));
       t10.reuseIdentical = reuseDelta === 0;
       sessionF.destroy();
+
+      // T14b: striped streaming (frameLoader; CORE 32 / HALO 16 forced) on the
+      // (2,1)-shifted burst — dims/length exact, tracks like the full merge,
+      // and accurate AT the core seam (y=32), not just in band interiors
+      {
+        const framesSt = [mkFrame(), mkFrame(2, 1)];
+        const rSt = await alignMergeFrequencyDomain(gpu, framesSt,
+          { ...opts, _stripCore: 32, _stripHalo: 16, frameLoader: async (slot) => framesSt[slot] }, null);
+        let sum = 0, n = 0, max = 0, seamSum = 0, seamN = 0;
+        for (let y = 8; y < H - 8; y++) for (let x = 8; x < W - 8; x++) {
+          const d = Math.abs(rSt.pixels[y * W + x] - framesSt[0].data[y * W + x]);
+          sum += d; n++; max = Math.max(max, d);
+          if (Math.abs(y - 32) <= 3) { seamSum += d; seamN++; }
+        }
+        t10.striped = {
+          w: rSt.width, h: rSt.height, len: rSt.pixels.length,
+          mean: sum / n, max, seamMean: seamSum / seamN,
+          unalignedMean: noAlign(2, 1),
+          timingsOk: Array.isArray(rSt.timings.iterationsMs) && rSt.timings.iterationsMs.length === 4,
+          freqOk: !!rSt.freq && rSt.freq.canvasW % 16 === 0,
+        };
+      }
     }
 
     // ---- T15: super-resolution merge (Wronski 2019 port) ----
@@ -1318,6 +1340,26 @@ try {
       for (let i = 0; i < rxfFresh.pixels.length; i++) xfReuseDelta = Math.max(xfReuseDelta, Math.abs(rxfFresh.pixels[i] - rxfReuse.pixels[i]));
       t17.freqReuseIdentical = xfReuseDelta === 0;
       sessionXF.destroy();
+
+      // XT-frequency striped: frameLoader with period-48 bands (lcm(16,6)) on
+      // the (12,12)-shifted burst — tracks like the full merge, accurate at seams
+      {
+        const framesXSt = [xtRef, xtShift];
+        const rxSt = await alignMergeFrequencyDomain(gpu, framesXSt,
+          { ...xtOpts, _stripCore: 48, _stripHalo: 48, frameLoader: async (slot) => framesXSt[slot] }, null);
+        t17.freqStriped = diffStats(rxSt, xtRef);
+        t17.freqStriped.dims = { w: rxSt.width, h: rxSt.height, len: rxSt.pixels.length };
+        let ss = 0, sn = 0;
+        for (let y = interiorXT.y0; y < interiorXT.y1; y++) {
+          const seam = [48, 96, 144, 192].some((sy) => Math.abs(y - sy) <= 3);
+          if (!seam) continue;
+          for (let x = interiorXT.x0; x < interiorXT.x1; x++) {
+            ss += Math.abs(rxSt.pixels[y * WXT + x] - xtRef.data[y * WXT + x]); sn++;
+          }
+        }
+        t17.freqStriped.seamMean = sn ? ss / sn : null;
+        t17.freqStriped.unalignedMean = t17.freqUnalignedMean;
+      }
     }
 
     // ---- T18: LK-Reloaded on X-Trans (6x6 CFA) ----
@@ -2044,6 +2086,12 @@ try {
     check('T13 frequency merge is deterministic across runs', out.t10.deterministic);
     check('T14 frequency merge: fresh alignment == inspection-grid reuse (bit-identical)',
       out.t10.reuseIdentical);
+    check('T14b frequency striped merge: dims exact, tracks shifted frame, accurate at the y=32 seam',
+      out.t10.striped.w === 64 && out.t10.striped.h === 64 && out.t10.striped.len === 64 * 64
+      && out.t10.striped.mean < out.t10.striped.unalignedMean * 0.5
+      && out.t10.striped.seamMean < 2 * out.t10.striped.mean + 1
+      && out.t10.striped.timingsOk && out.t10.striped.freqOk,
+      JSON.stringify(out.t10.striped));
     console.log('T10 details:', JSON.stringify(out.t10, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
 
     // ---- super-resolution merge (T15) ----
@@ -2169,6 +2217,13 @@ try {
       && out.t17.freqShifted.mean < 14,
       `mean=${out.t17.freqShifted.mean?.toFixed(2)} vs unaligned ${out.t17.freqUnalignedMean?.toFixed(1)} (max ${out.t17.freqShifted.max})`);
     check('T17 frequency: fresh alignment == inspection-grid reuse (bit-identical)', out.t17.freqReuseIdentical);
+    check('T17 frequency striped: dims exact, (12,12) shift tracks, accurate at period-48 seams',
+      out.t17.freqStriped.dims.w === 384 && out.t17.freqStriped.dims.h === 256
+      && out.t17.freqStriped.dims.len === 384 * 256
+      && out.t17.freqStriped.nonFinite === 0
+      && out.t17.freqStriped.mean < out.t17.freqStriped.unalignedMean * 0.5
+      && out.t17.freqStriped.seamMean !== null && out.t17.freqStriped.seamMean < 2 * out.t17.freqStriped.mean + 1,
+      JSON.stringify(out.t17.freqStriped));
     console.log('T17 details:', JSON.stringify(out.t17, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
 
     // ---- LK-Reloaded on X-Trans (T18) ----

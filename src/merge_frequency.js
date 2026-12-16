@@ -308,6 +308,12 @@ export async function alignMergeFrequencyDomain(gpu, frames, options, onProgress
       mergeFrequencyDomain(gpu, refFT, compFT, finalFT, rms, mismatch, params, nTiles);
       mismatch.buf.destroy(); // consumed by the merge dispatch above
       compFT.buf.destroy();
+      // Striped bands: drain the queue per comparison frame so the just-
+      // destroyed planes' GPU memory is actually reclaimed (Metal keeps
+      // buffers backing enqueued work alive) before the next frame
+      // allocates its own — the queue would otherwise accumulate a
+      // second frame's working set on top of this one's.
+      if (options._stripInner) await device.queue.onSubmittedWorkDone();
     }
 
     // mild deconvolution, then back to the image domain
@@ -389,7 +395,11 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
   })();
   const roundTo = (v, m) => Math.max(m, Math.round(v / m) * m);
   const roundUpTo = (v, m) => Math.max(m, Math.ceil(v / m) * m);
-  const CORE = roundTo(options._stripCore ?? 512, period);
+  // 256-row cores (768-row bands with halo): the FT planes are ~8 B/px
+  // and three of them stay live per iteration, so bands stay smaller
+  // than the spatial/SR precedents (512) — iOS jetsam'd a 512 core at
+  // 6064×4040 in the first band.
+  const CORE = roundTo(options._stripCore ?? 256, period);
   const HALO = roundUpTo(options._stripHalo ?? 256, period);
   if (options.prealigned || options.robustnessOverrides?.some(Boolean)) {
     console.warn('[freq-stream] strip mode (memory-constrained device): alignment recomputed per strip; inspector grids and painted robustness overrides are not reused');
@@ -409,14 +419,18 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
     console.warn(`[freq-stream] strip rows ${srcY0}..${srcY1} (core ${y0}..${y0 + coreH} of ${H})`);
     const bandFrames = [];
     for (let slot = 0; slot < metas.length; slot++) {
-      const full = await loadFrame(slot);
+      let full = await loadFrame(slot);
       bandFrames.push({
         ...full,
         height: srcY1 - srcY0,
         data: full.data.slice(srcY0 * W, srcY1 * W),
       });
-      // `full` goes out of scope next iteration (loader returns a fresh
-      // decode per call in production; never mutate the caller's object)
+      // Drop the loader's full-frame pixels explicitly: `full` is a fresh
+      // ~49 MB decode/cache read per slot at 24 MP, and leaving it to
+      // scope/GC timing lets a whole burst's worth of full frames pile
+      // up behind the band slices on iOS. Never mutate the caller's
+      // object — just the local binding.
+      full = null;
     }
     let res = await alignMergeFrequencyDomain(gpu, bandFrames, {
       ...options,
@@ -445,6 +459,7 @@ export async function alignMergeFrequencyDomainStriped(gpu, metas, loadFrame, op
     for (const bf of bandFrames) bf.data = null;
     bandFrames.length = 0;
     await gpu.device.queue.onSubmittedWorkDone();
+    console.warn(`[freq-stream] strip done; gpu live: ${gpu.liveMemory?.() ?? 'n/a'}`);
   }
   timings.totalMs = performance.now() - t0;
   return {

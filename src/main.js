@@ -459,6 +459,12 @@ async function loadFiles(fileList) {
           for (let idx = 0; idx < files.length; idx++) {
             const r = await decodeOne(files[idx]);
             if (frameCacheDir) await cacheFrameData(idx, r.frame.data);
+            // Drop the pixels NOW, not when this scope exits: `decoded`
+            // otherwise retains every frame's data (~49 MB × n at 24 MP)
+            // through the merge start, and JSC's lazy GC may never return
+            // those heap pages before the streaming merge allocates its
+            // working set on top — a direct iOS jetsam contributor.
+            r.frame.data = null;
             out.push(r);
           }
           if (frameCacheDir) log('Decoded frames cached to local storage — the merge reads bands from there instead of re-decoding per strip.');

@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>OPFS storage — Burst Photo Web</title>
+  <style>
+    :root { color-scheme: dark; }
+    [hidden] { display: none !important; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #111418; color: #d8dde4; margin: 0; line-height: 1.5;
+    }
+    main { max-width: 1024px; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; box-sizing: border-box; }
+    h1 { font-weight: 600; font-size: 1.4rem; margin: 0 0 0.25rem; }
+    h2 { font-weight: 600; font-size: 1.05rem; margin: 2rem 0 0.5rem; }
+    p { color: #8a929c; margin: 0.4rem 0 1rem; }
+    a { color: #7aa7cc; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+    .origin { color: #d8dde4; }
+    .backlink { font-size: 0.8rem; color: #aab4bf; }
+    .backlink:hover { color: #fff; }
+
+    /* summary cards */
+    .cards { display: flex; flex-wrap: wrap; gap: 0.75rem; margin: 1rem 0 0.5rem; }
+    .card {
+      flex: 1 1 170px; background: #0c0e11; border: 1px solid #22272e; border-radius: 12px;
+      padding: 0.75rem 0.9rem; min-width: 0;
+    }
+    .card .lab { font-size: 0.62rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #5a626b; }
+    .card .val { font-size: 1.25rem; font-weight: 600; margin-top: 0.15rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .card .sub { font-size: 0.72rem; color: #8a929c; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #quotaBar { height: 8px; background: #222a33; border-radius: 4px; overflow: hidden; margin-top: 0.35rem; }
+    #quotaFill { height: 100%; width: 0%; background: #4a9eff; }
+    #quotaFill.hot { background: #ff6b6b; }
+
+    /* toolbar */
+    .toolbar { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; margin: 1.25rem 0 0.75rem; }
+    .toolbar .spacer { flex: 1; }
+    button, input[type="search"] {
+      background: #222a33; color: #d8dde4; border: 1px solid #3a4149;
+      border-radius: 8px; padding: 0.4rem 0.8rem; font-size: 0.9rem;
+    }
+    button { cursor: pointer; }
+    button:disabled { opacity: 0.4; cursor: default; }
+    button.primary { background: #1c4e80; border-color: #2b6cb0; font-weight: 600; }
+    button.primary:hover:not(:disabled) { background: #245d9a; }
+    button.danger { background: #4a1f1f; border-color: #7a3232; }
+    button.danger:hover:not(:disabled) { background: #5c2727; }
+    button.small { font-size: 0.78rem; padding: 0.25rem 0.6rem; }
+    input[type="search"] { min-width: 0; flex: 0 1 260px; }
+    @media (max-width: 560px) { input[type="search"] { font-size: 1rem; } }
+    #status { font-size: 0.8rem; color: #8a929c; min-height: 1.2em; margin: 0.25rem 0 0.75rem; }
+    #status.error { color: #ff6b6b; }
+    #status.ok { color: #7fb069; }
+
+    /* tables */
+    .tablewrap { overflow-x: auto; background: #0c0e11; border: 1px solid #22272e; border-radius: 12px; }
+    table { border-collapse: collapse; width: 100%; min-width: 760px; font-size: 0.85rem; }
+    caption { text-align: left; padding: 0.6rem 0.9rem; color: #8a929c; font-size: 0.8rem; }
+    th, td { padding: 0.45rem 0.9rem; text-align: left; vertical-align: middle; border-top: 1px solid #1b2027; }
+    thead th { border-top: none; background: #181d24; font-size: 0.7rem; letter-spacing: 0.04em; text-transform: uppercase; color: #8a929c; white-space: nowrap; }
+    thead th button.sort {
+      background: none; border: none; padding: 0; font: inherit; color: inherit;
+      text-transform: inherit; letter-spacing: inherit; cursor: pointer;
+    }
+    thead th button.sort:hover { color: #d8dde4; }
+    tbody tr:hover { background: rgba(255, 255, 255, 0.03); }
+    td.num, th.num { text-align: right; font-family: ui-monospace, "SF Mono", Menlo, monospace; white-space: nowrap; }
+    td.path { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.8rem; word-break: break-all; min-width: 190px; }
+    td.path .dir { color: #7aa7cc; font-weight: 600; }
+    td.cat { color: #8a929c; font-size: 0.8rem; }
+    td.actions { white-space: nowrap; text-align: right; }
+    td.actions button + button { margin-left: 0.35rem; }
+    .empty { padding: 1.25rem 0.9rem; color: #8a929c; font-size: 0.9rem; }
+    .errline { color: #ff6b6b; font-size: 0.8rem; }
+
+    .notes { color: #8a929c; font-size: 0.9rem; }
+    .notes li { margin-bottom: 0.4rem; }
+    .notes code { color: #c9d1d9; font-size: 0.82rem; }
+  </style>
+</head>
+<body>
+<main>
+  <p><a class="backlink" href="index.html">← Burst Photo Web</a></p>
+  <h1>OPFS storage</h1>
+  <p>
+    Files stored in the Origin Private File System (OPFS) for origin
+    <code class="origin" id="originText">…</code>
+    — the decoded-frame cache and the streamed merge outputs Burst Photo Web
+    writes when it runs a constrained (e.g. iOS) streaming merge. This page
+    lists everything in OPFS for <em>this</em> origin only; opening it on a
+    different host or port shows that origin&rsquo;s (separate) storage.
+  </p>
+
+  <section id="unsupported" hidden>
+    <h2>OPFS is not available here</h2>
+    <p id="unsupportedText">This browser does not expose OPFS on this origin.</p>
+    <ul class="notes">
+      <li>OPFS needs a <strong>secure context</strong> (HTTPS, or <code>localhost</code>) and a browser with <code>navigator.storage.getDirectory()</code> support.</li>
+      <li>If you opened the app over plain HTTP on a LAN address, serve it over HTTPS instead (see the TLS note in <code>server.mjs</code>) or use <code>http://localhost</code>.</li>
+      <li>Private-browsing windows may also refuse storage access.</li>
+    </ul>
+  </section>
+
+  <div id="content" hidden>
+    <section aria-label="Summary">
+      <div class="cards">
+        <div class="card">
+          <div class="lab">OPFS total</div>
+          <div class="val" id="opfsTotal">…</div>
+          <div class="sub" id="opfsCounts">…</div>
+        </div>
+        <div class="card">
+          <div class="lab">Largest file</div>
+          <div class="val" id="largestFile">…</div>
+          <div class="sub mono" id="largestPath" title="">…</div>
+        </div>
+        <div class="card">
+          <div class="lab">Origin storage estimate</div>
+          <div class="val" id="estimateUsage">…</div>
+          <div class="sub" id="estimateQuota">…</div>
+          <div id="quotaBar" title="Share of the estimated quota in use"><div id="quotaFill"></div></div>
+        </div>
+        <div class="card">
+          <div class="lab">Persistence</div>
+          <div class="val" id="persistedVal">…</div>
+          <div class="sub" id="persistedSub">…</div>
+          <div style="margin-top:0.4rem"><button class="small" id="persistBtn" hidden>Request persistence</button></div>
+        </div>
+      </div>
+      <p id="estimateDetails" style="font-size:0.78rem"></p>
+    </section>
+
+    <section aria-label="Breakdown">
+      <h2>By kind of file</h2>
+      <div class="tablewrap">
+        <table id="breakdownTable">
+          <thead><tr>
+            <th scope="col">Kind</th><th scope="col">What it is</th>
+            <th scope="col" class="num">Files</th><th scope="col" class="num">Size</th>
+          </tr></thead>
+          <tbody id="breakdownBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section aria-label="Files">
+      <h2>Files</h2>
+      <div class="toolbar">
+        <button id="refreshBtn" class="primary">↻ Refresh</button>
+        <button id="copyBtn">Copy report</button>
+        <input type="search" id="filterInput" placeholder="Filter by name…" aria-label="Filter by name">
+        <span class="spacer"></span>
+        <button id="clearBtn" class="danger">Delete all OPFS files…</button>
+      </div>
+      <p id="status" role="status" aria-live="polite"></p>
+      <div class="tablewrap">
+        <table id="fileTable">
+          <caption id="fileCaption">…</caption>
+          <thead><tr>
+            <th scope="col" id="th-path"><button class="sort" data-sort="path">Name <span class="arrow"></span></button></th>
+            <th scope="col">Kind</th>
+            <th scope="col" id="th-size" class="num"><button class="sort" data-sort="size">Size <span class="arrow"></span></button></th>
+            <th scope="col">What it is</th>
+            <th scope="col" id="th-modified"><button class="sort" data-sort="modified">Modified <span class="arrow"></span></button></th>
+            <th scope="col" style="text-align:right">Actions</th>
+          </tr></thead>
+          <tbody id="fileBody"></tbody>
+        </table>
+        <div class="empty" id="fileEmpty" hidden>No files in OPFS for this origin.</div>
+      </div>
+      <div id="scanErrors"></div>
+    </section>
+
+    <section class="notes" aria-label="Notes">
+      <h2 style="color:#d8dde4">Notes</h2>
+      <ul>
+        <li><strong>Deleting is safe between bursts.</strong> These are intermediate/cache files for a merge; the next burst recreates what it needs. Deleting while another Burst Photo Web tab is mid-merge, however, will break that merge — close or finish it first. Downloaded DNGs are ordinary files in your Downloads folder and are not affected.</li>
+        <li><strong>The origin estimate is not OPFS alone.</strong> <code>navigator.storage.estimate()</code> totals all storage owned by this origin (caches, IndexedDB, … — e.g. the SlimSAM/depth model weights cached by the app, which are <em>not</em> OPFS files and so do not appear in the list above). Where the browser reports a per-store breakdown it is shown under the summary cards.</li>
+        <li><strong>Persistence:</strong> without persistent storage the browser may evict OPFS data under storage pressure. &ldquo;Request persistence&rdquo; asks the browser to exempt this origin; it may still refuse.</li>
+      </ul>
+    </section>
+  </div>
+</main>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+
+/* ---------- formatting ---------- */
+function formatBytes(n) {
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n < 1024) return `${n} B`;
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let v = n / 1024, u = 0;
+  while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
+  return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[u]}`;
+}
+function formatModified(ts) {
+  if (!ts) return '—';
+  const d = new Date(ts);
+  return d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+function setStatus(text, cls) {
+  const el = $('status');
+  el.textContent = text;
+  el.className = cls || '';
+}
+
+/* ---------- what Burst Photo Web writes to OPFS (src/main.js, src/merge_*.js, src/dng_writer.js) ---------- */
+const KINDS = [
+  { key: 'frame-cache', label: 'Decoded frame cache', desc: 'Decoded burst frame (frame-N.bin), read back band-by-band during streaming merges.', test: (n) => /^frame-\d+\.bin$/.test(n) },
+  { key: 'sr-out', label: 'Streamed super-res output', desc: 'Super-resolution merge output streamed to disk (sr-out.bin) instead of held in memory.', test: (n) => n === 'sr-out.bin' },
+  { key: 'freq-out', label: 'Streamed frequency output', desc: 'Frequency-domain merge output streamed to disk (freq-out.bin).', test: (n) => n === 'freq-out.bin' },
+  { key: 'sr-raw', label: 'DNG temp raw', desc: 'Temporary raw band (sr-raw.bin) while assembling a DNG from OPFS-backed pixels.', test: (n) => n === 'sr-raw.bin' },
+  { key: 'other', label: 'Other / unknown', desc: 'Not written by Burst Photo Web itself (or a future file kind).', test: () => true },
+];
+function classify(name) {
+  return KINDS.find((k) => k.test(name)) || KINDS[KINDS.length - 1];
+}
+
+/* ---------- recursive scan ---------- */
+let rootDir = null;
+let scanned = [];       // {path, name, kind:'file'|'directory', size, type, lastModified, parent, depth, error, kindInfo}
+let sortKey = 'path', sortDir = 1;
+
+async function listEntries(dir) {
+  const out = [];
+  if (typeof dir.entries === 'function') {
+    for await (const pair of dir.entries()) out.push(pair); // [name, handle]
+  } else if (typeof dir.values === 'function') {
+    for await (const handle of dir.values()) out.push([handle.name, handle]);
+  } else {
+    throw new Error('This directory handle offers neither entries() nor values().');
+  }
+  return out;
+}
+
+async function walk(dir, prefix, depth, sink) {
+  let entries;
+  try {
+    entries = await listEntries(dir);
+  } catch (err) {
+    sink.push({ path: prefix || '/', name: prefix || '/', kind: 'directory', size: 0, parent: null,
+      depth, error: String(err?.message || err), kindInfo: classify('') });
+    return;
+  }
+  entries.sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }));
+  for (const [name, handle] of entries) {
+    const path = prefix ? `${prefix}/${name}` : name;
+    if (handle.kind === 'directory') {
+      const entry = { path, name, kind: 'directory', size: 0, parent: dir, depth, kindInfo: null };
+      sink.push(entry);
+      await walk(handle, path, depth + 1, sink);
+    } else {
+      const entry = { path, name, kind: 'file', size: 0, type: '', lastModified: 0,
+        parent: dir, depth, kindInfo: classify(name), handle };
+      try {
+        const file = await handle.getFile();
+        entry.size = file.size;
+        entry.type = file.type || '';
+        entry.lastModified = file.lastModified;
+      } catch (err) {
+        entry.error = String(err?.message || err);
+      }
+      sink.push(entry);
+    }
+  }
+}
+
+function directorySizes(entries) {
+  // a directory's size is the sum of every file under it
+  const files = entries.filter((e) => e.kind === 'file');
+  for (const e of entries) {
+    if (e.kind !== 'directory') continue;
+    const prefix = `${e.path}/`;
+    e.size = files.reduce((sum, f) => sum + (!f.error && f.path.startsWith(prefix) ? f.size : 0), 0);
+  }
+}
+
+/* ---------- summary ---------- */
+async function refreshSummary() {
+  try {
+    const est = await navigator.storage.estimate();
+    $('estimateUsage').textContent = est.usage != null ? formatBytes(est.usage) : 'unknown';
+    $('estimateUsage').title = est.usage != null ? `${est.usage.toLocaleString()} bytes` : '';
+    const quota = est.quota || 0;
+    $('estimateQuota').textContent = quota ? `of ${formatBytes(quota)} quota` : 'quota unknown';
+    const fill = $('quotaFill');
+    const pct = quota ? Math.min(100, ((est.usage || 0) / quota) * 100) : 0;
+    fill.style.width = `${pct}%`;
+    fill.classList.toggle('hot', pct >= 80);
+    fill.title = quota ? `${pct.toFixed(1)}% of quota` : '';
+    const details = est.usageDetails;
+    $('estimateDetails').textContent = details
+      ? `Breakdown reported by the browser: ${Object.entries(details)
+          .filter(([, v]) => typeof v === 'number')
+          .map(([k, v]) => `${k} ${formatBytes(v)}`).join(' · ') || 'none'}`
+      : '';
+  } catch {
+    $('estimateUsage').textContent = 'unavailable';
+    $('estimateQuota').textContent = '';
+  }
+  try {
+    const persisted = await navigator.storage.persisted();
+    $('persistedVal').textContent = persisted ? 'Persistent' : 'Best-effort';
+    $('persistedSub').textContent = persisted
+      ? 'The browser has promised not to evict this origin\u2019s data silently.'
+      : 'The browser may evict this origin\u2019s data under storage pressure.';
+  } catch {
+    $('persistedVal').textContent = 'unknown';
+  }
+}
+
+/* ---------- rendering ---------- */
+function renderBreakdown(files) {
+  const byKind = new Map(KINDS.map((k) => [k.key, { kind: k, files: 0, bytes: 0 }]));
+  for (const f of files) {
+    if (f.error) continue;
+    const slot = byKind.get(f.kindInfo.key);
+    slot.files++; slot.bytes += f.size;
+  }
+  const body = $('breakdownBody');
+  body.textContent = '';
+  if (files.length === 0) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 4; td.className = 'cat'; td.textContent = 'No files in OPFS for this origin.';
+    tr.appendChild(td);
+    body.appendChild(tr);
+    return;
+  }
+  for (const { kind, files: count, bytes } of byKind.values()) {
+    if (!count) continue;
+    const tr = document.createElement('tr');
+    for (const text of [kind.label, kind.desc]) {
+      const td = document.createElement('td');
+      td.textContent = text;
+      if (text === kind.desc) td.className = 'cat';
+      tr.appendChild(td);
+    }
+    const c1 = document.createElement('td'); c1.className = 'num'; c1.textContent = String(count); tr.appendChild(c1);
+    const c2 = document.createElement('td'); c2.className = 'num'; c2.textContent = formatBytes(bytes);
+    c2.title = `${bytes.toLocaleString()} bytes`; tr.appendChild(c2);
+    body.appendChild(tr);
+  }
+}
+
+async function downloadEntry(entry) {
+  setStatus(`Preparing ${entry.path}…`);
+  try {
+    const file = entry.handle ? await entry.handle.getFile() : null;
+    if (!file) throw new Error('no file handle for this entry');
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = entry.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    setStatus(`Downloading ${entry.name} (${formatBytes(file.size)}).`, 'ok');
+  } catch (err) {
+    setStatus(`Download failed: ${err?.message || err}`, 'error');
+  }
+}
+
+async function deleteEntry(entry) {
+  const what = entry.kind === 'directory' ? 'folder and everything in it' : 'file';
+  if (!confirm(`Delete ${entry.path} (${formatBytes(entry.size)})?\n\nThis ${what} in OPFS for ${location.origin} cannot be restored.`)) return;
+  setStatus(`Deleting ${entry.path}…`);
+  try {
+    if (entry.kind === 'directory') await entry.parent.removeEntry(entry.name, { recursive: true });
+    else await entry.parent.removeEntry(entry.name);
+    setStatus(`Deleted ${entry.path}.`, 'ok');
+    await scan();
+  } catch (err) {
+    setStatus(`Delete failed: ${err?.message || err}`, 'error');
+  }
+}
+
+function compareEntries(a, b) {
+  let c = 0;
+  if (sortKey === 'size') c = a.size - b.size;
+  else if (sortKey === 'modified') c = (a.lastModified || 0) - (b.lastModified || 0);
+  else c = a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: 'base' });
+  return c * sortDir;
+}
+
+function renderTable() {
+  const filter = $('filterInput').value.trim().toLowerCase();
+  const visible = scanned
+    .filter((e) => !filter || e.path.toLowerCase().includes(filter))
+    .sort(compareEntries);
+  const body = $('fileBody');
+  body.textContent = '';
+  $('fileEmpty').hidden = visible.length > 0;
+  $('fileEmpty').textContent = scanned.length === 0
+    ? 'No files in OPFS for this origin.'
+    : `No entries match “${filter}”.`;
+  $('fileTable').style.display = visible.length ? '' : 'none';
+
+  for (const th of document.querySelectorAll('#fileTable thead th[id]')) th.removeAttribute('aria-sort');
+  const activeTh = $(`th-${sortKey}`);
+  if (activeTh) activeTh.setAttribute('aria-sort', sortDir > 0 ? 'ascending' : 'descending');
+  for (const btn of document.querySelectorAll('button.sort')) {
+    btn.querySelector('.arrow').textContent = btn.dataset.sort === sortKey ? (sortDir > 0 ? '▲' : '▼') : '';
+  }
+
+  const shownBytes = visible.filter((e) => e.kind === 'file').reduce((s, e) => s + e.size, 0);
+  $('fileCaption').textContent = filter
+    ? `Showing ${visible.length} of ${scanned.length} entries matching “${filter}”`
+    : `${scanned.length} entr${scanned.length === 1 ? 'y' : 'ies'} · files shown total ${formatBytes(shownBytes)}`;
+
+  for (const e of visible) {
+    const tr = document.createElement('tr');
+
+    const pathTd = document.createElement('td');
+    pathTd.className = 'path';
+    const span = document.createElement('span');
+    if (e.kind === 'directory') span.className = 'dir';
+    span.textContent = e.path + (e.kind === 'directory' ? '/' : '');
+    span.style.marginLeft = `${e.depth * 18}px`;
+    pathTd.appendChild(span);
+    tr.appendChild(pathTd);
+
+    const kindTd = document.createElement('td');
+    kindTd.textContent = e.error ? 'error' : e.kind;
+    tr.appendChild(kindTd);
+
+    const sizeTd = document.createElement('td');
+    sizeTd.className = 'num';
+    if (e.error) { sizeTd.textContent = '—'; sizeTd.title = e.error; }
+    else {
+      sizeTd.textContent = formatBytes(e.size);
+      sizeTd.title = `${e.size.toLocaleString()} bytes`;
+    }
+    tr.appendChild(sizeTd);
+
+    const catTd = document.createElement('td');
+    catTd.className = 'cat';
+    catTd.textContent = e.error ? e.error
+      : e.kind === 'directory' ? 'Folder'
+      : `${e.kindInfo.label}${e.type ? ` · ${e.type}` : ''}`;
+    catTd.title = e.kind === 'file' && !e.error ? e.kindInfo.desc : '';
+    tr.appendChild(catTd);
+
+    const modTd = document.createElement('td');
+    modTd.textContent = e.kind === 'file' && !e.error ? formatModified(e.lastModified) : '—';
+    tr.appendChild(modTd);
+
+    const actTd = document.createElement('td');
+    actTd.className = 'actions';
+    if (e.kind === 'file' && !e.error) {
+      const dl = document.createElement('button');
+      dl.className = 'small'; dl.textContent = 'Download';
+      dl.setAttribute('aria-label', `Download ${e.path}`);
+      dl.addEventListener('click', () => downloadEntry(e));
+      actTd.appendChild(dl);
+    }
+    if (e.parent) {
+      const del = document.createElement('button');
+      del.className = 'small danger'; del.textContent = 'Delete';
+      del.setAttribute('aria-label', `Delete ${e.path}`);
+      del.addEventListener('click', () => deleteEntry(e));
+      actTd.appendChild(del);
+    }
+    tr.appendChild(actTd);
+    body.appendChild(tr);
+  }
+}
+
+function renderSummary() {
+  const files = scanned.filter((e) => e.kind === 'file' && !e.error);
+  const total = files.reduce((s, f) => s + f.size, 0);
+  $('opfsTotal').textContent = formatBytes(total);
+  $('opfsTotal').title = `${total.toLocaleString()} bytes`;
+  $('opfsCounts').textContent = `${files.length} file${files.length === 1 ? '' : 's'} · ${scanned.filter((e) => e.kind === 'directory').length} folder${scanned.filter((e) => e.kind === 'directory').length === 1 ? '' : 's'}`;
+  const largest = files.reduce((best, f) => (!best || f.size > best.size ? f : best), null);
+  $('largestFile').textContent = largest ? formatBytes(largest.size) : '—';
+  $('largestPath').textContent = largest ? largest.path : 'none';
+  if (largest) $('largestPath').title = largest.path;
+  $('clearBtn').disabled = files.length === 0 && scanned.length === 0;
+  renderBreakdown(files);
+}
+
+async function scan() {
+  setStatus('Scanning OPFS…');
+  try {
+    rootDir = await navigator.storage.getDirectory();
+  } catch (err) {
+    setStatus(`Could not open OPFS: ${err?.message || err}`, 'error');
+    return;
+  }
+  scanned = [];
+  await walk(rootDir, '', 0, scanned);
+  directorySizes(scanned);
+  const errors = scanned.filter((e) => e.error);
+  const box = $('scanErrors');
+  box.textContent = '';
+  for (const e of errors) {
+    if (e.kind === 'directory' && e.path === '/') continue; // surfaced in the row itself
+    const p = document.createElement('p');
+    p.className = 'errline';
+    p.textContent = `Could not read ${e.path}: ${e.error}`;
+    box.appendChild(p);
+  }
+  renderSummary();
+  renderTable();
+  await refreshSummary();
+  setStatus(`Scanned ${location.origin} — ${scanned.filter((e) => e.kind === 'file').length} file(s).`, 'ok');
+}
+
+/* ---------- whole-list actions ---------- */
+async function clearAll() {
+  const files = scanned.filter((e) => e.kind === 'file' && !e.error);
+  const total = files.reduce((s, f) => s + f.size, 0);
+  if (!confirm(`Delete ALL ${scanned.length} OPFS entr${scanned.length === 1 ? 'y' : 'ies'} (${formatBytes(total)}) for ${location.origin}?\n\nThis cannot be undone.`)) return;
+  if (!confirm('Are you really sure? Burst Photo Web will recreate its cache files on the next burst, but anything stored here by anything else on this origin will be gone.')) return;
+  setStatus('Deleting all OPFS files…');
+  try {
+    for (const [name] of await listEntries(rootDir)) {
+      // recursive:true covers both files and folders
+      await rootDir.removeEntry(name, { recursive: true });
+    }
+    setStatus('OPFS cleared.', 'ok');
+    await scan();
+  } catch (err) {
+    setStatus(`Clear failed (some files may remain): ${err?.message || err}`, 'error');
+    await scan();
+  }
+}
+
+async function copyReport() {
+  const files = scanned.filter((e) => e.kind === 'file');
+  const total = files.reduce((s, f) => s + (f.error ? 0 : f.size), 0);
+  const lines = [
+    `OPFS usage report — ${location.origin} — ${new Date().toISOString()}`,
+    `Total: ${formatBytes(total)} (${total.toLocaleString()} bytes) in ${files.length} file(s)`,
+    '',
+    ...scanned.map((e) => e.kind === 'directory'
+      ? `${e.path}/\t${formatBytes(e.size)}`
+      : `${e.path}\t${e.error ? `error: ${e.error}` : formatBytes(e.size)}\t${e.kindInfo.label}\t${formatModified(e.lastModified)}`),
+  ];
+  try {
+    await navigator.clipboard.writeText(lines.join('\n'));
+    setStatus('Report copied to the clipboard.', 'ok');
+  } catch {
+    // clipboard API unavailable (permissions / insecure context): fall back to a downloadable text file
+    const blob = new Blob([lines.join('\n')], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'opfs-usage.txt';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    setStatus('Clipboard unavailable — downloaded opfs-usage.txt instead.', 'ok');
+  }
+}
+
+/* ---------- wiring ---------- */
+$('originText').textContent = location.origin;
+const supported = window.isSecureContext && !!navigator.storage?.getDirectory;
+if (!supported) {
+  $('unsupported').hidden = false;
+  $('unsupportedText').textContent =
+    `OPFS unavailable on ${location.origin} (secure context: ${window.isSecureContext}, ` +
+    `navigator.storage.getDirectory: ${typeof navigator.storage?.getDirectory === 'function' ? 'present' : 'missing'}).`;
+} else {
+  $('content').hidden = false;
+  $('persistBtn').hidden = typeof navigator.storage.persist !== 'function';
+  $('refreshBtn').addEventListener('click', () => scan());
+  $('clearBtn').addEventListener('click', clearAll);
+  $('copyBtn').addEventListener('click', copyReport);
+  $('filterInput').addEventListener('input', renderTable);
+  $('persistBtn').addEventListener('click', async () => {
+    try {
+      const granted = await navigator.storage.persist();
+      setStatus(granted ? 'Persistence granted.' : 'The browser declined persistence.', granted ? 'ok' : '');
+      await refreshSummary();
+    } catch (err) {
+      setStatus(`Persistence request failed: ${err?.message || err}`, 'error');
+    }
+  });
+  for (const btn of document.querySelectorAll('button.sort')) {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.sort === sortKey) sortDir *= -1;
+      else { sortKey = btn.dataset.sort; sortDir = 1; }
+      renderTable();
+    });
+  }
+  scan();
+}
+</script>
+</body>
+</html>

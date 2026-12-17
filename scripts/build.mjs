@@ -4,6 +4,7 @@
 //
 // dist layout:
 //   dist/index.html
+//   dist/opfs.html                      (OPFS storage listing page, no dependencies)
 //   dist/LICENSE, dist/THIRD-PARTY-NOTICES.md  (license files)
 //   dist/src/*.js                       (app modules, ES modules — relative imports)
 //   dist/vendor/flashraw/dist/**        (flashraw JS glue + .wasm binaries;
@@ -33,6 +34,7 @@ async function main() {
 
   // app files
   await cp(join(root, 'index.html'), join(dist, 'index.html'));
+  await cp(join(root, 'opfs.html'), join(dist, 'opfs.html'));
   await cp(join(root, 'src'), join(dist, 'src'), { recursive: true });
 
   // license files (GPL-3.0 + third-party notices ship with the served source)
@@ -89,7 +91,7 @@ async function main() {
 
   // summary
   console.log('dist/ built:');
-  const summary = ['index.html', 'src', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'vendor/flashraw/dist', 'vendor/libjxl', 'vendor/exiftool'];
+  const summary = ['index.html', 'opfs.html', 'src', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'vendor/flashraw/dist', 'vendor/libjxl', 'vendor/exiftool'];
   if (compareBuilt) summary.push('compare');
   for (const entry of summary) {
     console.log(`  ${entry.padEnd(28)} ${await sizeKB(join(dist, entry))}`);

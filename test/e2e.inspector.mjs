@@ -3188,12 +3188,12 @@ try {
     value: document.getElementById('jxlQuality').value,
     action: document.getElementById('actionBtn').textContent,
   }));
-  check('JPEG XL quality select is visible (and Standard) while Lossy is selected',
-    (await qualityRow()).hidden === false && (await qualityRow()).value === '1', JSON.stringify(await qualityRow()));
-  await page.select('#jxlQuality', '0.25');
+  check('JPEG XL quality select is visible (and High, the default) while Lossy is selected',
+    (await qualityRow()).hidden === false && (await qualityRow()).value === '0.25', JSON.stringify(await qualityRow()));
+  await page.select('#jxlQuality', '0.125');
   const afterQuality = await qualityRow();
   check('changing JPEG XL quality marks the lossy merge stale',
-    afterQuality.action === 'Re-process burst' && !afterQuality.hidden && afterQuality.value === '0.25',
+    afterQuality.action === 'Re-process burst' && !afterQuality.hidden && afterQuality.value === '0.125',
     JSON.stringify(afterQuality));
   const mergedBeforeQ = await mergedCount();
   await page.click('#actionBtn');
@@ -3208,7 +3208,7 @@ try {
   check('maximum-quality lossy DNG is logged with the preset name',
     qInfo.len > 0 && qLine.includes('maximum quality') && qLine.includes('JPEG XL-compressed'),
     `len=${qInfo.len} — ${qLine.slice(0, 130)}`);
-  await page.select('#jxlQuality', '1'); // restore the default quality
+  await page.select('#jxlQuality', '0.25'); // restore the default quality
 
   // lossless JPEG XL: bit-exact like LJPEG but smaller (libjxl lossless in the
   // browser worker pool; the container→bare-codestream strip runs there too).

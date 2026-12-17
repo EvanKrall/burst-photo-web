@@ -276,9 +276,11 @@ between *Uncompressed* (best compatibility, full size), *Lossless (JPEG)*
 (best size — typically 5–15% of the raw bytes at a very slight image penalty).
 Both JPEG XL options need a DNG 1.7 reader: Adobe and LibRaw decode them,
 darktable does not. The lossy mode shows a **JPEG XL quality** select —
-*Standard* (the calibrated default), *High* (half the distance) and *Maximum*
-(a quarter) — trading file size (1.2–4× Standard on 14–16-bit cameras) for
-smaller error; on 10–12-bit cameras the presets differ little. Linear DNGs
+*Fast* (the originally calibrated point), *Balanced*, *High* (the default)
+and *Maximum* (distance multipliers 1, ½, ¼ and ⅛) — trading file size
+(roughly 1.3–2× per step on 14–16-bit cameras) for smaller error; on
+10–12-bit cameras the presets differ little, and the encoder saturates
+below *Maximum* on 14-bit content. Linear DNGs
 also bake the black level into
 the sample data (`BlackLevel` 0) — darktable doesn't subtract `BlackLevel` from
 LinearRaw samples and would otherwise render them with a pink cast; every other

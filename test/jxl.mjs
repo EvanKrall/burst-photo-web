@@ -251,13 +251,20 @@ await roundtrip('full-range image (white 65535)', (() => {
 // ---- lossy quality presets: multipliers on the white-level-scaled distance.
 // Differentiation is measured at white=16383, where the absolute distance is
 // large enough for the encoder to respond; at 10–12-bit white levels all
-// presets sit near the noise floor (measured: size/error move ≤10%). ----
+// presets sit near the noise floor (measured: size/error move ≤10%). At
+// 14-bit the encoder saturates on this smooth synthetic content below ×0.25
+// (×0.125 and ×0.0625 come out byte-identical), so the two new presets are
+// verified on the 16-bit ladder, where the base distance is clamped to 0.12
+// and the full range still differentiates (real photographic content keeps
+// differentiating at 14-bit too: an owl region measured 195 → 252 kB for
+// ×0.125 → ×0.0625). ----
 {
   check('quality multiplies the calibrated distance',
     jxlDistanceForWhite(4095, 0.5) === jxlDistanceForWhite(4095) / 2
       && jxlDistanceForWhite(4095, 0.25) === jxlDistanceForWhite(4095) / 4
+      && jxlDistanceForWhite(4095, 0.125) === jxlDistanceForWhite(4095) / 8
       && jxlDistanceForWhite(65535, 0.5) === 0.06,
-    `4095: ${jxlDistanceForWhite(4095).toFixed(4)} → ${jxlDistanceForWhite(4095, 0.5).toFixed(4)} / ${jxlDistanceForWhite(4095, 0.25).toFixed(4)}`);
+    `4095: ${jxlDistanceForWhite(4095).toFixed(4)} → ${[0.5, 0.25, 0.125].map((q) => jxlDistanceForWhite(4095, q).toFixed(4)).join(' / ')}`);
   const W = 800, H = 600, white = 16383;
   const px = mkLinearRGB(W, H, { noise: 6, white, seed: 15 });
   const runs = [];
@@ -276,6 +283,19 @@ await roundtrip('full-range image (white 65535)', (() => {
     check(`quality ${q}: max error ≤ ${(bound * 100).toFixed(1)}% of white`, r.maxDiff <= white * bound,
       `max=${r.maxDiff} (${pct(r.maxDiff)}%W)`);
   }
+  // 16-bit white: the full ladder still differentiates (maxDiff is a
+  // single-pixel statistic and noisy at the bottom, so rms is the criterion).
+  const white16 = 65535;
+  const px16 = mkLinearRGB(W, H, { noise: 6, white: white16 });
+  const runs16 = [];
+  for (const q of [0.25, 0.125]) {
+    const { dng, rmsDiff } = await roundtrip(`lossy quality ${q} (white=${white16})`, px16,
+      { ...LIN_META(W, H), whiteLevel: white16 }, { compression: 'jxl', jxlQuality: q });
+    runs16.push({ q, len: dng.length, rmsDiff });
+  }
+  check('16-bit quality ladder keeps improving below High (the Maximum preset)',
+    runs16.every((r, i) => i === 0 || (r.len > runs16[i - 1].len && r.rmsDiff < runs16[i - 1].rmsDiff)),
+    runs16.map((r) => `q=${r.q}: ${(r.len / 1e3).toFixed(0)} kB rms=${r.rmsDiff.toFixed(2)}`).join(', '));
   let threw = null;
   try { await writeDNG(new Uint16Array(24), { ...LIN_META(2, 4) }, { thumbnail: null, compression: 'jxl', jxlQuality: 0 }); }
   catch (e) { threw = e; }

@@ -51,18 +51,25 @@ export const JXL_TILE = 1024;
 // error/size to effort 7 on merged-like content at roughly half the time;
 // distance scales with the white level (see the module comment), and the
 // quality presets in the UI are multipliers on that distance
-// (jxlDistanceForWhite's quality argument: 1 = calibrated Standard, 0.5 =
-// High, 0.25 = Maximum — measured in test/jxl.mjs: halving the distance
-// buys meaningfully smaller error mainly at 14–16-bit white levels, where
-// the absolute distance is larger; at 10–12-bit the Standard distance
-// already sits near the encoder's noise-rejection floor).
+// (jxlDistanceForWhite's quality argument: 1 = Fast, 0.5 = Balanced, 0.25 =
+// High (the default), 0.125 = Maximum — measured in test/jxl.mjs: halving the
+// distance buys meaningfully smaller error mainly at 14–16-bit white levels,
+// where the absolute distance is larger; at 10–12-bit the ×1 distance already
+// sits near the encoder's noise-rejection floor, and below ×0.125 the encoder
+// saturates on 14-bit content (the full owl benchmark's ×0.125 and ×0.0625
+// encodes were byte-identical), so the ladder stops at Maximum).
 export const JXL_EFFORT = 5;
+
+// Default quality multiplier (the UI's "High" preset): a quarter of the
+// originally calibrated distance. Shared by the UI and the DNG writer so the
+// two defaults cannot drift.
+export const JXL_QUALITY_DEFAULT = 0.25;
 
 /**
  * Butteraugli distance for a raw white level (clamped 10–16 bit) at a
- * quality multiplier: 1 = the calibrated Standard preset, 0.5 = High, 0.25 =
- * Maximum. The clamp applies first, so the presets scale whatever the
- * white-level calibration produced.
+ * quality multiplier: 1 = Fast (the calibrated point), 0.5 = Balanced,
+ * 0.25 = High (default), 0.125 = Maximum. The clamp applies first, so the
+ * presets scale whatever the white-level calibration produced.
  */
 export function jxlDistanceForWhite(whiteLevel, quality = 1) {
   const white = Number.isFinite(whiteLevel) && whiteLevel > 0 ? whiteLevel : 65535;

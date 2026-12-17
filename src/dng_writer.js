@@ -59,7 +59,7 @@
 
 import { developPreview } from './raw.js'; // lazy cycle: raw.js needs writeDNG for developBayer
 import { encodeLosslessJPEG, encodeLosslessJPEGParallel, encodeLosslessJPEGStreamed } from './ljpeg.js';
-import { encodeJxlTilesParallel, encodeJxlTilesStreamed, jxlDistanceForWhite, JXL_TILE } from './jxl.js';
+import { encodeJxlTilesParallel, encodeJxlTilesStreamed, jxlDistanceForWhite, JXL_TILE, JXL_QUALITY_DEFAULT } from './jxl.js';
 
 // TIFF field types
 const BYTE = 1, ASCII = 2, SHORT = 3, LONG = 4, RATIONAL = 5, UNDEFINED = 7, SRATIONAL = 10;
@@ -130,7 +130,7 @@ function timed(profile, name, fn) {
   return r;
 }
 
-export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression = 'auto', predictor, restartRows, profile = null, workers = 0, jxlQuality = 1 } = {}) {
+export async function writeDNG(pixels, meta, { thumbnail = 'auto', compression = 'auto', predictor, restartRows, profile = null, workers = 0, jxlQuality = JXL_QUALITY_DEFAULT } = {}) {
   // 'auto': lossless JPEG for linear RGB output (the big pre-demosaicked
   // downloads), uncompressed phone-DNG style Bayer otherwise.
   const rawCompression = compression === 'auto'
@@ -341,7 +341,7 @@ async function timedAsync(profile, key, fn) {
  *   stream temp file (required when compressing or baking black level).
  * @returns {Promise<Blob>} the complete DNG
  */
-export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predictor, restartRows, profile = null, rawTempHandle = null, thumbnail = true, jxlQuality = 1 } = {}) {
+export async function writeDNGFromOpfs(file, meta, { compression = 'auto', predictor, restartRows, profile = null, rawTempHandle = null, thumbnail = true, jxlQuality = JXL_QUALITY_DEFAULT } = {}) {
   const linear = meta.linear === true;
   const components = linear ? 3 : 1;
   const rawCompression = compression === 'auto'

@@ -24,6 +24,7 @@ import {
   sampleFrameSharpness, analyzeReferenceSharpness, sharpestIdx,
 } from './reference_frame.js';
 import { writeDNG, writeDNGFromOpfs } from './dng_writer.js';
+import { JXL_QUALITY_DEFAULT } from './jxl.js';
 import { planProgressStages, stageFraction, mergeStageInner, inspectStageInner, clamp01, zoomWorkFactor, mpScaleOf } from './progress.js';
 
 const logEl = document.getElementById('log');
@@ -1705,14 +1706,15 @@ function linearCompression() {
   return v === 'none' || v === 'jxl' || v === 'jxl-lossless' ? v : 'ljpeg'; // tolerate stale/unknown saved values
 }
 
-/** Lossy JPEG XL distance multiplier from the quality select (1 = Standard,
- *  0.5 = High, 0.25 = Maximum; the values are the multipliers themselves). */
+/** Lossy JPEG XL distance multiplier from the quality select (the values are
+ *  the multipliers themselves: 1 = Fast, 0.5 = Balanced, 0.25 = High (the
+ *  default), 0.125 = Maximum). */
 function jxlQualitySetting() {
   const v = parseFloat(document.getElementById('jxlQuality')?.value);
-  return Number.isFinite(v) && v > 0 && v <= 25 ? v : 1;
+  return Number.isFinite(v) && v > 0 && v <= 25 ? v : JXL_QUALITY_DEFAULT;
 }
 
-const JXL_QUALITY_LABELS = new Map([[1, 'standard'], [0.5, 'high'], [0.25, 'maximum']]);
+const JXL_QUALITY_LABELS = new Map([[1, 'fast'], [0.5, 'balanced'], [0.25, 'high'], [0.125, 'maximum']]);
 const jxlQualityLabel = (q) => JXL_QUALITY_LABELS.get(q) ?? `distance ×${q}`;
 
 /** The JPEG XL quality select applies to the lossy mode only. */
@@ -1749,7 +1751,7 @@ function mergedSettingsMismatch() {
   if (ctx.algorithm === 'lkr' && ctx.dctPrior !== undefined && ctx.dctPrior !== cur.dctPrior) return true;
   if (ctx.linear && ctx.compression !== undefined
     && (ctx.compression !== cur.compression
-      || (ctx.compression === 'jxl' && (ctx.jxlQuality ?? 1) !== (cur.jxlQuality ?? 1)))) return true; // linear-DNG compression or JPEG XL quality toggled since the merge (Bayer output is always uncompressed)
+      || (ctx.compression === 'jxl' && (ctx.jxlQuality ?? 1) !== (cur.jxlQuality ?? 1)))) return true; // linear-DNG compression or JPEG XL quality toggled since the merge (absent jxlQuality = the pre-preset ×1 default; Bayer output is always uncompressed)
   if (ctx.plan && cur.plan && JSON.stringify([ctx.plan.align, ctx.plan.trust, ctx.plan.merge, ctx.plan.zoom]) !== cur.plan) return true;
   if (ctx.robustness !== undefined && ctx.robustness !== cur.robustness) return true; // painted overrides changed since the merge
   return false;

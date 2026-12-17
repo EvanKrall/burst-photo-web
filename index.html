@@ -523,11 +523,12 @@
             <option value="jxl">Lossy (JPEG XL)</option>
           </select>
         </label>
-        <label id="jxlQualityRow" hidden style="flex-direction:row; align-items:center; padding-left:20px;" title="Quality of the lossy JPEG XL encoding — a multiplier on the butteraugli distance that the calibration scales with the camera's white level. Standard is the calibrated default (max error ≲1% of white at the smallest size); High halves the distance and Maximum quarters it, trading file size (typically 1.2–4× Standard) for smaller error. The presets differ mainly on 14–16-bit cameras — on 10–12-bit the Standard distance already sits near the encoder's noise floor, so the higher presets change little there and cost little.">JPEG XL quality
+        <label id="jxlQualityRow" hidden style="flex-direction:row; align-items:center; padding-left:20px;" title="Quality of the lossy JPEG XL encoding — a multiplier on the butteraugli distance that the calibration scales with the camera's white level. Fast is the originally calibrated point (max error ≲1% of white); each step below halves the distance: Balanced (½), High (¼, the default) and Maximum (⅛), trading file size (roughly 1.3–2× per step on 14–16-bit cameras) for smaller error. The presets differ mainly on 14–16-bit cameras — on 10–12-bit the distance already sits near the encoder's noise floor, so the higher presets change little there and cost little; below Maximum the encoder saturates on 14-bit content, which is why there is no further step.">JPEG XL quality
           <select id="jxlQuality">
-            <option value="1" selected>Standard</option>
-            <option value="0.5">High</option>
-            <option value="0.25">Maximum</option>
+            <option value="1">Fast</option>
+            <option value="0.5">Balanced</option>
+            <option value="0.25" selected>High</option>
+            <option value="0.125">Maximum</option>
           </select>
         </label>
         <label style="flex-direction:row; align-items:center;" title="Segment the subject at the autofocus point with SlimSAM (in-browser, ~14 MB model downloaded once from Hugging Face and cached): the mask becomes the default subject area (diff/align scores run inside it) and the reference selection uses it — “Sharpest frame” ranks sharpness over patches inside the mask instead of a fixed AF box, “Best alignment (trial)” crops the trial to the mask's bounding box. Falls back to the AF box if segmentation is unavailable. Runs whenever this is checked and the frame carries an AF area/point, independent of the reference mode.">Segment subject (SlimSAM)

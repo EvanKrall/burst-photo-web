@@ -208,7 +208,7 @@
     <div id="variantList"></div>
     <div id="help">
       <b>Zoom/pan (same as the inspector):</b> wheel zooms at the cursor, trackpad pinch zooms,
-      drag pans, double-click resets. <b>↑/↓</b> cycle variants · <b>←/→</b> toggle NN (split: A/B sides) · <b>+/-</b> zoom · <b>0</b> fit ·
+      drag pans (one finger when zoomed; two-finger pinch zooms), double-click resets. <b>↑/↓</b> cycle variants · <b>←/→</b> toggle NN (split: A/B sides) · <b>+/-</b> zoom · <b>0</b> fit ·
       <b>1/2/3</b> Single/Split/Grid · <b>n</b> toggle Additional neural denoise ·
       hold <b>Space</b> (or the Hold button) to momentarily invert neural denoise on/off at the slider intensity · <b>Shift+click</b> a row sets split-B ·
       <b>Input frames</b> row plays the stabilized input burst video.
@@ -359,6 +359,7 @@ class Pane {
     this.ac = new AbortController();
     this.baseScale = 1;
     this._sizeKey = "";
+    this._lastCenter = null; // last centre measured at a stable size (see resizeKeepCenter)
     this.bindEvents();
     this.ro = new ResizeObserver(() => this.resizeKeepCenter());
     this.ro.observe(wrap);
@@ -394,27 +395,47 @@ class Pane {
       if (layer.nn) layer.nn.style.imageRendering = rendering;
     }
   }
-  centerFractions() {
+  centerFractions(clientW = this.wrap.clientWidth, clientH = this.wrap.clientHeight) {
     const wrap = this.wrap, holder = this.holder, full = this.fullCssSize();
     if (!(full.w > 0 && full.h > 0)) return { x: 0.5, y: 0.5 };
     return {
-      x: clamp((wrap.scrollLeft + wrap.clientWidth / 2 - holder.offsetLeft) / full.w, 0, 1),
-      y: clamp((wrap.scrollTop + wrap.clientHeight / 2 - holder.offsetTop) / full.h, 0, 1),
+      x: clamp((wrap.scrollLeft + clientW / 2 - holder.offsetLeft) / full.w, 0, 1),
+      y: clamp((wrap.scrollTop + clientH / 2 - holder.offsetTop) / full.h, 0, 1),
     };
   }
   centerAt(f) {
     const wrap = this.wrap, holder = this.holder, full = this.fullCssSize();
     wrap.scrollLeft = clamp(f.x, 0, 1) * full.w + holder.offsetLeft - wrap.clientWidth / 2;
     wrap.scrollTop = clamp(f.y, 0, 1) * full.h + holder.offsetTop - wrap.clientHeight / 2;
+    this._lastCenter = { x: clamp(f.x, 0, 1), y: clamp(f.y, 0, 1) };
   }
   resizeKeepCenter() {
+    // a hidden pane (the single viewer while the grid is up) reports a zero
+    // box: ignore it — recentring a 0-size wrap only mangles its scroll
+    // position and the shared centre (the inspector's pane observer likewise
+    // ignores zero sizes)
+    if (!(this.wrap.clientWidth > 0) || !(this.wrap.clientHeight > 0)) return;
     // include scene dims in the key: a dataset switch changes the fit
     // even when the wrap size is unchanged
     const s = scene();
     const key = `${this.wrap.clientWidth}x${this.wrap.clientHeight}@${s.width}x${s.height}`;
     if (key === this._sizeKey) return;
+    // Centre to restore: the last one measured at a stable size. Measuring
+    // it now is unreliable two ways: the holder still has its old size
+    // (mixing the new client size with it shifts the centre by
+    // deltaClient/2/full), and on a growing resize the browser has already
+    // clamped scrollLeft to the new size before this callback runs (the
+    // pre-resize centre is no longer recoverable from scrollLeft at all).
+    // Fallback (no stable measurement yet, e.g. first layout): capture with
+    // the PREVIOUS client size from the old key.
+    let c = this._lastCenter;
+    if (!c) {
+      let oldW = this.wrap.clientWidth, oldH = this.wrap.clientHeight;
+      const prev = /^(\d+)x(\d+)@/.exec(this._sizeKey || "");
+      if (prev) { oldW = Number(prev[1]); oldH = Number(prev[2]); }
+      c = this.centerFractions(oldW, oldH);
+    }
     this._sizeKey = key;
-    const c = this.centerFractions();
     this.baseScale = this.baseScaleFor();
     this.applySize();
     this.centerAt(c);
@@ -456,6 +477,33 @@ class Pane {
     wrap.scrollTop = ay * (ratio - 1) + st + (holder.offsetTop - oy0);
     this.propagate();
   }
+  /* Scene fractions (0..1) of the content under a client point — the
+     point a pinch started on, so it can be tracked as the fingers move. */
+  contentFractionsAt(clientX, clientY) {
+    const wrap = this.wrap, holder = this.holder, full = this.fullCssSize();
+    if (!(full.w > 0 && full.h > 0) || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return { x: 0.5, y: 0.5 };
+    const r = wrap.getBoundingClientRect();
+    return {
+      x: clamp((clientX - r.left + wrap.scrollLeft - holder.offsetLeft) / full.w, 0, 1),
+      y: clamp((clientY - r.top + wrap.scrollTop - holder.offsetTop) / full.h, 0, 1),
+    };
+  }
+  /* Pinch zoom to `zoom` keeping the content point `frac` (captured at
+     pinch start) exactly under the CURRENT midpoint (clientX/Y): translating
+     both fingers mid-pinch translates the image with them, instead of the
+     zoom staying anchored to the frozen start midpoint. Recomputed from
+     the start fractions on every move, so zoom clamping at 1/64 doesn't
+     accumulate drift. */
+  pinchTo(frac, zoom, clientX, clientY) {
+    const wrap = this.wrap, holder = this.holder;
+    const r = wrap.getBoundingClientRect();
+    state.zoom = clamp(zoom, 1, 64);
+    this.applySize();
+    const full = this.fullCssSize();
+    wrap.scrollLeft = frac.x * full.w + holder.offsetLeft - (clientX - r.left);
+    wrap.scrollTop = frac.y * full.h + holder.offsetTop - (clientY - r.top);
+    this.propagate();
+  }
   /* grid sync: adopt the shared zoom + center without re-anchoring */
   adoptView() {
     this.applySize();
@@ -463,6 +511,7 @@ class Pane {
   }
   propagate() {
     state.center = this.centerFractions();
+    this._lastCenter = { ...state.center };
     LS("cmp.zoom", String(state.zoom));
     LS("cmp.center", JSON.stringify(state.center));
     if (this.onView && !syncing) {
@@ -500,9 +549,25 @@ class Pane {
       previewAnchor = null;
       holder.style.transform = "";
     };
-    const applyZoomPreview = (prospective, baseZoom) => {
+    // `midClient` = current cursor/pinch point: when it has translated
+    // since the preview started, the transform also carries that
+    // translation (translate() scale() about the start anchor), so the
+    // content point caught at preview start stays under the moving point
+    // throughout — otherwise the commit (pinchTo) lands it there with a
+    // visible snap at gestureend/settle.
+    const applyZoomPreview = (prospective, baseZoom, midClient = null) => {
       if (baseZoom == null || prospective == null) return;
-      holder.style.transform = `scale(${prospective / baseZoom})`;
+      const ratio = prospective / baseZoom;
+      let dx = 0, dy = 0;
+      const mcx = midClient ? (midClient.clientX ?? midClient.x) : null;
+      const mcy = midClient ? (midClient.clientY ?? midClient.y) : null;
+      if (previewAnchor && Number.isFinite(mcx) && Number.isFinite(mcy)) {
+        const r = wrap.getBoundingClientRect();
+        dx = (mcx - r.left) - previewAnchor.vx;
+        dy = (mcy - r.top) - previewAnchor.vy;
+      }
+      holder.style.transform = (dx || dy)
+        ? `translate(${dx}px, ${dy}px) scale(${ratio})` : `scale(${ratio})`;
       if (this.onZoomBadge) this.onZoomBadge(this, prospective);
     };
     const startZoomPreview = (e) => {
@@ -520,11 +585,14 @@ class Pane {
     let wheelPreview = null;
     const commitWheelPreview = () => {
       if (!wheelPreview) return;
-      const { targetZoom, anchor, baseZoom } = wheelPreview;
+      const { targetZoom, anchor, baseZoom, frac } = wheelPreview;
       wheelPreview = null;
       clearZoomPreview();
       if (state.zoom === baseZoom && targetZoom !== state.zoom) {
-        this.setZoom(targetZoom, anchor);
+        // pinchTo from the burst-start fractions: lands exactly where the
+        // (translated) preview showed, even if the cursor moved mid-burst
+        if (frac) this.pinchTo(frac, targetZoom, anchor.clientX, anchor.clientY);
+        else this.setZoom(targetZoom, anchor);
       }
     };
     const applyWheelZoom = (e, factor) => {
@@ -535,24 +603,34 @@ class Pane {
       }
       if (!wheelPreview) {
         startZoomPreview(e);
-        wheelPreview = { baseZoom: state.zoom, targetZoom: state.zoom, anchor: { clientX: e.clientX, clientY: e.clientY }, timer: null };
+        wheelPreview = {
+          baseZoom: state.zoom, targetZoom: state.zoom,
+          anchor: { clientX: e.clientX, clientY: e.clientY },
+          frac: this.contentFractionsAt(e.clientX, e.clientY), timer: null,
+        };
       }
       wheelPreview.targetZoom = clamp(wheelPreview.targetZoom * factor, 1, 64);
       wheelPreview.anchor = { clientX: e.clientX, clientY: e.clientY };
-      applyZoomPreview(wheelPreview.targetZoom, state.zoom);
+      applyZoomPreview(wheelPreview.targetZoom, state.zoom, e);
       clearTimeout(wheelPreview.timer);
       wheelPreview.timer = setTimeout(commitWheelPreview, 150);
     };
 
     const onWheel = (e) => {
+      // Normalize to px first (Firefox mouse wheels report deltaMode=1
+      // lines, ~3/notch — unnormalized, the zoom gains below made a notch
+      // worth ~0.5% either way). Same normalization as the scroll-to-scroll
+      // branch, and as src/inspector.js.
+      const dyPx = e.deltaMode === 1 ? e.deltaY * 16
+        : e.deltaMode === 2 ? e.deltaY * wrap.clientHeight : e.deltaY;
       if (e.ctrlKey) {
         e.preventDefault();
         if (gestureActive) return; // Safari gesture stream drives the zoom
-        const factor = clamp(Math.exp(-e.deltaY * (isSafari ? 0.015 : 0.010)), 1 / 1.4, 1.4);
+        const factor = clamp(Math.exp(-dyPx * (isSafari ? 0.015 : 0.010)), 1 / 1.4, 1.4);
         applyWheelZoom(e, factor);
       } else if (state.scrollToZoom) {
         e.preventDefault();
-        applyWheelZoom(e, Math.exp(-e.deltaY * 0.0015));
+        applyWheelZoom(e, Math.exp(-dyPx * 0.0015));
       } else {
         // scroll-to-scroll: pan the wrap ourselves; fall through to the
         // page only at the wrap's edge (inspector behaviour).
@@ -567,81 +645,183 @@ class Pane {
     };
     wrap.addEventListener("wheel", onWheel, { passive: false, signal });
 
+    /* Touch-pinch state (declared before the gesture handlers: iOS Safari
+       fires touch-pointer AND gesture* streams for ONE two-finger pinch,
+       and the gesture handlers must see whether the touch driver already
+       owns it — see the arbitration in the gesture handlers below). */
+    const touchPinch = new Map();
+    let touchPinchStart = null;
+
     /* Safari trackpad pinch: gesture* events (document capture, filtered
        to this pane's rect). Preview-only during the gesture; commit once
-       at gestureend. */
+       at gestureend. Driver arbitration: on iOS the same pinch also
+       arrives as touch pointers, and the touch driver (live pinchTo, no
+       preview transform) must own it alone — running the gesture preview
+       on top of the touch-driven layout double-applies scale/translation
+       (zoom centred off the fingers, growing with zoom) and then snaps
+       at gestureend when the preview clears and the gesture commit lands.
+       So: whichever driver starts first owns the gesture; the other only
+       tracks (gesture scale/midpoint, for handover if the touch driver
+       dies mid-gesture via pointercancel). */
     let gestureStartZoom = null, gestureLatestScale = null;
+    let gestureStartFrac = null, gestureLatestMid = null; // content point + midpoint tracking (pinchTo)
+    let gestureScaleBase = 1; // gesture scale corresponding to gestureStartZoom (recaptured at handover)
+    let gestureSuppressed = false; // touch pinch owns this gesture; gesture stream only preventDefaults + tracks
     const inViewer = (e) => {
       const r = wrap.getBoundingClientRect();
       return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
     };
     document.addEventListener("gesturestart", (e) => {
       if (!inViewer(e)) return;
-      e.preventDefault();
+      e.preventDefault(); // always: blocks the browser's own page zoom
       gestureActive = true;
-      gestureStartZoom = state.zoom;
       gestureLatestScale = Number.isFinite(e.scale) && e.scale > 0 ? e.scale : 1;
+      if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) gestureLatestMid = { x: e.clientX, y: e.clientY };
+      if (touchPinchStart) { gestureSuppressed = true; return; } // touch driver owns it (iOS)
+      gestureSuppressed = false;
+      gestureStartZoom = state.zoom;
+      gestureScaleBase = 1;
+      gestureStartFrac = this.contentFractionsAt(e.clientX, e.clientY);
       startZoomPreview(e);
     }, { capture: true, passive: false, signal });
     document.addEventListener("gesturechange", (e) => {
-      if (!inViewer(e) || gestureStartZoom == null) return;
+      if (!inViewer(e)) return;
+      if (gestureStartZoom == null && !gestureSuppressed) return;
       e.preventDefault();
       gestureActive = true;
+      if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) gestureLatestMid = { x: e.clientX, y: e.clientY };
       if (Number.isFinite(e.scale) && e.scale > 0) {
         gestureLatestScale = e.scale;
-        applyZoomPreview(clamp(gestureStartZoom * gestureLatestScale, 1, 64), gestureStartZoom);
+        if (!gestureSuppressed) {
+          applyZoomPreview(clamp(gestureStartZoom * gestureLatestScale / gestureScaleBase, 1, 64), gestureStartZoom, e);
+        }
       }
     }, { capture: true, passive: false, signal });
     document.addEventListener("gestureend", (e) => {
-      if (!inViewer(e) && gestureStartZoom == null) return;
+      if (!inViewer(e) && gestureStartZoom == null && !gestureSuppressed) return;
       e.preventDefault();
       gestureActive = false;
-      const z0 = gestureStartZoom, sc = gestureLatestScale;
+      const wasSuppressed = gestureSuppressed;
+      gestureSuppressed = false;
+      const z0 = gestureStartZoom, sc = gestureLatestScale, base = gestureScaleBase;
+      const frac = gestureStartFrac, latestMid = gestureLatestMid;
       gestureStartZoom = null; gestureLatestScale = null;
-      // GestureEvent may lack clientX/Y in some engines; fall back to the
-      // preview anchor captured at gesturestart (viewport-relative).
-      const anchor = (e.clientX != null && e.clientY != null) ? e
+      gestureStartFrac = null; gestureLatestMid = null; gestureScaleBase = 1;
+      if (wasSuppressed) return; // touch driver already applied everything live; no preview, no commit
+      // GestureEvent may lack (or zero) clientX/Y in some engines; prefer
+      // the end event's point only when it's inside the viewer, else the
+      // last tracked midpoint, else the preview anchor from gesturestart.
+      const endInViewer = Number.isFinite(e.clientX) && Number.isFinite(e.clientY) && inViewer(e);
+      const anchor = endInViewer ? { clientX: e.clientX, clientY: e.clientY }
+        : latestMid ? { clientX: latestMid.x, clientY: latestMid.y }
         : previewAnchor ? (() => { const r = wrap.getBoundingClientRect();
             return { clientX: r.left + previewAnchor.vx, clientY: r.top + previewAnchor.vy }; })()
         : null;
       clearZoomPreview();
-      if (z0 != null && sc != null) this.setZoom(clamp(z0 * sc, 1, 64), anchor);
+      if (z0 == null || sc == null) return;
+      const targetZoom = clamp(z0 * sc / base, 1, 64);
+      if (frac && anchor) this.pinchTo(frac, targetZoom, anchor.clientX, anchor.clientY);
+      else this.setZoom(targetZoom, anchor);
     }, { capture: true, passive: false, signal });
 
-    /* Touchscreen pinch (2 touch pointers): zoom about the midpoint. */
-    const touchPinch = new Map();
-    let touchPinchStart = null;
+    /* Pointerdown in the wrap's scrollbar gutter (right/bottom strip where
+       offsetWidth/Height exceed clientWidth/Height) belongs to the native
+       scrollbar drag, not to pan/pinch — the inspector gets this for free
+       because its overlay is exactly clientWidth-sized and never covers
+       the gutter. With overlay scrollbars the gutter is 0px wide and this
+       never triggers. */
+    const inScrollbarGutter = (e) => {
+      const r = wrap.getBoundingClientRect();
+      return e.clientX - r.left >= wrap.clientWidth || e.clientY - r.top >= wrap.clientHeight;
+    };
+    const capturePointer = (id) => { try { wrap.setPointerCapture(id); } catch { /* synthetic/inactive pointer */ } };
+
+    /* Drag-to-pan state (declared before the touch-pinch handlers, which
+       cancel it when a second finger lands). */
+    let pan = null;
+
+    /* Touchscreen pinch (2 touch pointers): zoom about the midpoint.
+       Registered in the CAPTURE phase so a finger landing on the split
+       divider or the video layer (both stopPropagation on pointerdown for
+       their own drag/controls) is still seen — a pinch starting there
+       otherwise never reaches the wrap and does nothing. Pointers are
+       captured to the wrap only once the pinch actually starts (both
+       fingers), so single-touch divider drags and video controls keep
+       working; the pan handler below stays in the bubble phase, so the
+       divider still suppresses pan for its own drags. (Map/start state is
+       declared above with the gesture handlers, for driver arbitration.) */
     wrap.addEventListener("pointerdown", (e) => {
       if (e.pointerType !== "touch") return;
+      if (inScrollbarGutter(e)) return; // native scrollbar drag owns it
       touchPinch.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (touchPinch.size === 2) {
         const [a, b] = [...touchPinch.values()];
         const dist = Math.hypot(a.x - b.x, a.y - b.y);
-        if (dist > 0) touchPinchStart = { zoom: state.zoom, dist, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
+        // If the Safari gesture driver started first (trackpad: no touch
+        // pointers exist, so this is only the both-streams-on-iOS race
+        // where gesturestart somehow beat the second pointerdown), the
+        // gesture owns this pinch — the move handler stays out of its way.
+        const gestureOwns = gestureActive && !gestureSuppressed;
+        if (dist > 0 && !gestureOwns) {
+          const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
+          // remember the content point under the midpoint: pinchTo keeps
+          // THAT point under the moving midpoint (zoom + finger translation)
+          const frac = this.contentFractionsAt(cx, cy);
+          touchPinchStart = { zoom: state.zoom, dist, cx, cy, frac };
+        }
+        for (const id of touchPinch.keys()) capturePointer(id);
+        pan = null; // the pinch owns the gesture now (inspector cancels its drag likewise)
+        wrap.classList.remove("grabbing");
       }
-    }, { signal });
+    }, { signal, capture: true });
     wrap.addEventListener("pointermove", (e) => {
       if (!touchPinch.has(e.pointerId)) return;
       touchPinch.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (touchPinchStart && touchPinch.size >= 2) {
+        if (gestureActive && !gestureSuppressed) return; // gesture driver owns it
         const [a, b] = [...touchPinch.values()];
         const d = Math.hypot(a.x - b.x, a.y - b.y);
-        if (d > 0) this.setZoom(clamp(touchPinchStart.zoom * d / touchPinchStart.dist, 1, 64),
-          { clientX: touchPinchStart.cx, clientY: touchPinchStart.cy });
+        if (d > 0) this.pinchTo(touchPinchStart.frac,
+          clamp(touchPinchStart.zoom * d / touchPinchStart.dist, 1, 64),
+          (a.x + b.x) / 2, (a.y + b.y) / 2);
       }
     }, { signal });
-    const endTouch = (e) => { touchPinch.delete(e.pointerId); if (touchPinch.size < 2) touchPinchStart = null; };
+    const endTouch = (e) => {
+      touchPinch.delete(e.pointerId);
+      if (touchPinch.size < 2) touchPinchStart = null;
+      // Handover: the touch driver died (e.g. iOS pointercancel when
+      // Safari recognised the gesture) while a suppressed gesture stream
+      // is still live — recapture baselines at the latest gesture
+      // point/scale and let the gesture driver take over seamlessly
+      // (preview ratio starts at 1, so nothing jumps at the switch).
+      if (gestureSuppressed && gestureActive && gestureLatestMid && gestureLatestScale != null) {
+        gestureSuppressed = false;
+        gestureStartZoom = state.zoom;
+        gestureScaleBase = gestureLatestScale;
+        gestureStartFrac = this.contentFractionsAt(gestureLatestMid.x, gestureLatestMid.y);
+        startZoomPreview({ clientX: gestureLatestMid.x, clientY: gestureLatestMid.y });
+      }
+    };
     wrap.addEventListener("pointerup", endTouch, { signal });
     wrap.addEventListener("pointercancel", endTouch, { signal });
 
-    /* Drag to pan (mouse + single touch). The split divider stops
+    /* Drag to pan (mouse + single touch when zoomed, like the inspector's
+       touch pan: at fit there is nothing to scroll in the pane, and the
+       fit touch-action lets the gesture natively scroll an ancestor —
+       the mobile grid's outer scroller). The split divider stops
        propagation on its own pointerdown, so it never starts a pan. */
-    let pan = null;
     wrap.addEventListener("pointerdown", (e) => {
-      if (e.pointerType === "touch" && touchPinch.size >= 1) return; // pinch owns the gesture
-      if (e.button !== 0 && e.pointerType === "mouse") return;
+      if (inScrollbarGutter(e)) return; // native scrollbar drag owns it
+      if (e.pointerType === "touch") {
+        // NOTE: touchPinch already holds this first finger (its handler is
+        // registered above), so size===1 here is the normal single-touch
+        // case — only a live pinch (size>=2 / touchPinchStart, i.e. a
+        // second finger) makes the pinch own the gesture.
+        if (touchPinchStart || touchPinch.size >= 2) return;
+        if (state.zoom <= 1.0001) return; // fit: leave the gesture to native pan
+      } else if (e.button !== 0 && e.pointerType === "mouse") return;
       pan = { x: e.clientX, y: e.clientY, sl: wrap.scrollLeft, st: wrap.scrollTop, id: e.pointerId };
-      wrap.setPointerCapture?.(e.pointerId);
+      capturePointer(e.pointerId);
       wrap.classList.add("grabbing");
     }, { signal });
     wrap.addEventListener("pointermove", (e) => {
@@ -662,10 +842,16 @@ class Pane {
     }, { signal });
 
     /* Scroll: keep the shared centre current (grid sync follows via
-       propagate from the scroll handler on other panes). */
+       propagate from the scroll handler on other panes). While a resize
+       is pending (wrap size ≠ the recorded key) the fractions would mix
+       the new client size with the old holder — and the browser may have
+       clamped the scroll already — so skip: resizeKeepCenter restores
+       from _lastCenter and its scroll events re-sync from there. */
     wrap.addEventListener("scroll", () => {
       if (syncing) return;
-      state.center = this.centerFractions();
+      if (this._sizeKey && !this._sizeKey.startsWith(`${wrap.clientWidth}x${wrap.clientHeight}@`)) return;
+      this._lastCenter = this.centerFractions();
+      state.center = { ...this._lastCenter };
       if (this.onView) this.propagate();
     }, { passive: true, signal });
   }
@@ -1164,7 +1350,7 @@ function init(manifest) {
   divider.addEventListener("pointerdown", (e) => {
     e.stopPropagation();
     divDrag = e.pointerId;
-    divider.setPointerCapture?.(e.pointerId);
+    try { divider.setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer */ }
   });
   divider.addEventListener("pointermove", (e) => {
     if (e.pointerId !== divDrag) return;

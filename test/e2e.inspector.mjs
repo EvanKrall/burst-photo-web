@@ -1008,7 +1008,11 @@ try {
     setEnabled(true);
     const pinchEnabled = await dispatchZoom({ deltaY: -60, ctrlKey: true });
     insp.setZoom(1);
-    return { plainEnabled, plainDisabled, pinchDisabled, pinchEnabled, panDisabled, panBefore, panAfter };
+    // Firefox mouse wheels report lines (deltaMode 1, ~3/notch): normalized
+    // to px they must zoom like a pixel-delta notch, not by ~0.5%
+    const lineMode = await dispatchZoom({ deltaY: -3, deltaMode: 1 });
+    insp.setZoom(1);
+    return { plainEnabled, plainDisabled, pinchDisabled, pinchEnabled, panDisabled, panBefore, panAfter, lineMode };
   });
   check('wheel option: plain wheel zooms only when enabled; ctrl-wheel (pinch) always zooms',
     wheelModes.plainEnabled.prevented && wheelModes.plainEnabled.zoom > 1
@@ -1020,12 +1024,14 @@ try {
     wheelModes.panDisabled.prevented && wheelModes.panDisabled.zoom === 3
       && wheelModes.panAfter.y > wheelModes.panBefore.y && wheelModes.panAfter.x > wheelModes.panBefore.x,
     JSON.stringify(wheelModes));
+  check('wheel: deltaMode=1 (lines) zoom is not negligible',
+    wheelModes.lineMode.zoom > 1.05, JSON.stringify(wheelModes.lineMode));
 
   // Safari pinch drives zoom from its proprietary gesture events (cumulative
   // scale): absolute from the gesture-start zoom, and concurrent ctrl+wheel
   // events (which Safari also sends) must not fight/reset it. Chrome has no
   // GestureEvent constructor, so dispatch plain events carrying scale/coords.
-  const gestureZoom = await page.evaluate(() => {
+  const gestureZoom = await page.evaluate(async () => {
     const insp = window.__inspector;
     const ov = document.getElementById('inspOverlay');
     const r = ov.getBoundingClientRect();
@@ -1076,9 +1082,94 @@ try {
     firePointer('pointerup', 12, pcx + 150, pcy);
     firePointer('pointerup', 11, pcx - 50, pcy);
     insp.setZoom(1);
+    // translated touch pinch: spread 100px → 300px while both fingers move
+    // (+70, +40) — the content point caught at the start midpoint must end
+    // under the moved midpoint (pinchTo), not stay at the frozen start point
+    const tm1x = pcx + 70, tm1y = pcy + 40;
+    const fracBefore = insp.contentFractionsAt(pcx, pcy);
+    firePointer('pointerdown', 21, pcx - 50, pcy);
+    firePointer('pointerdown', 22, pcx + 50, pcy);
+    firePointer('pointermove', 21, tm1x - 150, tm1y);
+    firePointer('pointermove', 22, tm1x + 150, tm1y);
+    const translatedZoom = insp.state.zoom;
+    const fracAfterTouch = insp.contentFractionsAt(tm1x, tm1y);
+    firePointer('pointerup', 21, tm1x - 150, tm1y);
+    firePointer('pointerup', 22, tm1x + 150, tm1y);
+    insp.setZoom(1);
+    // translated gesture pinch: same tracking through the gestureend commit
+    const fracBeforeG = insp.contentFractionsAt(pcx, pcy);
+    const fireAt = (type, scale, x, y) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      if (scale !== undefined) ev.scale = scale;
+      Object.assign(ev, { clientX: x, clientY: y });
+      ov.dispatchEvent(ev);
+    };
+    fireAt('gesturestart', 1, pcx, pcy);
+    fireAt('gesturechange', 3, tm1x, tm1y);
+    const gesturePreviewTransform = document.getElementById('inspCanvasHolder').style.transform;
+    fireAt('gestureend', undefined, tm1x, tm1y);
+    const translatedGestureZoom = insp.state.zoom;
+    const fracAfterGesture = insp.contentFractionsAt(tm1x, tm1y);
+    insp.setZoom(1);
+    // wheel burst with a moving cursor: preview translates, commit tracks
+    const fracBeforeW = insp.contentFractionsAt(pcx, pcy);
+    const dispatchWheelAt = (x, y) => ov.dispatchEvent(new WheelEvent('wheel', {
+      bubbles: true, cancelable: true, clientX: x, clientY: y, deltaY: -600,
+    }));
+    dispatchWheelAt(pcx, pcy);
+    dispatchWheelAt(pcx + 60, pcy + 30);
+    const wheelPreviewTransform = document.getElementById('inspCanvasHolder').style.transform;
+    await new Promise((res) => setTimeout(res, 300)); // settle commit
+    const wheelMovedZoom = insp.state.zoom;
+    const fracAfterWheel = insp.contentFractionsAt(pcx + 60, pcy + 30);
+    insp.setZoom(1);
+    // dual-driver (iOS fires touch-pointer AND gesture* for one pinch):
+    // touch started first → touch owns; gesture must not preview/commit
+    // on top of the touch-driven layout (double-zoom + snap at gestureend)
+    const fracBeforeD = insp.contentFractionsAt(pcx, pcy);
+    firePointer('pointerdown', 31, pcx - 50, pcy);
+    firePointer('pointerdown', 32, pcx + 50, pcy);
+    fireAt('gesturestart', 1, pcx, pcy);
+    fireAt('gesturechange', 2, pcx + 30, pcy + 20);
+    firePointer('pointermove', 31, tm1x - 150, tm1y);
+    firePointer('pointermove', 32, tm1x + 150, tm1y);
+    const dualTransformDuring = document.getElementById('inspCanvasHolder').style.transform;
+    fireAt('gesturechange', 3, tm1x, tm1y);
+    firePointer('pointermove', 31, tm1x - 125, tm1y);
+    firePointer('pointermove', 32, tm1x + 125, tm1y);
+    fireAt('gestureend', undefined, tm1x, tm1y);
+    const dualZoom = insp.state.zoom;
+    const fracAfterDual = insp.contentFractionsAt(tm1x, tm1y);
+    firePointer('pointerup', 31, tm1x - 125, tm1y);
+    firePointer('pointerup', 32, tm1x + 125, tm1y);
+    insp.setZoom(1);
+    // handover: touch driver dies mid-gesture (pointercancel) → gesture
+    // takes over from the current zoom/scale with no jump, commits tracked
+    const fracBeforeH = insp.contentFractionsAt(pcx, pcy);
+    firePointer('pointerdown', 41, pcx - 50, pcy);
+    firePointer('pointerdown', 42, pcx + 50, pcy);
+    fireAt('gesturestart', 1, pcx, pcy);
+    fireAt('gesturechange', 3, pcx, pcy);
+    firePointer('pointermove', 41, pcx - 150, pcy);
+    firePointer('pointermove', 42, pcx + 150, pcy); // touch zoom 3
+    const cancelP = (id, x, y) => ov.dispatchEvent(new PointerEvent('pointercancel', {
+      bubbles: true, cancelable: true, pointerId: id, pointerType: 'touch', clientX: x, clientY: y,
+    }));
+    cancelP(41, pcx - 150, pcy); // handover: baseZoom 3 @ gesture scale 3
+    cancelP(42, pcx + 150, pcy);
+    fireAt('gesturechange', 6, tm1x, tm1y);
+    const handoverTransform = document.getElementById('inspCanvasHolder').style.transform;
+    fireAt('gestureend', undefined, tm1x, tm1y);
+    const handoverZoom = insp.state.zoom;
+    const fracAfterHandover = insp.contentFractionsAt(tm1x, tm1y);
+    insp.setZoom(1);
     return {
       preventedStart, duringGesture, transformDuring, afterWheelDuringGesture, afterEnd, transformAfter,
       touchPinchZoom, badgeBefore, badgeDuring, badgeAfter, badgeDuringDebug, badgeAfterDebug,
+      translatedZoom, fracBefore, fracAfterTouch, translatedGestureZoom, fracBeforeG, fracAfterGesture,
+      gesturePreviewTransform, wheelPreviewTransform, wheelMovedZoom, fracBeforeW, fracAfterWheel,
+      dualTransformDuring, dualZoom, fracBeforeD, fracAfterDual,
+      handoverTransform, handoverZoom, fracBeforeH, fracAfterHandover,
     };
   });
   check('Safari gesture pinch previews via transform, applies start × scale at gestureend, ctrl-wheel during it ignored',
@@ -1095,6 +1186,40 @@ try {
     JSON.stringify(gestureZoom));
   check('touch pointer pinch zooms by finger-distance ratio',
     gestureZoom.touchPinchZoom === 2, JSON.stringify(gestureZoom));
+  const fracTracks = (a, b) => Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01;
+  check('translated touch pinch: start pixel ends under the moved midpoint',
+    Math.abs(gestureZoom.translatedZoom - 3) < 0.05
+    && fracTracks(gestureZoom.fracAfterTouch, gestureZoom.fracBefore),
+    JSON.stringify({ z: gestureZoom.translatedZoom, before: gestureZoom.fracBefore, after: gestureZoom.fracAfterTouch }));
+  check('translated gesture pinch: start pixel ends under the final pinch point',
+    Math.abs(gestureZoom.translatedGestureZoom - 3) < 0.05
+    && fracTracks(gestureZoom.fracAfterGesture, gestureZoom.fracBeforeG),
+    JSON.stringify({ z: gestureZoom.translatedGestureZoom, before: gestureZoom.fracBeforeG, after: gestureZoom.fracAfterGesture }));
+  // preview translation: during the gesture the holder transform must
+  // already carry the midpoint movement (no snap at gestureend/commit)
+  const parsePreview = (t) => /translate\(([-\d.]+)px, ([-\d.]+)px\) scale\(([-\d.]+)\)/.exec(t || '');
+  const gpT = parsePreview(gestureZoom.gesturePreviewTransform);
+  check('gesture preview translates with the pinch point (no snap at gestureend)',
+    !!gpT && Math.abs(parseFloat(gpT[1]) - 70) < 1.5 && Math.abs(parseFloat(gpT[2]) - 40) < 1.5
+    && Math.abs(parseFloat(gpT[3]) - 3) < 0.05,
+    JSON.stringify(gestureZoom.gesturePreviewTransform));
+  const wpT = parsePreview(gestureZoom.wheelPreviewTransform);
+  check('wheel burst with moving cursor: preview translates and commit tracks',
+    !!wpT && Math.abs(parseFloat(wpT[1]) - 60) < 1.5 && Math.abs(parseFloat(wpT[2]) - 30) < 1.5
+    && Math.abs(parseFloat(wpT[3]) - gestureZoom.wheelMovedZoom) < 0.1
+    && fracTracks(gestureZoom.fracAfterWheel, gestureZoom.fracBeforeW),
+    JSON.stringify({ t: gestureZoom.wheelPreviewTransform, z: gestureZoom.wheelMovedZoom, after: gestureZoom.fracAfterWheel, before: gestureZoom.fracBeforeW }));
+  check('dual-driver (touch+gesture): touch owns, no gesture preview/commit fight',
+    gestureZoom.dualTransformDuring === '' && Math.abs(gestureZoom.dualZoom - 2.5) < 0.05
+    && fracTracks(gestureZoom.fracAfterDual, gestureZoom.fracBeforeD),
+    JSON.stringify({ t: gestureZoom.dualTransformDuring, z: gestureZoom.dualZoom, before: gestureZoom.fracBeforeD, after: gestureZoom.fracAfterDual }));
+  const hpT = parsePreview(gestureZoom.handoverTransform);
+  check('handover: pointercancel mid-gesture hands over to gesture driver seamlessly',
+    !!hpT && Math.abs(parseFloat(hpT[1]) - 70) < 1.5 && Math.abs(parseFloat(hpT[2]) - 40) < 1.5
+    && Math.abs(parseFloat(hpT[3]) - 2) < 0.05
+    && Math.abs(gestureZoom.handoverZoom - 6) < 0.05
+    && fracTracks(gestureZoom.fracAfterHandover, gestureZoom.fracBeforeH),
+    JSON.stringify({ t: gestureZoom.handoverTransform, z: gestureZoom.handoverZoom, before: gestureZoom.fracBeforeH, after: gestureZoom.fracAfterHandover }));
 
   // ---- subject tools: lasso creates a mask; paint adds, eraser removes ----
   await page.click('#inspToolLasso');

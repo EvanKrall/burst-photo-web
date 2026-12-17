@@ -1230,23 +1230,38 @@ export class InspectorUI {
       // release the (potentially large) preview backing store
       if (el.previewCanvas.width > 1) { el.previewCanvas.width = 1; el.previewCanvas.height = 1; }
     };
-    const applyZoomPreview = (prospective, baseZoom, suffix = '') => {
+    // `mid` = current pinch/cursor client point ({x, y} or null): when it
+    // has translated since the preview started, the transform also carries
+    // that translation (translate() scale() about the start anchor), so
+    // the content point caught at preview start stays under the moving
+    // point throughout — otherwise the commit (pinchTo) lands it there
+    // with a visible snap at gestureend/settle.
+    const applyZoomPreview = (prospective, baseZoom, suffix = '', mid = null) => {
       if (baseZoom == null || prospective == null) return;
       const ratio = prospective / baseZoom;
-      el.holder.style.transform = `scale(${ratio})`;
+      let dx = 0, dy = 0;
+      if (previewAnchor && mid && Number.isFinite(mid.x) && Number.isFinite(mid.y)) {
+        const r = el.imageWrap.getBoundingClientRect();
+        dx = (mid.x - r.left) - previewAnchor.vx;
+        dy = (mid.y - r.top) - previewAnchor.vy;
+      }
+      el.holder.style.transform = (dx || dy)
+        ? `translate(${dx}px, ${dy}px) scale(${ratio})` : `scale(${ratio})`;
       // The holder transform defeats background-attachment:fixed window-
       // locking (the pattern re-anchors to the holder box and scales with
       // it). Counter-scale the checker tile (48/ratio) and shift its phase
       // so a tile origin lands on a viewport multiple of 48: the grid the
       // transparent preview pixels reveal stays window-fixed throughout
       // the gesture and doesn't jump at commit. (Fractional tiles AA their
-      // boundaries slightly — verified in Chrome.)
+      // boundaries slightly — verified in Chrome.) The anchor's viewport
+      // position includes the preview translation (dx, dy).
       if (previewAnchor && el.imageWrap.classList.contains('checkerboard')) {
         const { cx, cy, hx, hy } = previewAnchor;
-        const kx = Math.round((hx + cx) / 48), ky = Math.round((hy + cy) / 48);
+        const ax = hx + cx + dx, ay = hy + cy + dy;
+        const kx = Math.round(ax / 48), ky = Math.round(ay / 48);
         el.holder.style.backgroundSize = `${48 / ratio}px ${48 / ratio}px`;
         el.holder.style.backgroundPosition =
-          `${cx + (kx * 48 - (hx + cx)) / ratio}px ${cy + (ky * 48 - (hy + cy)) / ratio}px`;
+          `${cx + (kx * 48 - ax) / ratio}px ${cy + (ky * 48 - ay) / ratio}px`;
       }
       // overlay: redraw strokes at the prospective geometry (see above)
       if (previewAnchor) {
@@ -1254,8 +1269,8 @@ export class InspectorUI {
         const full = this.fittedRect();
         const rect = { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
         this.drawOverlay(null, {
-          x: previewAnchor.vx + (rect.x - previewAnchor.vx) * ratio,
-          y: previewAnchor.vy + (rect.y - previewAnchor.vy) * ratio,
+          x: previewAnchor.vx + (rect.x - previewAnchor.vx) * ratio + dx,
+          y: previewAnchor.vy + (rect.y - previewAnchor.vy) * ratio + dy,
           w: rect.w * ratio,
           h: rect.h * ratio,
         });
@@ -1329,15 +1344,18 @@ export class InspectorUI {
     };
     // Wheel-zoom burst state: target zoom accumulates per tick into the
     // preview; the real setZoom commits after the wheel settles.
-    let wheelPreview = null; // {targetZoom, anchor:{clientX,clientY}, timer}
+    let wheelPreview = null; // {targetZoom, anchor:{clientX,clientY}, frac, timer}
     const commitWheelPreview = () => {
       if (!wheelPreview) return;
-      const { targetZoom, anchor, baseZoom } = wheelPreview;
+      const { targetZoom, anchor, baseZoom, frac } = wheelPreview;
       wheelPreview = null;
       clearZoomPreview();
       // a programmatic setZoom meanwhile (double-click reset, buttons) supersedes the burst
       if (!this.aborted && this.state.zoom === baseZoom && targetZoom !== this.state.zoom) {
-        this.setZoom(targetZoom, anchor);
+        // pinchTo from the burst-start fractions: lands exactly where the
+        // (translated) preview showed, even if the cursor moved mid-burst
+        if (frac) this.pinchTo(frac, targetZoom, anchor.clientX, anchor.clientY);
+        else this.setZoom(targetZoom, anchor);
       }
     };
     const applyWheelZoom = (e, factor) => {
@@ -1348,15 +1366,24 @@ export class InspectorUI {
       }
       if (!wheelPreview) {
         startZoomPreview(e);
-        wheelPreview = { baseZoom: this.state.zoom, targetZoom: this.state.zoom, anchor: { clientX: e.clientX, clientY: e.clientY }, timer: null };
+        wheelPreview = {
+          baseZoom: this.state.zoom, targetZoom: this.state.zoom,
+          anchor: { clientX: e.clientX, clientY: e.clientY },
+          frac: this.contentFractionsAt(e.clientX, e.clientY), timer: null,
+        };
       }
       wheelPreview.targetZoom = clamp(wheelPreview.targetZoom * factor, 1, 64);
       wheelPreview.anchor = { clientX: e.clientX, clientY: e.clientY };
-      applyZoomPreview(wheelPreview.targetZoom, this.state.zoom, '');
+      applyZoomPreview(wheelPreview.targetZoom, this.state.zoom, '', { x: e.clientX, y: e.clientY });
       clearTimeout(wheelPreview.timer);
       wheelPreview.timer = setTimeout(commitWheelPreview, 150);
     };
     const onWheel = (e) => {
+      // Normalize to px first (Firefox mouse wheels report deltaMode=1
+      // lines, ~3/notch — unnormalized, the zoom gains below made a notch
+      // worth ~0.5%). Same normalization as the scroll-to-scroll branch.
+      const dyPx = e.deltaMode === 1 ? e.deltaY * 16
+        : e.deltaMode === 2 ? e.deltaY * el.imageWrap.clientHeight : e.deltaY;
       if (e.ctrlKey) {
         e.preventDefault();
         // During a Safari gesture, the gesture stream (below) drives the zoom
@@ -1366,11 +1393,11 @@ export class InspectorUI {
         if (gestureActive) return;
         // pinch deltas are small and frequent; gentler gain than notch steps,
         // clamped per event so a coarse delta can't jump the zoom
-        const factor = clamp(Math.exp(-e.deltaY * (isSafari ? 0.015 : 0.010)), 1 / 1.4, 1.4);
+        const factor = clamp(Math.exp(-dyPx * (isSafari ? 0.015 : 0.010)), 1 / 1.4, 1.4);
         applyWheelZoom(e, factor);
       } else if (this.state.scrollToZoom) {
         e.preventDefault();
-        const factor = Math.exp(-e.deltaY * 0.0015);
+        const factor = Math.exp(-dyPx * 0.0015);
         applyWheelZoom(e, factor);
       } else {
         // Scroll-to-scroll: pan the wrap ourselves. The overlay covers the wrap
@@ -1408,8 +1435,28 @@ export class InspectorUI {
     // and setZoom lands on the same visual geometry. The zoom badge shows the
     // prospective zoom meanwhile. gestureActive suppresses the concurrent
     // ctrl+wheel stream in onWheel.
+    //
+    // Driver arbitration: iOS Safari fires BOTH touch/pointer events AND
+    // gesture* for ONE two-finger pinch. Running both drivers at once
+    // (gesture preview transform on top of touch-driven pinchTo layout)
+    // double-applies scale/translation — zoom centred off the fingers,
+    // worse at high zoom — then snaps at gestureend. So whichever driver
+    // starts first owns the gesture: if touch pinch is already live when
+    // gesturestart arrives, the gesture stream only preventDefaults
+    // (blocks page zoom; the touch driver does the rest, like OSD) while
+    // still tracking scale/midpoint for a handover if the touch driver
+    // dies mid-gesture (iOS pointercancel). Trackpad pinch produces no
+    // touch pointers, so it always takes the gesture path unchanged.
     let gestureStartZoom = null;
     let gestureLatestScale = null;
+    let gestureStartFrac = null; // content point under the pinch point at gesturestart (pinchTo commit)
+    let gestureLatestMid = null; // latest gesture client point (gestureend coords may be missing/zero)
+    let gestureScaleBase = 1; // gesture scale corresponding to gestureStartZoom (recaptured at handover)
+    let gestureSuppressed = false; // touch pinch owns this gesture; gesture stream only preventDefaults + tracks
+    // Touch-pinch state (declared here, before the gesture handlers that
+    // arbitrate against it; handlers below)
+    const touchPinch = new Map(); // pointerId -> {x, y} client coords
+    let touchPinchStart = null; // {zoom, dist, frac} at the second finger (frac = content point under the midpoint)
     // per-gesture timing diagnostics, appended to the zoom badge at gestureend
     // (first-change latency / first painted frame / worst handler cost) — the
     // evidence for where any pinch start delay lives (delivery vs handler vs paint)
@@ -1420,28 +1467,39 @@ export class InspectorUI {
     };
     const applyGesturePreview = () => {
       if (gestureStartZoom == null || gestureLatestScale == null) return;
-      applyZoomPreview(clamp(gestureStartZoom * gestureLatestScale, 1, 64), gestureStartZoom, ' (pinch)');
+      applyZoomPreview(clamp(gestureStartZoom * gestureLatestScale / gestureScaleBase, 1, 64), gestureStartZoom, ' (pinch)', gestureLatestMid);
     };
     const onGestureStart = (e) => {
       if (!inViewer(e)) return;
-      e.preventDefault();
+      e.preventDefault(); // always: blocks the browser's own page zoom
       gestureActive = true;
+      gestureLatestScale = Number.isFinite(e.scale) && e.scale > 0 ? e.scale : 1;
+      if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) gestureLatestMid = { x: e.clientX, y: e.clientY };
+      if (touchPinchStart) { gestureSuppressed = true; gestureStats = null; return; } // touch driver owns it (iOS)
+      gestureSuppressed = false;
       gestureStats = { t0: performance.now(), firstChange: null, firstFrame: null, changes: 0, rejected: 0, maxHandlerMs: 0 };
       gestureStartZoom = this.state.zoom;
-      gestureLatestScale = Number.isFinite(e.scale) && e.scale > 0 ? e.scale : 1;
+      gestureScaleBase = 1;
+      gestureStartFrac = this.contentFractionsAt(e.clientX, e.clientY);
       startZoomPreview(e);
     };
     const onGestureChange = (e) => {
       const h0 = performance.now();
       try {
-        if (!inViewer(e) || gestureStartZoom == null) {
+        if (!inViewer(e)) {
+          if (gestureStats) gestureStats.rejected++;
+          return;
+        }
+        if (gestureStartZoom == null && !gestureSuppressed) {
           if (gestureStats) gestureStats.rejected++;
           return;
         }
         e.preventDefault();
         gestureActive = true;
+        if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) gestureLatestMid = { x: e.clientX, y: e.clientY };
         if (Number.isFinite(e.scale) && e.scale > 0) {
           gestureLatestScale = e.scale;
+          if (gestureSuppressed) return; // touch driver owns it; tracked above for handover
           if (gestureStats) {
             gestureStats.changes++;
             if (gestureStats.firstChange == null) {
@@ -1461,15 +1519,33 @@ export class InspectorUI {
     const onGestureEnd = (e) => {
       e.preventDefault();
       gestureActive = false;
+      const wasSuppressed = gestureSuppressed;
+      gestureSuppressed = false;
       const startZoom = gestureStartZoom;
       const scale = gestureLatestScale;
+      const scaleBase = gestureScaleBase;
       const stats = gestureStats;
+      const startFrac = gestureStartFrac;
+      const latestMid = gestureLatestMid;
       gestureStartZoom = null;
       gestureLatestScale = null;
+      gestureStartFrac = null;
+      gestureLatestMid = null;
+      gestureScaleBase = 1;
       gestureStats = null;
+      if (wasSuppressed) return; // touch driver already applied everything live; no preview, no commit
       clearZoomPreview();
       if (startZoom != null && scale != null) {
-        this.setZoom(clamp(startZoom * scale, 1, 64), e);
+        // Commit via pinchTo: the content point caught at gesturestart ends
+        // under the final pinch point (trackpad: the two coincide; a
+        // translated touch pinch keeps its start pixel between the
+        // fingers). Prefer the end event's point only when inside the
+        // viewer; gestureend coords may be missing/zero in some engines.
+        const endMid = (Number.isFinite(e.clientX) && Number.isFinite(e.clientY) && inViewer(e))
+          ? { x: e.clientX, y: e.clientY } : latestMid;
+        const targetZoom = clamp(startZoom * scale / scaleBase, 1, 64);
+        if (startFrac && endMid) this.pinchTo(startFrac, targetZoom, endMid.x, endMid.y);
+        else this.setZoom(targetZoom, e);
         if (stats && this.state.debugViews) {
           const fmt = (v) => (v == null ? '–' : Math.round(v));
           el.zoomBadge.textContent += ` g${stats.changes} rej${stats.rejected} first@${fmt(stats.firstChange)}ms frame@${fmt(stats.firstFrame)}ms max${stats.maxHandlerMs.toFixed(1)}ms`;
@@ -1481,15 +1557,18 @@ export class InspectorUI {
     document.addEventListener('gestureend', onGestureEnd, { capture: true, passive: false, signal });
 
     // Touchscreen pinch (Pointer Events, touch pointers only): zoom =
-    // zoomAtStart × currentFingerDistance / initialFingerDistance about the
-    // midpoint — applied live (touch pointer streams are not cancelled by
+    // zoomAtStart × currentFingerDistance / initialFingerDistance, keeping
+    // the content point caught between the fingers at pinch start between
+    // them as they spread and translate together (pinchTo) — applied live
+    // (touch pointer streams are not cancelled by
     // layout changes the way Safari's gesture recognition is). Trackpad
     // pinch never produces these (it is the gesture path above — a recorded
     // Safari trackpad pinch contained zero touch/pointer events), so this is
-    // purely additive for touch devices. A second finger cancels any ROI
-    // drag in progress. (#inspOverlay has touch-action:none in CSS.)
-    const touchPinch = new Map(); // pointerId -> {x, y} client coords
-    let touchPinchStart = null; // {zoom, dist, cx, cy} at the second finger
+    // purely additive for touch devices — except on iOS, where touch
+    // pinch ALSO produces the gesture* stream above: there the two
+    // drivers must arbitrate (see gestureSuppressed). A second finger
+    // cancels any ROI drag in progress. (#inspOverlay has touch-action:none in CSS.)
+    // (touchPinch/touchPinchStart are declared with the gesture state above.)
     el.overlay.addEventListener('pointerdown', (e) => {
       if (e.pointerType !== 'touch') return;
       touchPinch.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1497,7 +1576,12 @@ export class InspectorUI {
         const [a, b] = [...touchPinch.values()];
         const dist = Math.hypot(a.x - b.x, a.y - b.y);
         if (dist > 0) {
-          touchPinchStart = { zoom: this.state.zoom, dist, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
+          const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
+          // If the gesture driver started first it owns this pinch (the
+          // move handler below stays out of its way)
+          if (!(gestureActive && !gestureSuppressed)) {
+            touchPinchStart = { zoom: this.state.zoom, dist, frac: this.contentFractionsAt(cx, cy) };
+          }
           drag = null; // cancel any single-finger ROI drag
           this.drawOverlay();
         }
@@ -1507,17 +1591,35 @@ export class InspectorUI {
       if (!touchPinch.has(e.pointerId)) return;
       touchPinch.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (touchPinchStart && touchPinch.size >= 2) {
+        if (gestureActive && !gestureSuppressed) return; // gesture driver owns it
         const [a, b] = [...touchPinch.values()];
         const d = Math.hypot(a.x - b.x, a.y - b.y);
         if (d > 0) {
-          this.setZoom(clamp(touchPinchStart.zoom * d / touchPinchStart.dist, 1, 64),
-            { clientX: touchPinchStart.cx, clientY: touchPinchStart.cy });
+          // pinchTo (not setZoom about the frozen start midpoint): the
+          // content point caught between the fingers at pinch start stays
+          // between them as they spread AND translate together
+          this.pinchTo(touchPinchStart.frac,
+            clamp(touchPinchStart.zoom * d / touchPinchStart.dist, 1, 64),
+            (a.x + b.x) / 2, (a.y + b.y) / 2);
         }
       }
     }, { signal });
     const endTouchPinch = (e) => {
       touchPinch.delete(e.pointerId);
       if (touchPinch.size < 2) touchPinchStart = null;
+      // Handover: the touch driver died (e.g. iOS pointercancel when
+      // Safari recognised the gesture) while a suppressed gesture stream
+      // is still live — recapture baselines at the latest gesture
+      // point/scale and let the gesture driver take over seamlessly
+      // (preview ratio starts at 1, so nothing jumps at the switch).
+      if (gestureSuppressed && gestureActive && gestureLatestMid && gestureLatestScale != null) {
+        gestureSuppressed = false;
+        gestureStats = null;
+        gestureStartZoom = this.state.zoom;
+        gestureScaleBase = gestureLatestScale;
+        gestureStartFrac = this.contentFractionsAt(gestureLatestMid.x, gestureLatestMid.y);
+        startZoomPreview({ clientX: gestureLatestMid.x, clientY: gestureLatestMid.y });
+      }
     };
     el.overlay.addEventListener('pointerup', endTouchPinch, { signal });
     el.overlay.addEventListener('pointercancel', endTouchPinch, { signal });
@@ -3682,6 +3784,40 @@ export class InspectorUI {
     this.drawOverlay();
     // re-render at the new zoom: past fit, photo views re-render the visible crop at
     // pane device resolution (1:1 detail); back at fit they render the full frame
+    this.scheduleRender();
+  }
+
+  /** Content point (image fractions 0..1) under a client point — captured
+   *  at pinch start so pinchTo can keep that point under the moving
+   *  finger midpoint (the analogue of viewCenterFractions for an
+   *  arbitrary viewport point). */
+  contentFractionsAt(clientX, clientY) {
+    const wrap = this.el.imageWrap, holder = this.el.holder;
+    const full = this.fullCssSize();
+    if (!(full.w > 0 && full.h > 0) || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return { x: 0.5, y: 0.5 };
+    const pos = this.overlayPos({ clientX, clientY }); // wrap-content coords
+    return {
+      x: clamp((pos.x - holder.offsetLeft) / full.w, 0, 1),
+      y: clamp((pos.y - holder.offsetTop) / full.h, 0, 1),
+    };
+  }
+
+  /** Pinch zoom to `zoom` keeping content point `frac` (captured at pinch
+   *  start) exactly under the CURRENT midpoint (clientX/Y): translating
+   *  both fingers mid-pinch translates the image with them, instead of
+   *  the zoom staying anchored to the frozen start midpoint (setZoom's
+   *  fixed-anchor semantics). Recomputed from the start fractions on
+   *  every move, so zoom clamping doesn't accumulate drift. */
+  pinchTo(frac, zoom, clientX, clientY) {
+    const wrap = this.el.imageWrap, holder = this.el.holder;
+    const r = wrap.getBoundingClientRect();
+    this.state.zoom = zoom;
+    this.applyCanvasSize(); // may clamp the scroll; restored explicitly below
+    const full = this.fullCssSize();
+    wrap.scrollLeft = clamp(frac.x, 0, 1) * full.w + holder.offsetLeft - (clientX - r.left);
+    wrap.scrollTop = clamp(frac.y, 0, 1) * full.h + holder.offsetTop - (clientY - r.top);
+    this.updateZoomBadge();
+    this.drawOverlay();
     this.scheduleRender();
   }
 

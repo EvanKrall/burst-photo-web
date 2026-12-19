@@ -14,8 +14,9 @@ import { alignMergeSuperres } from '../merge_superres.js';
 import { alignMergeLkr } from '../merge_lkreloaded.js';
 import { alignMergeWeightedAverage } from './mergeWeightedAverage.js';
 import { computeRoundedRefinedGrids, computeEdgePriorGrids } from './align.js';
+import { computeSlimSamEmbGrids } from '../slimsam_align.js';
 
-export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal', 'pyramid+edgePrior'];
+export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal', 'pyramid+edgePrior', 'pyramid+slimsamEmb'];
 export const TRUSTS = ['spatial', 'freqMismatch', 'srRhat', 'lkrIterative', 'none'];
 export const MERGES = ['spatial-pairwise', 'freq-wiener', 'sr-gather', 'lkr-hqs', 'weighted-average'];
 export const OUTPUTS = ['mosaic', 'linearRGB'];
@@ -149,6 +150,26 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
       strength: options.edgePriorStrength ?? 3,
       onProgress,
     });
+  }
+  // 'pyramid+slimsamEmb': fresh pyramid searches scoring the coarsest levels
+  // by SlimSAM embedding cosine distance (integer level-0 grids, fed to every
+  // operator via its prealigned path exactly like the edge prior). Fields are
+  // encoded here (sequentially, frames[0] is the reference) unless the caller
+  // supplies options.slimSamEmbFields; any failure falls back to the plain
+  // pyramid search rather than failing the merge.
+  if (plan.align === 'pyramid+slimsamEmb' && !opts.prealigned) {
+    try {
+      opts.prealigned = await computeSlimSamEmbGrids(gpu, frames, {
+        tileSize: options.tileSize ?? 32,
+        searchDistance: options.searchDistance ?? 64,
+        embeddingFields: options.slimSamEmbFields ?? null,
+        embeddingLevels: options.slimSamEmbLevels ?? 3,
+        onProgress,
+      });
+    } catch (err) {
+      console.warn('SlimSAM embedding alignment failed (falling back to the plain pyramid):', err?.stack ?? err);
+      opts.prealigned = null;
+    }
   }
   let result;
   switch (plan.merge) {

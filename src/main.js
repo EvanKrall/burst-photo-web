@@ -17,9 +17,12 @@ import { decodeRaw, disposeFlashrawWorkers, cropBayerFrame, developBayer, fetchP
 import { downsampleRGBA } from './viz.js';
 import { segmentSubject } from './segment.js';
 import { edgeMapForFrame } from './edge_prior.js';
-// Test seam (e2e): window.__edgeMapForFrame overrides the provider so the
-// re-inspection-on-toggle flow can be exercised without a model download.
+import { slimSamEmbeddingFieldForFrame } from './slimsam_align.js';
+// Test seams (e2e): window.__edgeMapForFrame / window.__slimSamEmbFieldForFrame
+// override the providers so the re-inspection-on-toggle flows can be exercised
+// without a model download.
 const computeEdgeMap = (...args) => (window.__edgeMapForFrame ?? edgeMapForFrame)(...args);
+const computeSlimSamField = (...args) => (window.__slimSamEmbFieldForFrame ?? slimSamEmbeddingFieldForFrame)(...args);
 import { detectAfAreaRoi, fixedAfBox } from './af_area.js';
 import {
   sampleFrameSharpness, analyzeReferenceSharpness, sharpestIdx,
@@ -549,6 +552,7 @@ async function loadFiles(fileList, { folder = false, carried = null, keepFolder 
     inspect: willInspect,
     inspectPrep: willInspect && (document.getElementById('segmentSubject')?.checked
       || effectiveAligner() === 'pyramid+edgePrior'
+      || effectiveAligner() === 'pyramid+slimsamEmb'
       || referenceModeSetting() !== 'center'),
   });
 
@@ -676,6 +680,7 @@ async function loadFiles(fileList, { folder = false, carried = null, keepFolder 
       inspect: willInspect,
       inspectPrep: willInspect && (document.getElementById('segmentSubject')?.checked
         || effectiveAligner() === 'pyramid+edgePrior'
+        || effectiveAligner() === 'pyramid+slimsamEmb'
         || referenceModeSetting() !== 'center'),
     });
     setProgress(stageProgress('decode', 1), 'decoding complete');
@@ -1351,6 +1356,12 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     // (SlimSAM boundary accumulation, + Depth Anything edges when the
     // depth-edge checkbox is on); any failure falls back to plain pyramid.
     const edgeAligner = effectiveAligner() === 'pyramid+edgePrior';
+    // 'pyramid+slimsamEmb' aligner: per-frame SlimSAM embedding fields are
+    // resolved sequentially by the provider below (the shared encoder session
+    // cannot run concurrently); any failure falls back to the plain pyramid.
+    const slimAligner = effectiveAligner() === 'pyramid+slimsamEmb';
+    let slimFieldFailed = false;
+    let slimFieldLogged = false;
     const options = {
       tileSize: Number(document.getElementById('tileSize').value),
       searchDistance: Number(document.getElementById('searchDistance').value),
@@ -1367,6 +1378,27 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
           if (m) log(`Semantic edge map (${m.sources?.sam ? 'SlimSAM' : ''}${m.sources?.sam && m.sources?.depth ? ' + ' : ''}${m.sources?.depth ? 'Depth Anything v3' : ''}): ${m.width}×${m.height}${m.kept != null ? `, ${m.kept} kept masks` : ''} — aligning with the edge prior at every pyramid level.`);
           else log('Semantic edge map unavailable — aligning with the plain pyramid search.');
           return m;
+        },
+      } : {}),
+      ...(slimAligner ? {
+        slimSamEmbProvider: async (idx) => {
+          if (slimFieldFailed) return null;
+          setProgress(stageProgress('inspect', 0.02), `encoding frame ${idx + 1}/${loadedFrames.length} with SlimSAM…`);
+          const f = await computeSlimSamField(loadedFrames[idx], {
+            onProgress: (p) => {
+              if (p?.status === 'progress' && p.progress != null) setProgress(stageProgress('inspect', 0.02 + 0.05 * clamp01(p.progress / 100)), `downloading SlimSAM model… ${Math.round(p.progress)}%`);
+            },
+          });
+          if (!f) {
+            slimFieldFailed = true;
+            if (!slimFieldLogged) { slimFieldLogged = true; log('SlimSAM embedding field unavailable — aligning with the plain pyramid search.'); }
+            return null;
+          }
+          if (!slimFieldLogged) {
+            slimFieldLogged = true;
+            log(`SlimSAM embedding fields: ${f.width}×${f.height}×${f.channels} tokens (${f.via}; encoder ${f.device ?? '?'}) — scoring the coarsest pyramid levels by embedding cosine similarity.`);
+          }
+          return f;
         },
       } : {}),
       // the reference is already settled above (explicit designation, the
@@ -1416,6 +1448,9 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       }
       if (effectiveAligner() === 'pyramid+edgePrior' && !session.edgeMap) {
         return { reason: 'the edge-prior aligner is selected but the inspection aligned with the plain pyramid search — merging aligns from scratch with the edge prior' };
+      }
+      if (effectiveAligner() === 'pyramid+slimsamEmb' && !session.slimSamEmb) {
+        return { reason: 'the SlimSAM-embedding aligner is selected but the inspection aligned with the plain pyramid search — merging aligns from scratch with embedding fields' };
       }
       const grids = new Map(session.frameList.map((f) =>
         [f.idx, f.isRef ? null : { texels: f.texels, w: session.tileInfo.w, h: session.tileInfo.h }]));
@@ -2437,16 +2472,19 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
       inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForCurrentSelectionOrNull() });
     }
     // The Alignment view shows the INSPECTION grids: toggling the
-    // edge-prior aligner after loading must re-run the inspection (same
-    // reference, user state carried over) or the view silently keeps
-    // showing the plain-pyramid alignment. Session.edgeMap records
-    // whether the current grids were aligned with the prior.
+    // edge-prior / SlimSAM-embedding aligner after loading must re-run the
+    // inspection (same reference, user state carried over) or the view
+    // silently keeps showing the plain-pyramid alignment. Session.edgeMap /
+    // Session.slimSamEmb record which provider the current grids used.
     if (id === 'planAlign' && inspector && loadedFrames.length >= 2) {
-      const nowEdge = effectiveAligner() === 'pyramid+edgePrior';
-      const wasEdge = !!inspector.session.edgeMap;
-      if (nowEdge !== wasEdge) {
+      const alignKind = (a) => (a === 'pyramid+edgePrior' ? 'edge' : a === 'pyramid+slimsamEmb' ? 'slim' : 'plain');
+      const nowKind = alignKind(effectiveAligner());
+      const wasKind = inspector.session.edgeMap ? 'edge' : inspector.session.slimSamEmb ? 'slim' : 'plain';
+      if (nowKind !== wasKind) {
         void redesignateReference(inspector.session.refIdx,
-          nowEdge ? 'semantic edge-prior aligner selected' : 'plain pyramid aligner selected');
+          nowKind === 'edge' ? 'semantic edge-prior aligner selected'
+            : nowKind === 'slim' ? 'SlimSAM-embedding aligner selected'
+              : 'plain pyramid aligner selected');
       }
     }
   });

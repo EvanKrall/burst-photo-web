@@ -1881,6 +1881,68 @@ try {
       }
     }
 
+    // ---- T25: SlimSAM-embedding coarse levels (pyramid+slimsamEmb core) ----
+    // Synthetic 256x256 burst (3 pyramid levels at tile 32 / search 32); the
+    // comp frame is the ref shifted by (16, 8) sensor px = (8, 4) level-0 px.
+    // The embedding fields are a seeded random 32x32 token field and its exact
+    // (2, 1)-token shift, so the coarse embedding levels must lock the shift
+    // and the fine intensity levels keep it.
+    const t25 = {};
+    {
+      const { computeSlimSamEmbGrids } = await import('/src/slimsam_align.js');
+      const FW = 256, FH = 256;
+      const tex24 = (x, y) => {
+        const detail = (Math.sin(x * 127.1 + y * 311.7) * 43758.5453) % 1;
+        return Math.min(WHITE - 260, Math.round(80 + 0.8 * x + 0.6 * y + 10 * Math.sin(x * 0.35) * Math.cos(y * 0.3) + 150 * detail));
+      };
+      const mkFrame25 = (dx = 0, dy = 0) => {
+        const data = new Uint16Array(FW * FH);
+        for (let y = 0; y < FH; y++) for (let x = 0; x < FW; x++) {
+          const xs = Math.min(Math.max(x - dx, 0), FW - 1), ys = Math.min(Math.max(y - dy, 0), FH - 1);
+          data[y * FW + x] = BLACK[(y % 2) * 2 + (x % 2)] + tex24(xs, ys);
+        }
+        return { width: FW, height: FH, data, blackLevel: BLACK, whiteLevel: WHITE, cfa: [0, 1, 1, 2], colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622], whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'TestCam', model: 'PoC-1', name: `t25(${dx},${dy})` };
+      };
+      const TW25 = 32, TH25 = 32, K25 = 8;
+      let seed25 = 1234567;
+      const rand25 = () => { seed25 = (seed25 * 1103515245 + 12345) & 0x7fffffff; return seed25 / 0x7fffffff * 2 - 1; };
+      const refTok = new Float32Array(TW25 * TH25 * K25);
+      for (let n = 0; n < TW25 * TH25; n++) {
+        let norm = 0;
+        for (let c = 0; c < K25; c++) { const v = rand25(); refTok[n * K25 + c] = v; norm += v * v; }
+        norm = Math.sqrt(norm) || 1;
+        for (let c = 0; c < K25; c++) refTok[n * K25 + c] /= norm;
+      }
+      const compTok = new Float32Array(TW25 * TH25 * K25);
+      for (let y = 0; y < TH25; y++) for (let x = 0; x < TW25; x++) {
+        const sy = Math.min(TH25 - 1, Math.max(0, y - 1)), sx = Math.min(TW25 - 1, Math.max(0, x - 2));
+        compTok.set(refTok.subarray((sy * TW25 + sx) * K25, (sy * TW25 + sx) * K25 + K25), (y * TW25 + x) * K25);
+      }
+      const fields25 = [
+        { data: refTok, width: TW25, height: TH25, channels: K25 },
+        { data: compTok, width: TW25, height: TH25, channels: K25 },
+      ];
+      const frames25 = [mkFrame25(), mkFrame25(16, 8)];
+      const medOf = (tex, off) => {
+        if (!tex) return NaN;
+        const v = [];
+        for (let i = off; i < tex.length; i += 2) v.push(tex[i]);
+        v.sort((a, b) => a - b);
+        return v[v.length >> 1];
+      };
+      const grids25 = await computeSlimSamEmbGrids(gpu, frames25,
+        { tileSize: 32, searchDistance: 32, embeddingFields: fields25, embeddingLevels: 3 });
+      const tex25 = grids25?.[1]?.texels;
+      t25.dims = grids25?.[1] ? `${grids25[1].w}×${grids25[1].h}` : null;
+      t25.median = [medOf(tex25, 0), medOf(tex25, 1)];
+      const sess25 = await performInspection(gpu, frames25,
+        { tileSize: 32, searchDistance: 32, refIdx: 0, slimSamEmbProvider: async (idx) => fields25[idx] }, null);
+      t25.sessionSlim = !!sess25.slimSamEmb;
+      const stex25 = sess25.frameList.find((f) => f.idx === 1)?.texels;
+      t25.sessionMedian = [medOf(stex25, 0), medOf(stex25, 1)];
+      sess25.destroy();
+    }
+
     // ---- T23: robustness override blending kernels ----
     const t23 = {};
     {
@@ -2182,6 +2244,7 @@ try {
       t22,
       t23,
       t24,
+      t25,
     };
   });
 
@@ -2607,6 +2670,16 @@ try {
         && out.t24.align.unrelated.coverage < 0.7,
         `rotated=${out.t24.align.rotated.coverage?.toFixed(2)} blurred=${out.t24.align.blurred.coverage?.toFixed(2)} subject=${out.t24.align.subject.coverage?.toFixed(2)} tracking=${out.t24.align.tracking.coverage?.toFixed(2)} (pop1 ${out.t24.align.tracking.inlierFraction?.toFixed(2)}) unrelatedCov=${out.t24.align.unrelated.coverage?.toFixed(3)}`);
       console.log('T24 details:', JSON.stringify(out.t24));
+    }
+    if (out.t25) {
+      check('T25 slimsamEmb grids: (16,8) sensor shift locks at median (8,4) level-0 px',
+        Math.abs(out.t25.median[0] - 8) <= 0.6 && Math.abs(out.t25.median[1] - 4) <= 0.6,
+        `median=${JSON.stringify(out.t25.median)} dims=${out.t25.dims}`);
+      check('T25 slimsamEmb inspection: provider fields engage (session.slimSamEmb) and lock the shift',
+        out.t25.sessionSlim === true
+        && Math.abs(out.t25.sessionMedian[0] - 8) <= 0.6 && Math.abs(out.t25.sessionMedian[1] - 4) <= 0.6,
+        `slim=${out.t25.sessionSlim} median=${JSON.stringify(out.t25.sessionMedian)}`);
+      console.log('T25 details:', JSON.stringify(out.t25));
     }
   }
 } catch (err) {

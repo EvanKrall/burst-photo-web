@@ -51,6 +51,41 @@ check('valid: edgePrior integer aligner feeds every merge operator',
   makePlan({ align: 'pyramid+edgePrior', trust: 'spatial', merge: 'spatial-pairwise' }).merge === 'spatial-pairwise'
   && makePlan({ align: 'pyramid+edgePrior', trust: 'srRhat', merge: 'sr-gather' }).merge === 'sr-gather'
   && makePlan({ align: 'pyramid+edgePrior', trust: 'none', merge: 'weighted-average' }).merge === 'weighted-average');
+check('valid: slimsamEmb integer aligner feeds every merge operator',
+  makePlan({ align: 'pyramid+slimsamEmb', trust: 'spatial', merge: 'spatial-pairwise' }).merge === 'spatial-pairwise'
+  && makePlan({ align: 'pyramid+slimsamEmb', trust: 'srRhat', merge: 'sr-gather' }).merge === 'sr-gather'
+  && makePlan({ align: 'pyramid+slimsamEmb', trust: 'none', merge: 'weighted-average' }).merge === 'weighted-average');
+
+// SlimSAM embedding helpers (src/slimsam_align.js + resample in burst/align.js)
+{
+  const { extractEmbeddingTokens, projectEmbeddingTokens } = await import('../src/slimsam_align.js');
+  const { resampleEmbeddingField } = await import('../src/burst/align.js');
+  // NCHW [1,2,2,2]: ch0 = [[1,2],[3,4]], ch1 = [[5,6],[7,8]]; reshaped [1024,512]
+  // keeps only the left token column (grid 1x2).
+  const ext = extractEmbeddingTokens({
+    device: 'test', reshaped: [1024, 512],
+    embeddings: { image_embeddings: { dims: [1, 2, 2, 2], data: Float32Array.from([1, 2, 3, 4, 5, 6, 7, 8]) } },
+  });
+  check('extractEmbeddingTokens: valid-region crop + token-major layout',
+    ext.gridW === 1 && ext.gridH === 2 && ext.D === 2
+    && [...ext.tokens].join(',') === '1,5,3,7', JSON.stringify({ gridW: ext.gridW, gridH: ext.gridH, tokens: [...ext.tokens] }));
+  const proj = projectEmbeddingTokens(ext.tokens, ext.N, ext.D, { outDims: 4 });
+  const proj2 = projectEmbeddingTokens(ext.tokens, ext.N, ext.D, { outDims: 4 });
+  const norms = [0, 1].map((n) => Math.hypot(...proj.subarray(n * 4, n * 4 + 4)));
+  check('projectEmbeddingTokens: deterministic, unit-normalized rows',
+    proj.length === 8 && proj.every((v, i) => v === proj2[i]) && norms.every((v) => Math.abs(v - 1) < 1e-6),
+    `norms=${norms.map((v) => v.toFixed(4)).join(',')}`);
+  // 2x1 field [1,0] | [0,1] resampled to 4x1 over a 2x1 frame: every sample
+  // must stay unit-normalized, with the ends dominated by their own token.
+  const rs = resampleEmbeddingField(
+    { data: Float32Array.from([1, 0, 0, 1]), width: 2, height: 1, channels: 2 },
+    4, 1, { cumDownscale: 1, padX: 0, padY: 0, frameW: 2, frameH: 1 });
+  const rsNorms = [0, 1, 2, 3].map((i) => Math.hypot(rs[2 * i], rs[2 * i + 1]));
+  check('resampleEmbeddingField: shape + unit norms + end dominance',
+    rs.length === 8 && rsNorms.every((v) => Math.abs(v - 1) < 1e-6)
+    && rs[0] > 0.8 && rs[7] > 0.8,
+    `norms=${rsNorms.map((v) => v.toFixed(3)).join(',')} ends=${rs[0].toFixed(2)}/${rs[7].toFixed(2)}`);
+}
 
 // rejections (the §5 matrix)
 check('valid (rounded): srLK float -> spatial-pairwise',

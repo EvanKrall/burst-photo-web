@@ -341,6 +341,77 @@ fn correct_upsampling_error_prior(@builtin(global_invocation_id) gid3: vec3<u32>
     }
 }
 
+// ============================================ correct_upsampling_error_emb
+// SlimSAM-embedding variant of correct_upsampling_error: identical candidate
+// geometry and tie-breaking, but the data cost is the mean cosine distance
+// (1 - dot of the unit-normalized embedding vectors, in [0, 2]) over the
+// tile window instead of an intensity difference. The two embedding planes
+// are token-major f32 (pixel * channels + channel), already resampled to this
+// pyramid level's dims by the host. Out-of-frame comp taps take the maximum
+// distance 2 (the cosine analogue of the intensity kernels' OOB penalty).
+// Params: level_w, level_h, n_tiles_x, n_tiles_y, tile_size, downscale, channels
+struct CueEmbParams {
+    level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
+    tile_size: i32, downscale: i32, channels: i32,
+};
+@group(0) @binding(0) var<storage, read>       cuee_ref:   array<f32>;
+@group(0) @binding(1) var<storage, read>       cuee_comp:  array<f32>;
+@group(0) @binding(2) var<storage, read>       cuee_prev:  array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read_write> cuee_out:   array<vec2<i32>>;
+@group(0) @binding(4) var<uniform>             cuee_p:     CueEmbParams;
+
+fn cuee_cos_dist(ref_x: i32, ref_y: i32, comp_x: i32, comp_y: i32) -> f32 {
+    if (comp_x < 0 || comp_y < 0 || comp_x >= cuee_p.level_w || comp_y >= cuee_p.level_h) {
+        return 2.0;
+    }
+    let rb = u32(ref_y * cuee_p.level_w + ref_x) * u32(cuee_p.channels);
+    let cb = u32(comp_y * cuee_p.level_w + comp_x) * u32(cuee_p.channels);
+    var dot = 0.0;
+    for (var ch: i32 = 0; ch < cuee_p.channels; ch++) {
+        dot += cuee_ref[rb + u32(ch)] * cuee_comp[cb + u32(ch)];
+    }
+    return clamp(1.0 - dot, 0.0, 2.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn correct_upsampling_error_emb(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    if (i32(gid3.x) >= cuee_p.n_tiles_x || i32(gid3.y) >= cuee_p.n_tiles_y) { return; }
+    let x0 = i32(gid3.x) * cuee_p.tile_size / 2;
+    let y0 = i32(gid3.y) * cuee_p.tile_size / 2;
+
+    let sx = select(1, -1, gid3.x % 2u == 0u);
+    let sy = select(1, -1, gid3.y % 2u == 0u);
+    let tx = clampi(i32(gid3.x) + sx, 0, cuee_p.n_tiles_x - 1);
+    let ty = clampi(i32(gid3.y) + sy, 0, cuee_p.n_tiles_y - 1);
+
+    let p0 = cuee_prev[i32(gid3.y) * cuee_p.n_tiles_x + i32(gid3.x)];
+    let p1 = cuee_prev[i32(gid3.y) * cuee_p.n_tiles_x + tx];
+    let p2 = cuee_prev[ty * cuee_p.n_tiles_x + i32(gid3.x)];
+    let dx0 = cuee_p.downscale * vec3<i32>(p0.x, p1.x, p2.x);
+    let dy0 = cuee_p.downscale * vec3<i32>(p0.y, p1.y, p2.y);
+
+    var diff = vec3<f32>(0.0, 0.0, 0.0);
+    for (var dy1: i32 = 0; dy1 < cuee_p.tile_size; dy1++) {
+        for (var dx1: i32 = 0; dx1 < cuee_p.tile_size; dx1++) {
+            let ref_x = x0 + dx1;
+            let ref_y = y0 + dy1;
+            for (var c = 0; c < 3; c++) {
+                diff[c] += cuee_cos_dist(ref_x, ref_y, ref_x + dx0[c], ref_y + dy0[c]);
+            }
+        }
+    }
+    diff = diff / f32(cuee_p.tile_size * cuee_p.tile_size);
+
+    let tile = i32(gid3.y) * cuee_p.n_tiles_x + i32(gid3.x);
+    if (diff[0] < diff[1] && diff[0] < diff[2]) {
+        cuee_out[tile] = p0;
+    } else if (diff[1] < diff[2]) {
+        cuee_out[tile] = p1;
+    } else {
+        cuee_out[tile] = p2;
+    }
+}
+
 // ================================================ compute_tile_differences
 // Port of align.metal:compute_tile_differences (generic search-distance
 // variant; the N=25 optimized kernel is an optimization we skip in the PoC).
@@ -505,6 +576,66 @@ fn compute_tile_differences25(@builtin(local_invocation_id) lid: vec3<u32>,
         }
         workgroupBarrier();
     }
+}
+
+// --------------------------------------------- compute_tile_differences_emb
+// SlimSAM-embedding variant of compute_tile_differences: per candidate shift,
+// the mean cosine distance (1 - dot of unit-normalized embedding vectors) over
+// the tile window. Same output layout and candidate geometry as the generic
+// kernel (one invocation per tile × candidate; the coarse levels this runs on
+// have few tiles, so the simple form is enough). Out-of-frame comp taps take
+// the maximum distance 2.
+// Params: level_w, level_h, n_tiles_x, n_tiles_y, tile_size, search_dist,
+//         downscale, channels
+struct CtdEmbParams {
+    level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
+    tile_size: i32, search_dist: i32, downscale: i32, channels: i32,
+};
+@group(0) @binding(0) var<storage, read>       ctde_ref:  array<f32>;
+@group(0) @binding(1) var<storage, read>       ctde_comp: array<f32>;
+@group(0) @binding(2) var<storage, read>       ctde_prev: array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read_write> ctde_diff: array<f32>;
+@group(0) @binding(4) var<uniform>             ctde_p:    CtdEmbParams;
+
+fn ctde_cos_dist(ref_x: i32, ref_y: i32, comp_x: i32, comp_y: i32) -> f32 {
+    if (comp_x < 0 || comp_y < 0 || comp_x >= ctde_p.level_w || comp_y >= ctde_p.level_h) {
+        return 2.0;
+    }
+    let rb = u32(ref_y * ctde_p.level_w + ref_x) * u32(ctde_p.channels);
+    let cb = u32(comp_y * ctde_p.level_w + comp_x) * u32(ctde_p.channels);
+    var dot = 0.0;
+    for (var ch: i32 = 0; ch < ctde_p.channels; ch++) {
+        dot += ctde_ref[rb + u32(ch)] * ctde_comp[cb + u32(ch)];
+    }
+    return clamp(1.0 - dot, 0.0, 2.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn compute_tile_differences_emb(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    if (i32(gid3.x) >= ctde_p.n_tiles_x || i32(gid3.y) >= ctde_p.n_tiles_y || i32(gid3.z) >= (2 * ctde_p.search_dist + 1) * (2 * ctde_p.search_dist + 1)) { return; }
+    let n_pos_1d = 2 * ctde_p.search_dist + 1;
+
+    let x0 = i32(gid3.x) * ctde_p.tile_size / 2;
+    let y0 = i32(gid3.y) * ctde_p.tile_size / 2;
+
+    var dx0 = i32(gid3.z) % n_pos_1d - ctde_p.search_dist;
+    var dy0 = i32(gid3.z) / n_pos_1d - ctde_p.search_dist;
+
+    let prev = ctde_prev[i32(gid3.y) * ctde_p.n_tiles_x + i32(gid3.x)];
+    dx0 += ctde_p.downscale * prev.x;
+    dy0 += ctde_p.downscale * prev.y;
+
+    var diff = 0.0;
+    for (var dy1: i32 = 0; dy1 < ctde_p.tile_size; dy1++) {
+        for (var dx1: i32 = 0; dx1 < ctde_p.tile_size; dx1++) {
+            let ref_x = x0 + dx1;
+            let ref_y = y0 + dy1;
+            diff += ctde_cos_dist(ref_x, ref_y, ref_x + dx0, ref_y + dy0);
+        }
+    }
+    let n_pos_2d = n_pos_1d * n_pos_1d;
+    ctde_diff[(i32(gid3.y) * ctde_p.n_tiles_x + i32(gid3.x)) * n_pos_2d + i32(gid3.z)] =
+        diff / f32(ctde_p.tile_size * ctde_p.tile_size);
 }
 
 // ================================================== find_best_tile_alignment

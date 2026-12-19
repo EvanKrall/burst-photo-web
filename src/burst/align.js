@@ -30,6 +30,51 @@ export function buildPyramid(gpu, basePadded, downscaleFactorArray, blackMean) {
   return pyramid;
 }
 
+/**
+ * Resample an embedding field (token-major {data, width, height, channels},
+ * unit-normalized vectors) onto one pyramid level's pixel grid by bilinear
+ * interpolation, re-normalizing every sample. A level pixel (x, y) sits at
+ * padded-sensor ((x+0.5)·cumDownscale, (y+0.5)·cumDownscale); subtracting the
+ * alignment padding and dividing by the frame size gives its frame fraction,
+ * which maps linearly onto the field's valid token region (the processor's
+ * top-left non-padding area — see extractEmbeddingTokens in slimsam_align.js).
+ * Fractions outside [0,1] (the padded border) clamp to the edge tokens.
+ * Returns a token-major Float32Array(outW·outH·channels).
+ */
+export function resampleEmbeddingField(field, outW, outH, { cumDownscale = 1, padX = 0, padY = 0, frameW = null, frameH = null } = {}) {
+  const { data, width: fw, height: fh, channels } = field ?? {};
+  if (!data || !fw || !fh || !channels || data.length < fw * fh * channels) {
+    throw new Error('resampleEmbeddingField: malformed embedding field');
+  }
+  const W = frameW ?? outW * cumDownscale;
+  const H = frameH ?? outH * cumDownscale;
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  const out = new Float32Array(outW * outH * channels);
+  for (let y = 0; y < outH; y++) {
+    const fy = clamp01(((y + 0.5) * cumDownscale - padY) / H);
+    const gy = fy * (fh - 1);
+    const y0 = Math.floor(gy), y1 = Math.min(fh - 1, y0 + 1), ty = gy - y0;
+    for (let x = 0; x < outW; x++) {
+      const fx = clamp01(((x + 0.5) * cumDownscale - padX) / W);
+      const gx = fx * (fw - 1);
+      const x0 = Math.floor(gx), x1 = Math.min(fw - 1, x0 + 1), tx = gx - x0;
+      const i00 = (y0 * fw + x0) * channels, i10 = (y0 * fw + x1) * channels;
+      const i01 = (y1 * fw + x0) * channels, i11 = (y1 * fw + x1) * channels;
+      const o = (y * outW + x) * channels;
+      let norm = 0;
+      for (let c = 0; c < channels; c++) {
+        const v = (data[i00 + c] * (1 - tx) + data[i10 + c] * tx) * (1 - ty)
+          + (data[i01 + c] * (1 - tx) + data[i11 + c] * tx) * ty;
+        out[o + c] = v;
+        norm += v * v;
+      }
+      norm = Math.sqrt(norm);
+      if (norm > 1e-12) for (let c = 0; c < channels; c++) out[o + c] /= norm;
+    }
+  }
+  return out;
+}
+
 function upsampleNearest(gpu, align, outW, outH) {
   const out = new Plane(gpu.zeros('align-up', outW * outH * 8), outW, outH); // vec2<i32>
   gpu.dispatch('upsample_nearest_i32',
@@ -46,7 +91,7 @@ function upsampleNearest(gpu, align, outW, outH) {
 // The returned tile geometry describes the level-0 grid: tiles of `tileSize` level-0 px with
 // 50% overlap, grid pitch = tileSize/2, tile (ix, iy) centered at level-0 (ix+1, iy+1)*tileSize/2
 // (see the warp kernel).
-export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, compPyramid: prebuiltComp = null }) {
+export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null }) {
   // prebuiltComp: a caller-owned comparison pyramid (the reference trial aligns
   // one comparison frame against many candidates, so its pyramid is built once
   // and shared) — no rebuild here and no internal destruction of its levels.
@@ -54,6 +99,23 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
 
   // 1x1 initial alignment (all zeros)
   let prevAlign = new Plane(gpu.zeros('align-0', 16), 1, 1);
+
+  // SlimSAM-embedding levels ('pyramid+slimsamEmb'): the coarsest `levels`
+  // pyramid levels (never the finest) score candidates by mean cosine distance
+  // of the frames' embedding fields resampled onto the level grid, instead of
+  // intensity differences; finer levels run the plain search, seeded by the
+  // embedding levels' field. A channel mismatch silently disables the
+  // embedding levels (the caller validates fields, so this is only a guard).
+  const cumDownscales = [];
+  {
+    let acc = 1;
+    for (const ds of downscaleFactorArray) { acc *= ds; cumDownscales.push(acc); }
+  }
+  const embLevels = slimSamEmb && embeddingFrame && slimSamEmb.refField?.channels
+    && slimSamEmb.refField.channels === slimSamEmb.compField?.channels
+    ? Math.max(0, Math.floor(slimSamEmb.levels ?? 3))
+    : 0;
+  const isEmbLevel = (i) => embLevels > 0 && i > 0 && (nLevels - 1 - i) < embLevels;
 
   let tileDiff = null;
   for (let i = nLevels - 1; i >= 0; i--) {
@@ -75,16 +137,36 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     // boundary, where the true alignment lies outside compute_tile_differences' ±2 radius
     const prevUp = new Plane(gpu.zeros('align-corrected', nTilesX * nTilesY * 8), nTilesX, nTilesY);
 
+    // Embedding level: resample both frames' fields onto this level's grid
+    // (host-side bilinear + renormalize; destroyed after the level's picks).
+    const useEmb = isEmbLevel(i);
+    let embRefBuf = null, embCompBuf = null, embChannels = 0;
+    if (useEmb) {
+      const { refField, compField } = slimSamEmb;
+      embChannels = refField.channels;
+      const map = { cumDownscale: cumDownscales[i], padX: embeddingFrame.padX, padY: embeddingFrame.padY, frameW: embeddingFrame.frameW, frameH: embeddingFrame.frameH };
+      embRefBuf = gpu.storageFromData('slim-ref-emb', resampleEmbeddingField(refField, refLayer.w, refLayer.h, map));
+      embCompBuf = gpu.storageFromData('slim-comp-emb', resampleEmbeddingField(compField, compLayer.w, compLayer.h, map));
+    }
+
     // Edge-prior weights for this level (shared by the upsampling correction
     // and the candidate pick below): same-side weight per tile pair, sampled
     // from the reference edge map between tile centers. The prior enters
     // both cost functions directly (one pass, no ICM loop): borrowing a
     // parent vector across a strong edge is penalized in the correction,
     // and candidate flows are penalized against the corrected parent field.
-    const useEdgePrior = !!(edgePrior?.edgeMap && edgePrior.frame);
+    // (An embedding level replaces the intensity data term wholesale, so the
+    // edge prior does not apply there.)
+    const useEdgePrior = !useEmb && !!(edgePrior?.edgeMap && edgePrior.frame);
     let hwBuf = null, vwBuf = null;
     let pairK = 0, sigma2 = 2 * 1.25 * 1.25;
-    if (useEdgePrior) {
+    if (useEmb) {
+      gpu.dispatch('correct_upsampling_error_emb',
+        [{ buffer: embRefBuf }, { buffer: embCompBuf }, { buffer: prevUpRaw.buf }, { buffer: prevUp.buf },
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+           [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, downscale, embChannels]) }],
+        groups(nTilesX, nTilesY));
+    } else if (useEdgePrior) {
       const { frameW, frameH, padX, padY, downscale: ds0 } = edgePrior.frame;
       const scaleX = refPyramid[0].w / refLayer.w, scaleY = refPyramid[0].h / refLayer.h;
       const clamp01 = (v) => Math.min(1, Math.max(0, v));
@@ -118,7 +200,13 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
         [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, 2, downscale, useSsd]) },
     ];
-    if (tile <= 32) {
+    if (useEmb) {
+      gpu.dispatch('compute_tile_differences_emb',
+        [{ buffer: embRefBuf }, { buffer: embCompBuf }, { buffer: prevUp.buf }, { buffer: tileDiff.buf },
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+           [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, 2, downscale, embChannels]) }],
+        [Math.ceil(nTilesX / 8), Math.ceil(nTilesY / 8), nPos2d]);
+    } else if (tile <= 32) {
       // 25-candidate fast path (one workgroup per tile, shared union loads);
       // the generic kernel stays for larger tiles / other search distances
       gpu.dispatch('compute_tile_differences25', ctdResources, [nTilesX, nTilesY, 1]);
@@ -145,6 +233,7 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
          { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'], [nTilesX, nTilesY, nPos1d, 2, downscale]) }], groups(nTilesX, nTilesY));
     }
     hwBuf?.destroy(); vwBuf?.destroy();
+    embRefBuf?.destroy(); embCompBuf?.destroy();
 
     if (prevAlign !== curAlign) prevAlign.buf.destroy();
     prevAlign = curAlign;

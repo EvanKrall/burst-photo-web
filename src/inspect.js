@@ -187,7 +187,8 @@ export function bboxAlignTrialRect(roi, frameW, frameH, mosaic, tileSizeL0) {
  *
  * frames: [{ name, width, height, data: Uint16Array, blackLevel: number[4], ... }] in capture order.
  * options: { tileSize, searchDistance, refIdx?, refCandidates?, roi?,
- *            refAlignTrial?, edgePrior?, edgePriorProvider? } — an
+ *            refAlignTrial?, edgePrior?, edgePriorProvider?,
+ *            slimSamEmb?, slimSamEmbProvider? } — an
  * explicit refIdx wins (user designation / tests). Otherwise refCandidates
  * (baseline first, typically [center, sharpest...]) are confirmed by a trial
  * alignment: each candidate aligns the same few probe frames, scored by
@@ -465,6 +466,32 @@ export async function performInspection(gpu, frames, options, onProgress) {
     frame: { frameW: W, frameH: H, padX, padY, downscale: downscaleFactorArray[0] },
   } : null;
 
+  // SlimSAM embedding fields (the 'pyramid+slimsamEmb' aligner): resolved for
+  // EVERY frame via options.slimSamEmbProvider(idx) (async, sequential — the
+  // shared encoder session cannot run concurrently), after the reference
+  // settled. Any missing/mismatched field disables the embedding levels and
+  // the main pass aligns with the plain pyramid (trial grids likewise stay
+  // unused then, exactly as under the edge prior).
+  let slimFields = null;
+  const slimLevels = options.slimSamEmb?.levels ?? options.slimSamEmbLevels ?? 3;
+  if (options.slimSamEmbProvider) {
+    try {
+      const arr = [];
+      for (let i = 0; i < frames.length; i++) {
+        onProgress?.({ stage: 'slimsam-emb', frame: i, total: frames.length });
+        arr.push(await options.slimSamEmbProvider(i));
+      }
+      const ch = arr[0]?.channels;
+      if (arr.length === frames.length && ch && arr.every((f) => f?.channels === ch && f.data?.length >= f.width * f.height * ch)) {
+        slimFields = arr;
+      }
+    } catch { slimFields = null; }
+  }
+  session.slimSamEmb = slimFields ? {
+    levels: slimLevels, channels: slimFields[0].channels,
+    width: slimFields[0].width, height: slimFields[0].height,
+  } : null;
+
   // ---- align every comparison frame, retaining only the small alignment grids
   const alignStart = performance.now();
   const perFrameMs = []; // prepare + pyramid + coarse-to-fine search + grid readback, per frame
@@ -474,7 +501,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
       session.addFrame({ idx: i, name: frames[i].name, isRef: true, texels: null, stats: null });
       continue;
     }
-    const pre = edgePrior ? null : precomputedGrids.get(i); // trial grids are plain-pyramid; never reuse under a prior
+    const pre = (edgePrior || slimFields) ? null : precomputedGrids.get(i); // trial grids are plain-pyramid; never reuse under a prior
     if (pre) {
       // trial probe of the winning candidate: the grid is bit-identical to what
       // the search below would compute (same setup, same inputs) — reuse it.
@@ -495,6 +522,10 @@ export async function performInspection(gpu, frames, options, onProgress) {
       skipWarp: true,   // warped views render on demand from the grid — the
                       // upfront full-frame warp here was destroyed unread
       edgePrior,
+      ...(slimFields ? {
+        slimSamEmb: { refField: slimFields[refIdx], compField: slimFields[i], levels: slimLevels },
+        embeddingFrame: { frameW: W, frameH: H, padX, padY },
+      } : {}),
     });
     session.tileInfo.w = alignment.w;
     session.tileInfo.h = alignment.h;
@@ -575,6 +606,8 @@ export class InspectionSession {
                                   // when the inspection aligned with the edge prior; refineSegmented's
                                   // pairwise term consumes it (tileEdgeWeights)
     this.edgePriorStrength = 1;
+    this.slimSamEmb = null;       // {levels, channels, width, height} when the inspection aligned with
+                                  // SlimSAM embedding similarity at the coarsest levels; null = plain
 
     this.gridBuffers = new Map(); // idx -> GPUBuffer with the alignment grid (array<vec2<i32>>)
     this.zeroGrid = null;
@@ -1398,7 +1431,8 @@ export class InspectionSession {
     const f = this.frame(idx);
     if (!f || f.isRef) return f?.texels ?? null;
     const align = this.displayPlan?.align;
-    if (!align || align === 'pyramid') return f.texels;
+    // Integer-grid aligners ARE their display grids — no rounding pass.
+    if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') return f.texels;
     try {
       const map = await this._roundedDisplayTexelsMap();
       return map.get(idx) ?? f.texels;
@@ -1419,7 +1453,7 @@ export class InspectionSession {
     const f = this.frame(idx);
     if (!f || f.isRef) return this.gridBufferFor(idx);
     const align = this.displayPlan?.align;
-    if (!align || align === 'pyramid') return this.gridBufferFor(idx);
+    if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') return this.gridBufferFor(idx);
     let buf = this._displayGridBuffers.get(idx);
     if (buf) return buf;
     const texels = await this.displayTexels(idx);

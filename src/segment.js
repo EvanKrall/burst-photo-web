@@ -1,9 +1,11 @@
 // Subject segmentation with SlimSAM-77 (SAM architecture, ~77M params) running
 // entirely in-browser via transformers.js + ONNX Runtime (WebGPU when available,
 // WASM otherwise), following Xenova's segment-anything-webgpu demo. The model
-// (Xenova/slimsam-77-uniform, Apache-2.0) is fetched lazily from the Hugging Face
-// hub on first use — quantized encoder+decoder ≈ 14 MB, cached by transformers.js
-// in Cache Storage — and nothing is downloaded in the default no-AF flow.
+// (Xenova/slimsam-77-uniform, Apache-2.0) is vendored locally by
+// scripts/fetch-models.mjs into vendor/models/ (shipped in dist/ by the build)
+// and loaded same-origin when present; otherwise it is fetched lazily from the
+// Hugging Face hub on first use and cached by transformers.js in Cache Storage.
+// Nothing is downloaded in the default no-AF flow.
 //
 // Two entry points:
 // - prepareSegmentation(image) runs the (expensive) image encoder ONCE and
@@ -38,7 +40,9 @@ function loadLib() {
 let modelPromise = null;
 async function loadModel(onProgress) {
   const { SamModel, AutoProcessor, env } = await loadLib();
-  env.allowLocalModels = false; // weights come from the HF hub, never the app origin
+  env.allowLocalModels = true; // prefer the vendored copy (scripts/fetch-models.mjs)
+  env.localModelPath = new URL('../vendor/models/', import.meta.url).href;
+  // allowRemoteModels stays enabled: HF-hub fallback when not vendored
   const progress_callback = onProgress
     ? (e) => { try { onProgress(e); } catch { /* progress is best-effort */ } }
     : undefined;

@@ -90,7 +90,7 @@ const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === '
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 
 // Subject-mask tint colors (toolbar "mask" menu; 'hide' and 'dots' are state
-// values, not colors: no tint, and tint + animated dotted boundary outline)
+// values, not colors: no tint, and no tint + animated dashed boundary outline)
 const MASK_TINTS = {
   white: [255, 255, 255], black: [0, 0, 0], red: [255, 64, 54], green: [46, 214, 100],
   blue: [64, 144, 255], cyan: [0, 204, 255], magenta: [255, 64, 214], yellow: [255, 214, 40],
@@ -4046,10 +4046,13 @@ export class InspectorUI {
   }
 
   /**
-   * Boundary path of a mask in mask-pixel coordinates: the pixel edges
-   * between filled and empty cells, as one Path2D (cached per mask object;
-   * invalidated alongside the tint cache when the mask mutates). The
-   * staircase follows the raster exactly, like the tint fill does.
+   * Boundary path of a mask in mask-pixel coordinates: marching-squares
+   * contour segments (iso-0.5 between filled/empty pixel centers, padded
+   * by one sample so border-touching masks close) JOINED into continuous
+   * polylines — canvas dash patterns restart at every subpath, so a
+   * fragmented per-edge path would pulse in sync instead of crawling.
+   * Cached per mask object; invalidated alongside the tint cache when the
+   * mask mutates.
    */
   _maskBoundaryPath(seg) {
     const hit = this._maskOutlineCache.get(seg);
@@ -4058,16 +4061,89 @@ export class InspectorUI {
     const w = seg?.width, h = seg?.height;
     let path = null;
     if (data && w && h) {
-      path = new Path2D();
       const on = (x, y) => (x < 0 || y < 0 || x >= w || y >= h) ? 0 : (data[y * w + x] ? 1 : 0);
-      const edge = (x0, y0, x1, y1) => { path.moveTo(x0, y0); path.lineTo(x1, y1); };
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          if (!on(x, y)) continue;
-          if (!on(x, y - 1)) edge(x, y, x + 1, y);
-          if (!on(x, y + 1)) edge(x, y + 1, x + 1, y + 1);
-          if (!on(x - 1, y)) edge(x, y, x, y + 1);
-          if (!on(x + 1, y)) edge(x + 1, y, x + 1, y + 1);
+      // Segment endpoints in doubled coordinates (integers): horizontal
+      // crossings H(x,y) = (2x+1, 2y), vertical V(x,y) = (2x, 2y+1), for
+      // the quad with corners (x,y),(x+1,y),(x,y+1),(x+1,y+1). Continuous
+      // mask coords = doubled/2 + 0.5 (pixel-center alignment).
+      const H = (x, y) => [2 * x + 1, 2 * y];
+      const V = (x, y) => [2 * x, 2 * y + 1];
+      // marching-squares case table (bits TL=8 TR=4 BR=2 BL=1; edges T/R/B/L)
+      const CASES = {
+        1: [['L', 'B']], 2: [['B', 'R']], 3: [['L', 'R']], 4: [['T', 'R']],
+        5: [['T', 'L'], ['B', 'R']], 6: [['T', 'B']], 7: [['T', 'L']],
+        8: [['T', 'L']], 9: [['T', 'B']], 10: [['T', 'R'], ['L', 'B']],
+        11: [['T', 'R']], 12: [['L', 'R']], 13: [['B', 'R']], 14: [['L', 'B']],
+      };
+      const segs = [];
+      const byPoint = new Map();
+      const keyOf = (p) => `${p[0]},${p[1]}`;
+      const addSeg = (p1, p2) => {
+        const idx = segs.length;
+        segs.push([p1, p2]);
+        for (const p of [p1, p2]) {
+          const k = keyOf(p);
+          if (!byPoint.has(k)) byPoint.set(k, []);
+          byPoint.get(k).push(idx);
+        }
+      };
+      for (let y = -1; y < h; y++) {
+        for (let x = -1; x < w; x++) {
+          const tl = on(x, y) ? 8 : 0, tr = on(x + 1, y) ? 4 : 0;
+          const br = on(x + 1, y + 1) ? 2 : 0, bl = on(x, y + 1) ? 1 : 0;
+          const pairs = CASES[tl | tr | br | bl];
+          if (!pairs) continue;
+          const pt = {
+            T: H(x, y), R: V(x + 1, y), B: H(x, y + 1), L: V(x, y),
+          };
+          for (const [e1, e2] of pairs) addSeg(pt[e1], pt[e2]);
+        }
+      }
+      if (segs.length) {
+        const used = new Uint8Array(segs.length);
+        // Walk from `from` (having arrived from `prev`) along unused
+        // segments to `stop`, preferring the straightest continuation at
+        // saddle joins; returns the points beyond `from`.
+        const walk = (from, prev, stop) => {
+          const pts = [];
+          let cur = from, prv = prev;
+          for (;;) {
+            const cands = (byPoint.get(keyOf(cur)) ?? []).filter((si) => !used[si]);
+            if (!cands.length) break;
+            let best = -1, bestScore = -Infinity, bestNext = null;
+            for (const si of cands) {
+              const [p1, p2] = segs[si];
+              const nxt = (p1[0] === cur[0] && p1[1] === cur[1]) ? p2 : p1;
+              const dx = cur[0] - prv[0], dy = cur[1] - prv[1];
+              const ex = nxt[0] - cur[0], ey = nxt[1] - cur[1];
+              const score = (dx * ex + dy * ey) / (Math.hypot(dx, dy) * Math.hypot(ex, ey) || 1);
+              if (score > bestScore) { bestScore = score; best = si; bestNext = nxt; }
+            }
+            used[best] = 1;
+            pts.push(bestNext);
+            prv = cur; cur = bestNext;
+            if (cur[0] === stop[0] && cur[1] === stop[1]) break;
+          }
+          return pts;
+        };
+        path = new Path2D();
+        for (let i = 0; i < segs.length; i++) {
+          if (used[i]) continue;
+          used[i] = 1;
+          const [a, b] = segs[i];
+          const fwd = walk(b, a, a);
+          const chain = [a, b, ...fwd];
+          const closedFwd = fwd.length > 0 && chain[chain.length - 1][0] === a[0] && chain[chain.length - 1][1] === a[1];
+          if (!closedFwd) {
+            const back = walk(a, b, chain[chain.length - 1]);
+            chain.unshift(...back.reverse());
+          }
+          chain.forEach((p, idx) => {
+            const X = p[0] / 2 + 0.5, Y = p[1] / 2 + 0.5;
+            if (idx) path.lineTo(X, Y); else path.moveTo(X, Y);
+          });
+          const first = chain[0], last = chain[chain.length - 1];
+          if (first[0] === last[0] && first[1] === last[1]) path.closePath();
         }
       }
     }
@@ -4076,25 +4152,31 @@ export class InspectorUI {
   }
 
   /**
-   * Animated dotted ("dot crawl" / marching-ants) outline of the subject
-   * mask: two dotted strokes (white under, black over, half-period offset)
-   * whose dash phase advances with time, so the dots appear to crawl along
-   * the boundary. Dot size/spacing are constant in CSS px at any zoom.
+   * Animated dashed ("dot crawl" / marching-ants) outline of the subject
+   * mask: two dashed strokes (white under, black over, half-period offset)
+   * whose dash phase advances with time, so the dashes appear to crawl along
+   * the boundary. Dash size/spacing/speed are constant relative to the IMAGE
+   * (mask units), scaling with zoom instead of staying screen-sized.
    */
   _drawMaskCrawl(ctx, seg, rect) {
     const path = this._maskBoundaryPath(seg);
     if (!path || !rect.w || !rect.h) return;
     const sx = rect.w / seg.width, sy = rect.h / seg.height;
-    const minScale = Math.min(sx, sy);
-    const period = 11 / minScale; // ~11 CSS px between dots, in mask units
-    const phase = (performance.now() / 45) % period;
+    // Image-relative geometry: period/width are constant in MASK units, so
+    // the dashes scale with the image as you zoom (not screen-constant). The
+    // crawl advances one period per 1.2 s — a small fixed fraction of the
+    // period per frame at any zoom, so it can never alias into the
+    // stop/reverse wagon-wheel effect a screen-constant period causes
+    // once the per-frame advance approaches the (shrinking) period.
+    const period = 12; // mask px per white+black dash pair
+    const phase = ((performance.now() / 1200) % 1) * period;
     ctx.save();
     ctx.translate(rect.x, rect.y);
     ctx.scale(sx, sy);
-    ctx.lineCap = 'round';
+    ctx.lineCap = 'butt';
     ctx.lineJoin = 'round';
-    ctx.setLineDash([0.01, period]);
-    ctx.lineWidth = 3.2 / minScale;
+    ctx.setLineDash([period / 2, period / 2]);
+    ctx.lineWidth = 1.0; // mask px (~0.4% of mask width at 256px, ~0.1% at 1024px)
     try {
       ctx.strokeStyle = '#ffffff';
       ctx.lineDashOffset = -phase;
@@ -4159,8 +4241,9 @@ export class InspectorUI {
     const dispRoi = this.state.roi;
 
     // mask fill (when the displayed selection is a mask): translucent tint
-    // over the segmented area, under the bbox stroke below
-    if (dispMaskSeg && this.state.maskColor !== 'hide' && !liveRect) {
+    // over the segmented area, under the bbox stroke below. 'dot crawl'
+    // suppresses the fill — only the animated outline is shown.
+    if (dispMaskSeg && this.state.maskColor !== 'hide' && this.state.maskColor !== 'dots' && !liveRect) {
       const tint = this._tintCanvasFor(dispMaskSeg);
       if (tint) {
         ctx.save();
@@ -4170,8 +4253,8 @@ export class InspectorUI {
       }
     }
 
-    // dot-crawl outline (mask color menu 'dot crawl'): animated dotted
-    // boundary over the tint fill; the rAF sync (also called by the loop)
+    // dot-crawl outline (mask color menu 'dot crawl'): animated dashed
+    // boundary with NO tint fill; the rAF sync (also called by the loop)
     // keeps it crawling only while the option + a subject mask are active
     if (dispMaskSeg && this.state.maskColor === 'dots' && !liveRect) {
       this._drawMaskCrawl(ctx, dispMaskSeg, rect);

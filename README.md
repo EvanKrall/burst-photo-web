@@ -387,13 +387,14 @@ down to keep enough paired patches). When that subject-area ranking is
 scoreable, its sharpest frame replaces the global pick outright. With
 *Segment subject (SlimSAM)* on (default), the subject is instead segmented
 at the AF point on the center frame (SlimSAM-77 in-browser via
-transformers.js, ~14 MB of weights downloaded once from Hugging Face and
-cached) and the ranking runs over patches inside the mask (≥50% coverage)
+transformers.js; the weights are vendored locally by `npm run fetch-models`
+into `vendor/models/` and shipped in `dist/`, with Hugging Face as fallback
+when not fetched) and the ranking runs over patches inside the mask (≥50% coverage)
 — the mask tracks the subject wherever it sits in the frame; any failure
 falls back to the AF-box ranking. The same subject also anchors the
 *Best alignment* trial mode (its bbox becomes the trial crop). In the
 inspector the mask is drawn tinted over the image (the mask color menu can
-instead hide the tint, or keep it and add an animated dotted *dot crawl* outline
+instead hide the tint, or replace it with an animated dashed *dot crawl* outline
 along the mask boundary), and the diff/align
 scores run inside it (instead of the subject box) whenever the mask is the
 most recently set subject: the auto-segmentation at load sets it first;

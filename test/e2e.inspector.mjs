@@ -621,7 +621,7 @@ try {
     JSON.stringify({ hide: maskCheck.afterHide, blue: maskCheck.afterBlue }));
 
   // ---- subject mask dot crawl: the 'dots' menu option draws an animated
-  // dotted boundary along the mask edge (animation loop stops on switch-away)
+  // dashed boundary along the mask edge (animation loop stops on switch-away)
   const crawl = await page.evaluate(async () => {
     const insp = window.__inspector;
     const MW = 256, MH = 256;
@@ -641,7 +641,7 @@ try {
       const ov = insp.el.overlay, wrap = insp.el.imageWrap;
       const rect = insp.fittedRect();
       const dpr = ov.width / Math.max(1, wrap.clientWidth);
-      const y = Math.round((rect.y - wrap.scrollTop + (77 / 256) * rect.h) * dpr);
+      const y = Math.round((rect.y - wrap.scrollTop + (77.5 / 256) * rect.h) * dpr);
       const x0 = Math.round((rect.x - wrap.scrollLeft + 0.28 * rect.w) * dpr);
       const x1 = Math.round((rect.x - wrap.scrollLeft + 0.72 * rect.w) * dpr);
       const ctx = ov.getContext('2d');
@@ -664,16 +664,90 @@ try {
       if (r1[i][0] !== r2[i][0] || r1[i][1] !== r2[i][1] || r1[i][2] !== r2[i][2]) changed++;
     }
     const rafRunning = insp._maskCrawlRaf != null;
+    // no tint fill in dot-crawl mode: the mask interior stays transparent
+    const centerA = (() => {
+      const ov = insp.el.overlay, wrap = insp.el.imageWrap, rect = insp.fittedRect();
+      const dpr = ov.width / Math.max(1, wrap.clientWidth);
+      const x = Math.round((rect.x - wrap.scrollLeft + 0.5 * rect.w) * dpr);
+      const y = Math.round((rect.y - wrap.scrollTop + 0.5 * rect.h) * dpr);
+      return ov.getContext('2d').getImageData(x, y, 1, 1).data[3];
+    })();
+    // crawl direction/speed vs zoom: image-relative geometry means the
+    // screen-space shift grows with zoom and never flips/freezes (the old
+    // screen-constant dash aliased into stop/reverse at deep zoom)
+    const centerRow = () => {
+      insp.drawOverlay();
+      const ov = insp.el.overlay, wrap2 = insp.el.imageWrap;
+      const rect = insp.fittedRect();
+      const dpr = ov.width / Math.max(1, wrap2.clientWidth);
+      const y = Math.round((rect.y - wrap2.scrollTop + (77.5 / 256) * rect.h) * dpr);
+      // sample only the boundary segment inside the viewport at both zooms
+      // (at 2x the visible fraction is 0.25–0.75; the mask edge spans 0.30–0.70)
+      const x0 = Math.round((rect.x - wrap2.scrollLeft + 0.35 * rect.w) * dpr);
+      const len = Math.max(1, Math.round(0.3 * rect.w * dpr));
+      // binary black-dash pattern over a ±3 device-px band (max over rows):
+      // a single row can graze the thin (1 mask unit) dashes and alias
+      const ctx = ov.getContext('2d');
+      const pat = new Float32Array(len);
+      for (let dy = -3; dy <= 3; dy++) {
+        const d = ctx.getImageData(x0, y + dy, len, 1).data;
+        for (let i = 0; i < len; i++) {
+          const o = i * 4;
+          if (d[o + 3] > 150 && d[o] < 35 && d[o + 1] < 35 && d[o + 2] < 35) pat[i] = 1;
+        }
+      }
+      return { row: pat, periodDev: 12 * (rect.w / 256) * dpr };
+    };
+    // Circular-phase shift estimate for the periodic dash pattern:
+    // correlation search alias-prone (half-period peaks win on thin dashes);
+    // phase difference of the fundamental harmonic is unambiguous for
+    // shifts < half a period (200 ms here = 1/6 period by design).
+    const phaseShift = (a, b, periodDev) => {
+      const phaseOf = (pat) => {
+        let s = 0, c = 0;
+        for (let i = 0; i < pat.length; i++) {
+          if (!pat[i]) continue;
+          const ang = (2 * Math.PI * i) / periodDev;
+          s += Math.sin(ang); c += Math.cos(ang);
+        }
+        return Math.atan2(s, c);
+      };
+      let d = phaseOf(a) - phaseOf(b);
+      while (d > Math.PI) d -= 2 * Math.PI;
+      while (d < -Math.PI) d += 2 * Math.PI;
+      return (-d * periodDev) / (2 * Math.PI);
+    };
+    const fit1 = centerRow();
+    await new Promise((r) => setTimeout(r, 200));
+    const fit2 = centerRow();
+    const fitShift = phaseShift(fit1.row, fit2.row, fit1.periodDev);
+    insp.setZoom(2);
+    await new Promise((r) => {
+      const iv = setInterval(() => { if (!insp.renderBusy) { clearInterval(iv); r(); } }, 30);
+    });
+    const zoom1 = centerRow();
+    await new Promise((r) => setTimeout(r, 200));
+    const zoom2 = centerRow();
+    const zoomShift = phaseShift(zoom1.row, zoom2.row, zoom1.periodDev);
+    insp.setZoom(1);
+    await new Promise((r) => {
+      const iv = setInterval(() => { if (!insp.renderBusy) { clearInterval(iv); r(); } }, 30);
+    });
     sel.value = 'red';
     sel.dispatchEvent(new Event('change', { bubbles: true }));
     await new Promise((r) => setTimeout(r, 250));
-    return { stateDots, on1, on2, changed, rafRunning, rafAfter: insp._maskCrawlRaf, stateAfter: insp.state.maskColor };
+    return { stateDots, on1, on2, changed, rafRunning, centerA, fitShift, zoomShift, rafAfter: insp._maskCrawlRaf, stateAfter: insp.state.maskColor };
   });
-  check('subject mask dot crawl: dotted boundary animates along the mask edge',
-    crawl.stateDots === 'dots' && crawl.on1 > 3 && crawl.on2 > 3 && crawl.changed > 3 && crawl.rafRunning,
+  check('subject mask dot crawl: dashed boundary animates along the mask edge (no fill)',
+    crawl.stateDots === 'dots' && crawl.on1 > 3 && crawl.on2 > 3 && crawl.changed > 3 && crawl.rafRunning
+    && crawl.centerA === 0,
     JSON.stringify(crawl));
   check('subject mask dot crawl: switching color stops the crawl animation',
     crawl.stateAfter === 'red' && crawl.rafAfter == null, JSON.stringify(crawl));
+  check('subject mask dot crawl: shift direction holds at 2x zoom (no stop/reverse aliasing, screen speed scales with zoom)',
+    crawl.fitShift !== 0 && Math.sign(crawl.zoomShift) === Math.sign(crawl.fitShift)
+    && Math.abs(crawl.zoomShift) > Math.abs(crawl.fitShift),
+    JSON.stringify({ fitShift: crawl.fitShift, zoomShift: crawl.zoomShift }));
 
   // ---- designate a different frame as the reference ----
   // the "Make reference" button must be disabled while the reference itself is selected
@@ -3823,7 +3897,10 @@ try {
     input.files = dt.files;
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }, dngBase64);
-  await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 60000 });
+  // generous budget: this load runs the real SlimSAM encode for the
+  // load-time segmentation (cold session creation + CPU inference headless
+  // can take minutes; measured ~2 min cold, >5 min under sustained load)
+  await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 600000 });
   await page.waitForFunction(() =>
     window.__inspector?.state?.subjectSource === 'mask' && !!window.__inspector.session.subjectMask,
     { timeout: 180000 });

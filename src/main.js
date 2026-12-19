@@ -863,11 +863,17 @@ function renderRuns() {
     : `No burst-like runs found among ${folderFiles.length} photos. You can still load everything as one burst.`;
   // Display order follows the sort select; `k` stays the canonical
   // (chronological) burst index used by titles, logs and activateRun.
-  const byAlign = runsSort?.value === 'align';
+  const sortMode = runsSort?.value ?? 'time';
   const ordered = folderRuns.map((run, k) => ({ run, k })).sort((a, b) => {
-    if (byAlign) {
+    if (sortMode === 'align') {
       const am = a.run.meanAlign ?? Infinity, bm = b.run.meanAlign ?? Infinity;
       if (am !== bm) return am - bm;
+    } else if (sortMode === 'frames') {
+      const d = b.run.indices.length - a.run.indices.length;
+      if (d) return d;
+      const at = a.run.startTimeMs, bt = b.run.startTimeMs;
+      if (at != null && bt != null && at !== bt) return at - bt;
+      if ((at == null) !== (bt == null)) return at == null ? 1 : -1;
     } else {
       const at = a.run.startTimeMs, bt = b.run.startTimeMs;
       if (at != null && bt != null && at !== bt) return at - bt;

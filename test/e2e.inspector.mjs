@@ -3747,6 +3747,17 @@ try {
     check('folder: sort by best alignment puts the clean burst first (titles stay chronological)',
       /Burst 3/.test(alignOrder[0] ?? '') && /align 0\.00/.test(alignOrder[0] ?? ''),
       JSON.stringify(alignOrder));
+    // sort by frame count: the 5-frame first burst jumps first
+    await page.select('#runsSort', 'frames');
+    await page.waitForFunction(() =>
+      document.querySelector('.run-card')?.textContent.includes('a_ref.dng'),
+      { timeout: 10000 });
+    const framesOrder = await page.evaluate(() =>
+      [...document.querySelectorAll('.run-card')].map((c) => c.textContent));
+    check('folder: sort by most frames puts the longest burst first',
+      /Burst 1/.test(framesOrder[0] ?? '') && /5 frames/.test(framesOrder[0] ?? '')
+      && /Burst 2/.test(framesOrder[1] ?? '') && /Burst 3/.test(framesOrder[2] ?? ''),
+      JSON.stringify(framesOrder));
     await page.select('#runsSort', 'time');
     await page.waitForFunction(() =>
       document.querySelector('.run-card')?.textContent.includes('a_ref.dng'),

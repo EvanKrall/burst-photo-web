@@ -747,8 +747,8 @@ where they can be reviewed and re-enabled. Detected runs appear as cards
 ("Bursts in this folder" — each with a thumbnail from a representative frame's
 embedded preview, falling back to a developed half-size frame) with the frame
 range, time span, mean/max align variation
-and bridged frames, sortable by capture time or best alignment first via the
-**Sort bursts** select (burst numbers always stay chronological). Hovering a
+and bridged frames, sortable by capture time, best alignment, or most frames
+first via the **Sort bursts** select (burst numbers always stay chronological). Hovering a
 card's thumbnail pops up a larger preview that cycles through every photo in
 the burst at 5 fps while the pointer stays on the thumbnail (bridged frames
 included, labelled as such); moving the pointer onto the larger preview

@@ -78,6 +78,27 @@
       background: #1a2027; flex: 0 0 auto; opacity: 0.35; transition: opacity 0.2s;
     }
     .run-thumb.loaded { opacity: 1; }
+    .run-thumb:focus-visible { outline: 2px solid #4a9eff; outline-offset: 2px; }
+    #runPreviewPop {
+      position: fixed; z-index: 60; width: 340px; padding: 0.5rem;
+      background: #111418; border: 1px solid #2b6cb0; border-radius: 10px;
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.55);
+    }
+    #runPreviewPop[hidden] { display: none; }
+    #runPreviewImg {
+      display: block; width: 100%; height: 240px; object-fit: contain;
+      background: #1a2027; border-radius: 6px; opacity: 0.35; transition: opacity 0.2s;
+    }
+    #runPreviewImg.loaded { opacity: 1; }
+    #runPreviewBar { display: flex; align-items: center; gap: 0.4rem; margin-top: 0.4rem; }
+    #runPreviewCaption {
+      flex: 1; min-width: 0; color: #c8d2dc; font-size: 0.78rem;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .run-preview-nav {
+      flex: 0 0 auto; width: 28px; height: 24px; padding: 0; cursor: pointer;
+      font-size: 1rem; line-height: 1;
+    }
     .run-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.3rem; }
     .run-title { display: flex; align-items: center; gap: 0.6rem; font-weight: 600; }
     .run-badge {
@@ -690,6 +711,18 @@
           <button id="runsChooseFolder">Choose another folder…</button>
         </div>
       </section>
+
+      <!-- hover preview for a burst card's thumbnail: a larger view that
+           cycles through the burst's frames while hovered. Filled and
+           positioned by src/main.js. -->
+      <div id="runPreviewPop" hidden>
+        <img id="runPreviewImg" alt="">
+        <div id="runPreviewBar">
+          <button id="runPreviewPrev" class="run-preview-nav" aria-label="Previous frame" title="Previous frame">‹</button>
+          <div id="runPreviewCaption"></div>
+          <button id="runPreviewNext" class="run-preview-nav" aria-label="Next frame" title="Next frame">›</button>
+        </div>
+      </div>
 
       <!-- alignment inspector: shown after decoding when "Inspect alignment first" is on.
            Structure + interaction live in src/inspector.js. -->

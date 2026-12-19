@@ -748,7 +748,10 @@ where they can be reviewed and re-enabled. Detected runs appear as cards
 embedded preview, falling back to a developed half-size frame) with the frame
 range, time span, mean/max align variation
 and bridged frames, sortable by capture time or best alignment first via the
-**Sort bursts** select (burst numbers always stay chronological); **Load in
+**Sort bursts** select (burst numbers always stay chronological). Hovering a
+card's thumbnail pops up a larger preview that cycles through every photo in
+the burst (bridged frames included, labelled as such; ‹/› step manually);
+**Load in
 inspector** decodes just that run and opens
 the normal inspection view. The **Bursts** button in the inspector toolbar
 returns to the list, and the whole folder can still be loaded as one burst.

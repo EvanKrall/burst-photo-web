@@ -44,6 +44,11 @@ const runsLoadAll = document.getElementById('runsLoadAll');
 const runsChooseFolder = document.getElementById('runsChooseFolder');
 const runsSort = document.getElementById('runsSort');
 const runsSortRow = document.getElementById('runsSortRow');
+const runPreviewPop = document.getElementById('runPreviewPop');
+const runPreviewImg = document.getElementById('runPreviewImg');
+const runPreviewCaption = document.getElementById('runPreviewCaption');
+const runPreviewPrev = document.getElementById('runPreviewPrev');
+const runPreviewNext = document.getElementById('runPreviewNext');
 const backToRuns = document.getElementById('backToRuns');
 const burstGapInput = document.getElementById('burstGap');
 const inspectFirst = document.getElementById('inspectFirst');
@@ -327,6 +332,12 @@ let folderRuns = []; // detected candidate runs, each with its files/pairs attac
 let folderActiveRun = -1; // run currently loaded in the inspector
 let runThumbUrls = []; // blob URLs of the current cards' thumbnails (revoked on re-render)
 let runThumbToken = 0; // bumped per renderRuns: stale async thumbnail fills check it
+let runPreviewState = null; // { run, k, pos, timer } while the hover preview is open
+let previewHoverThumb = false;
+let previewHoverPop = false;
+let runPreviewCloseTimer = null; // grace period for thumb -> popup pointer travel
+const RUN_PREVIEW_CYCLE_MS = 1000;
+const largeFrameCache = new WeakMap(); // File -> Promise<dataURL|null> (hover previews)
 let idleGpu = null; // GPUContext left over from burst detection, reused by the next inspection
 // The bbox-align trial's winner of the most recent inspection ("Best
 // alignment" reference mode): reused when a later merge has to align from
@@ -462,6 +473,7 @@ function scrollPanelToLog() {
 }
 
 function showPane(name) {
+  if (name !== 'runs') closeRunPreview();
   for (const key of Object.keys(panes)) panes[key].hidden = key !== name;
   // Streaming merges (constrained devices: no inspector, direct merge):
   // bottom-pin the progress bar and give the log panel the screen
@@ -797,6 +809,9 @@ async function loadFolder(files) {
 
 /** Fill the runs pane for the current folderRuns. */
 function renderRuns() {
+  previewHoverThumb = false;
+  previewHoverPop = false;
+  closeRunPreview();
   for (const u of runThumbUrls) URL.revokeObjectURL(u);
   runThumbUrls = [];
   const thumbToken = ++runThumbToken;
@@ -827,6 +842,12 @@ function renderRuns() {
     const thumb = document.createElement('img');
     thumb.className = 'run-thumb';
     thumb.alt = '';
+    thumb.title = 'Hover to preview this burst’s frames';
+    thumb.tabIndex = 0;
+    thumb.addEventListener('mouseenter', () => { previewHoverThumb = true; openRunPreview(run, k, thumb); });
+    thumb.addEventListener('mouseleave', () => { previewHoverThumb = false; updateRunPreviewVisibility(); });
+    thumb.addEventListener('focus', () => { previewHoverThumb = true; openRunPreview(run, k, thumb); });
+    thumb.addEventListener('blur', () => { previewHoverThumb = false; updateRunPreviewVisibility(); });
     const body = document.createElement('div');
     body.className = 'run-body';
     const title = document.createElement('div');
@@ -869,6 +890,13 @@ function renderRuns() {
   }
 }
 
+/** Position within run.indices of the representative frame (middle included). */
+function representativeFramePos(run) {
+  const excluded = new Set(run.excluded);
+  const includedPos = run.indices.map((idx, pos) => (excluded.has(idx) ? -1 : pos)).filter((p) => p >= 0);
+  return includedPos.length ? includedPos[Math.floor(includedPos.length / 2)] : 0;
+}
+
 /**
  * Fill one card's thumbnail from a representative frame (the middle included
  * one): the file's embedded preview bytes when it has them (no RAW decode),
@@ -876,10 +904,7 @@ function renderRuns() {
  * a superseded render are dropped via the token.
  */
 async function fillRunThumbnail(img, run, token) {
-  const excluded = new Set(run.excluded);
-  const included = run.indices.filter((i) => !excluded.has(i));
-  const rep = included.length ? included[Math.floor(included.length / 2)] : run.indices[0];
-  const file = folderFiles[rep];
+  const file = folderFiles[run.indices[representativeFramePos(run)]];
   if (!file) return;
   const live = () => token === runThumbToken && img.isConnected;
   const developFallback = async () => {
@@ -912,6 +937,134 @@ async function fillRunThumbnail(img, run, token) {
   } catch { /* fall through to the develop fallback */ }
   if (live()) await developFallback();
 }
+
+/**
+ * Higher-resolution image URL for one file, for the hover preview: the
+ * embedded preview decoded and downscaled to ≤640 px (decodePreviewRgba —
+ * no demosaic), falling back to a developed half-size frame. Cached per
+ * File for the session (WeakMap — entries die with the folder's Files).
+ */
+function loadLargeFrameImage(file) {
+  if (!file) return Promise.resolve(null);
+  let pending = largeFrameCache.get(file);
+  if (pending) return pending;
+  pending = (async () => {
+    try {
+      let src = null;
+      const pv = await decodePreviewRgba(file).catch(() => null);
+      if (pv) {
+        src = { rgba: pv.rgba, width: pv.width, height: pv.height };
+      } else {
+        const frame = await decodeRaw(file, file.name);
+        const dev = await developBayer(frame, { demosaic: 'half-size' });
+        src = { rgba: dev.rgba, width: dev.width, height: dev.height };
+      }
+      const tw = Math.max(2, Math.min(640, src.width));
+      const th = Math.max(1, Math.round((tw * src.height) / src.width));
+      const small = downsampleRGBA(src.rgba, src.width, src.height, tw, th);
+      const c = document.createElement('canvas');
+      c.width = small.width; c.height = small.height;
+      c.getContext('2d').putImageData(new ImageData(small.rgba, small.width, small.height), 0, 0);
+      return c.toDataURL('image/jpeg', 0.85);
+    } catch {
+      return null;
+    }
+  })();
+  largeFrameCache.set(file, pending);
+  return pending;
+}
+
+function positionRunPreview(anchor) {
+  if (!runPreviewPop || !anchor) return;
+  const rect = anchor.getBoundingClientRect();
+  runPreviewPop.hidden = false;
+  const pw = runPreviewPop.offsetWidth || 356;
+  const ph = runPreviewPop.offsetHeight || 320;
+  let left = rect.right + 12;
+  if (left + pw > window.innerWidth - 8) left = rect.left - pw - 12;
+  left = Math.min(Math.max(8, left), Math.max(8, window.innerWidth - pw - 8));
+  const top = Math.min(Math.max(8, rect.top), Math.max(8, window.innerHeight - ph - 8));
+  runPreviewPop.style.left = `${left}px`;
+  runPreviewPop.style.top = `${top}px`;
+}
+
+/** Show the frame at `pos` (index into run.indices) in the hover preview. */
+async function showRunPreviewFrame(pos) {
+  const st = runPreviewState;
+  if (!st) return;
+  const run = st.run;
+  const fileIdx = run.indices[pos];
+  const file = folderFiles[fileIdx];
+  runPreviewCaption.textContent =
+    `Burst ${st.k + 1} · ${pos + 1}/${run.indices.length} · ${file?.name ?? ''}${run.excluded.includes(fileIdx) ? ' · bridged' : ''}`;
+  runPreviewCaption.title = runPreviewCaption.textContent;
+  const url = await loadLargeFrameImage(file);
+  if (runPreviewState !== st || st.pos !== pos) return; // superseded/closed
+  if (url) {
+    runPreviewImg.src = url;
+    runPreviewImg.classList.add('loaded');
+  }
+  // prefetch the next frame so the loop doesn't flicker on slow decodes
+  const nextFile = folderFiles[run.indices[(pos + 1) % run.indices.length]];
+  if (nextFile && nextFile !== file) void loadLargeFrameImage(nextFile);
+}
+
+/** Advance the hover preview by delta frames (wrapping); manual steps restart the cycle timer. */
+function advanceRunPreview(st, delta, manual = false) {
+  if (runPreviewState !== st) return;
+  st.pos = (st.pos + delta + st.run.indices.length) % st.run.indices.length;
+  void showRunPreviewFrame(st.pos);
+  if (manual) {
+    clearInterval(st.timer);
+    st.timer = setInterval(() => advanceRunPreview(st, 1), RUN_PREVIEW_CYCLE_MS);
+  }
+}
+
+/** Open the hover preview for one burst, anchored at its card thumbnail, and start cycling its frames. */
+function openRunPreview(run, k, anchor) {
+  if (!runPreviewPop) return;
+  closeRunPreview();
+  runPreviewImg.classList.remove('loaded');
+  const st = { run, k, pos: representativeFramePos(run), timer: null };
+  runPreviewState = st;
+  positionRunPreview(anchor);
+  void showRunPreviewFrame(st.pos);
+  if (run.indices.length > 1) {
+    st.timer = setInterval(() => advanceRunPreview(st, 1), RUN_PREVIEW_CYCLE_MS);
+  }
+}
+
+function closeRunPreview() {
+  if (runPreviewCloseTimer) { clearTimeout(runPreviewCloseTimer); runPreviewCloseTimer = null; }
+  if (runPreviewState?.timer) clearInterval(runPreviewState.timer);
+  runPreviewState = null;
+  if (runPreviewPop) runPreviewPop.hidden = true;
+}
+
+// Leaving the thumbnail closes the preview only after a grace period, so
+// the pointer can cross the gap to the popup (positioned beside the
+// thumbnail) without it vanishing first; entering either cancels it.
+function updateRunPreviewVisibility() {
+  if (previewHoverThumb || previewHoverPop) {
+    if (runPreviewCloseTimer) { clearTimeout(runPreviewCloseTimer); runPreviewCloseTimer = null; }
+    return;
+  }
+  if (!runPreviewCloseTimer) {
+    runPreviewCloseTimer = setTimeout(() => {
+      runPreviewCloseTimer = null;
+      if (!previewHoverThumb && !previewHoverPop) closeRunPreview();
+    }, 300);
+  }
+}
+
+runPreviewPop?.addEventListener('mouseenter', () => { previewHoverPop = true; updateRunPreviewVisibility(); });
+runPreviewPop?.addEventListener('mouseleave', () => { previewHoverPop = false; updateRunPreviewVisibility(); });
+runPreviewPop?.addEventListener('focusin', () => { previewHoverPop = true; updateRunPreviewVisibility(); });
+runPreviewPop?.addEventListener('focusout', () => { previewHoverPop = false; updateRunPreviewVisibility(); });
+runPreviewPrev?.addEventListener('click', () => { if (runPreviewState) advanceRunPreview(runPreviewState, -1, true); });
+runPreviewNext?.addEventListener('click', () => { if (runPreviewState) advanceRunPreview(runPreviewState, 1, true); });
+stage.addEventListener('scroll', () => { previewHoverThumb = false; previewHoverPop = false; closeRunPreview(); }, { passive: true });
+window.addEventListener('resize', () => closeRunPreview());
 
 /** Load one detected run into the inspector (re-decoding only its files). */
 async function activateRun(k) {

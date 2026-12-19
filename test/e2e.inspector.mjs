@@ -3752,6 +3752,44 @@ try {
       document.querySelector('.run-card')?.textContent.includes('a_ref.dng'),
       { timeout: 10000 });
     check('folder: sort by time restores chronological order', true);
+    // hover preview: popup shows a larger image and cycles the burst's frames
+    await page.hover('.run-card img.run-thumb');
+    await page.waitForSelector('#runPreviewPop:not([hidden])', { timeout: 10000 });
+    await page.waitForFunction(() => {
+      const im = document.getElementById('runPreviewImg');
+      return im?.classList.contains('loaded') && im.complete && im.naturalWidth > 0;
+    }, { timeout: 60000 });
+    const popInfo = await page.evaluate(() => ({
+      popW: document.getElementById('runPreviewPop').getBoundingClientRect().width,
+      thumbW: document.querySelector('.run-card img.run-thumb').getBoundingClientRect().width,
+      caption: document.getElementById('runPreviewCaption').textContent,
+    }));
+    check('folder: hover popup shows a larger image than the card thumbnail',
+      popInfo.popW > popInfo.thumbW * 2 && /c_identical\.dng/.test(popInfo.caption),
+      JSON.stringify(popInfo));
+    const seenCaptions = await page.evaluate(async () => {
+      const seen = [];
+      const t0 = Date.now();
+      while (Date.now() - t0 < 15000) {
+        const t = document.getElementById('runPreviewCaption')?.textContent;
+        if (t && !seen.includes(t)) seen.push(t);
+        if (seen.length >= 5) break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      return seen;
+    });
+    check('folder: hover preview loops through all photos in the burst (bridged included)',
+      seenCaptions.length >= 4 && seenCaptions.some((c) => c.includes('bb_unrelated.dng')),
+      JSON.stringify(seenCaptions));
+    const beforeNext = await page.evaluate(() => document.getElementById('runPreviewCaption').textContent);
+    await page.click('#runPreviewNext');
+    await page.waitForFunction((before) =>
+      document.getElementById('runPreviewCaption')?.textContent !== before,
+      { timeout: 10000 }, beforeNext);
+    check('folder: hover preview next button advances the frame', true);
+    await page.hover('#runsSummary');
+    await page.waitForFunction(() => document.getElementById('runPreviewPop').hidden, { timeout: 10000 });
+    check('folder: hover preview closes when the pointer leaves', true);
     // load the first run
     await page.click('.run-card button');
     await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 120000 });

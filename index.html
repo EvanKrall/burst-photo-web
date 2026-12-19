@@ -89,6 +89,10 @@
     .run-actions { display: flex; gap: 0.6rem; margin-top: 0.35rem; }
     .run-actions button { cursor: pointer; }
     #runsFooter { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-top: 0.5rem; }
+    #runsSortRow { display: flex; align-items: center; gap: 0.5rem; margin: 0; }
+    #runsSortRow[hidden] { display: none; }
+    #runsSortRow label { color: #8a929c; font-size: 0.8rem; display: flex; align-items: center; gap: 0.45rem; }
+    #runsSort { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 6px; padding: 0.25rem 0.45rem; font-size: 0.85rem; }
     #backToRuns { cursor: pointer; }
     #panel input[type="number"] {
       width: 5.5rem; background: #222a33; color: #d8dde4; border: 1px solid #3a4149;
@@ -672,6 +676,14 @@
       <section id="runsPane" hidden>
         <h2>Bursts in this folder</h2>
         <p id="runsSummary" class="hint"></p>
+        <div id="runsSortRow">
+          <label>Sort bursts
+            <select id="runsSort" title="Order the candidate bursts: by capture time, or best alignment first (lowest mean align variation)">
+              <option value="time" selected>Time</option>
+              <option value="align">Best alignment</option>
+            </select>
+          </label>
+        </div>
         <div id="runsList"></div>
         <div id="runsFooter">
           <button id="runsLoadAll" title="Ignore the detected runs and open every file in the folder as one burst">Load all frames as one burst</button>

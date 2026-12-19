@@ -3694,12 +3694,16 @@ try {
       return px;
     })();
     const laterOptions = { ...dngOptions, exif: { ...dngOptions.exif, captureTime: '2024-06-01T12:00:30Z' } };
+    const latestOptions = { ...dngOptions, exif: { ...dngOptions.exif, captureTime: '2024-06-01T12:01:00Z' } };
     const enc = async (px, opts = dngOptions) => Buffer.from(await writeDNG(px, opts, { thumbnail: null })).toString('base64');
     const folderFiles = {
       ...dngBase64, // a_ref, b_shifted, c_identical, d_subject
       'bb_unrelated.dng': await enc(unrelatedPixels),
       'z_ref.dng': await enc(mkPixels(), laterOptions),
       'z_shifted.dng': await enc(mkPixels(4, 2), laterOptions),
+      // a perfectly aligned pair 30 s later: worst by time, best by alignment
+      'zz_clean1.dng': await enc(mkPixels(), latestOptions),
+      'zz_clean2.dng': await enc(mkPixels(), latestOptions),
     };
     await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
     await page.evaluate((files) => {
@@ -3720,16 +3724,34 @@ try {
       cards: [...document.querySelectorAll('.run-card')].map((c) => c.textContent),
       summary: document.getElementById('runsSummary').textContent,
     }));
-    check('folder: detection lists two candidate bursts', runsInfo.cards.length === 2,
+    check('folder: detection lists three candidate bursts', runsInfo.cards.length === 3,
+      JSON.stringify(runsInfo.cards));
+    check('folder: time sort is the default (first burst is the earliest)',
+      /a_ref\.dng/.test(runsInfo.cards[0] ?? '') && /zz_clean1\.dng/.test(runsInfo.cards[2] ?? ''),
       JSON.stringify(runsInfo.cards));
     check('folder: the first burst spans 5 frames with the unrelated frame bridged',
       /5 frames/.test(runsInfo.cards[0] ?? '') && /1 bridged/.test(runsInfo.cards[0] ?? '')
       && /bb_unrelated\.dng/.test(runsInfo.cards[0] ?? ''), runsInfo.cards[0]);
     await page.waitForFunction(() => {
       const imgs = [...document.querySelectorAll('.run-card img.run-thumb.loaded')];
-      return imgs.length === 2 && imgs.every((im) => im.complete && im.naturalWidth > 0);
+      return imgs.length === 3 && imgs.every((im) => im.complete && im.naturalWidth > 0);
     }, { timeout: 60000 });
     check('folder: burst cards show a loaded thumbnail each', true);
+    // sort by best alignment: the perfectly aligned last burst jumps first
+    await page.select('#runsSort', 'align');
+    await page.waitForFunction(() =>
+      document.querySelector('.run-card')?.textContent.includes('zz_clean1.dng'),
+      { timeout: 10000 });
+    const alignOrder = await page.evaluate(() =>
+      [...document.querySelectorAll('.run-card')].map((c) => c.textContent));
+    check('folder: sort by best alignment puts the clean burst first (titles stay chronological)',
+      /Burst 3/.test(alignOrder[0] ?? '') && /align 0\.00/.test(alignOrder[0] ?? ''),
+      JSON.stringify(alignOrder));
+    await page.select('#runsSort', 'time');
+    await page.waitForFunction(() =>
+      document.querySelector('.run-card')?.textContent.includes('a_ref.dng'),
+      { timeout: 10000 });
+    check('folder: sort by time restores chronological order', true);
     // load the first run
     await page.click('.run-card button');
     await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 120000 });

@@ -42,6 +42,8 @@ const runsList = document.getElementById('runsList');
 const runsSummary = document.getElementById('runsSummary');
 const runsLoadAll = document.getElementById('runsLoadAll');
 const runsChooseFolder = document.getElementById('runsChooseFolder');
+const runsSort = document.getElementById('runsSort');
+const runsSortRow = document.getElementById('runsSortRow');
 const backToRuns = document.getElementById('backToRuns');
 const burstGapInput = document.getElementById('burstGap');
 const inspectFirst = document.getElementById('inspectFirst');
@@ -758,7 +760,11 @@ async function loadFolder(files) {
         }
       },
     });
-    folderRuns = detected.runs.map((run) => ({ ...run, files: run.indices.map((i) => files[i]) }));
+    folderRuns = detected.runs.map((run) => ({
+      ...run,
+      files: run.indices.map((i) => files[i]),
+      startTimeMs: detected.times[run.start] ?? null,
+    }));
     for (const run of folderRuns) {
       const st = runAlignmentStats(run);
       run.meanAlign = st?.mean ?? null;
@@ -797,10 +803,25 @@ function renderRuns() {
   runsList.textContent = '';
   backToRuns.hidden = folderRuns.length === 0;
   runsLoadAll.hidden = folderFiles.length === 0;
+  if (runsSortRow) runsSortRow.hidden = folderRuns.length < 2;
   runsSummary.textContent = folderRuns.length
     ? `${folderRuns.length} candidate burst${folderRuns.length === 1 ? '' : 's'} among ${folderFiles.length} photos. Pick one to review in the inspector.`
     : `No burst-like runs found among ${folderFiles.length} photos. You can still load everything as one burst.`;
-  folderRuns.forEach((run, k) => {
+  // Display order follows the sort select; `k` stays the canonical
+  // (chronological) burst index used by titles, logs and activateRun.
+  const byAlign = runsSort?.value === 'align';
+  const ordered = folderRuns.map((run, k) => ({ run, k })).sort((a, b) => {
+    if (byAlign) {
+      const am = a.run.meanAlign ?? Infinity, bm = b.run.meanAlign ?? Infinity;
+      if (am !== bm) return am - bm;
+    } else {
+      const at = a.run.startTimeMs, bt = b.run.startTimeMs;
+      if (at != null && bt != null && at !== bt) return at - bt;
+      if ((at == null) !== (bt == null)) return at == null ? 1 : -1;
+    }
+    return a.run.start - b.run.start;
+  });
+  for (const { run, k } of ordered) {
     const card = document.createElement('div');
     card.className = 'run-card' + (k === folderActiveRun ? ' active' : '');
     const thumb = document.createElement('img');
@@ -845,7 +866,7 @@ function renderRuns() {
     card.append(thumb, body);
     runsList.append(card);
     fillRunThumbnail(thumb, run, thumbToken);
-  });
+  }
 }
 
 /**
@@ -907,6 +928,7 @@ async function activateRun(k) {
 
 runsLoadAll.addEventListener('click', () => loadFiles(folderFiles));
 runsChooseFolder.addEventListener('click', () => folderInput.click());
+runsSort?.addEventListener('change', () => { saveSettings(); renderRuns(); });
 backToRuns.addEventListener('click', () => { renderRuns(); showPane('runs'); });
 
 // Snapshot of an inspection view's user decisions, for carrying them across a
@@ -2164,7 +2186,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'runsSort'];
 
 function loadSettings() {
   let saved;

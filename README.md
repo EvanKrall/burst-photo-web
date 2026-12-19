@@ -746,8 +746,10 @@ carried along marked **excluded** — they load into the inspector unchecked,
 where they can be reviewed and re-enabled. Detected runs appear as cards
 ("Bursts in this folder" — each with a thumbnail from a representative frame's
 embedded preview, falling back to a developed half-size frame) with the frame
-range, time span, mean/min alignment
-score and bridged frames; **Load in inspector** decodes just that run and opens
+range, time span, mean/max align variation
+and bridged frames, sortable by capture time or best alignment first via the
+**Sort bursts** select (burst numbers always stay chronological); **Load in
+inspector** decodes just that run and opens
 the normal inspection view. The **Bursts** button in the inspector toolbar
 returns to the list, and the whole folder can still be loaded as one burst.
 

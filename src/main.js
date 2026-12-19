@@ -415,12 +415,46 @@ function disposeInspector() {
 
 // ---- drag & drop + right-pane switching ----
 drop.addEventListener('click', () => fileInput.click());
-folderPick.addEventListener('click', (e) => { e.stopPropagation(); folderInput.click(); });
+folderPick.addEventListener('click', (e) => { e.stopPropagation(); void pickFolder(); });
 folderInput.addEventListener('change', () => {
   const files = [...folderInput.files];
   folderInput.value = ''; // re-picking the same folder must fire change again
   loadFiles(files, { folder: true });
 });
+
+/**
+ * Folder picking via the File System Access API where available: some
+ * browsers' webkitdirectory picker only expands a folder to show the files
+ * inside instead of letting you select the folder itself, whereas
+ * showDirectoryPicker selects the folder directly. Falls back to the hidden
+ * webkitdirectory input (Firefox/Safari). Picked files get a synthesized
+ * webkitRelativePath so the folder name shows in the log like input picks.
+ */
+async function pickFolder() {
+  if (window.showDirectoryPicker) {
+    try {
+      const dir = await window.showDirectoryPicker();
+      const files = [];
+      const walk = async (handle, path) => {
+        for await (const entry of handle.values()) {
+          if (entry.kind === 'file') {
+            const f = await entry.getFile();
+            try { Object.defineProperty(f, 'webkitRelativePath', { value: `${path}/${f.name}` }); } catch { /* label only */ }
+            files.push(f);
+          } else if (entry.kind === 'directory') {
+            await walk(entry, `${path}/${entry.name}`);
+          }
+        }
+      };
+      await walk(dir, dir.name);
+      if (files.length) await loadFiles(files, { folder: true });
+    } catch (err) {
+      if (err?.name !== 'AbortError') log(`Could not read the picked folder: ${err?.message || err}`);
+    }
+    return;
+  }
+  folderInput.click();
+}
 // The whole right pane is a drop target in every state: the intro pane has
 // the visible drop zone, and dropping onto the preview starts a new burst
 // without leaving the current result first.
@@ -1115,7 +1149,7 @@ async function activateRun(k) {
 }
 
 runsLoadAll.addEventListener('click', () => loadFiles(folderFiles));
-runsChooseFolder.addEventListener('click', () => folderInput.click());
+runsChooseFolder.addEventListener('click', () => { void pickFolder(); });
 runsSort?.addEventListener('change', () => { saveSettings(); renderRuns(); });
 backToRuns.addEventListener('click', () => { renderRuns(); showPane('runs'); });
 

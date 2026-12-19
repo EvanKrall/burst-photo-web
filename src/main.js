@@ -336,7 +336,7 @@ let runPreviewState = null; // { run, k, pos, timer } while the hover preview is
 let previewHoverThumb = false;
 let previewHoverPop = false;
 let runPreviewCloseTimer = null; // grace period for thumb -> popup pointer travel
-const RUN_PREVIEW_CYCLE_MS = 100; // 10 fps hover-preview slideshow
+const RUN_PREVIEW_CYCLE_MS = 200; // 5 fps hover-preview slideshow
 const largeFrameCache = new WeakMap(); // File -> Promise<dataURL|null> (hover previews)
 let idleGpu = null; // GPUContext left over from burst detection, reused by the next inspection
 // The bbox-align trial's winner of the most recent inspection ("Best
@@ -1009,29 +1009,56 @@ async function showRunPreviewFrame(pos) {
   if (nextFile && nextFile !== file) void loadLargeFrameImage(nextFile);
 }
 
-/** Advance the hover preview by delta frames (wrapping); manual steps restart the cycle timer. */
+/**
+ * Keep the cycle timer in step with the pointer: it runs only while the
+ * pointer (or focus) is on the small thumbnail, so moving onto the larger
+ * preview freezes the current frame for inspection; returning to the
+ * thumbnail resumes cycling from that frame.
+ */
+function syncRunPreviewAnimation() {
+  const st = runPreviewState;
+  if (!st) return;
+  const animating = previewHoverThumb && !previewHoverPop && st.run.indices.length > 1;
+  if (animating && !st.timer) {
+    st.timer = setInterval(() => advanceRunPreview(st, 1), RUN_PREVIEW_CYCLE_MS);
+  } else if (!animating && st.timer) {
+    clearInterval(st.timer);
+    st.timer = null;
+  }
+}
+
+/** Advance the hover preview by delta frames (wrapping); manual steps reset the cycle when animating. */
 function advanceRunPreview(st, delta, manual = false) {
   if (runPreviewState !== st) return;
   st.pos = (st.pos + delta + st.run.indices.length) % st.run.indices.length;
   void showRunPreviewFrame(st.pos);
   if (manual) {
-    clearInterval(st.timer);
-    st.timer = setInterval(() => advanceRunPreview(st, 1), RUN_PREVIEW_CYCLE_MS);
+    // Restart the cycle from this frame — unless the pointer is on the
+    // popup (where manual stepping happens), which stays frozen.
+    if (st.timer) { clearInterval(st.timer); st.timer = null; }
+    syncRunPreviewAnimation();
   }
 }
 
 /** Open the hover preview for one burst, anchored at its card thumbnail, and start cycling its frames. */
 function openRunPreview(run, k, anchor) {
   if (!runPreviewPop) return;
+  // Re-entering the thumbnail while this burst's preview is still open
+  // (e.g. coming back from the popup) resumes cycling from the frozen
+  // frame instead of jumping back to the representative frame.
+  if (runPreviewState && runPreviewState.run === run && runPreviewState.k === k) {
+    if (runPreviewCloseTimer) { clearTimeout(runPreviewCloseTimer); runPreviewCloseTimer = null; }
+    positionRunPreview(anchor);
+    syncRunPreviewAnimation();
+    return;
+  }
   closeRunPreview();
   runPreviewImg.classList.remove('loaded');
   const st = { run, k, pos: representativeFramePos(run), timer: null };
   runPreviewState = st;
   positionRunPreview(anchor);
   void showRunPreviewFrame(st.pos);
-  if (run.indices.length > 1) {
-    st.timer = setInterval(() => advanceRunPreview(st, 1), RUN_PREVIEW_CYCLE_MS);
-  }
+  syncRunPreviewAnimation();
 }
 
 function closeRunPreview() {
@@ -1044,7 +1071,10 @@ function closeRunPreview() {
 // Leaving the thumbnail closes the preview only after a grace period, so
 // the pointer can cross the gap to the popup (positioned beside the
 // thumbnail) without it vanishing first; entering either cancels it.
+// Animation, by contrast, pauses as soon as the thumbnail is left (see
+// syncRunPreviewAnimation), so the frame freezes while inspecting the popup.
 function updateRunPreviewVisibility() {
+  syncRunPreviewAnimation();
   if (previewHoverThumb || previewHoverPop) {
     if (runPreviewCloseTimer) { clearTimeout(runPreviewCloseTimer); runPreviewCloseTimer = null; }
     return;

@@ -3774,7 +3774,7 @@ try {
         const t = document.getElementById('runPreviewCaption')?.textContent;
         if (t && !seen.includes(t)) seen.push(t);
         if (seen.length >= 5) break;
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, 90)); // off-phase with the 200 ms cycle
       }
       return seen;
     });
@@ -3787,6 +3787,28 @@ try {
       document.getElementById('runPreviewCaption')?.textContent !== before,
       { timeout: 10000 }, beforeNext);
     check('folder: hover preview next button advances the frame', true);
+    // pointer is now over the popup: the animation must be frozen there
+    await page.hover('#runPreviewPop');
+    const frozenCaption = await page.evaluate(() => document.getElementById('runPreviewCaption').textContent);
+    await new Promise((r) => setTimeout(r, 900)); // >4 cycles at 5 fps
+    const stillCaption = await page.evaluate(() => document.getElementById('runPreviewCaption').textContent);
+    check('folder: hover preview pauses while the pointer is over the larger preview',
+      frozenCaption.length > 0 && frozenCaption === stillCaption,
+      JSON.stringify({ frozenCaption, stillCaption }));
+    // back over the small thumbnail: cycling resumes
+    await page.hover('.run-card img.run-thumb');
+    const resumedCaptions = await page.evaluate(async () => {
+      const seen = [];
+      const t0 = Date.now();
+      while (Date.now() - t0 < 5000 && seen.length < 3) {
+        const t = document.getElementById('runPreviewCaption')?.textContent;
+        if (t && !seen.includes(t)) seen.push(t);
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      return seen;
+    });
+    check('folder: hover preview resumes cycling over the thumbnail',
+      resumedCaptions.length >= 2, JSON.stringify(resumedCaptions));
     await page.hover('#runsSummary');
     await page.waitForFunction(() => document.getElementById('runPreviewPop').hidden, { timeout: 10000 });
     check('folder: hover preview closes when the pointer leaves', true);

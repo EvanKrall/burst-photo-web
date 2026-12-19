@@ -225,7 +225,7 @@
     #inspColorPopover[hidden] { display: none; }
     #inspSegUndo:disabled, #inspSegBeforeAfterSeg button:disabled { opacity: 0.4; cursor: default; }
     #inspRoiColor, #inspMaskColor { font-size: 0.75rem; }
-    #inspBackdrop { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 6px; padding: 0.2rem 0.4rem; font-size: 0.78rem; }
+    #inspBackdrop, #inspOverlayKind { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 6px; padding: 0.2rem 0.4rem; font-size: 0.78rem; }
     #inspMain { flex: 1; display: flex; min-height: 0; position: relative; }
     #inspSidebar {
       flex: 0 0 252px; display: flex; flex-direction: column; min-height: 0;
@@ -780,6 +780,18 @@
               <option value="ignore">ignore transparency</option>
             </select>
           </label>
+          <label class="insp-ctl" id="inspOverlayCtl" hidden title="Overlay a reference-derived layer on this view: the reference frame itself, its luma edges (Sobel edge detection), or the semantic edge map behind the edge prior (SlimSAM/depth boundaries of the reference frame — computed on demand when the session aligned without the prior)">overlay
+            <select id="inspOverlayKind">
+              <option value="none" selected>none</option>
+              <option value="reference">reference</option>
+              <option value="refEdges">reference edges</option>
+              <option value="semanticEdges">semantic edges</option>
+            </select>
+          </label>
+          <span class="insp-ctl" id="inspOverlayStrengthCtl" hidden title="Overlay strength">
+            <input type="range" id="inspOverlayStrength" min="0" max="100" step="1" value="50">
+            <span id="inspOverlayStrengthVal">50%</span>
+          </span>
         </div>
         <div id="inspMain">
           <div id="inspSidebar">

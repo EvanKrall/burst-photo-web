@@ -591,7 +591,10 @@ alignment grids. The session then renders, on demand and per selected frame:
   checkerboard (the default; the canvas holder's `background-attachment: fixed` background,
   which the browser clips to the image bounds and the viewport) — or **ignore transparency**
   to suppress the opacity entirely. (The
-  Robustness tab itself shows the mask as brightness, opaque, as before.)
+  Robustness tab itself shows the mask as brightness, opaque, as before.) The same tabs
+  also carry an **overlay** menu (toolbar): blend the reference frame, its Sobel luma
+  edges, or the semantic edge map behind the edge prior (computed on demand when the
+  session aligned without it) over the image, at the **overlay strength** slider's blend.
 - **Original / Warped / Reference** — developed RGB previews of each frame
   (the original optionally shifted through the anchor's tile so it stays
   registered).

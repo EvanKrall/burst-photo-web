@@ -2614,7 +2614,6 @@ try {
     JSON.stringify(bdIgnore));
   await setBackdrop('reference');
   const bdRef = await backdropState();
-  const [holeRef] = await shotPixels([[geomFit.centerX, geomFit.centerY]]);
   await page.evaluate(() => window.__inspector.setMode('reference'));
   await page.waitForFunction(() =>
     window.__inspector._renderedMode === 'reference' && !window.__inspector.renderBusy,
@@ -2623,12 +2622,18 @@ try {
     ctlHidden: document.getElementById('inspBackdropCtl').hidden,
     checker: document.getElementById('inspImageWrap').classList.contains('checkerboard'),
   }));
-  const [refTabPx] = await shotPixels([[geomFit.centerX, geomFit.centerY]]);
+  // canvas-to-canvas center comparison (same fit dims in both photo modes):
+  // screenshot sampling at this point jittered by a few units between runs
+  const refCanvasPx = await page.evaluate(() => {
+    const c = window.__inspector.el.canvas;
+    const d = c.getContext('2d').getImageData(Math.round(c.width / 2), Math.round(c.height / 2), 1, 1).data;
+    return [d[0], d[1], d[2]];
+  });
   const nearPx = (a, b) => a && b && Math.abs(a[0] - b[0]) <= 2 && Math.abs(a[1] - b[1]) <= 2 && Math.abs(a[2] - b[2]) <= 2;
   check('transparency backdrop reference: hole shows the reference pixels (menu hidden in Reference tab)',
-    bdRef.value === 'reference' && bdRef.center[3] === 255 && nearPx(holeRef, refTabPx)
+    bdRef.value === 'reference' && bdRef.center[3] === 255 && nearPx(bdRef.center, refCanvasPx)
     && bdRefTab.ctlHidden === true,
-    `hole=${JSON.stringify(holeRef)} ref=${JSON.stringify(refTabPx)} state=${JSON.stringify(bdRef)} refTab=${JSON.stringify(bdRefTab)}`);
+    `hole=${JSON.stringify(bdRef.center)} ref=${JSON.stringify(refCanvasPx)} state=${JSON.stringify(bdRef)} refTab=${JSON.stringify(bdRefTab)}`);
   await page.evaluate(() => window.__inspector.setMode('warped'));
   await page.waitForFunction(() =>
     window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy,
@@ -2637,6 +2642,118 @@ try {
   const bdGrid = await backdropState();
   check('transparency backdrop grid restores the checkerboard hole',
     bdGrid.checker && bdGrid.center[3] === 0, JSON.stringify(bdGrid));
+  const [checkerNow] = await shotPixels([[geomFit.centerX, geomFit.centerY]]);
+  // view overlay menu: reference / reference edges / semantic edges layers
+  // blended over the image at the slider strength (overlay canvas)
+  const setOverlay = async (kind, strengthPct = null) => {
+    await page.evaluate(([k, pct]) => {
+      const sel = document.getElementById('inspOverlayKind');
+      sel.value = k;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      if (pct != null) {
+        const rng = document.getElementById('inspOverlayStrength');
+        rng.value = String(pct);
+        rng.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }, [kind, strengthPct]);
+  };
+  const overlayAlphaAt = (fx, fy) => page.evaluate(([fx2, fy2]) => {
+    const insp = window.__inspector;
+    const ov = insp.el.overlay, wrap = insp.el.imageWrap;
+    const rect = insp.fittedRect();
+    const dpr = ov.width / Math.max(1, wrap.clientWidth);
+    const x = Math.round((rect.x - wrap.scrollLeft + fx2 * rect.w) * dpr);
+    const y = Math.round((rect.y - wrap.scrollTop + fy2 * rect.h) * dpr);
+    if (x < 0 || y < 0 || x >= ov.width || y >= ov.height) return -1;
+    return ov.getContext('2d').getImageData(x, y, 1, 1).data[3];
+  }, [fx, fy]);
+  const overlayCenterRgba = () => page.evaluate(() => {
+    const insp = window.__inspector;
+    const ov = insp.el.overlay, wrap = insp.el.imageWrap;
+    const rect = insp.fittedRect();
+    const dpr = ov.width / Math.max(1, wrap.clientWidth);
+    const x = Math.round((rect.x - wrap.scrollLeft + 0.5 * rect.w) * dpr);
+    const y = Math.round((rect.y - wrap.scrollTop + 0.5 * rect.h) * dpr);
+    const d = ov.getContext('2d').getImageData(x, y, 1, 1).data;
+    return [d[0], d[1], d[2], d[3]];
+  });
+  const waitOverlayAlphaPos = (fx, fy) => page.waitForFunction(([fx2, fy2]) => {
+    const insp = window.__inspector;
+    const ov = insp.el.overlay, wrap = insp.el.imageWrap;
+    const rect = insp.fittedRect();
+    const dpr = ov.width / Math.max(1, wrap.clientWidth);
+    const x = Math.round((rect.x - wrap.scrollLeft + fx2 * rect.w) * dpr);
+    const y = Math.round((rect.y - wrap.scrollTop + fy2 * rect.h) * dpr);
+    if (x < 0 || y < 0 || x >= ov.width || y >= ov.height) return false;
+    return ov.getContext('2d').getImageData(x, y, 1, 1).data[3] > 200;
+  }, { timeout: 60000 }, [fx, fy]);
+  await setOverlay('reference', 100);
+  await waitOverlayAlphaPos(0.5, 0.5);
+  const ovRefPx = await overlayCenterRgba();
+  check('view overlay reference at 100%: center shows the reference pixels',
+    ovRefPx && Math.abs(ovRefPx[0] - refCanvasPx[0]) <= 3
+    && Math.abs(ovRefPx[1] - refCanvasPx[1]) <= 3 && Math.abs(ovRefPx[2] - refCanvasPx[2]) <= 3,
+    `ov=${JSON.stringify(ovRefPx)} ref=${JSON.stringify(refCanvasPx)}`);
+  await setOverlay('reference', 50);
+  const [ovHalfPx] = await shotPixels([[geomFit.centerX, geomFit.centerY]]);
+  const expectHalf = refCanvasPx.map((v, i) => Math.round((v + checkerNow[i]) / 2));
+  check('view overlay strength 50%: center blends reference with the checkerboard hole',
+    ovHalfPx && Math.abs(ovHalfPx[0] - expectHalf[0]) <= 3
+    && Math.abs(ovHalfPx[1] - expectHalf[1]) <= 3 && Math.abs(ovHalfPx[2] - expectHalf[2]) <= 3,
+    `ov=${JSON.stringify(ovHalfPx)} expect=${JSON.stringify(expectHalf)}`);
+  await setOverlay('refEdges', 100);
+  await page.waitForFunction(() => {
+    const ov = window.__inspector.el.overlay;
+    const d = ov.getContext('2d').getImageData(0, 0, ov.width, ov.height).data;
+    let strong = 0;
+    for (let i = 3; i < d.length; i += 4 * 37) if (d[i] > 150) strong++;
+    return strong > 5;
+  }, { timeout: 60000 });
+  const edgeStats = await page.evaluate(() => {
+    const ov = window.__inspector.el.overlay;
+    const d = ov.getContext('2d').getImageData(0, 0, ov.width, ov.height).data;
+    let max = 0, strong = 0;
+    for (let i = 3; i < d.length; i += 4 * 37) {
+      if (d[i] > max) max = d[i];
+      if (d[i] > 150) strong++;
+    }
+    return { max, strong };
+  });
+  check('view overlay reference edges: strong edge pixels present in the overlay canvas',
+    edgeStats.max > 150 && edgeStats.strong > 5, JSON.stringify(edgeStats));
+  // semantic edges: inject a synthetic session edge map (the on-demand
+  // SlimSAM/depth compute path is covered by the edge-prior unit flows)
+  await page.evaluate(() => {
+    const w = 64, h = 48;
+    const edge = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 28; x < 36; x++) edge[y * w + x] = 1;
+    window.__inspector.session.edgeMap = { edge, width: w, height: h };
+  });
+  await setOverlay('semanticEdges', 100);
+  await waitOverlayAlphaPos(0.5, 0.5);
+  const [semPx] = await shotPixels([[geomFit.centerX, geomFit.centerY]]);
+  check('view overlay semantic edges: synthetic edge stripe shows white at center',
+    semPx[0] === 255 && semPx[1] === 255 && semPx[2] === 255, JSON.stringify(semPx));
+  await page.evaluate(() => { window.__inspector.session.edgeMap = null; });
+  await setOverlay('none');
+  const noneOverlayA = await overlayAlphaAt(0.5, 0.5);
+  const strengthHiddenNone = await page.evaluate(() =>
+    document.getElementById('inspOverlayStrengthCtl').hidden);
+  check('view overlay none: overlay canvas cleared and strength slider hidden',
+    noneOverlayA === 0 && strengthHiddenNone === true,
+    `centerA=${noneOverlayA} strengthHidden=${strengthHiddenNone}`);
+  await page.evaluate(() => window.__inspector.setMode('reference'));
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'reference' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  const ovCtlInReference = await page.evaluate(() =>
+    document.getElementById('inspOverlayCtl').hidden);
+  await page.evaluate(() => window.__inspector.setMode('warped'));
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  check('view overlay menu hidden in Reference tab (shown in Warped)',
+    ovCtlInReference === true, `hidden=${ovCtlInReference}`);
   // window-fixed: at deep zoom (hole covering the viewport centre), scrolling
   // the wrap must not move the pattern at fixed viewport coordinates
   await page.evaluate(() => window.__inspector.setZoom(2.5));

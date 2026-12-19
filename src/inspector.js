@@ -29,10 +29,11 @@
 // - Arrow keys scrub through frames IN LOCKSTEP with the preview: while a render is in flight,
 //   repeated steps coalesce into one pending move that is applied when the render finishes.
 
-import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap } from './viz.js';
+import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap, lumaEdgeBitmap } from './viz.js';
 import { developBayer } from './raw.js';
 import { prepareSegmentation, decodeSegmentation } from './segment.js';
-import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions } from './segment_prior.js';
+import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions, edgeMapData } from './segment_prior.js';
+import { edgeMapForFrame } from './edge_prior.js';
 import { fixedAfBox } from './af_area.js';
 import { createRobustnessOverride, robustnessPlaneDims, stampRobustnessDab, applyRobustnessCoverage, sampleFloatPlane } from './robustness.js';
 import { analyzeReferenceSharpness, MIN_INFORMATIVE_PATCHES } from './reference_frame.js';
@@ -53,6 +54,10 @@ const OPACITY_MODES = ['alignment', 'difference', 'original', 'warped'];
 // and historical look), or not at all ("ignore" — fully opaque, robustness
 // opacity suppressed). Persisted across inspections/sessions.
 const TRANSPARENCY_BACKDROPS = ['reference', 'white', 'black', 'grid', 'ignore'];
+// Tabs carrying the toolbar view OVERLAY (a reference-derived layer blended
+// over the image at the slider strength): the frame/photo tabs. LKR/SR/
+// debug planes and Reference/Merged are excluded.
+const OVERLAY_MODES = ['alignment', 'difference', 'mask', 'original', 'warped'];
 // View modes that visualize the block-matching alignment grids (the alignment
 // field) or the selected merge algorithm's per-frame robustness weights.
 // LK-Reloaded computes its own affine alignment and robust weights inside the
@@ -153,6 +158,11 @@ export class InspectorUI {
       srGamma: $('inspSrGamma'),
       backdropCtl: $('inspBackdropCtl'),
       backdrop: $('inspBackdrop'),
+      viewOverlayCtl: $('inspOverlayCtl'),
+      viewOverlayKind: $('inspOverlayKind'),
+      viewOverlayStrengthCtl: $('inspOverlayStrengthCtl'),
+      viewOverlayStrength: $('inspOverlayStrength'),
+      viewOverlayStrengthVal: $('inspOverlayStrengthVal'),
       setAfRoi: $('inspSetAfRoi'),
       clearRoi: $('inspClearRoi'),
       roiColor: $('inspRoiColor'),
@@ -243,6 +253,18 @@ export class InspectorUI {
           return TRANSPARENCY_BACKDROPS.includes(v) ? v : 'grid';
         } catch { return 'grid'; }
       })(), // opacity-tab backdrop for discarded areas (toolbar menu; persisted)
+      overlayKind: (() => {
+        try {
+          const v = localStorage.getItem('bpw.overlayKind');
+          return ['none', 'reference', 'refEdges', 'semanticEdges'].includes(v) ? v : 'none';
+        } catch { return 'none'; }
+      })(), // toolbar view overlay layer (persisted)
+      overlayStrength: (() => {
+        try {
+          const v = Number(localStorage.getItem('bpw.overlayStrength'));
+          return Number.isFinite(v) ? clamp(v, 0, 1) : 0.5;
+        } catch { return 0.5; }
+      })(), // view overlay blend strength 0..1 (persisted)
       debugViews: !!debugViews, // gate the Contribution/Weights/Σ Weights tabs (settings checkbox)
       scrollToZoom: !!scrollToZoom, // plain wheel zooms the image (settings checkbox); pinch always does
       matchExposure: true,
@@ -365,6 +387,10 @@ export class InspectorUI {
     this._tintCache = new WeakMap(); // seg object -> {color, canvas} tint renders
     this._alphaCache = null; // cached subject-α grid for the band overlay
     this._refBackdropCache = null; // {key, bitmap} reference render for the transparency backdrop
+    this._viewOverlayCache = null; // {key, canvas|null} view-overlay layer (null canvas = load failed)
+    this._viewOverlayLoad = null; // {key, promise} in-flight overlay bitmap load (deduped)
+    this._semanticEdgeCache = null; // {key, data|null} on-demand semantic edge map (session map preferred)
+    this._semanticEdgeLoad = null; // {key, promise} in-flight semantic edge computation
     this._cursor = null; // last pointer position over the image {u,v} fractions (brush cursor)
     this._cursorMod = null; // selection modifier at the cursor: 'add' (Shift) | 'subtract' (Alt) | null
     this._robustAlt = false; // Alt currently held: inverts the robustness include/exclude target (see _robustCtl)
@@ -819,6 +845,18 @@ export class InspectorUI {
       try { localStorage.setItem('bpw.transparencyBackdrop', el.backdrop.value); } catch { /* ignore */ }
       this.refreshToolbar(); // holder backdrop class + menu visibility follow immediately
       this.scheduleRender(); // reference/ignore change the pixels, not just the CSS
+    }, { signal });
+    el.viewOverlayKind?.addEventListener('change', () => {
+      this.state.overlayKind = el.viewOverlayKind.value;
+      try { localStorage.setItem('bpw.overlayKind', el.viewOverlayKind.value); } catch { /* ignore */ }
+      this.refreshToolbar();
+      this.drawOverlay(); // kicks the async bitmap load; redraws when it lands
+    }, { signal });
+    el.viewOverlayStrength?.addEventListener('input', () => {
+      this.state.overlayStrength = Number(el.viewOverlayStrength.value) / 100;
+      if (el.viewOverlayStrengthVal) el.viewOverlayStrengthVal.textContent = `${el.viewOverlayStrength.value}%`;
+      try { localStorage.setItem('bpw.overlayStrength', String(this.state.overlayStrength)); } catch { /* ignore */ }
+      this.drawOverlay(); // strength is just the overlay canvas's globalAlpha — no re-render
     }, { signal });
     // subject box color: the select is the source of truth; restore the persisted choice
     try {
@@ -3698,6 +3736,23 @@ export class InspectorUI {
       if (el.backdropCtl) el.backdropCtl.hidden = !inOpacity;
       if (el.backdrop && el.backdrop.value !== bd) el.backdrop.value = bd;
     }
+    // view overlay menu: only in the overlay tabs; the strength slider only
+    // while an overlay layer is actually selected
+    {
+      const inOverlay = OVERLAY_MODES.includes(mode);
+      if (el.viewOverlayCtl) el.viewOverlayCtl.hidden = !inOverlay;
+      if (el.viewOverlayStrengthCtl) {
+        el.viewOverlayStrengthCtl.hidden = !(inOverlay && this.state.overlayKind !== 'none');
+      }
+      if (el.viewOverlayKind && el.viewOverlayKind.value !== this.state.overlayKind) {
+        el.viewOverlayKind.value = this.state.overlayKind;
+      }
+      const pct = Math.round(this.state.overlayStrength * 100);
+      if (el.viewOverlayStrength && Number(el.viewOverlayStrength.value) !== pct) {
+        el.viewOverlayStrength.value = String(pct);
+      }
+      if (el.viewOverlayStrengthVal) el.viewOverlayStrengthVal.textContent = `${pct}%`;
+    }
     el.subjectTools?.querySelectorAll('button[data-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tool === this.state.subjectTool);
     });
@@ -3998,6 +4053,10 @@ export class InspectorUI {
     // full-image-extent geometry shifts by the wrap's scroll offset;
     // rectOverride is the prospective-zoom rect during gesture/wheel previews
     const rect = rectOverride || { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
+
+    // view overlay (toolbar): the reference-derived layer, bottom-most so the
+    // selection tint/box/cursor below stay on top of it
+    this._drawViewOverlay(ctx, rect);
 
     // Displayed selection: ALWAYS the subject selection. The Refinement
     // panel's committed refine area is deliberately NOT displayed as a
@@ -4345,6 +4404,7 @@ export class InspectorUI {
   scheduleRender() {
     this.updateThumbnails();
     const params = this.currentRenderParams();
+    this._lastRenderParams = params; // overlay bitmaps size themselves from these dims
     // the subject (mask data) must never be serialized into the key — use its lightweight fragment
     const key = JSON.stringify(params, (k, v) => (k === 'subject' ? this._subjectRenderKey(v) : v));
     // a parameter change invalidates queued requests so control changes respond instantly;
@@ -4424,6 +4484,136 @@ export class InspectorUI {
     const { bitmap } = await this.session.renderFrame(this.session.refIdx, params);
     this._refBackdropCache = { key, bitmap };
     return bitmap;
+  }
+
+  /** Reference photo render params for the view overlay: the reference frame
+   *  as the Warped view (itself, unwarped) at the current fit/pane size, no
+   *  crop — the overlay canvas maps the full-frame rect, so it registers
+   *  under every tab (photo crops included). */
+  _viewOverlayParams() {
+    const p = this._lastRenderParams ?? this.currentRenderParams();
+    return { mode: 'warped', outWidth: p.outWidth, outHeight: p.outHeight };
+  }
+
+  _semanticUseDepth() {
+    return !!document.getElementById('depthEdgePrior')?.checked;
+  }
+
+  _viewOverlayKey(kind) {
+    if (kind === 'semanticEdges') {
+      // the semantic canvas is built at the edge map's own resolution
+      return edgeMapData(this.session.edgeMap)
+        ? 'semanticEdges:session'
+        : `semanticEdges:${this.session.refIdx}:${this._semanticUseDepth() ? 'depth' : 'sam'}`;
+    }
+    const p = this._viewOverlayParams();
+    return `${kind}:${p.outWidth}x${p.outHeight}`;
+  }
+
+  _bitmapToCanvas(bmp) {
+    const cv = document.createElement('canvas');
+    cv.width = bmp.width; cv.height = bmp.height;
+    cv.getContext('2d').putImageData(new ImageData(bmp.rgba, bmp.width, bmp.height), 0, 0);
+    return cv;
+  }
+
+  /** Semantic edge map as a white-on-transparent canvas (alpha = edge
+   *  probability lifted by γ0.6, the Edge prior tab's visibility mapping). */
+  _semanticEdgeCanvas(em) {
+    const { data, width: w, height: h } = em;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      const o = i * 4;
+      rgba[o] = 255; rgba[o + 1] = 255; rgba[o + 2] = 255;
+      rgba[o + 3] = Math.round(clamp(data[i], 0, 1) ** 0.6 * 255);
+    }
+    return this._bitmapToCanvas({ rgba, width: w, height: h });
+  }
+
+  /**
+   * The semantic edge map for the overlay: the session's own edge-prior map
+   * when the burst aligned with the prior, else computed on demand with the
+   * same provider the prior uses (edgeMapForFrame — SlimSAM, reusing this
+   * inspector's cached reference encode, or Depth Anything when the
+   * depth-edge prior setting is on). Negative results are cached per key
+   * so a failed model load doesn't retry on every overlay redraw.
+   */
+  async _semanticEdgeData() {
+    const fromSession = edgeMapData(this.session.edgeMap);
+    if (fromSession) return fromSession;
+    const useDepth = this._semanticUseDepth();
+    const key = `${this.session.refIdx}:${useDepth ? 'depth' : 'sam'}`;
+    if (this._semanticEdgeCache?.key === key) return this._semanticEdgeCache.data;
+    if (this._semanticEdgeLoad?.key === key) return this._semanticEdgeLoad.promise;
+    const promise = (async () => {
+      const frame = this.session.framesIn[this.session.refIdx];
+      const opts = useDepth ? { useDepth: true } : {};
+      if (!useDepth) {
+        try { opts.handle = await this._segmentationHandle(); } catch { /* the provider encodes itself */ }
+      }
+      const data = edgeMapData(await edgeMapForFrame(frame, opts));
+      this._semanticEdgeCache = { key, data };
+      return data;
+    })();
+    this._semanticEdgeLoad = { key, promise };
+    try { return await promise; } finally {
+      if (this._semanticEdgeLoad?.promise === promise) this._semanticEdgeLoad = null;
+    }
+  }
+
+  /**
+   * Load the overlay layer canvas for `key` (deduped + serialized against
+   * other overlay loads; the session develop cache dedupes the render
+   * itself). On completion the canvas is cached (null on failure) and the
+   * overlay redraws — guarded against aborts and superseded keys.
+   */
+  _loadViewOverlay(kind, key) {
+    if (this._viewOverlayLoad?.key === key) return;
+    const run = async () => {
+      let canvas = null;
+      try {
+        if (kind === 'semanticEdges') {
+          const em = await this._semanticEdgeData();
+          if (em) canvas = this._semanticEdgeCanvas(em);
+        } else {
+          const { bitmap } = await this.session.renderFrame(this.session.refIdx, this._viewOverlayParams());
+          canvas = this._bitmapToCanvas(kind === 'refEdges'
+            ? lumaEdgeBitmap(bitmap.rgba, bitmap.width, bitmap.height)
+            : bitmap);
+        }
+      } catch { canvas = null; }
+      if (!this.aborted && key === this._viewOverlayKey(kind)) {
+        this._viewOverlayCache = { key, canvas };
+        this.drawOverlay();
+      }
+    };
+    const promise = (this._viewOverlayChain ?? Promise.resolve()).then(run, run);
+    this._viewOverlayChain = promise.catch(() => {});
+    this._viewOverlayLoad = { key, promise };
+    promise.catch(() => {}).finally(() => {
+      if (this._viewOverlayLoad?.promise === promise) this._viewOverlayLoad = null;
+    });
+  }
+
+  /** Synchronous peek at the overlay layer canvas; kicks the async load on a
+   *  cache miss and returns null until it lands (drawOverlay redraws then). */
+  _viewOverlayCanvas() {
+    const kind = this.state.overlayKind;
+    if (kind === 'none' || !OVERLAY_MODES.includes(this.state.mode)) return null;
+    const key = this._viewOverlayKey(kind);
+    const hit = this._viewOverlayCache;
+    if (hit && hit.key === key) return hit.canvas;
+    this._loadViewOverlay(kind, key);
+    return null;
+  }
+
+  _drawViewOverlay(ctx, rect) {
+    const cv = this._viewOverlayCanvas();
+    if (!cv) return;
+    ctx.save();
+    ctx.globalAlpha = clamp(this.state.overlayStrength, 0, 1);
+    ctx.drawImage(cv, rect.x, rect.y, rect.w, rect.h);
+    ctx.restore();
   }
 
   async _applyRobustnessOpacity(bitmap, crop, idx, params = null) {

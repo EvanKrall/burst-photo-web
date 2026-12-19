@@ -2,7 +2,7 @@
 // source. Integer cell sizes once dropped the right/bottom remainder (a 6064-wide
 // develop pooled to a 1552-wide target covered only 77% — the photo views showed
 // the top-left ~2/3 of the image, scaled up).
-import { downsampleRGBA, downsampleU16 } from '../src/viz.js';
+import { downsampleRGBA, downsampleU16, lumaEdgeBitmap } from '../src/viz.js';
 
 let failures = 0;
 const check = (label, ok, detail = '') => {
@@ -58,6 +58,32 @@ const up = downsampleRGBA(small, 4, 4, 8, 8);
 check('downsampleRGBA: upsampling is nearest-neighbor',
   up.rgba[0] === 10 && up.rgba[1] === 20 && up.rgba[2] === 30,
   `corner=[${up.rgba[0]},${up.rgba[1]},${up.rgba[2]}]`);
+
+// lumaEdgeBitmap (inspector reference-edges overlay): a hard vertical step
+// edge lights up exactly at the boundary, flat areas stay transparent
+{
+  const EW = 16, EH = 8;
+  const step = new Uint8ClampedArray(EW * EH * 4);
+  for (let y = 0; y < EH; y++) {
+    for (let x = 0; x < EW; x++) {
+      const o = 4 * (y * EW + x);
+      const v = x < EW / 2 ? 0 : 255;
+      step[o] = step[o + 1] = step[o + 2] = v; step[o + 3] = 255;
+    }
+  }
+  const eb = lumaEdgeBitmap(step, EW, EH);
+  const alphaAt = (x, y) => eb.rgba[4 * (y * EW + x) + 3];
+  check('lumaEdgeBitmap: step boundary is opaque white, flat areas transparent',
+    eb.width === EW && eb.height === EH
+    && alphaAt(EW / 2 - 1, 3) > 200 && alphaAt(EW / 2, 3) > 200
+    && eb.rgba[4 * (3 * EW + EW / 2)] === 255
+    && alphaAt(1, 3) === 0 && alphaAt(EW - 2, 3) === 0,
+    `left=${alphaAt(EW / 2 - 1, 3)} right=${alphaAt(EW / 2, 3)} flat=${alphaAt(1, 3)}/${alphaAt(EW - 2, 3)}`);
+  const flat = lumaEdgeBitmap(new Uint8ClampedArray(EW * EH * 4).fill(128), EW, EH);
+  let anyAlpha = false;
+  for (let i = 3; i < flat.rgba.length; i += 4) if (flat.rgba[i] !== 0) { anyAlpha = true; break; }
+  check('lumaEdgeBitmap: a constant image has no edges', !anyAlpha);
+}
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
 process.exit(failures === 0 ? 0 : 1);

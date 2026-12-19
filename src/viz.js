@@ -698,6 +698,48 @@ export function grayBitmapFromValues(values, width, height, whitePoint) {
 }
 
 /**
+ * White-on-transparent Sobel edge bitmap of an RGBA image's luma (Rec.709),
+ * for the inspector's "reference edges" overlay: alpha carries the edge
+ * magnitude normalized by a sampled 99th percentile of the nonzero
+ * magnitudes, so a few hot pixels (speculars, clipped highlights) don't
+ * wash the rest out. Flat areas are fully transparent; border pixels
+ * replicate-clamp their neighborhood. Returns {rgba, width, height}.
+ */
+export function lumaEdgeBitmap(rgba, width, height) {
+  const out = new Uint8ClampedArray(width * height * 4);
+  if (width < 3 || height < 3) return { rgba: out, width, height };
+  const lum = new Float32Array(width * height);
+  for (let i = 0; i < width * height; i++) {
+    const o = i * 4;
+    lum[i] = 0.2126 * rgba[o] + 0.7152 * rgba[o + 1] + 0.0722 * rgba[o + 2];
+  }
+  const mag = new Float32Array(width * height);
+  for (let y = 0; y < height; y++) {
+    const ym = Math.max(0, y - 1) * width, y0 = y * width, yp = Math.min(height - 1, y + 1) * width;
+    for (let x = 0; x < width; x++) {
+      const xm = Math.max(0, x - 1), xp = Math.min(width - 1, x + 1);
+      const gx = -lum[ym + xm] - 2 * lum[y0 + xm] - lum[yp + xm]
+        + lum[ym + xp] + 2 * lum[y0 + xp] + lum[yp + xp];
+      const gy = -lum[ym + xm] - 2 * lum[ym + x] - lum[ym + xp]
+        + lum[yp + xm] + 2 * lum[yp + x] + lum[yp + xp];
+      mag[y0 + x] = Math.hypot(gx, gy);
+    }
+  }
+  const stride = Math.max(1, Math.floor((width * height) / 200000));
+  const samples = [];
+  for (let i = 0; i < mag.length; i += stride) if (mag[i] > 0) samples.push(mag[i]);
+  samples.sort((a, b) => a - b);
+  const p99 = samples.length ? samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.99))] : 0;
+  const scale = Math.max(p99 * 1.25, 1e-6);
+  for (let i = 0; i < mag.length; i++) {
+    const o = i * 4;
+    out[o] = 255; out[o + 1] = 255; out[o + 2] = 255;
+    out[o + 3] = Math.round(clamp01(mag[i] / scale) * 255);
+  }
+  return { rgba: out, width, height };
+}
+
+/**
  * Interpret a GPU readback of packed RGBA8 u32s (r | g<<8 | b<<16 | a<<24, as written by
  * the diff_rgba8/gray_rgba8 kernels) as an ImageData-ready Uint8ClampedArray. Relies on
  * little-endian u32 layout in GPU/CPU memory, like the existing convert_to_u16 readback.

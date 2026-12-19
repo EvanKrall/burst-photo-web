@@ -2,7 +2,7 @@
 // source. Integer cell sizes once dropped the right/bottom remainder (a 6064-wide
 // develop pooled to a 1552-wide target covered only 77% — the photo views showed
 // the top-left ~2/3 of the image, scaled up).
-import { downsampleRGBA, downsampleU16, lumaEdgeBitmap } from '../src/viz.js';
+import { downsampleRGBA, downsampleU16, lumaEdgeBitmap, medoidShift } from '../src/viz.js';
 
 let failures = 0;
 const check = (label, ok, detail = '') => {
@@ -83,6 +83,27 @@ check('downsampleRGBA: upsampling is nearest-neighbor',
   let anyAlpha = false;
   for (let i = 3; i < flat.rgba.length; i += 4) if (flat.rgba[i] !== 0) { anyAlpha = true; break; }
   check('lumaEdgeBitmap: a constant image has no edges', !anyAlpha);
+}
+
+// medoidShift: exact on small sets (aggregation + first-wins ties), sampled
+// medoid on large float grids (must return an actual sample, full count)
+{
+  const m1 = medoidShift([[0, 0], [0, 0], [2, 0], [10, 10]]);
+  check('medoidShift: duplicate-weighted exact medoid', m1?.dx === 0 && m1?.dy === 0 && m1?.count === 4, JSON.stringify(m1));
+  const mObj = medoidShift([{ dx: 1, dy: 2 }, { dx: 1, dy: 2 }, { dx: 5, dy: 5 }]);
+  check('medoidShift: {dx,dy} object samples', mObj?.dx === 1 && mObj?.dy === 2 && mObj?.count === 3, JSON.stringify(mObj));
+  const mTie = medoidShift([[0, 0], [2, 0]]);
+  check('medoidShift: exact tie keeps the first sample', mTie?.dx === 0 && mTie?.dy === 0, JSON.stringify(mTie));
+  const bimodal = [...Array.from({ length: 600 }, () => [0, 0]), ...Array.from({ length: 400 }, () => [10, 0])];
+  const mBim = medoidShift(bimodal);
+  check('medoidShift: majority cluster wins the bimodal case', mBim?.dx === 0 && mBim?.dy === 0 && mBim?.count === 1000, JSON.stringify(mBim));
+  check('medoidShift: empty input is null', medoidShift([]) === null && medoidShift(null) === null);
+  const big = [];
+  for (let i = 0; i < 5000; i++) big.push([(i % 50) * 0.37, (i % 37) * 0.11]);
+  const mBig = medoidShift(big);
+  const keys = new Set(big.map(([x, y]) => `${x},${y}`));
+  check('medoidShift: large float grid returns an actual sample with full count',
+    mBig != null && mBig.count === 5000 && keys.has(`${mBig.dx},${mBig.dy}`), JSON.stringify(mBig));
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

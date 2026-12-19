@@ -141,12 +141,25 @@ function flowColor(rgba, o, dx, dy, scale) {
  * Shifts may be [dx, dy] pairs or {dx, dy} objects. Returns {dx, dy, count}
  * (count = sample count) or null for no samples. Exact-duplicate aggregation
  * keeps integer alignment grids (few distinct shifts) fast; the early exit
- * prunes candidates that cannot win.
+ * prunes candidates that cannot win. Large inputs (float display texels,
+ * where nearly every tile is distinct and exact aggregation is O(n²) —
+ * seconds at full-frame grids) are first stride-sampled to ≤1024 samples:
+ * the medoid only needs to be a representative actual shift, and on smooth
+ * fields the sampled medoid coincides with the full one. Scoring grids
+ * (detection populations, inspector stats on coarse texels) stay far below
+ * the cap and remain exact.
  */
 export function medoidShift(shifts) {
   if (!shifts || !shifts.length) return null;
+  let pool = shifts;
+  const MAX_EXACT = 1024;
+  if (shifts.length > MAX_EXACT) {
+    const stride = Math.ceil(shifts.length / MAX_EXACT);
+    pool = [];
+    for (let i = 0; i < shifts.length; i += stride) pool.push(shifts[i]);
+  }
   const byKey = new Map();
-  for (const s of shifts) {
+  for (const s of pool) {
     const dx = s[0] ?? s.dx, dy = s[1] ?? s.dy;
     if (!Number.isFinite(dx) || !Number.isFinite(dy)) continue;
     const key = `${dx},${dy}`;

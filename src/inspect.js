@@ -690,11 +690,29 @@ export class InspectionSession {
     const texels = texelsOverride ?? f.texels;
     if (!texels) return [0, 0];
     const ti = this.tileInfo;
+    if (subject.kind === 'box' && subject.roi) {
+      // Cache per texels array + roi values: this is recomputed for every
+      // thumbnail, stats refresh and subject-relative render, and texels
+      // identity changes exactly when the underlying grid changes
+      // (refinement clears the cache in _afterRefinement). Mask subjects
+      // are not cached (paint edits mutate the mask in place).
+      if (!this._medoidCache) this._medoidCache = new WeakMap();
+      let perTexels = this._medoidCache.get(texels);
+      if (!perTexels) {
+        perTexels = new Map();
+        this._medoidCache.set(texels, perTexels);
+      }
+      const key = `${subject.roi.x0},${subject.roi.y0},${subject.roi.x1},${subject.roi.y1}`;
+      const hit = perTexels.get(key);
+      if (hit) return [...hit];
+      const med = subjectMedoidShiftInRoi(texels, ti.w, ti.h, ti.tileSize, ti.downscale, subject.roi, this.width, this.height, this.padX, this.padY);
+      const out = med ? [med.dx, med.dy] : [0, 0];
+      perTexels.set(key, out);
+      return [...out];
+    }
     const med = subject.kind === 'mask'
       ? subjectMedoidShiftInMask(texels, ti.w, ti.h, ti.tileSize, ti.downscale, subject.mask, this.width, this.height, this.padX, this.padY)
-      : subject.kind === 'box'
-        ? subjectMedoidShiftInRoi(texels, ti.w, ti.h, ti.tileSize, ti.downscale, subject.roi, this.width, this.height, this.padX, this.padY)
-        : null;
+      : null;
     return med ? [med.dx, med.dy] : [0, 0];
   }
 
@@ -1353,6 +1371,7 @@ export class InspectionSession {
       this.gridBuffers.delete(idx); // gridBufferFor re-uploads the refined texels
     }
     this._invalidateDisplayGrids();
+    this._medoidCache = new WeakMap(); // texels mutated in place above: cached medoids are stale
     this.frameData.delete(idx);
     this.matchCache.delete(idx);
     for (const key of [...this.maskCache.keys()]) {

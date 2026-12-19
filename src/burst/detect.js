@@ -6,10 +6,12 @@
 // the COARSE levels (the pyramid base is the half-size debayer pooling, and at
 // most `levels` levels are aligned). The pair's alignment quality is the
 // inspector's "align" score adapted to detection: variation within the
-// dominant motion population of the centered-half subject region (the
-// mask-equivalent — see dominantAlignVariation). A rigidly translating
-// subject or background scores ~0 whatever the overall shift; unrelated
-// content scatters the matcher so no majority population exists.
+// rigid motion populations of the centered-half subject region (the
+// mask-equivalent — see populationAlignVariation; a subject+background
+// pair of rigid populations covers a tracking shot where neither alone is
+// a majority). A rigidly translating subject or background scores ~0
+// whatever the overall shift; unrelated content scatters the matcher so
+// two populations cover only a minority.
 //
 // Detection frames are small luma images, not full RAWs: each file's embedded
 // preview is decoded (rotated to display orientation) and reduced to luma at
@@ -59,9 +61,13 @@ export const DETECT_DEFAULTS = {
   alignThreshold: 2.0, // align variation (detection level-0 px) at/below links;
                       // calibrated in smoke T24: rigid pairs ≤1.65 (half-texel
                       // phase flips at small scales), unrelated ≈4.8
-  alignGate: 1.5,      // texels from the median shift that still count as the
-                      // dominant (subject-or-background) motion population
-  minInlierFraction: 0.5, // that population must be at least half the region
+  alignGate: 1.5,      // texels from a population medoid that count as covered
+                      // by that rigid motion (subject or background)
+  minCoverage: 0.7,    // the top two rigid populations must cover this much
+                      // of the subject region (tracking shots split the frame
+                      // ~45/40 between subject and background motions, so a
+                      // majority rule is too fragile; unrelated scatter
+                      // reaches only ~0.25-0.45 with two populations)
   histMaxDistance: 0.85, // histogram distance above this rejects a pair
   histSkipDistance: 0.97, // ... and above this the GPU alignment is skipped
   minFrames: 2,        // shortest run (span length, bridged frames included)
@@ -327,46 +333,63 @@ export function runAlignmentStats(run) {
  * Mask-equivalent adaptation of the inspector's align score for detection.
  * The inspector measures variation within a subject mask, where a rigidly
  * translating subject scores ~0 (its tiles share one shift). Detection has
- * no mask, so instead: take the centered-half tile shifts (selected exactly
- * as alignmentVariationInRoi selects them), find their medoid shift (an
- * actual tile shift minimizing total deviation — the same robust center
- * subjectMedoidShiftInRoi uses; a per-axis median point can fall between
- * two populations where no tile lives), and score the variation within
- * the DOMINANT motion population — tiles within `gate` level-0 px of the
- * medoid (whichever of subject/background is in the majority defines the
- * medoid, so either can be the population).
- * Returns {align, inlierFraction, tiles}, or null when the region has <4
- * tiles. A rigidly-moving subject still links (its population is rigid);
- * unrelated content scatters and no majority population exists
- * (inlierFraction ≪ 0.5). Pure.
+ * no mask, so instead we ask whether the centered-half tile shifts are
+ * explained by rigid motions: take the medoid population (tiles within
+ * `gate` level-0 px of the medoid shift — an actual tile shift, per
+ * subjectMedoidShiftInRoi), then a second medoid population from the
+ * remainder. A burst pair is one rigid motion (one population covers
+ * ~everything) or two (subject + background, e.g. a pan-follow tracking
+ * shot where neither reaches a majority); unrelated content scatters and
+ * two populations cover only a minority. Returns {align (first population's
+ * mean deviation), inlierFraction (first population share), coverage
+ * (both populations' share), tiles}, or null when the region has <4 tiles.
+ * Tile selection matches alignmentVariationInRoi exactly. Pure.
  */
-export function dominantAlignVariation(texels, gw, gh, tileSize, downscaleFactor, roi, frameW, frameH, padX, padY, gate = DETECT_DEFAULTS.alignGate) {
+export function populationAlignVariation(texels, gw, gh, tileSize, downscaleFactor, roi, frameW, frameH, padX, padY, gate = DETECT_DEFAULTS.alignGate) {
   const tiles = subjectShiftsInRoi(texels, gw, gh, tileSize, downscaleFactor, roi, frameW, frameH, padX, padY);
   if (tiles.length < 4) return null;
-  const center = medoidShift(tiles);
-  if (!center) return null;
-  let sum = 0, inliers = 0;
-  for (const [dx, dy] of tiles) {
-    const d = Math.hypot(dx - center.dx, dy - center.dy);
-    if (d <= gate) { sum += d; inliers++; }
+  const population = (pool) => {
+    const center = medoidShift(pool);
+    if (!center) return null;
+    const members = [];
+    const rest = [];
+    let sum = 0;
+    for (const t of pool) {
+      const d = Math.hypot(t[0] - center.dx, t[1] - center.dy);
+      if (d <= gate) { members.push(t); sum += d; } else rest.push(t);
+    }
+    return { members, rest, align: members.length ? sum / members.length : null };
+  };
+  const pop1 = population(tiles);
+  if (!pop1?.members.length) return null;
+  let covered = pop1.members.length;
+  if (pop1.rest.length >= 4) {
+    const pop2 = population(pop1.rest);
+    if (pop2) covered += pop2.members.length;
   }
-  // the medoid tile itself is always an inlier (distance 0)
-  return { align: sum / inliers, inlierFraction: inliers / tiles.length, tiles: tiles.length };
+  return {
+    align: pop1.align,
+    inlierFraction: pop1.members.length / tiles.length,
+    coverage: covered / tiles.length,
+    tiles: tiles.length,
+  };
 }
 
 // ---- GPU pair scoring ------------------------------------------------------
 
 /**
  * Alignment-quality score of one frame pair: the mask-equivalent align
- * score (dominantAlignVariation — the inspector's alignmentVariationInRoi
- * restricted to the dominant motion population of the centered-half
- * subject region) computed on the COARSE pyramid alignment (≤ `levels`
- * levels on the half-size debayer base). Within a rigidly translating
- * subject (or background) the variation is ~0 whatever the overall shift;
- * unrelated content scatters the tile matcher so no majority population
- * exists. Returns {compatible, align, inlierFraction, ms}; `align` is null
- * when the grid is too small to score. Frames with different geometry score
- * compatible:false without any GPU work.
+ * score (populationAlignVariation — the inspector's alignmentVariationInRoi
+ * restricted to the rigid motion populations of the centered-half subject
+ * region: tiles within the gate of the medoid shift, then of a second
+ * medoid over the remainder) computed on the COARSE pyramid alignment
+ * (≤ `levels` levels on the half-size debayer base). Within a rigidly
+ * translating subject or background the variation is ~0 whatever the
+ * overall shift; unrelated content scatters the tile matcher so two
+ * populations cover only a minority. Returns {compatible, align,
+ * inlierFraction, coverage, ms}; `align` is null when the grid is too
+ * small to score. Frames with different geometry score compatible:false
+ * without any GPU work.
  *
  * All buffers are created and destroyed here; nothing is retained.
  */
@@ -379,7 +402,7 @@ export async function scoreFramePair(gpu, refFrame, compFrame, {
   const mosaic = frameMosaic(refFrame);
   if (refFrame.width !== compFrame.width || refFrame.height !== compFrame.height
     || frameMosaic(compFrame) !== mosaic) {
-    return { compatible: false, align: null, inlierFraction: null, ms: 0 };
+    return { compatible: false, align: null, inlierFraction: null, coverage: null, ms: 0 };
   }
   const setup = deriveAlignmentSetup(refFrame.width, refFrame.height, tileSize, searchDistance, mosaic);
   const nLevels = Math.max(1, Math.min(levels, setup.nLevels));
@@ -407,13 +430,13 @@ export async function scoreFramePair(gpu, refFrame, compFrame, {
     alignmentBuf = alignment.buf;
 
     const texels = new Int32Array(await gpu.readBack(alignmentBuf, alignment.w * alignment.h * 8));
-    // Dominant-population align variation on the coarse grid (see the doc
-    // comment): variation within the majority motion of the centered-half
-    // subject region, in detection level-0 px.
-    const dom = dominantAlignVariation(texels, alignment.w, alignment.h,
+    // Rigid-population align variation on the coarse grid (see the doc
+    // comment): first population's mean deviation plus the two-population
+    // coverage of the centered-half subject region, in detection level-0 px.
+    const dom = populationAlignVariation(texels, alignment.w, alignment.h,
       tileSizeArray[0], downscaleFactorArray[0], DETECT_SUBJECT_ROI,
       refFrame.width, refFrame.height, padX, padY);
-    return { compatible: true, align: dom?.align ?? null, inlierFraction: dom?.inlierFraction ?? null, ms: performance.now() - t0 };
+    return { compatible: true, align: dom?.align ?? null, inlierFraction: dom?.inlierFraction ?? null, coverage: dom?.coverage ?? null, ms: performance.now() - t0 };
   } finally {
     alignmentBuf?.destroy();
     for (const p of planes) p.destroy();
@@ -436,7 +459,7 @@ export async function detectBurstRuns(gpu, count, {
   maxBridge = DETECT_DEFAULTS.maxBridge,
   maxGapSeconds = DETECT_DEFAULTS.maxGapSeconds,
   alignThreshold = DETECT_DEFAULTS.alignThreshold,
-  minInlierFraction = DETECT_DEFAULTS.minInlierFraction,
+  minCoverage = DETECT_DEFAULTS.minCoverage,
   histMaxDistance = DETECT_DEFAULTS.histMaxDistance,
   histSkipDistance = DETECT_DEFAULTS.histSkipDistance,
   minFrames = DETECT_DEFAULTS.minFrames,
@@ -494,7 +517,7 @@ export async function detectBurstRuns(gpu, count, {
       const histDistance = histogramDistance(histograms[i], histograms[k]);
       const rec = {
         i, j: k, timeGapS, histDistance,
-        align: null, inlierFraction: null, reasons: [], ms: 0,
+        align: null, inlierFraction: null, coverage: null, reasons: [], ms: 0,
       };
       pairByKey.set(i * count + k, rec);
       if (!a || !b) {
@@ -508,10 +531,11 @@ export async function detectBurstRuns(gpu, count, {
           const score = await scoreFramePair(gpu, a, b, { tileSize, searchDistance, levels });
           rec.align = score.align;
           rec.inlierFraction = score.inlierFraction;
+          rec.coverage = score.coverage;
           rec.ms = score.ms;
           if (!score.compatible) rec.reasons.push('geometry');
           else if (!(score.align != null && score.align <= alignThreshold
-            && score.inlierFraction >= minInlierFraction)) rec.reasons.push('alignment');
+            && score.coverage >= minCoverage)) rec.reasons.push('alignment');
           if (histDistance != null && histDistance > histMaxDistance) rec.reasons.push('histogram');
         } catch (err) {
           rec.reasons.push('error');

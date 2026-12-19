@@ -725,12 +725,13 @@ to its coarse levels: the pyramid base is the half-size debayer pooling and at
 most three levels are aligned. The pair's alignment quality is the inspector's
 **align** score — mean deviation of tile shifts from the region's median shift
 over the centered-half subject region (the inspector's default subject),
-computed on that coarse grid within the dominant motion population (the
-mask-equivalent: a rigidly translating subject or background scores ~0
-whatever the overall shift), and the population must be a majority of the
-region; unrelated content scatters the tile matcher so no majority
-population exists. Link threshold: variation ≤2.0 level-0 px with inlier
-fraction ≥0.5.
+computed on that coarse grid within the rigid motion populations (the
+mask-equivalent via motion segmentation: a rigidly translating subject or
+background scores ~0 whatever the overall shift, and a tracking shot's
+subject+background pair of populations counts even when neither alone is a
+majority); unrelated content scatters the tile matcher so two populations
+cover only a minority. Link threshold: first-population variation ≤2.0
+level-0 px with two-population coverage ≥0.7.
 
 Two extra signals gate a pair: EXIF capture time (default limit 1 s, the
 **Burst gap** setting; a bridged span is judged by its largest *adjacent* delta,

@@ -2026,10 +2026,11 @@ try {
       t24.alignBasic = {
         identical: identical.align, shifted: shifted.align, unrelated: unrelated.align,
         unrelatedFraction: unrelated.inlierFraction, shiftedFraction: shifted.inlierFraction,
+        unrelatedCoverage: unrelated.coverage, shiftedCoverage: shifted.coverage,
       };
       const p13 = await scoreFramePair(gpu, A[1], A[2], detOpts);
       const p14 = await scoreFramePair(gpu, A[1], A[3], detOpts);
-      t24.pair13Align = p13.align; t24.pair13Fraction = p13.inlierFraction;
+      t24.pair13Align = p13.align; t24.pair13Fraction = p13.inlierFraction; t24.pair13Coverage = p13.coverage;
       t24.pair14Align = p14.align;
       // unrelated frame in the middle of scene A: the run must bridge it
       const frames24 = [A[0], A[1], other, A[2], A[3]];
@@ -2072,6 +2073,7 @@ try {
       const pfOtherScore = await scoreFramePair(gpu, pfA, pfOther, detOpts);
       t24.previewOtherAlign = pfOtherScore.align;
       t24.previewOtherFraction = pfOtherScore.inlierFraction;
+      t24.previewOtherCoverage = pfOtherScore.coverage;
       // inspector align-variation scenarios on the coarse grid (center-half
       // subject region vs full frame), to calibrate the detection gate
       const mkRotatedI = (deg) => {
@@ -2106,7 +2108,7 @@ try {
       t24.align = {};
       for (const [name, fr] of [['identical', A[0]], ['shifted', A[1]], ['rotated', mkRotatedI(2)], ['blurred', mkBlurredI()], ['unrelated', other]]) {
         const s = await scoreFramePair(gpu, A[0], fr, detOpts);
-        t24.align[name] = { align: s.align, inlierFraction: s.inlierFraction };
+        t24.align[name] = { align: s.align, inlierFraction: s.inlierFraction, coverage: s.coverage };
       }
       // subject-motion at realistic scale: 512px frame, subject block well
       // inside the center half displaced by (12,8) sensor px — interior
@@ -2130,7 +2132,27 @@ try {
         return { width: BW, height: BH, data, blackLevel: BLACK, whiteLevel: WHITE, cfa: [0, 1, 1, 2], colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622], whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'TestCam', model: 'PoC-1', name: subject ? 'bigSubject' : 'bigRef' };
       };
       const sSubj = await scoreFramePair(gpu, mkBigFrame(false), mkBigFrame(true), detOpts);
-      t24.align.subject = { align: sSubj.align, inlierFraction: sSubj.inlierFraction };
+      t24.align.subject = { align: sSubj.align, inlierFraction: sSubj.inlierFraction, coverage: sSubj.coverage };
+      // tracking shot at realistic scale: camera pans to follow a centered
+      // subject — the subject stays put in frame while the background
+      // shifts by (10,0) sensor px. Neither population need be a majority
+      // (the block is a large share of the center-half inner tiles, with
+      // boundary tiles split between the motions); the pair must link via
+      // two-population coverage.
+      const mkTrackFrame = () => {
+        const BW = 512, BH = 512;
+        const data = new Uint16Array(BW * BH);
+        for (let y = 0; y < BH; y++) {
+          for (let x = 0; x < BW; x++) {
+            const inBlock = x >= 166 && x < 346 && y >= 166 && y < 346;
+            const xs = inBlock ? x : Math.min(BW - 1, x + 10);
+            data[y * BW + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[(y % 2) * 2 + (x % 2)] + texBig(xs, y))));
+          }
+        }
+        return { width: BW, height: BH, data, blackLevel: BLACK, whiteLevel: WHITE, cfa: [0, 1, 1, 2], colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622], whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'TestCam', model: 'PoC-1', name: 'tracking' };
+      };
+      const sTrack = await scoreFramePair(gpu, mkBigFrame(false), mkTrackFrame(), detOpts);
+      t24.align.tracking = { align: sTrack.align, inlierFraction: sTrack.inlierFraction, coverage: sTrack.coverage };
     }
 
     return {
@@ -2564,12 +2586,12 @@ try {
         `align=${out.t24.alignBasic.identical?.toFixed(3)}`);
       check('T24 rigidly shifted pair: align variation ≈ 0 despite the shift', out.t24.alignBasic.shifted < 0.5,
         `align=${out.t24.alignBasic.shifted?.toFixed(3)}`);
-      check('T24 unrelated frame: no majority motion population exists',
-        out.t24.alignBasic.unrelatedFraction < 0.5 && out.t24.alignBasic.shiftedFraction >= 0.5,
-        `unrelatedFrac=${out.t24.alignBasic.unrelatedFraction?.toFixed(3)} shiftedFrac=${out.t24.alignBasic.shiftedFraction?.toFixed(3)}`);
+      check('T24 unrelated frame: two populations cover only a minority',
+        out.t24.alignBasic.unrelatedCoverage < 0.7 && out.t24.alignBasic.shiftedCoverage >= 0.7,
+        `unrelatedCov=${out.t24.alignBasic.unrelatedCoverage?.toFixed(3)} shiftedCov=${out.t24.alignBasic.shiftedCoverage?.toFixed(3)}`);
       check('T24 half-texel rigid pair links under the gate (tile flips are noise, not scatter)',
-        out.t24.pair13Align <= 2.0 && out.t24.pair13Fraction >= 0.5 && out.t24.pair13Align > out.t24.pair14Align,
-        `pair13=${out.t24.pair13Align?.toFixed(3)} (frac ${out.t24.pair13Fraction?.toFixed(2)}) pair14=${out.t24.pair14Align?.toFixed(3)}`);
+        out.t24.pair13Align <= 2.0 && out.t24.pair13Coverage >= 0.7 && out.t24.pair13Align > out.t24.pair14Align,
+        `pair13=${out.t24.pair13Align?.toFixed(3)} (cov ${out.t24.pair13Coverage?.toFixed(2)}) pair14=${out.t24.pair14Align?.toFixed(3)}`);
       check('T24 a non-matching frame in the middle is bridged, not a run break',
         out.t24.runs.length === 1 && out.t24.runs[0].indices.length === 5
         && out.t24.runs[0].excluded.join(',') === '2' && out.t24.runs[0].meanAlign <= 2.0,
@@ -2577,14 +2599,13 @@ try {
       check('T24 capture-time gap splits a pair', out.t24.timeSplitRuns === 0,
         `runs=${out.t24.timeSplitRuns}`);
       check('T24 preview-shaped frames: shifted links, unrelated does not',
-        out.t24.previewAlign < 0.5 && out.t24.previewOtherFraction < 0.5,
-        `preview=${out.t24.previewAlign?.toFixed(3)} unrelatedFrac=${out.t24.previewOtherFraction?.toFixed(3)}`);
-      check('T24 align scenarios: rotated/blurred/subject-motion link via dominant population, unrelated does not',
-        out.t24.align.rotated.align <= 2.0 && out.t24.align.rotated.inlierFraction >= 0.5
-        && out.t24.align.blurred.inlierFraction >= 0.5
-        && out.t24.align.subject.align <= 2.0 && out.t24.align.subject.inlierFraction >= 0.5
-        && out.t24.align.unrelated.inlierFraction < 0.5,
-        `rotated=${out.t24.align.rotated.align?.toFixed(3)}/${out.t24.align.rotated.inlierFraction?.toFixed(2)} blurred=${out.t24.align.blurred.align?.toFixed(3)}/${out.t24.align.blurred.inlierFraction?.toFixed(2)} subject=${out.t24.align.subject.align?.toFixed(3)}/${out.t24.align.subject.inlierFraction?.toFixed(2)} unrelatedFrac=${out.t24.align.unrelated.inlierFraction?.toFixed(3)}`);
+        out.t24.previewAlign < 0.5 && out.t24.previewOtherCoverage < 0.7,
+        `preview=${out.t24.previewAlign?.toFixed(3)} unrelatedCov=${out.t24.previewOtherCoverage?.toFixed(3)}`);
+      check('T24 align scenarios: rotated/blurred/subject/tracking link via two-population coverage, unrelated does not',
+        out.t24.align.rotated.coverage >= 0.7 && out.t24.align.blurred.coverage >= 0.7
+        && out.t24.align.subject.coverage >= 0.7 && out.t24.align.tracking.coverage >= 0.7
+        && out.t24.align.unrelated.coverage < 0.7,
+        `rotated=${out.t24.align.rotated.coverage?.toFixed(2)} blurred=${out.t24.align.blurred.coverage?.toFixed(2)} subject=${out.t24.align.subject.coverage?.toFixed(2)} tracking=${out.t24.align.tracking.coverage?.toFixed(2)} (pop1 ${out.t24.align.tracking.inlierFraction?.toFixed(2)}) unrelatedCov=${out.t24.align.unrelated.coverage?.toFixed(3)}`);
       console.log('T24 details:', JSON.stringify(out.t24));
     }
   }

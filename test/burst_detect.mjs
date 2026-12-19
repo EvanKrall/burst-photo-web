@@ -9,7 +9,7 @@ import { readFile } from 'node:fs/promises';
 import {
   parseCaptureTime, maxAdjacentGapSeconds, lumaHistogram, histogramDistance,
   buildBurstRuns, nextPairToScore, runAlignmentStats, DETECT_DEFAULTS,
-  detectionFrameFromRgba, detectionFrameFromRaw, dominantAlignVariation, DETECT_SUBJECT_ROI,
+  detectionFrameFromRgba, detectionFrameFromRaw, populationAlignVariation, DETECT_SUBJECT_ROI,
 } from '../src/burst/detect.js';
 import { rotateRgbaData, pickPreviewIndex, decodePreviewRgba } from '../src/raw.js';
 
@@ -243,7 +243,7 @@ check('the nearest linked frame wins (no needless bridging)',
     (await decodePreviewRgba(nef)) === null);
 }
 
-// ---- dominant-population align variation (mask-equivalent) ----
+// ---- rigid-population align variation (mask-equivalent) ----
 // 17x17 grid, tileSize 32 (half-tile 16 l0 px), downscale 2, no padding, frame
 // 544x544: the centered-half inner tiles are tx,ty in 5..10 (36 tiles).
 {
@@ -256,30 +256,31 @@ check('the nearest linked frame wins (no needless bridging)',
     }
     return t;
   };
-  const dom = (texels) => dominantAlignVariation(texels, GW, GH, 32, 2, DETECT_SUBJECT_ROI, FW, FW, 0, 0);
-  const rigid = dom(mkTexels(() => [3, -2]));
-  check('dominant align: rigid field scores 0 with fraction 1',
-    rigid.align === 0 && rigid.inlierFraction === 1, JSON.stringify(rigid));
-  // two rigid populations: columns 5..8 at (2,1), columns 9..10 at (9,7) ->
-  // median (2,1), inliers 24/36
-  const twoPop = dom(mkTexels((tx) => (tx <= 8 ? [2, 1] : [9, 7])));
-  check('dominant align: rigidly-translated minority population does not penalize',
-    twoPop.align < 0.01 && twoPop.inlierFraction >= 0.6, JSON.stringify(twoPop));
-  // same populations swapped: the subject population is now the majority
-  const subjPop = dom(mkTexels((tx) => (tx <= 8 ? [9, 7] : [2, 1])));
-  check('dominant align: majority subject population scores ~0 too',
-    subjPop.align < 0.01 && subjPop.inlierFraction >= 0.6, JSON.stringify(subjPop));
-  // deterministic scatter over [-6,6]^2: no majority population
-  const scatter = dom(mkTexels((tx, ty) => [
+  const pop = (texels) => populationAlignVariation(texels, GW, GH, 32, 2, DETECT_SUBJECT_ROI, FW, FW, 0, 0);
+  const rigid = pop(mkTexels(() => [3, -2]));
+  check('populations align: rigid field scores 0, coverage 1',
+    rigid.align === 0 && rigid.coverage === 1, JSON.stringify(rigid));
+  // two rigid populations (subject/background): columns 5..8 at (2,1),
+  // columns 9..10 at (9,7) -> neither is penalized, coverage 1
+  const twoPop = pop(mkTexels((tx) => (tx <= 8 ? [2, 1] : [9, 7])));
+  check('populations align: two rigid populations fully cover the region',
+    twoPop.align < 0.01 && twoPop.coverage === 1 && twoPop.inlierFraction >= 0.6, JSON.stringify(twoPop));
+  // tracking-shot split ~45/40: columns 5..7 + 11..12 background-ish counts
+  // approximated by a 20/16 tile split via row bands -> coverage still 1
+  const split = pop(mkTexels((tx, ty) => (ty <= 8 ? [0, 0] : [6, -3])));
+  check('populations align: near-even subject/background split still covers',
+    split.coverage === 1, JSON.stringify(split));
+  // deterministic scatter over [-6,6]^2: two populations cover a minority
+  const scatter = pop(mkTexels((tx, ty) => [
     ((tx * 73 + ty * 149) % 13) - 6,
     ((tx * 31 + ty * 57) % 13) - 6,
   ]));
-  check('dominant align: scattered field has no majority population',
-    scatter.inlierFraction < 0.5, JSON.stringify(scatter));
-  check('dominant align: degenerate 1x1 grid is unscoreable (null)',
-    dominantAlignVariation(new Int32Array([1, 2]), 1, 1, 32, 2, DETECT_SUBJECT_ROI, FW, FW, 0, 0) === null);
-  check('link defaults: align gate 1.5 texels, majority fraction 0.5',
-    DETECT_DEFAULTS.alignGate === 1.5 && DETECT_DEFAULTS.minInlierFraction === 0.5);
+  check('populations align: scattered field is not covered by two populations',
+    scatter.coverage < 0.7, JSON.stringify(scatter));
+  check('populations align: degenerate 1x1 grid is unscoreable (null)',
+    populationAlignVariation(new Int32Array([1, 2]), 1, 1, 32, 2, DETECT_SUBJECT_ROI, FW, FW, 0, 0) === null);
+  check('link defaults: align gate 1.5 texels, two-population coverage 0.7',
+    DETECT_DEFAULTS.alignGate === 1.5 && DETECT_DEFAULTS.minCoverage === 0.7);
 }
 
 // ---- run stats ----

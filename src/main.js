@@ -54,6 +54,21 @@ const runPreviewPrev = document.getElementById('runPreviewPrev');
 const runPreviewNext = document.getElementById('runPreviewNext');
 const backToRuns = document.getElementById('backToRuns');
 const burstGapInput = document.getElementById('burstGap');
+const burstMinFramesInput = document.getElementById('burstMinFrames');
+const burstMinFramesVal = document.getElementById('burstMinFramesVal');
+
+/** Shortest burst span (frames, bridged included) the runs pane shows: the
+ *  Minimum burst frames slider, clamped to its 2–10 range (default 2). A
+ *  display filter over the detected runs — detection itself always finds
+ *  pairs, so moving the slider never needs a rescan. */
+function burstMinFramesValue() {
+  const v = Math.round(Number(burstMinFramesInput?.value));
+  return Number.isFinite(v) ? Math.min(10, Math.max(2, v)) : 2;
+}
+
+function updateBurstMinFramesLabel() {
+  if (burstMinFramesVal) burstMinFramesVal.textContent = String(burstMinFramesValue());
+}
 const inspectFirst = document.getElementById('inspectFirst');
 const autoDownload = document.getElementById('autoDownload');
 const dngCompression = document.getElementById('dngCompression');
@@ -837,9 +852,11 @@ async function loadFolder(files) {
   } finally {
     decoding = false;
   }
-  if (folderRuns.length === 1) {
+  const visibleRuns = folderRuns.map((run, k) => ({ run, k }))
+    .filter(({ run }) => run.indices.length >= burstMinFramesValue());
+  if (visibleRuns.length === 1) {
     log('One burst found — loading it in the inspector.');
-    await activateRun(0);
+    await activateRun(visibleRuns[0].k);
     return;
   }
   renderRuns();
@@ -857,14 +874,23 @@ function renderRuns() {
   runsList.textContent = '';
   backToRuns.hidden = folderRuns.length === 0;
   runsLoadAll.hidden = folderFiles.length === 0;
-  if (runsSortRow) runsSortRow.hidden = folderRuns.length < 2;
-  runsSummary.textContent = folderRuns.length
-    ? `${folderRuns.length} candidate burst${folderRuns.length === 1 ? '' : 's'} among ${folderFiles.length} photos. Pick one to review in the inspector.`
-    : `No burst-like runs found among ${folderFiles.length} photos. You can still load everything as one burst.`;
+  // The Minimum burst frames slider filters what is shown; `k` stays the
+  // canonical (chronological) burst index either way.
+  const minFrames = burstMinFramesValue();
+  const visible = folderRuns.map((run, k) => ({ run, k }))
+    .filter(({ run }) => run.indices.length >= minFrames);
+  if (runsSortRow) runsSortRow.hidden = visible.length < 2;
+  runsSummary.textContent = visible.length
+    ? (visible.length === folderRuns.length
+      ? `${visible.length} candidate burst${visible.length === 1 ? '' : 's'} among ${folderFiles.length} photos. Pick one to review in the inspector.`
+      : `${visible.length} of ${folderRuns.length} candidate bursts with at least ${minFrames} frames among ${folderFiles.length} photos. Pick one to review in the inspector.`)
+    : folderRuns.length
+      ? `No candidate bursts with at least ${minFrames} frames among ${folderFiles.length} photos. Lower the Minimum burst frames slider, or load everything as one burst.`
+      : `No burst-like runs found among ${folderFiles.length} photos. You can still load everything as one burst.`;
   // Display order follows the sort select; `k` stays the canonical
   // (chronological) burst index used by titles, logs and activateRun.
   const sortMode = runsSort?.value ?? 'time';
-  const ordered = folderRuns.map((run, k) => ({ run, k })).sort((a, b) => {
+  const ordered = visible.sort((a, b) => {
     if (sortMode === 'align') {
       const am = a.run.meanAlign ?? Infinity, bm = b.run.meanAlign ?? Infinity;
       if (am !== bm) return am - bm;
@@ -1157,6 +1183,13 @@ async function activateRun(k) {
 runsLoadAll.addEventListener('click', () => loadFiles(folderFiles));
 runsChooseFolder.addEventListener('click', () => { void pickFolder(); });
 runsSort?.addEventListener('change', () => { saveSettings(); renderRuns(); });
+// The slider label follows the thumb live; the runs list re-filters on
+// release (change), and the value persists either way.
+burstMinFramesInput?.addEventListener('input', updateBurstMinFramesLabel);
+burstMinFramesInput?.addEventListener('change', () => {
+  saveSettings();
+  if (folderRuns.length) renderRuns();
+});
 backToRuns.addEventListener('click', () => { renderRuns(); showPane('runs'); });
 
 // Snapshot of an inspection view's user decisions, for carrying them across a
@@ -2444,7 +2477,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'runsSort'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'runsSort', 'burstMinFrames'];
 
 function loadSettings() {
   let saved;
@@ -2466,6 +2499,9 @@ function loadSettings() {
     if (!el || value === undefined) continue;
     if (el.type === 'checkbox') {
       el.checked = value === true;
+    } else if (el.type === 'range' || el.type === 'number') {
+      const num = Number(value);
+      if (Number.isFinite(num)) el.value = String(num); // the input clamps to its range
     } else if ([...el.options].some((o) => o.value === value)) {
       el.value = value; // ignore values that no longer exist among the options
     }
@@ -2499,6 +2535,7 @@ function updateLkrPriorVisibility() {
 }
 
 loadSettings();
+updateBurstMinFramesLabel(); // in case a saved slider value was restored
 updateLkrPriorVisibility(); // in case a saved LK-Reloaded algorithm was restored
 updateJxlQualityVisibility(); // in case a saved Lossy compression was restored
 for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm', 'planAlign', 'planTrust', 'planMerge', 'planZoom']) {

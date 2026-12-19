@@ -571,6 +571,10 @@
         <label title="Folder input: two photos whose capture times differ by more than this are never grouped into one burst (bridged pairs use the largest adjacent gap). Default 1 second. Only applies when the files carry capture-time metadata.">Burst gap (s)
           <input id="burstGap" type="number" min="0.1" step="0.1" value="1">
         </label>
+        <label title="Folder input: only show detected bursts spanning at least this many frames (bridged frames included). Detection itself always finds pairs, so lowering the slider brings shorter bursts back without rescanning.">Minimum burst frames
+          <input id="burstMinFrames" type="range" min="2" max="10" step="1" value="2" style="width:150px;">
+          <span id="burstMinFramesVal">2</span>
+        </label>
         <label title="Which frame every other frame of the burst is aligned to — the choice steers the whole merge. “Center frame” is Burst Photo's default. “Sharpest frame” ranks frames by structure-tensor gradient energy (λmin) on sampled patches at the alignment pyramid's base resolution, paired patch-by-patch across the burst and normalized for brightness flicker; the sharpest wins outright (ties go to the center). When the camera's AF area is in the maker notes (or a subject mask was segmented), the ranking runs inside the subject area instead, since focus is depth-dependent — a sharp reference gives the tile matcher firm minima, a blurry one causes 1–2 px tile flips. “Best alignment (trial)” crops every frame to the bounding box of the automatically-selected subject (AF point / SlimSAM mask, expanded to tile boundaries), trial-aligns every other frame against each candidate with the merge's own pyramid search, and picks the candidate with the lowest total alignment residual — sharp on the subject AND central in the burst's pose. Applies to the next loaded burst; “Make reference” in the inspector overrides any time.">Reference frame
           <select id="refMode">
             <option value="center">Center frame</option>

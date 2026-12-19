@@ -3763,6 +3763,33 @@ try {
       document.querySelector('.run-card')?.textContent.includes('a_ref.dng'),
       { timeout: 10000 });
     check('folder: sort by time restores chronological order', true);
+    // minimum-frames slider: 3 hides both 2-frame bursts, 6 hides everything,
+    // back to 2 restores all three (no rescan)
+    const setMinFrames = async (v) => page.evaluate((val) => {
+      const el = document.getElementById('burstMinFrames');
+      el.value = String(val);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }, v);
+    await setMinFrames(3);
+    await page.waitForFunction(() => document.querySelectorAll('.run-card').length === 1, { timeout: 10000 });
+    const minInfo = await page.evaluate(() => ({
+      summary: document.getElementById('runsSummary').textContent,
+      label: document.getElementById('burstMinFramesVal').textContent,
+      first: document.querySelector('.run-card')?.textContent ?? '',
+    }));
+    check('folder: minimum-frames slider filters shorter bursts live',
+      /1 of 3 candidate bursts with at least 3 frames/.test(minInfo.summary)
+      && minInfo.label === '3' && /Burst 1/.test(minInfo.first),
+      JSON.stringify(minInfo));
+    await setMinFrames(6);
+    await page.waitForFunction(() => document.querySelectorAll('.run-card').length === 0, { timeout: 10000 });
+    const noneInfo = await page.evaluate(() => document.getElementById('runsSummary').textContent);
+    check('folder: minimum above every burst shows the empty-filter message',
+      /No candidate bursts with at least 6 frames/.test(noneInfo), noneInfo);
+    await setMinFrames(2);
+    await page.waitForFunction(() => document.querySelectorAll('.run-card').length === 3, { timeout: 10000 });
+    check('folder: lowering the minimum restores all bursts without rescanning', true);
     // hover preview: popup shows a larger image and cycles the burst's frames
     await page.hover('.run-card img.run-thumb');
     await page.waitForSelector('#runPreviewPop:not([hidden])', { timeout: 10000 });

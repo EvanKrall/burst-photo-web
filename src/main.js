@@ -10,6 +10,7 @@
 import { initGPU, GPUContext } from './gpu.js';
 import { WGSL } from './kernels.js';
 import { planForAlgorithm, makePlan, mergeBurst } from './burst/orchestrator.js';
+import { detectBurstRuns, runAlignmentStats } from './burst/detect.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
 import { decodeRaw, disposeFlashrawWorkers, cropBayerFrame, developBayer } from './raw.js';
@@ -34,6 +35,15 @@ const introPane = document.getElementById('intro');
 const progressPane = document.getElementById('progressPane');
 const inspectorPane = document.getElementById('inspectorPane');
 const fileInput = document.getElementById('fileInput');
+const folderInput = document.getElementById('folderInput');
+const folderPick = document.getElementById('folderPick');
+const runsPane = document.getElementById('runsPane');
+const runsList = document.getElementById('runsList');
+const runsSummary = document.getElementById('runsSummary');
+const runsLoadAll = document.getElementById('runsLoadAll');
+const runsChooseFolder = document.getElementById('runsChooseFolder');
+const backToRuns = document.getElementById('backToRuns');
+const burstGapInput = document.getElementById('burstGap');
 const inspectFirst = document.getElementById('inspectFirst');
 const autoDownload = document.getElementById('autoDownload');
 const dngCompression = document.getElementById('dngCompression');
@@ -310,6 +320,10 @@ function referenceModeSetting() {
 
 let loadedFrames = []; // [{ name, width, height, data, blackLevel, whiteLevel, cfa, colorMatrix, make, model, sharpSamples?, sharpness? }]
 let loadedRefAnalysis = null; // analyzeReferenceSharpness(loadedFrames) for the current burst (null until scored)
+let folderFiles = []; // RAW files of the last dropped folder (burst detection source)
+let folderRuns = []; // detected candidate runs, each with its files/pairs attached
+let folderActiveRun = -1; // run currently loaded in the inspector
+let idleGpu = null; // GPUContext left over from burst detection, reused by the next inspection
 // The bbox-align trial's winner of the most recent inspection ("Best
 // alignment" reference mode): reused when a later merge has to align from
 // scratch (the inspection alignment-reuse offer was invalidated) and the
@@ -383,6 +397,12 @@ function disposeInspector() {
 
 // ---- drag & drop + right-pane switching ----
 drop.addEventListener('click', () => fileInput.click());
+folderPick.addEventListener('click', (e) => { e.stopPropagation(); folderInput.click(); });
+folderInput.addEventListener('change', () => {
+  const files = [...folderInput.files];
+  folderInput.value = ''; // re-picking the same folder must fire change again
+  loadFiles(files, { folder: true });
+});
 // The whole right pane is a drop target in every state: the intro pane has
 // the visible drop zone, and dropping onto the preview starts a new burst
 // without leaving the current result first.
@@ -391,12 +411,40 @@ stage.addEventListener('dragleave', (e) => { if (!stage.contains(e.relatedTarget
 stage.addEventListener('drop', (e) => {
   e.preventDefault();
   stage.classList.remove('dropping');
-  if (e.dataTransfer.files.length) loadFiles(e.dataTransfer.files);
+  collectDroppedFiles(e.dataTransfer).then(({ files, folder }) => {
+    if (files.length) loadFiles(files, { folder });
+  });
 });
 fileInput.addEventListener('change', () => loadFiles(fileInput.files));
 
-// The right pane shows exactly one of: intro / progress / inspector / preview.
-const panes = { intro: introPane, progress: progressPane, inspector: inspectorPane, merged: mergedPane };
+// Dropping a directory gives no files in dataTransfer.files on most browsers:
+// walk the entries instead (webkitGetAsEntry must be captured synchronously,
+// before any await invalidates the DataTransferItemList).
+async function collectDroppedFiles(dt) {
+  const items = dt?.items ? [...dt.items] : [];
+  const entries = items.map((it) => it.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length) return { files: [...(dt?.files ?? [])], folder: false };
+  const files = [];
+  let folder = false;
+  const walk = async (entry) => {
+    if (entry.isFile) {
+      files.push(await new Promise((resolve, reject) => entry.file(resolve, reject)));
+    } else if (entry.isDirectory) {
+      folder = true;
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (!batch.length) break;
+        for (const child of batch) await walk(child);
+      }
+    }
+  };
+  for (const entry of entries) await walk(entry);
+  return { files, folder };
+}
+
+// The right pane shows exactly one of: intro / runs / progress / inspector / preview.
+const panes = { intro: introPane, runs: runsPane, progress: progressPane, inspector: inspectorPane, merged: mergedPane };
 
 /** Scroll the settings panel so the log's bottom edge is visible inside it
  *  (streaming merges: the panel shows controls at the top and the log far
@@ -431,12 +479,23 @@ const RAW_EXTENSIONS = new Set([
   'kdc', 'dcr', 'dcs', 'erf', 'mef', 'x3f', 'ari',
 ]);
 
-async function loadFiles(fileList) {
-  const files = [...fileList].filter((f) => RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
+async function loadFiles(fileList, { folder = false, carried = null, keepFolder = false, toInspector = false } = {}) {
+  let files = [...fileList].filter((f) => RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
   const rejected = [...fileList].filter((f) => !RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
   if (rejected.length) log(`Skipped ${rejected.length} unsupported file(s): ${rejected.map((f) => f.name).join(', ')}`);
   if (files.length < 2) {
     log('Please provide at least 2 RAW files from the same burst (e.g. .dng, .nef, .arw, .cr3).');
+    return;
+  }
+  if (decoding || processing) {
+    log('Still working on the previous burst — wait for it to finish first.');
+    return;
+  }
+  // Camera folders usually enumerate in capture order, but neither the file
+  // picker nor a directory drop guarantees it: sort naturally for detection.
+  if (folder) files = files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+  if (folder) {
+    await loadFolder(files);
     return;
   }
   const exts = new Set(files.map((f) => f.name.split('.').pop().toLowerCase()));
@@ -444,9 +503,11 @@ async function loadFiles(fileList) {
     log(`Mixed formats in one burst are not supported (${[...exts].join(', ')}). Use files from a single camera/format.`);
     return;
   }
-  if (decoding || processing) {
-    log('Still working on the previous burst — wait for it to finish first.');
-    return;
+  if (!keepFolder) {
+    folderFiles = [];
+    folderRuns = [];
+    folderActiveRun = -1;
+    backToRuns.hidden = true;
   }
   decoding = true;
   logEl.textContent = ''; // a new burst starts a fresh visible log — and a fresh persisted one
@@ -626,8 +687,154 @@ async function loadFiles(fileList) {
   // autoMerge), so the user only ever sees the merged result (plus the inspector views
   // behind it). Either way the "Process burst" button stays enabled afterwards for
   // reprocessing with different settings.
-  await runInspection(null, null, !inspectFirst.checked);
+  await runInspection(null, carried, toInspector ? false : !inspectFirst.checked);
 }
+
+// ---- folder burst detection -----------------------------------------------
+// A dropped folder is scanned before any inspection: coarse pyramid alignment
+// scores nearby pairs and the detected runs are offered in the runs pane.
+// Loading a run re-decodes just its files and hands them to the normal
+// inspector flow (frames bridged across a bad one arrive excluded).
+async function loadFolder(files) {
+  decoding = true;
+  logEl.textContent = '';
+  persistedLogText = '';
+  try { localStorage.removeItem(PERSISTED_LOG_KEY); } catch { /* ignore */ }
+  loadedFrames = [];
+  loadedRefAnalysis = null;
+  loadedAlignPick = null;
+  panelAutoCollapseDone = false;
+  disposeInspector();
+  updateActionButton();
+  resetProgress(0);
+  showPane('progress');
+  folderFiles = files;
+  folderRuns = [];
+  folderActiveRun = -1;
+  backToRuns.hidden = true;
+  const folderName = files[0]?.webkitRelativePath?.split('/')[0] || 'dropped folder';
+  log(`Folder: ${files.length} RAW files from ${folderName}. Scanning for bursts…`);
+  planStageWidths(files.length, algorithmSetting().algorithm, {
+    zoom: algorithmSetting().zoom,
+    inspect: true,
+  });
+  try {
+    const { adapter, device } = await initGPU();
+    log(`Adapter: ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''} — max buffer ${(device.limits.maxStorageBufferBindingSize / 1e6).toFixed(0)} MB`);
+    const gpu = new GPUContext(device);
+    gpu.setShaderModule(WGSL);
+    idleGpu = gpu; // the first inspection reuses this device
+    const maxGapSeconds = Math.max(0.1, Number(burstGapInput?.value) || 1);
+    const t0 = performance.now();
+    const detected = await detectBurstRuns(gpu, files.length, {
+      decode: (i) => decodeRaw(files[i], files[i].name),
+      maxGapSeconds,
+      onProgress: (p) => {
+        if (p.phase === 'decode') {
+          setProgress(stageProgress('decode', p.done / p.total), `reading ${p.done}/${p.total} for burst detection`);
+        } else if (p.phase === 'align') {
+          setProgress(stageProgress('inspect', p.frame / p.total),
+            `matching frames ${p.frame}/${p.total}${p.ms ? ` (pair ${p.pair[0] + 1}–${p.pair[1] + 1}, ${p.ms.toFixed(0)} ms)` : ''}`);
+        } else if (p.phase === 'error') {
+          log(`Could not decode ${files[p.index]?.name ?? `file ${p.index + 1}`}: ${p.error}`);
+        }
+      },
+    });
+    folderRuns = detected.runs.map((run) => ({ ...run, files: run.indices.map((i) => files[i]) }));
+    for (const run of folderRuns) {
+      const st = runAlignmentStats(run);
+      run.meanNcc = st?.mean ?? null;
+      run.minNcc = st?.min ?? null;
+    }
+    const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
+    log(`Burst detection: ${folderRuns.length} candidate burst(s) in ${elapsed} s (${detected.pairCount} pair alignment${detected.pairCount === 1 ? '' : 's'}, gap limit ${maxGapSeconds} s).`);
+    folderRuns.forEach((r, k) => {
+      const span = r.timeSpanS != null ? `, ${r.timeSpanS.toFixed(1)} s` : '';
+      const align = r.meanNcc != null ? `, alignment ${r.meanNcc.toFixed(2)} (min ${r.minNcc.toFixed(2)})` : '';
+      const bridged = r.excluded.length ? `, ${r.excluded.length} bridged` : '';
+      log(`  burst ${k + 1}: ${files[r.start].name} … ${files[r.end].name} (${r.indices.length} frames${span}${align}${bridged})`);
+    });
+  } catch (err) {
+    log(`ERROR: burst detection failed: ${err.message}`);
+    console.error(err);
+    failProgress('burst detection failed');
+  } finally {
+    decoding = false;
+  }
+  if (folderRuns.length === 1) {
+    log('One burst found — loading it in the inspector.');
+    await activateRun(0);
+    return;
+  }
+  renderRuns();
+  showPane('runs');
+}
+
+/** Fill the runs pane for the current folderRuns. */
+function renderRuns() {
+  runsList.textContent = '';
+  backToRuns.hidden = folderRuns.length === 0;
+  runsLoadAll.hidden = folderFiles.length === 0;
+  runsSummary.textContent = folderRuns.length
+    ? `${folderRuns.length} candidate burst${folderRuns.length === 1 ? '' : 's'} among ${folderFiles.length} photos. Pick one to review in the inspector.`
+    : `No burst-like runs found among ${folderFiles.length} photos. You can still load everything as one burst.`;
+  folderRuns.forEach((run, k) => {
+    const card = document.createElement('div');
+    card.className = 'run-card' + (k === folderActiveRun ? ' active' : '');
+    const title = document.createElement('div');
+    title.className = 'run-title';
+    title.append(`Burst ${k + 1}`);
+    const badge = document.createElement('span');
+    badge.className = 'run-badge';
+    badge.textContent = `${run.indices.length} frame${run.indices.length === 1 ? '' : 's'}`;
+    title.append(badge);
+    if (run.excluded.length) {
+      const b = document.createElement('span');
+      b.className = 'run-badge';
+      b.textContent = `${run.excluded.length} bridged`;
+      title.append(b);
+    }
+    const meta = document.createElement('div');
+    meta.className = 'run-meta';
+    const bits = [`${folderFiles[run.start].name} … ${folderFiles[run.end].name}`];
+    if (run.timeSpanS != null) bits.push(`${run.timeSpanS.toFixed(1)} s`);
+    if (run.meanNcc != null) bits.push(`alignment ${run.meanNcc.toFixed(2)} (min ${run.minNcc.toFixed(2)})`);
+    meta.textContent = bits.join(' · ');
+    card.append(title, meta);
+    if (run.excluded.length) {
+      const skipped = document.createElement('div');
+      skipped.className = 'run-skipped';
+      skipped.textContent = `Bridged across (loaded unchecked): ${run.excluded.map((i) => folderFiles[i].name).join(', ')}`;
+      card.append(skipped);
+    }
+    const actions = document.createElement('div');
+    actions.className = 'run-actions';
+    const btn = document.createElement('button');
+    btn.className = 'primary';
+    btn.textContent = 'Load in inspector';
+    btn.addEventListener('click', () => activateRun(k));
+    actions.append(btn);
+    card.append(actions);
+    runsList.append(card);
+  });
+}
+
+/** Load one detected run into the inspector (re-decoding only its files). */
+async function activateRun(k) {
+  const run = folderRuns[k];
+  if (!run || decoding || processing) return;
+  folderActiveRun = k;
+  log(`Loading burst ${k + 1} (${run.indices.length} frames) into the inspector…`);
+  // Bridged frames arrive unchecked: the inspector keeps them visible (and
+  // re-includable) but out of the merge.
+  const carried = run.excluded.length ? { excluded: new Set(run.excluded) } : null;
+  await loadFiles(run.files, { carried, keepFolder: true, toInspector: true });
+  renderRuns();
+}
+
+runsLoadAll.addEventListener('click', () => loadFiles(folderFiles));
+runsChooseFolder.addEventListener('click', () => folderInput.click());
+backToRuns.addEventListener('click', () => { renderRuns(); showPane('runs'); });
 
 // Snapshot of an inspection view's user decisions, for carrying them across a
 // re-inspection triggered by "Make reference".
@@ -850,11 +1057,17 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     ? Promise.resolve({ roi: null, error: null })
     : afFor(refIdx);
   try {
-    log('Initializing WebGPU…');
-    const { adapter, device } = await initGPU();
-    log(`Adapter: ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''} — max buffer ${(device.limits.maxStorageBufferBindingSize / 1e6).toFixed(0)} MB`);
-    const gpu = new GPUContext(device);
-    gpu.setShaderModule(WGSL);
+    let gpu = idleGpu;
+    idleGpu = null;
+    if (gpu) {
+      log('Reusing the GPU context from burst detection.');
+    } else {
+      log('Initializing WebGPU…');
+      const { adapter, device } = await initGPU();
+      log(`Adapter: ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''} — max buffer ${(device.limits.maxStorageBufferBindingSize / 1e6).toFixed(0)} MB`);
+      gpu = new GPUContext(device);
+    }
+    if (!gpu.module) gpu.setShaderModule(WGSL);
     // 'pyramid+edgePrior' aligner: the dense edge map is resolved for the
     // settled reference frame by the provider below
     // (SlimSAM boundary accumulation, + Depth Anything edges when the

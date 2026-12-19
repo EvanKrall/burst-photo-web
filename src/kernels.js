@@ -1406,6 +1406,40 @@ fn sum_final(@builtin(local_invocation_id) lid: vec3<u32>,
     }
     if (lid.x == 0u) { sum_out[0] = reduce_aux[0]; }
 }
+
+// ========================================================== pair_stat_plane
+// One per-pixel statistic of two same-size planes, for burst detection's
+// normalized cross-correlation: the host sums each mode's output with
+// sum_partials/sum_final (mode 0: a, 1: b, 2: a², 3: b², 4: a·b), giving
+// N·Σab − ΣaΣb and the variances without a dedicated reduction kernel.
+// Pixels outside the [x0,x1)×[y0,y1) window are written as 0, so the caller's
+// plain sum over the whole plane is the windowed sum. The window keeps the
+// padding (and the warp's clamped border reads) out of the score.
+// Params: w, h, x0, y0, x1, y1, mode
+struct PairStatParams { w: i32, h: i32, x0: i32, y0: i32, x1: i32, y1: i32, mode: i32, };
+@group(0) @binding(0) var<storage, read>       pstat_a:   array<f32>;
+@group(0) @binding(1) var<storage, read>       pstat_b:   array<f32>;
+@group(0) @binding(2) var<storage, read_write> pstat_out: array<f32>;
+@group(0) @binding(3) var<uniform>             pstat_p:   PairStatParams;
+
+@compute @workgroup_size(8, 8)
+fn pair_stat_plane(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= pstat_p.w || y >= pstat_p.h) { return; }  // exact-dispatch guard
+    var v = 0.0;
+    if (x >= pstat_p.x0 && x < pstat_p.x1 && y >= pstat_p.y0 && y < pstat_p.y1) {
+        let i = y * pstat_p.w + x;
+        let a = pstat_a[i];
+        let b = pstat_b[i];
+        if (pstat_p.mode == 1) { v = b; }
+        else if (pstat_p.mode == 2) { v = a * a; }
+        else if (pstat_p.mode == 3) { v = b * b; }
+        else if (pstat_p.mode == 4) { v = a * b; }
+        else { v = a; }
+    }
+    pstat_out[y * pstat_p.w + x] = v;
+}
 // ===========================================================================
 // ==        FREQUENCY-DOMAIN MERGE (port of burstphoto/merge/frequency)    ==
 // ===========================================================================

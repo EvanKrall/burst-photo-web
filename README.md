@@ -172,6 +172,11 @@ seeding, clamping) with matching X-Trans cases: the noise fit on a 6×6 CFA,
 the normalized-convolution start demosaic, per-position black normalization,
 and the affine/field seeds on warp_xtrans's normalized-span node centers (a
 Bayer-pitch regression lands the fitted rotation far off −θ).
+Automatic burst detection (`src/burst/detect.js`) is checked headlessly in
+`test/burst_detect.mjs` (capture-time parsing and adjacent-gap bridging,
+histogram distance, greedy run grouping) and on GPU in the smoke test (T24:
+identical/shifted/unrelated pair NCC, bridging a non-matching middle frame,
+capture-time splitting).
 `npm run e2e` additionally drives the real page (decode → inspector → frame
 selection → merge → preview) with a synthetic DNG burst, including re-merges
 through the UI with the frequency-domain, super-resolution and LK-Reloaded
@@ -486,6 +491,9 @@ src/kernels.js        WGSL compute kernels (ports of the Metal kernels)
 src/inspect.js        alignment inspection session (port of inspect/inspect.swift):
                       align-only pass, per-frame alignment grids, on-demand warped/
                       difference rendering, background calibration, ROI scoring
+src/burst/detect.js   folder scanning: coarse pyramid pair alignment + NCC, time/
+                      histogram gating, greedy run grouping with bridging over
+                      non-matching frames
 src/viz.js            CPU visualization + scoring math (port of viz/visualize.swift):
                       alignment-field renderer, robust brightness matching, ROI metrics
 src/reference_frame.js automatic reference-frame ranking: sampled-patch
@@ -693,6 +701,37 @@ anchor at the area's center.
 Not ported from the Swift branch: stack record files (a browser can't write
 next to the download; re-open the original RAWs instead). The Swift branch's
 Nikon AF-area maker-note parsing is covered by the WASM exiftool above.
+
+### Folder input & automatic burst detection
+
+Dropping (or choosing) a **folder** scans it for bursts instead of treating every
+file as one burst (`src/burst/detect.js`). Files are sorted naturally by name and
+decoded in a bounded sliding window — only a few frames are ever resident, so a
+large folder costs the same working set as a small one. Pairs are scored lazily:
+the greedy grouper asks for the next link it needs (adjacent first, wider only
+when that failed), so a healthy burst costs one alignment per frame instead of
+one per pair within the bridge limit. Each pair is scored with the same
+coarse-to-fine pyramid alignment the merges use, restricted
+to its coarse levels: the pyramid base is the half-size debayer pooling and at
+most three levels are aligned. The aligned pair is warped and compared over the
+overlapping content by normalized cross-correlation (gain/offset invariant, so
+exposure changes between shots don't matter).
+
+Two extra signals gate a pair: EXIF capture time (default limit 1 s, the
+**Burst gap** setting; a bridged span is judged by its largest *adjacent* delta,
+so a continuous burst never splits just because a frame was skipped) and a
+coarse luma histogram (also used to skip the GPU alignment for clearly different
+photos).
+
+Runs are grouped greedily. When frame N does not align to N+1 (a blurry shot, a
+hand in front of the lens), the detector still tries N+2, N+3 (up to three
+positions ahead): if one aligns, the run continues and the frames in between are
+carried along marked **excluded** — they load into the inspector unchecked,
+where they can be reviewed and re-enabled. Detected runs appear as cards
+("Bursts in this folder") with the frame range, time span, mean/min alignment
+score and bridged frames; **Load in inspector** decodes just that run and opens
+the normal inspection view. The **Bursts** button in the inspector toolbar
+returns to the list, and the whole folder can still be loaded as one burst.
 
 Images are handled as **storage buffers** (`array<f32>` planes), not textures:
 the Metal code reads/writes texels only via explicit `.read()/.write()` (no

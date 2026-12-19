@@ -2000,6 +2000,51 @@ try {
       }
     }
 
+    // ---- T24: automatic burst detection (coarse pyramid pair scoring) ----
+    const t24 = {};
+    {
+      const { detectBurstRuns, scoreFramePair, runAlignmentStats } = await import('/src/burst/detect.js');
+      const detOpts = { tileSize: 16, searchDistance: 32 };
+      // Scene A: the same textured scene, shifted a little per frame.
+      const A = [mkFrameI(0, 0), mkFrameI(4, 2), mkFrameI(2, 1), mkFrameI(-2, 1)];
+      // A genuinely unrelated frame: seeded white noise on a reversed ramp.
+      const other = mkFrameI(0, 0);
+      const hash = (x, y) => {
+        const v = Math.sin(x * 91.7 + y * 47.3 + 5.1) * 43758.5453;
+        return v - Math.floor(v);
+      };
+      for (let y = 0; y < HI; y++) {
+        for (let x = 0; x < WI; x++) {
+          const cell = (y % 2) * 2 + (x % 2);
+          other.data[y * WI + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[cell] + 80 + 900 * hash(x, y))));
+        }
+      }
+      other.name = 'unrelated';
+      const identical = await scoreFramePair(gpu, A[0], A[0], detOpts);
+      const shifted = await scoreFramePair(gpu, A[0], A[1], detOpts);
+      const unrelated = await scoreFramePair(gpu, A[0], other, detOpts);
+      t24.ncc = { identical: identical.ncc, shifted: shifted.ncc, unrelated: unrelated.ncc };
+      t24.shift = shifted.shift;
+      // unrelated frame in the middle of scene A: the run must bridge it
+      const frames24 = [A[0], A[1], other, A[2], A[3]];
+      const res = await detectBurstRuns(gpu, frames24.length, {
+        ...detOpts, maxGapSeconds: 60,
+        decode: async (i) => frames24[i],
+      });
+      t24.runs = res.runs.map((r) => ({
+        indices: r.indices, excluded: r.excluded, meanNcc: runAlignmentStats(r)?.mean ?? null,
+      }));
+      // a capture-time gap longer than the limit must split the pair
+      const timed = [
+        { ...A[0], exif: { captureTime: '2024:05:01 12:00:00' } },
+        { ...A[1], exif: { captureTime: '2024:05:01 12:00:10' } },
+      ];
+      const resT = await detectBurstRuns(gpu, 2, {
+        ...detOpts, maxGapSeconds: 1, decode: async (i) => timed[i],
+      });
+      t24.timeSplitRuns = resT.runs.length;
+    }
+
     return {
       stage: 'done',
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`,
@@ -2026,6 +2071,7 @@ try {
       t21,
       t22,
       t23,
+      t24,
     };
   });
 
@@ -2424,6 +2470,21 @@ try {
         out.t23.spIncludeCenter > out.t23.spBaseCenter + 150 && out.t23.spBaseCenter < 350,
         `base=${out.t23.spBaseCenter} include=${out.t23.spIncludeCenter}`);
       console.log('T23 details:', JSON.stringify(out.t23));
+    }
+    if (out.t24) {
+      check('T24 identical frames score NCC ≈ 1', out.t24.ncc.identical > 0.99,
+        `ncc=${out.t24.ncc.identical?.toFixed(4)}`);
+      check('T24 shifted pair aligns and scores high', out.t24.ncc.shifted > 0.85,
+        `ncc=${out.t24.ncc.shifted?.toFixed(3)} shift=(${out.t24.shift?.meanX?.toFixed(1)},${out.t24.shift?.meanY?.toFixed(1)}) l0-px`);
+      check('T24 unrelated frame scores clearly lower', out.t24.ncc.unrelated < out.t24.ncc.shifted - 0.2,
+        `unrelated=${out.t24.ncc.unrelated?.toFixed(3)} vs shifted=${out.t24.ncc.shifted?.toFixed(3)}`);
+      check('T24 a non-matching frame in the middle is bridged, not a run break',
+        out.t24.runs.length === 1 && out.t24.runs[0].indices.length === 5
+        && out.t24.runs[0].excluded.join(',') === '2',
+        JSON.stringify(out.t24.runs));
+      check('T24 capture-time gap splits a pair', out.t24.timeSplitRuns === 0,
+        `runs=${out.t24.timeSplitRuns}`);
+      console.log('T24 details:', JSON.stringify(out.t24));
     }
   }
 } catch (err) {

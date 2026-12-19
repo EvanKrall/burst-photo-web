@@ -57,6 +57,36 @@
       text-align: center; cursor: pointer; transition: border-color .2s, background .2s;
     }
     #drop strong { color: #4a9eff; }
+    #drop .drop-sub { color: #8a929c; font-size: 0.85rem; margin-top: 0.4rem; }
+    #drop .drop-link { color: #4a9eff; cursor: pointer; text-decoration: underline; }
+    #drop .drop-link:hover { color: #6db3ff; }
+
+    /* ---- burst detection results ---- */
+    #runsPane { max-width: 760px; flex-direction: column; gap: 0.75rem; }
+    #runsPane:not([hidden]) { display: flex; }
+    #runsPane h2 { margin: 0.25rem 0; }
+    #runsSummary { margin: 0; }
+    #runsList { display: flex; flex-direction: column; gap: 0.6rem; }
+    .run-card {
+      background: #111418; border: 1px solid #22272e; border-radius: 10px;
+      padding: 0.75rem 0.9rem; display: flex; flex-direction: column; gap: 0.3rem;
+    }
+    .run-card.active { border-color: #2b6cb0; }
+    .run-title { display: flex; align-items: center; gap: 0.6rem; font-weight: 600; }
+    .run-badge {
+      font-size: 0.72rem; font-weight: 500; color: #9fc2e8; background: #16202b;
+      border: 1px solid #2b3a4a; border-radius: 999px; padding: 0.08rem 0.55rem;
+    }
+    .run-meta { color: #8a929c; font-size: 0.8rem; }
+    .run-skipped { color: #d9a441; font-size: 0.78rem; }
+    .run-actions { display: flex; gap: 0.6rem; margin-top: 0.35rem; }
+    .run-actions button { cursor: pointer; }
+    #runsFooter { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-top: 0.5rem; }
+    #backToRuns { cursor: pointer; }
+    #panel input[type="number"] {
+      width: 5.5rem; background: #222a33; color: #d8dde4; border: 1px solid #3a4149;
+      border-radius: 6px; padding: 0.25rem 0.45rem; font-size: 0.85rem;
+    }
     .controls {
       display: flex; flex-wrap: wrap; gap: 1.25rem; align-items: center;
       padding: 1rem; background: #181d24; border-radius: 12px;
@@ -505,6 +535,9 @@
         <label style="flex-direction:row; align-items:center;">Inspect alignment first
           <input type="checkbox" id="inspectFirst" style="accent-color:#4a9eff;">
         </label>
+        <label title="Folder input: two photos whose capture times differ by more than this are never grouped into one burst (bridged pairs use the largest adjacent gap). Default 1 second. Only applies when the files carry capture-time metadata.">Burst gap (s)
+          <input id="burstGap" type="number" min="0.1" step="0.1" value="1">
+        </label>
         <label title="Which frame every other frame of the burst is aligned to — the choice steers the whole merge. “Center frame” is Burst Photo's default. “Sharpest frame” ranks frames by structure-tensor gradient energy (λmin) on sampled patches at the alignment pyramid's base resolution, paired patch-by-patch across the burst and normalized for brightness flicker; the sharpest wins outright (ties go to the center). When the camera's AF area is in the maker notes (or a subject mask was segmented), the ranking runs inside the subject area instead, since focus is depth-dependent — a sharp reference gives the tile matcher firm minima, a blurry one causes 1–2 px tile flips. “Best alignment (trial)” crops every frame to the bounding box of the automatically-selected subject (AF point / SlimSAM mask, expanded to tile boundaries), trial-aligns every other frame against each candidate with the merge's own pyramid search, and picks the candidate with the lowest total alignment residual — sharp on the subject AND central in the burst's pose. Applies to the next loaded burst; “Make reference” in the inspector overrides any time.">Reference frame
           <select id="refMode">
             <option value="center">Center frame</option>
@@ -554,14 +587,16 @@
       <!-- exactly one of these three sections is visible at a time -->
       <section id="intro">
         <div id="drop">
-          Drop <strong>RAW burst files</strong> here (.dng, .nef, .arw, .cr3, .raf, … — same camera &amp; size)<br>
+          Drop <strong>RAW burst files or a folder</strong> here (.dng, .nef, .arw, .cr3, .raf, … — same camera &amp; size)<br>
           or click to choose files
+          <div class="drop-sub">A folder is scanned for bursts automatically · <span id="folderPick" class="drop-link">choose a folder…</span></div>
           <input id="fileInput" type="file" accept=".dng,.nef,.nrw,.arw,.srf,.sr2,.arq,.cr2,.cr3,.crw,.raf,.rwl,.rw2,.orf,.ori,.pef,.srw,.mrw,.iiq,.mos,.3fr,.fff,.kdc,.dcr,.dcs,.erf,.mef,.x3f,.ari" multiple hidden>
+          <input id="folderInput" type="file" webkitdirectory multiple hidden>
         </div>
 
         <h2>Instructions</h2>
         <ol>
-          <li>Drag multiple raw files representing one burst of photos into the box above — once they're loaded, processing starts automatically</li>
+          <li>Drag multiple raw files representing one burst of photos into the box above — once they're loaded, processing starts automatically. Drop a whole folder instead and it is scanned for bursts first: pick one from the list to open it in the inspector.</li>
           <li>To reprocess with different settings, adjust them and click the "Re-process burst" button at the bottom-right of the inspector (it appears once the settings differ from the last merge), or drag-and-drop the same photos again. The settings panel collapses itself when processing finishes — reopen it with the chevron button at the edge of the screen (or at the left of the inspector toolbar).</li>
           <li>If you're happy with the result, the same bottom-right button reads "Download DNG" — click it to save the merged DNG.</li>
         </ol>
@@ -625,10 +660,23 @@
         </div>
       </section>
 
+      <!-- burst detection results for a dropped folder: one card per candidate
+           run, each loadable into the alignment inspector. Filled by src/main.js. -->
+      <section id="runsPane" hidden>
+        <h2>Bursts in this folder</h2>
+        <p id="runsSummary" class="hint"></p>
+        <div id="runsList"></div>
+        <div id="runsFooter">
+          <button id="runsLoadAll" title="Ignore the detected runs and open every file in the folder as one burst">Load all frames as one burst</button>
+          <button id="runsChooseFolder">Choose another folder…</button>
+        </div>
+      </section>
+
       <!-- alignment inspector: shown after decoding when "Inspect alignment first" is on.
            Structure + interaction live in src/inspector.js. -->
       <section id="inspectorPane" hidden>
         <div id="inspToolbar">
+          <button id="backToRuns" hidden title="Back to the detected bursts of the folder">Bursts</button>
           <div class="seg" id="inspModes">
             <button data-mode="alignment">Alignment</button>
             <button data-mode="lkr-alignment" hidden title="LK-Reloaded's solver-refined motion (per-tile affine + 16-px local blocks) — exists after a merge">Alignment</button>

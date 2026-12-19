@@ -3676,6 +3676,72 @@ try {
       JSON.stringify(portraitCanvas));
   }
 
+  // ---- pass 4: folder input -> automatic burst detection ----
+  // A folder holding one burst with an unrelated frame in the middle (must be
+  // bridged and loaded excluded) plus a second burst 30 s later (split by the
+  // 1 s Burst gap limit, so the runs pane lists two candidates).
+  {
+    const unrelatedPixels = (() => {
+      let seed = 123456789;
+      const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+      const px = new Uint16Array(W * H);
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const cell = (y % 2) * 2 + (x % 2);
+          px[y * W + x] = BLACK[cell] + Math.round(100 + 3600 * rnd());
+        }
+      }
+      return px;
+    })();
+    const laterOptions = { ...dngOptions, exif: { ...dngOptions.exif, captureTime: '2024-06-01T12:00:30Z' } };
+    const enc = async (px, opts = dngOptions) => Buffer.from(await writeDNG(px, opts, { thumbnail: null })).toString('base64');
+    const folderFiles = {
+      ...dngBase64, // a_ref, b_shifted, c_identical, d_subject
+      'bb_unrelated.dng': await enc(unrelatedPixels),
+      'z_ref.dng': await enc(mkPixels(), laterOptions),
+      'z_shifted.dng': await enc(mkPixels(4, 2), laterOptions),
+    };
+    await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
+    await page.evaluate((files) => {
+      document.getElementById('autoDownload').checked = false;
+      const toBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const dt = new DataTransfer();
+      for (const [name, b64] of Object.entries(files)) {
+        const f = new File([toBytes(b64)], name, { type: 'image/x-adobe-dng' });
+        Object.defineProperty(f, 'webkitRelativePath', { value: `test-folder/${name}` });
+        dt.items.add(f);
+      }
+      const input = document.getElementById('folderInput');
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }, folderFiles);
+    await page.waitForSelector('#runsPane:not([hidden])', { timeout: 120000 });
+    const runsInfo = await page.evaluate(() => ({
+      cards: [...document.querySelectorAll('.run-card')].map((c) => c.textContent),
+      summary: document.getElementById('runsSummary').textContent,
+    }));
+    check('folder: detection lists two candidate bursts', runsInfo.cards.length === 2,
+      JSON.stringify(runsInfo.cards));
+    check('folder: the first burst spans 5 frames with the unrelated frame bridged',
+      /5 frames/.test(runsInfo.cards[0] ?? '') && /1 bridged/.test(runsInfo.cards[0] ?? '')
+      && /bb_unrelated\.dng/.test(runsInfo.cards[0] ?? ''), runsInfo.cards[0]);
+    // load the first run
+    await page.click('.run-card button');
+    await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 120000 });
+    await settle();
+    const folderInsp = await page.evaluate(() => ({
+      rows: document.querySelectorAll('.insp-row').length,
+      actionLabel: document.getElementById('actionBtn').textContent,
+      backVisible: !document.getElementById('backToRuns').hidden,
+    }));
+    check('folder: the run loads into the inspector with the bridged frame excluded',
+      folderInsp.rows === 5 && /Merge 4 of 5 images/.test(folderInsp.actionLabel)
+      && folderInsp.backVisible, JSON.stringify(folderInsp));
+    await page.click('#backToRuns');
+    await page.waitForSelector('#runsPane:not([hidden])', { timeout: 10000 });
+    check('folder: the inspector toolbar returns to the burst list', true);
+  }
+
   check('no page errors during e2e run', pageErrors.length === 0,
     pageErrors.slice(0, 3).join(' | '));
 } catch (err) {

@@ -62,7 +62,7 @@
     #drop .drop-link:hover { color: #6db3ff; }
 
     /* ---- burst detection results ---- */
-    #runsPane { max-width: 760px; flex-direction: column; gap: 0.75rem; }
+    #runsPane { max-width: none; flex-direction: column; gap: 0.75rem; }
     #runsPane:not([hidden]) { display: flex; }
     #runsPane h2 { margin: 0.25rem 0; }
     #runsSummary { margin: 0; }
@@ -97,7 +97,7 @@
     .run-cell { text-align: right; color: #d8dde4; font-variant-numeric: tabular-nums; }
     .run-burst { min-width: 0; display: flex; flex-direction: column; gap: 0.3rem; }
     .run-action { display: flex; justify-content: flex-end; }
-    .run-action button { cursor: pointer; }
+    .run-action button { cursor: pointer; white-space: nowrap; }
     .run-thumb {
       width: 112px; height: 84px; object-fit: cover; border-radius: 6px;
       background: #1a2027; flex: 0 0 auto; opacity: 0.35; transition: opacity 0.2s;

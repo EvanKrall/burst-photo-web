@@ -66,13 +66,38 @@
     #runsPane:not([hidden]) { display: flex; }
     #runsPane h2 { margin: 0.25rem 0; }
     #runsSummary { margin: 0; }
-    #runsList { display: flex; flex-direction: column; gap: 0.6rem; }
-    .run-card {
-      background: #111418; border: 1px solid #22272e; border-radius: 10px;
-      padding: 0.75rem 0.9rem; display: flex; flex-direction: row; gap: 0.8rem;
-      align-items: flex-start;
+    #runsTable {
+      border: 1px solid #2b333d; border-radius: 10px; overflow-x: auto;
+      background: #111418;
     }
-    .run-card.active { border-color: #2b6cb0; }
+    .runs-head, .run-row {
+      display: grid; align-items: center; gap: 0.75rem;
+      grid-template-columns: 112px minmax(180px, 1.4fr) 64px 84px 84px 84px 142px;
+      padding: 0.5rem 0.75rem; min-width: 700px;
+    }
+    .runs-head {
+      background: #181d24; border-bottom: 1px solid #2b333d;
+      font-size: 0.72rem; font-weight: 600; letter-spacing: 0.04em;
+      text-transform: uppercase; color: #8a929c;
+    }
+    .rh-sort {
+      background: none; border: 0; padding: 0; cursor: pointer;
+      font: inherit; letter-spacing: inherit; text-transform: inherit;
+      color: inherit; text-align: right;
+    }
+    .rh-sort[data-runs-sort="burst"] { text-align: left; }
+    .rh-sort:hover { color: #d8dde4; }
+    .rh-sort.active { color: #4a9eff; }
+    .rh-sort.active::after { font-size: 0.55rem; }
+    #runsTable[data-dir="asc"] .rh-sort.active::after { content: " ▲"; }
+    #runsTable[data-dir="desc"] .rh-sort.active::after { content: " ▼"; }
+    .run-row { border-bottom: 1px solid #1b2129; }
+    .run-row:last-child { border-bottom: 0; }
+    .run-row.active { background: #14202e; box-shadow: inset 3px 0 0 #2b6cb0; }
+    .run-cell { text-align: right; color: #d8dde4; font-variant-numeric: tabular-nums; }
+    .run-burst { min-width: 0; display: flex; flex-direction: column; gap: 0.3rem; }
+    .run-action { display: flex; justify-content: flex-end; }
+    .run-action button { cursor: pointer; }
     .run-thumb {
       width: 112px; height: 84px; object-fit: cover; border-radius: 6px;
       background: #1a2027; flex: 0 0 auto; opacity: 0.35; transition: opacity 0.2s;
@@ -99,21 +124,14 @@
       flex: 0 0 auto; width: 28px; height: 24px; padding: 0; cursor: pointer;
       font-size: 1rem; line-height: 1;
     }
-    .run-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.3rem; }
-    .run-title { display: flex; align-items: center; gap: 0.6rem; font-weight: 600; }
+    .run-title { display: flex; align-items: center; gap: 0.6rem; font-weight: 600; color: #e6edf3; }
     .run-badge {
       font-size: 0.72rem; font-weight: 500; color: #9fc2e8; background: #16202b;
       border: 1px solid #2b3a4a; border-radius: 999px; padding: 0.08rem 0.55rem;
     }
-    .run-meta { color: #8a929c; font-size: 0.8rem; }
+    .run-meta { color: #8a929c; font-size: 0.8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .run-skipped { color: #d9a441; font-size: 0.78rem; }
-    .run-actions { display: flex; gap: 0.6rem; margin-top: 0.35rem; }
-    .run-actions button { cursor: pointer; }
     #runsFooter { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-top: 0.5rem; }
-    #runsSortRow { display: flex; align-items: center; gap: 0.5rem; margin: 0; }
-    #runsSortRow[hidden] { display: none; }
-    #runsSortRow label { color: #8a929c; font-size: 0.8rem; display: flex; align-items: center; gap: 0.45rem; }
-    #runsSort { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 6px; padding: 0.25rem 0.45rem; font-size: 0.85rem; }
     #backToRuns { cursor: pointer; }
     #panel input[type="number"] {
       width: 5.5rem; background: #222a33; color: #d8dde4; border: 1px solid #3a4149;
@@ -709,16 +727,18 @@
         <h2>Bursts in this folder</h2>
         <p id="runsSummary" class="hint"></p>
         <p id="runsProgress" class="hint" hidden></p>
-        <div id="runsSortRow">
-          <label>Sort bursts
-            <select id="runsSort" title="Order the candidate bursts: by capture time, best alignment first (lowest mean align variation), or most frames first">
-              <option value="time" selected>Time</option>
-              <option value="align">Best alignment</option>
-              <option value="frames">Most frames</option>
-            </select>
-          </label>
+        <div id="runsTable" data-dir="asc" role="table" aria-label="Detected bursts (click a column header to sort)">
+          <div class="runs-head" role="row">
+            <span aria-hidden="true"></span>
+            <button type="button" class="rh-sort" data-runs-sort="burst" title="Sort by burst number — click again to reverse">burst</button>
+            <button type="button" class="rh-sort" data-runs-sort="frames" title="Sort by frame count — click again to reverse">frames</button>
+            <button type="button" class="rh-sort" data-runs-sort="avgAlign" title="Sort by mean align variation (lowest first) — click again to reverse">avg align</button>
+            <button type="button" class="rh-sort" data-runs-sort="maxAlign" title="Sort by max align variation (lowest first) — click again to reverse">max align</button>
+            <button type="button" class="rh-sort" data-runs-sort="time" title="Sort by capture start time (UTC) — click again to reverse">time</button>
+            <span aria-hidden="true"></span>
+          </div>
+          <div id="runsList"></div>
         </div>
-        <div id="runsList"></div>
         <div id="runsFooter">
           <button id="runsLoadAll" title="Ignore the detected runs and open every file in the folder as one burst">Load all frames as one burst</button>
           <button id="runsChooseFolder">Choose another folder…</button>

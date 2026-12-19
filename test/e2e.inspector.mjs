@@ -4058,7 +4058,7 @@ try {
     }, folderFiles);
     await page.waitForSelector('#runsPane:not([hidden])', { timeout: 120000 });
     // the pane shows at scan start now; wait for the streamed cards + done log
-    await page.waitForFunction(() => document.querySelectorAll('.run-card').length === 3, { timeout: 120000 });
+    await page.waitForFunction(() => document.querySelectorAll('.run-row').length === 3, { timeout: 120000 });
     await page.waitForFunction(() => window.__progMarks?.done != null, { timeout: 120000 });
     const progMarks = await page.evaluate(() => window.__progMarks);
     check('folder: runs pane and first burst show before the scan completes (progressive)',
@@ -4066,7 +4066,8 @@ try {
       && progMarks.pane < progMarks.firstCard && progMarks.firstCard < progMarks.done,
       JSON.stringify(progMarks));
     const runsInfo = await page.evaluate(() => ({
-      cards: [...document.querySelectorAll('.run-card')].map((c) => c.textContent),
+      cards: [...document.querySelectorAll('.run-row')].map((c) => c.textContent),
+      frames: [...document.querySelectorAll('.run-row [data-col="frames"]')].map((c) => c.textContent),
       summary: document.getElementById('runsSummary').textContent,
     }));
     check('folder: detection lists three candidate bursts', runsInfo.cards.length === 3,
@@ -4075,37 +4076,48 @@ try {
       /a_ref\.dng/.test(runsInfo.cards[0] ?? '') && /zz_clean1\.dng/.test(runsInfo.cards[2] ?? ''),
       JSON.stringify(runsInfo.cards));
     check('folder: the first burst spans 5 frames with the unrelated frame bridged',
-      /5 frames/.test(runsInfo.cards[0] ?? '') && /1 bridged/.test(runsInfo.cards[0] ?? '')
+      runsInfo.frames?.[0] === '5' && /1 bridged/.test(runsInfo.cards[0] ?? '')
       && /bb_unrelated\.dng/.test(runsInfo.cards[0] ?? ''), runsInfo.cards[0]);
     await page.waitForFunction(() => {
-      const imgs = [...document.querySelectorAll('.run-card img.run-thumb.loaded')];
+      const imgs = [...document.querySelectorAll('.run-row img.run-thumb.loaded')];
       return imgs.length === 3 && imgs.every((im) => im.complete && im.naturalWidth > 0);
     }, { timeout: 60000 });
     check('folder: burst cards show a loaded thumbnail each', true);
-    // sort by best alignment: the perfectly aligned last burst jumps first
-    await page.select('#runsSort', 'align');
+    // header-click sorting: avg align ascending puts the clean burst first
+    await page.click('[data-runs-sort="avgAlign"]');
     await page.waitForFunction(() =>
-      document.querySelector('.run-card')?.textContent.includes('zz_clean1.dng'),
+      document.querySelector('.run-row')?.textContent.includes('zz_clean1.dng'),
       { timeout: 10000 });
     const alignOrder = await page.evaluate(() =>
-      [...document.querySelectorAll('.run-card')].map((c) => c.textContent));
-    check('folder: sort by best alignment puts the clean burst first (titles stay chronological)',
-      /Burst 3/.test(alignOrder[0] ?? '') && /align 0\.00/.test(alignOrder[0] ?? ''),
+      [...document.querySelectorAll('.run-row')].map((c) => ({
+        title: c.querySelector('.run-title')?.textContent ?? '',
+        avg: c.querySelector('[data-col="avgAlign"]')?.textContent ?? '',
+      })));
+    check('folder: sort by avg align puts the clean burst first (titles stay chronological)',
+      /Burst 3/.test(alignOrder[0]?.title ?? '') && alignOrder[0]?.avg === '0.00',
       JSON.stringify(alignOrder));
-    // sort by frame count: the 5-frame first burst jumps first
-    await page.select('#runsSort', 'frames');
+    // frames header: first click is most-frames-first; re-click reverses
+    await page.click('[data-runs-sort="frames"]');
     await page.waitForFunction(() =>
-      document.querySelector('.run-card')?.textContent.includes('a_ref.dng'),
+      document.querySelector('.run-row')?.textContent.includes('a_ref.dng'),
       { timeout: 10000 });
     const framesOrder = await page.evaluate(() =>
-      [...document.querySelectorAll('.run-card')].map((c) => c.textContent));
-    check('folder: sort by most frames puts the longest burst first',
-      /Burst 1/.test(framesOrder[0] ?? '') && /5 frames/.test(framesOrder[0] ?? '')
-      && /Burst 2/.test(framesOrder[1] ?? '') && /Burst 3/.test(framesOrder[2] ?? ''),
+      [...document.querySelectorAll('.run-row')].map((c) => ({
+        title: c.querySelector('.run-title')?.textContent ?? '',
+        frames: c.querySelector('[data-col="frames"]')?.textContent ?? '',
+      })));
+    check('folder: sort by frames puts the longest burst first',
+      /Burst 1/.test(framesOrder[0]?.title ?? '') && framesOrder[0]?.frames === '5'
+      && /Burst 2/.test(framesOrder[1]?.title ?? '') && /Burst 3/.test(framesOrder[2]?.title ?? ''),
       JSON.stringify(framesOrder));
-    await page.select('#runsSort', 'time');
+    await page.click('[data-runs-sort="frames"]'); // reverse: fewest first
     await page.waitForFunction(() =>
-      document.querySelector('.run-card')?.textContent.includes('a_ref.dng'),
+      document.querySelector('.run-row [data-col="frames"]')?.textContent === '2',
+      { timeout: 10000 });
+    check('folder: clicking the active column reverses the sort', true);
+    await page.click('[data-runs-sort="time"]');
+    await page.waitForFunction(() =>
+      document.querySelector('.run-row')?.textContent.includes('a_ref.dng'),
       { timeout: 10000 });
     check('folder: sort by time restores chronological order', true);
     // minimum-frames slider: 3 hides both 2-frame bursts, 6 hides everything,
@@ -4117,26 +4129,26 @@ try {
       el.dispatchEvent(new Event('change', { bubbles: true }));
     }, v);
     await setMinFrames(3);
-    await page.waitForFunction(() => document.querySelectorAll('.run-card').length === 1, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelectorAll('.run-row').length === 1, { timeout: 10000 });
     const minInfo = await page.evaluate(() => ({
       summary: document.getElementById('runsSummary').textContent,
       label: document.getElementById('burstMinFramesVal').textContent,
-      first: document.querySelector('.run-card')?.textContent ?? '',
+      first: document.querySelector('.run-row')?.textContent ?? '',
     }));
     check('folder: minimum-frames slider filters shorter bursts live',
       /1 of 3 candidate bursts with at least 3 frames/.test(minInfo.summary)
       && minInfo.label === '3' && /Burst 1/.test(minInfo.first),
       JSON.stringify(minInfo));
     await setMinFrames(6);
-    await page.waitForFunction(() => document.querySelectorAll('.run-card').length === 0, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelectorAll('.run-row').length === 0, { timeout: 10000 });
     const noneInfo = await page.evaluate(() => document.getElementById('runsSummary').textContent);
     check('folder: minimum above every burst shows the empty-filter message',
       /No candidate bursts with at least 6 frames/.test(noneInfo), noneInfo);
     await setMinFrames(2);
-    await page.waitForFunction(() => document.querySelectorAll('.run-card').length === 3, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelectorAll('.run-row').length === 3, { timeout: 10000 });
     check('folder: lowering the minimum restores all bursts without rescanning', true);
     // hover preview: popup shows a larger image and cycles the burst's frames
-    await page.hover('.run-card img.run-thumb');
+    await page.hover('.run-row img.run-thumb');
     await page.waitForSelector('#runPreviewPop:not([hidden])', { timeout: 10000 });
     await page.waitForFunction(() => {
       const im = document.getElementById('runPreviewImg');
@@ -4144,7 +4156,7 @@ try {
     }, { timeout: 60000 });
     const popInfo = await page.evaluate(() => ({
       popW: document.getElementById('runPreviewPop').getBoundingClientRect().width,
-      thumbW: document.querySelector('.run-card img.run-thumb').getBoundingClientRect().width,
+      thumbW: document.querySelector('.run-row img.run-thumb').getBoundingClientRect().width,
       caption: document.getElementById('runPreviewCaption').textContent,
     }));
     check('folder: hover popup shows a larger image than the card thumbnail',
@@ -4179,7 +4191,7 @@ try {
       frozenCaption.length > 0 && frozenCaption === stillCaption,
       JSON.stringify({ frozenCaption, stillCaption }));
     // back over the small thumbnail: cycling resumes
-    await page.hover('.run-card img.run-thumb');
+    await page.hover('.run-row img.run-thumb');
     const resumedCaptions = await page.evaluate(async () => {
       const seen = [];
       const t0 = Date.now();
@@ -4196,7 +4208,7 @@ try {
     await page.waitForFunction(() => document.getElementById('runPreviewPop').hidden, { timeout: 10000 });
     check('folder: hover preview closes when the pointer leaves', true);
     // load the first run
-    await page.click('.run-card button');
+    await page.click('.run-row button');
     await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 120000 });
     await settle();
     const folderInsp = await page.evaluate(() => ({

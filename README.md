@@ -758,8 +758,10 @@ completes). Detected runs appear as cards
 ("Bursts in this folder" — each with a thumbnail from a representative frame's
 embedded preview, falling back to a developed half-size frame) with the frame
 range, time span, mean/max align variation
-and bridged frames, sortable by capture time, best alignment, or most frames
-first via the **Sort bursts** select (burst numbers always stay chronological).
+and bridged frames, listed as a table (mirroring the inspector's frame list,
+but larger) with frames / avg align / max align / time columns — click a
+column header to sort by it, click again to reverse (burst numbers always
+stay chronological).
 The **Minimum burst frames** slider (2–10, in the settings panel) hides bursts
 spanning fewer frames than the chosen minimum — a live filter over the
 detected runs, no rescan needed. Hovering a

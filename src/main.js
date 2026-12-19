@@ -46,8 +46,7 @@ const runsSummary = document.getElementById('runsSummary');
 const runsProgress = document.getElementById('runsProgress');
 const runsLoadAll = document.getElementById('runsLoadAll');
 const runsChooseFolder = document.getElementById('runsChooseFolder');
-const runsSort = document.getElementById('runsSort');
-const runsSortRow = document.getElementById('runsSortRow');
+const runsTable = document.getElementById('runsTable');
 const runPreviewPop = document.getElementById('runPreviewPop');
 const runPreviewImg = document.getElementById('runPreviewImg');
 const runPreviewCaption = document.getElementById('runPreviewCaption');
@@ -69,6 +68,29 @@ function burstMinFramesValue() {
 
 function updateBurstMinFramesLabel() {
   if (burstMinFramesVal) burstMinFramesVal.textContent = String(burstMinFramesValue());
+}
+
+// Bursts-table sort state (header clicks; persisted). dir: 1 ascending, -1
+// descending. Loaded lazily on first renderRuns (SETTINGS_KEY is defined
+// further down the module; the legacy select value migrates once).
+const RUNS_SORT_KEYS = ['burst', 'frames', 'avgAlign', 'maxAlign', 'time'];
+const RUNS_SORT_DEFAULT_DIR = { burst: 1, frames: -1, avgAlign: 1, maxAlign: 1, time: 1 };
+let runsTableSort = null;
+function ensureRunsTableSort() {
+  if (runsTableSort) return runsTableSort;
+  let loaded = null;
+  try {
+    const v = JSON.parse(localStorage.getItem('bpw.runsTableSort') ?? 'null');
+    if (v && RUNS_SORT_KEYS.includes(v.key) && (v.dir === 1 || v.dir === -1)) loaded = v;
+  } catch { /* fall through to legacy/default */ }
+  if (!loaded) {
+    try {
+      const legacy = { time: 'time', align: 'avgAlign', frames: 'frames' }[JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}').runsSort];
+      if (legacy) loaded = { key: legacy, dir: RUNS_SORT_DEFAULT_DIR[legacy] };
+    } catch { /* fall through to default */ }
+  }
+  runsTableSort = loaded ?? { key: 'time', dir: 1 };
+  return runsTableSort;
 }
 const inspectFirst = document.getElementById('inspectFirst');
 const autoDownload = document.getElementById('autoDownload');
@@ -896,7 +918,13 @@ function renderRuns() {
   const minFrames = burstMinFramesValue();
   const visible = folderRuns.map((run, k) => ({ run, k }))
     .filter(({ run }) => run.indices.length >= minFrames);
-  if (runsSortRow) runsSortRow.hidden = visible.length < 2;
+  // table header sort indicator follows the persisted sort state
+  const sort = ensureRunsTableSort();
+  if (runsTable) {
+    runsTable.dataset.dir = sort.dir > 0 ? 'asc' : 'desc';
+    runsTable.querySelectorAll('[data-runs-sort]').forEach((b) =>
+      b.classList.toggle('active', b.dataset.runsSort === sort.key));
+  }
   if (runsProgress) {
     runsProgress.hidden = !detectionInProgress;
     if (detectionInProgress && !runsProgress.textContent) {
@@ -914,29 +942,38 @@ function renderRuns() {
       : folderRuns.length
         ? `No candidate bursts with at least ${minFrames} frames among ${folderFiles.length} photos. Lower the Minimum burst frames slider, or load everything as one burst.`
         : `No burst-like runs found among ${folderFiles.length} photos. You can still load everything as one burst.`;
-  // Display order follows the sort select; `k` stays the canonical
+  // Display order follows the table header sort; `k` stays the canonical
   // (chronological) burst index used by titles, logs and activateRun.
-  const sortMode = runsSort?.value ?? 'time';
+  // Ties always fall back to chronological (start) order, either direction.
   const ordered = visible.sort((a, b) => {
-    if (sortMode === 'align') {
-      const am = a.run.meanAlign ?? Infinity, bm = b.run.meanAlign ?? Infinity;
-      if (am !== bm) return am - bm;
-    } else if (sortMode === 'frames') {
-      const d = b.run.indices.length - a.run.indices.length;
-      if (d) return d;
-      const at = a.run.startTimeMs, bt = b.run.startTimeMs;
-      if (at != null && bt != null && at !== bt) return at - bt;
-      if ((at == null) !== (bt == null)) return at == null ? 1 : -1;
+    let cmp = 0;
+    if (sort.key === 'frames') {
+      cmp = a.run.indices.length - b.run.indices.length;
+    } else if (sort.key === 'avgAlign' || sort.key === 'maxAlign') {
+      const am = (sort.key === 'avgAlign' ? a.run.meanAlign : a.run.maxAlign) ?? Infinity;
+      const bm = (sort.key === 'avgAlign' ? b.run.meanAlign : b.run.maxAlign) ?? Infinity;
+      cmp = am === bm ? 0 : am - bm;
+    } else if (sort.key === 'burst') {
+      cmp = a.k - b.k;
     } else {
       const at = a.run.startTimeMs, bt = b.run.startTimeMs;
-      if (at != null && bt != null && at !== bt) return at - bt;
-      if ((at == null) !== (bt == null)) return at == null ? 1 : -1;
+      if (at != null && bt != null) cmp = at - bt;
+      else if ((at == null) !== (bt == null)) cmp = at == null ? 1 : -1;
     }
+    if (cmp) return cmp * sort.dir;
     return a.run.start - b.run.start;
   });
+  const numCell = (text, col) => {
+    const d = document.createElement('div');
+    d.className = 'run-cell';
+    d.dataset.col = col;
+    d.textContent = text;
+    return d;
+  };
   for (const { run, k } of ordered) {
-    const card = document.createElement('div');
-    card.className = 'run-card' + (k === folderActiveRun ? ' active' : '');
+    const row = document.createElement('div');
+    row.className = 'run-row' + (k === folderActiveRun ? ' active' : '');
+    row.setAttribute('role', 'row');
     const thumb = document.createElement('img');
     thumb.className = 'run-thumb';
     thumb.alt = '';
@@ -946,15 +983,11 @@ function renderRuns() {
     thumb.addEventListener('mouseleave', () => { previewHoverThumb = false; updateRunPreviewVisibility(); });
     thumb.addEventListener('focus', () => { previewHoverThumb = true; openRunPreview(run, k, thumb); });
     thumb.addEventListener('blur', () => { previewHoverThumb = false; updateRunPreviewVisibility(); });
-    const body = document.createElement('div');
-    body.className = 'run-body';
+    const burstCell = document.createElement('div');
+    burstCell.className = 'run-burst';
     const title = document.createElement('div');
     title.className = 'run-title';
     title.append(`Burst ${k + 1}`);
-    const badge = document.createElement('span');
-    badge.className = 'run-badge';
-    badge.textContent = `${run.indices.length} frame${run.indices.length === 1 ? '' : 's'}`;
-    title.append(badge);
     if (run.excluded.length) {
       const b = document.createElement('span');
       b.className = 'run-badge';
@@ -965,26 +998,31 @@ function renderRuns() {
     meta.className = 'run-meta';
     const bits = [`${folderFiles[run.start].name} … ${folderFiles[run.end].name}`];
     if (run.timeSpanS != null) bits.push(`${run.timeSpanS.toFixed(1)} s`);
-    if (run.meanAlign != null) bits.push(`align ${run.meanAlign.toFixed(2)} (max ${run.maxAlign.toFixed(2)})`);
     meta.textContent = bits.join(' · ');
-    body.append(title, meta);
+    burstCell.append(title, meta);
     if (run.excluded.length) {
       const skipped = document.createElement('div');
       skipped.className = 'run-skipped';
       skipped.textContent = `Bridged across (loaded unchecked): ${run.excluded.map((i) => folderFiles[i].name).join(', ')}`;
-      body.append(skipped);
+      burstCell.append(skipped);
     }
-    const actions = document.createElement('div');
-    actions.className = 'run-actions';
+    const actionCell = document.createElement('div');
+    actionCell.className = 'run-action';
     const btn = document.createElement('button');
-    btn.className = 'primary';
+    btn.className = 'primary run-load';
     btn.textContent = 'Load in inspector';
     btn.disabled = detectionInProgress; // sealed runs are final, but loading waits for the scan
     btn.addEventListener('click', () => activateRun(k));
-    actions.append(btn);
-    body.append(actions);
-    card.append(thumb, body);
-    runsList.append(card);
+    actionCell.append(btn);
+    row.append(
+      thumb, burstCell,
+      numCell(String(run.indices.length), 'frames'),
+      numCell(run.meanAlign != null ? run.meanAlign.toFixed(2) : '—', 'avgAlign'),
+      numCell(run.maxAlign != null ? run.maxAlign.toFixed(2) : '—', 'maxAlign'),
+      numCell(run.startTimeMs != null ? new Date(run.startTimeMs).toISOString().slice(11, 19) : '—', 'time'),
+      actionCell,
+    );
+    runsList.append(row);
     fillRunThumbnail(thumb, run, thumbToken);
   }
 }
@@ -1187,7 +1225,19 @@ async function activateRun(k) {
 
 runsLoadAll.addEventListener('click', () => loadFiles(folderFiles));
 runsChooseFolder.addEventListener('click', () => { void pickFolder(); });
-runsSort?.addEventListener('change', () => { saveSettings(); renderRuns(); });
+// Bursts-table header sorting: click a column to sort by it (frames starts
+// descending — most frames first, as the old select did); clicking the
+// active column again reverses direction. Persisted across sessions.
+runsTable?.querySelector('.runs-head')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-runs-sort]');
+  if (!btn) return;
+  const sort = ensureRunsTableSort();
+  const key = btn.dataset.runsSort;
+  if (sort.key === key) sort.dir = -sort.dir;
+  else { sort.key = key; sort.dir = RUNS_SORT_DEFAULT_DIR[key] ?? 1; }
+  try { localStorage.setItem('bpw.runsTableSort', JSON.stringify(sort)); } catch { /* ignore */ }
+  renderRuns();
+});
 // The slider label follows the thumb live; the runs list re-filters on
 // release (change), and the value persists either way.
 burstMinFramesInput?.addEventListener('input', updateBurstMinFramesLabel);
@@ -2482,7 +2532,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'runsSort', 'burstMinFrames'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames'];
 
 function loadSettings() {
   let saved;

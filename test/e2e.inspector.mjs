@@ -620,6 +620,61 @@ try {
     maskCheck.afterHide === 'hide' && maskCheck.afterBlue === 'blue',
     JSON.stringify({ hide: maskCheck.afterHide, blue: maskCheck.afterBlue }));
 
+  // ---- subject mask dot crawl: the 'dots' menu option draws an animated
+  // dotted boundary along the mask edge (animation loop stops on switch-away)
+  const crawl = await page.evaluate(async () => {
+    const insp = window.__inspector;
+    const MW = 256, MH = 256;
+    const data = new Uint8Array(MW * MH);
+    for (let y = 0; y < MH; y++) {
+      for (let x = 0; x < MW; x++) if (x >= 77 && x < 179 && y >= 77 && y < 179) data[y * MW + x] = 1;
+    }
+    insp.applySubjectMask({ mask: data, width: MW, height: MH, bbox: { x0: 77 / 256, y0: 77 / 256, x1: 179 / 256, y1: 179 / 256 }, coverage: 0.16, score: 1 });
+    const sel = document.getElementById('inspMaskColor');
+    sel.value = 'dots';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    const stateDots = insp.state.maskColor;
+    // sample a ±3 device-px band around the top boundary row (the dots are
+    // ~3 CSS px wide; a single row can graze between disc centers)
+    const topBand = () => {
+      insp.drawOverlay();
+      const ov = insp.el.overlay, wrap = insp.el.imageWrap;
+      const rect = insp.fittedRect();
+      const dpr = ov.width / Math.max(1, wrap.clientWidth);
+      const y = Math.round((rect.y - wrap.scrollTop + (77 / 256) * rect.h) * dpr);
+      const x0 = Math.round((rect.x - wrap.scrollLeft + 0.28 * rect.w) * dpr);
+      const x1 = Math.round((rect.x - wrap.scrollLeft + 0.72 * rect.w) * dpr);
+      const ctx = ov.getContext('2d');
+      const px = [];
+      for (let dy = -3; dy <= 3; dy++) {
+        const d = ctx.getImageData(x0, y + dy, Math.max(1, x1 - x0), 1).data;
+        for (let i = 0; i < d.length; i += 4) px.push([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+      }
+      return px;
+    };
+    const dotsInBand = (px) => px.filter((p) =>
+      p[3] > 150 && ((p[0] > 235 && p[1] > 235 && p[2] > 235) || (p[0] < 35 && p[1] < 35 && p[2] < 35))).length;
+    const r1 = topBand();
+    const on1 = dotsInBand(r1);
+    await new Promise((r) => setTimeout(r, 350));
+    const r2 = topBand();
+    const on2 = dotsInBand(r2);
+    let changed = 0;
+    for (let i = 0; i < Math.min(r1.length, r2.length); i++) {
+      if (r1[i][0] !== r2[i][0] || r1[i][1] !== r2[i][1] || r1[i][2] !== r2[i][2]) changed++;
+    }
+    const rafRunning = insp._maskCrawlRaf != null;
+    sel.value = 'red';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 250));
+    return { stateDots, on1, on2, changed, rafRunning, rafAfter: insp._maskCrawlRaf, stateAfter: insp.state.maskColor };
+  });
+  check('subject mask dot crawl: dotted boundary animates along the mask edge',
+    crawl.stateDots === 'dots' && crawl.on1 > 3 && crawl.on2 > 3 && crawl.changed > 3 && crawl.rafRunning,
+    JSON.stringify(crawl));
+  check('subject mask dot crawl: switching color stops the crawl animation',
+    crawl.stateAfter === 'red' && crawl.rafAfter == null, JSON.stringify(crawl));
+
   // ---- designate a different frame as the reference ----
   // the "Make reference" button must be disabled while the reference itself is selected
   await page.evaluate(() => {

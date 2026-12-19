@@ -392,7 +392,9 @@ cached) and the ranking runs over patches inside the mask (≥50% coverage)
 — the mask tracks the subject wherever it sits in the frame; any failure
 falls back to the AF-box ranking. The same subject also anchors the
 *Best alignment* trial mode (its bbox becomes the trial crop). In the
-inspector the mask is drawn tinted over the image, and the diff/align
+inspector the mask is drawn tinted over the image (the mask color menu can
+instead hide the tint, or keep it and add an animated dotted *dot crawl* outline
+along the mask boundary), and the diff/align
 scores run inside it (instead of the subject box) whenever the mask is the
 most recently set subject: the auto-segmentation at load sets it first;
 dragging a box overrides it (box wins, crop-to-subject follows the box);

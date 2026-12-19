@@ -89,7 +89,8 @@ const MODE_KEEP_THUMBS = (m) => m === 'original' || m === 'reference' || m === '
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 
-// Subject-mask tint colors (toolbar "mask" menu; 'hide' is a state value, not a color)
+// Subject-mask tint colors (toolbar "mask" menu; 'hide' and 'dots' are state
+// values, not colors: no tint, and tint + animated dotted boundary outline)
 const MASK_TINTS = {
   white: [255, 255, 255], black: [0, 0, 0], red: [255, 64, 54], green: [46, 214, 100],
   blue: [64, 144, 255], cyan: [0, 204, 255], magenta: [255, 64, 214], yellow: [255, 214, 40],
@@ -342,12 +343,12 @@ export class InspectorUI {
           };
         } catch { return dflt; }
       })(),
-      // mask tint color (or 'hide'); visibility only — mask scoring unaffected.
+      // mask tint color (or 'hide'/'dots'); visibility only — mask scoring unaffected.
       // Migrates the old bpw.maskOverlay toggle ('0' → 'hide')
       maskColor: (() => {
         try {
           const saved = localStorage.getItem('bpw.maskColor');
-          if (saved && (saved === 'hide' || MASK_TINTS[saved])) return saved;
+          if (saved && (saved === 'hide' || saved === 'dots' || MASK_TINTS[saved])) return saved;
           return localStorage.getItem('bpw.maskOverlay') === '0' ? 'hide' : 'red';
         } catch { return 'red'; }
       })(),
@@ -385,6 +386,9 @@ export class InspectorUI {
     this._segPreviewToken = 0; // bumped to invalidate in-flight preview results
     this._segPreviewBusy = false; // the preview loop is running
     this._tintCache = new WeakMap(); // seg object -> {color, canvas} tint renders
+    this._maskOutlineCache = new WeakMap(); // seg object -> {path} mask boundary Path2D (dot crawl)
+    this._maskCrawlRaf = null; // rAF id of the dot-crawl animation loop (null when stopped)
+    this._maskCrawlLast = 0; // last crawl frame timestamp (throttled to ~30 fps)
     this._alphaCache = null; // cached subject-α grid for the band overlay
     this._refBackdropCache = null; // {key, bitmap} reference render for the transparency backdrop
     this._viewOverlayCache = null; // {key, canvas|null} view-overlay layer (null canvas = load failed)
@@ -963,7 +967,7 @@ export class InspectorUI {
     if (el.maskColor) el.maskColor.value = this.state.maskColor;
     el.maskColor?.addEventListener('change', () => {
       const c = el.maskColor.value;
-      this.state.maskColor = (MASK_TINTS[c] || c === 'hide') ? c : 'red';
+      this.state.maskColor = (MASK_TINTS[c] || c === 'hide' || c === 'dots') ? c : 'red';
       try { localStorage.setItem('bpw.maskColor', this.state.maskColor); } catch { /* ignore */ }
       this.drawOverlay();
     }, { signal });
@@ -1779,6 +1783,7 @@ export class InspectorUI {
     }
     if (this.el.canvas) this.el.canvas.style.visibility = '';
     window.removeEventListener('keydown', this.keyHandler); // legacy no-op, kept for safety
+    if (this._maskCrawlRaf != null) { cancelAnimationFrame(this._maskCrawlRaf); this._maskCrawlRaf = null; }
     this.aborted = true;
   }
 
@@ -2091,6 +2096,7 @@ export class InspectorUI {
     this.state.subjectSource = 'mask';
     this.state.roiTouched = true; // user edit: block late AF-area results
     this._tintCache.delete(seg);  // rebuild the overlay tint lazily (seg may have been mutated in place)
+    this._maskOutlineCache.delete(seg); // same for the dot-crawl boundary
     this._alphaCache = null;  // subject changed: rebuild the band α grid lazily
     // NOTE: no auto-refine on subject change — refinement runs manually
     // (Refinement panel tools + Refine selection button / Box click-seed).
@@ -4015,7 +4021,7 @@ export class InspectorUI {
   _tintCanvasFor(seg) {
     const data = seg?.mask ?? seg?.data;
     if (!seg || !data || !seg.width || !seg.height) return null;
-    const color = this.state.maskColor === 'hide' ? 'red' : this.state.maskColor;
+    const color = (this.state.maskColor === 'hide' || this.state.maskColor === 'dots') ? 'red' : this.state.maskColor;
     const hit = this._tintCache.get(seg);
     if (hit && hit.color === color) return hit.canvas;
     const [tr, tg, tb] = MASK_TINTS[color] ?? MASK_TINTS.red;
@@ -4037,6 +4043,92 @@ export class InspectorUI {
 
   _maskTintCanvas() {
     return this._tintCanvasFor(this.session.subjectMask);
+  }
+
+  /**
+   * Boundary path of a mask in mask-pixel coordinates: the pixel edges
+   * between filled and empty cells, as one Path2D (cached per mask object;
+   * invalidated alongside the tint cache when the mask mutates). The
+   * staircase follows the raster exactly, like the tint fill does.
+   */
+  _maskBoundaryPath(seg) {
+    const hit = this._maskOutlineCache.get(seg);
+    if (hit) return hit.path;
+    const data = seg?.mask ?? seg?.data;
+    const w = seg?.width, h = seg?.height;
+    let path = null;
+    if (data && w && h) {
+      path = new Path2D();
+      const on = (x, y) => (x < 0 || y < 0 || x >= w || y >= h) ? 0 : (data[y * w + x] ? 1 : 0);
+      const edge = (x0, y0, x1, y1) => { path.moveTo(x0, y0); path.lineTo(x1, y1); };
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (!on(x, y)) continue;
+          if (!on(x, y - 1)) edge(x, y, x + 1, y);
+          if (!on(x, y + 1)) edge(x, y + 1, x + 1, y + 1);
+          if (!on(x - 1, y)) edge(x, y, x, y + 1);
+          if (!on(x + 1, y)) edge(x + 1, y, x + 1, y + 1);
+        }
+      }
+    }
+    this._maskOutlineCache.set(seg, { path });
+    return path;
+  }
+
+  /**
+   * Animated dotted ("dot crawl" / marching-ants) outline of the subject
+   * mask: two dotted strokes (white under, black over, half-period offset)
+   * whose dash phase advances with time, so the dots appear to crawl along
+   * the boundary. Dot size/spacing are constant in CSS px at any zoom.
+   */
+  _drawMaskCrawl(ctx, seg, rect) {
+    const path = this._maskBoundaryPath(seg);
+    if (!path || !rect.w || !rect.h) return;
+    const sx = rect.w / seg.width, sy = rect.h / seg.height;
+    const minScale = Math.min(sx, sy);
+    const period = 11 / minScale; // ~11 CSS px between dots, in mask units
+    const phase = (performance.now() / 45) % period;
+    ctx.save();
+    ctx.translate(rect.x, rect.y);
+    ctx.scale(sx, sy);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.setLineDash([0.01, period]);
+    ctx.lineWidth = 3.2 / minScale;
+    try {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineDashOffset = -phase;
+      ctx.stroke(path);
+      ctx.strokeStyle = '#000000';
+      ctx.lineDashOffset = -phase + period / 2;
+      ctx.stroke(path);
+    } finally {
+      ctx.setLineDash([]);
+      ctx.lineDashOffset = 0;
+      ctx.restore();
+    }
+  }
+
+  /**
+   * Keep the dot-crawl animation loop running exactly while the 'dot crawl'
+   * mask option and a subject mask are both active (called from drawOverlay
+   * and from the loop itself). Throttled to ~30 fps; stops itself when the
+   * option flips away, the subject stops being a mask, or the view dies.
+   */
+  _syncMaskCrawlAnimation() {
+    if (this._maskCrawlRaf != null) return;
+    if (this.aborted || this.state.maskColor !== 'dots' || !this.subjectIsMask()) return;
+    const tick = () => {
+      this._maskCrawlRaf = null;
+      if (this.aborted || this.state.maskColor !== 'dots' || !this.subjectIsMask()) return;
+      const now = performance.now();
+      if (now - this._maskCrawlLast >= 33) {
+        this._maskCrawlLast = now;
+        this.drawOverlay(); // re-syncs the loop via drawOverlay; scheduling below dedupes
+      }
+      if (this._maskCrawlRaf == null) this._maskCrawlRaf = requestAnimationFrame(tick);
+    };
+    this._maskCrawlRaf = requestAnimationFrame(tick);
   }
 
   drawOverlay(liveRect = null, rectOverride = null) {
@@ -4077,6 +4169,14 @@ export class InspectorUI {
         ctx.restore();
       }
     }
+
+    // dot-crawl outline (mask color menu 'dot crawl'): animated dotted
+    // boundary over the tint fill; the rAF sync (also called by the loop)
+    // keeps it crawling only while the option + a subject mask are active
+    if (dispMaskSeg && this.state.maskColor === 'dots' && !liveRect) {
+      this._drawMaskCrawl(ctx, dispMaskSeg, rect);
+    }
+    this._syncMaskCrawlAnimation();
 
     // SlimSAM hover preview (SlimSAM tool only): the mask the next click
     // would apply, lighter than the applied tint + dashed bbox

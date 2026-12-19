@@ -336,7 +336,7 @@ let runPreviewState = null; // { run, k, pos, timer } while the hover preview is
 let previewHoverThumb = false;
 let previewHoverPop = false;
 let runPreviewCloseTimer = null; // grace period for thumb -> popup pointer travel
-const RUN_PREVIEW_CYCLE_MS = 1000;
+const RUN_PREVIEW_CYCLE_MS = 100; // 10 fps hover-preview slideshow
 const largeFrameCache = new WeakMap(); // File -> Promise<dataURL|null> (hover previews)
 let idleGpu = null; // GPUContext left over from burst detection, reused by the next inspection
 // The bbox-align trial's winner of the most recent inspection ("Best

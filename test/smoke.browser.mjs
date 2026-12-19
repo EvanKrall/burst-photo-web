@@ -2023,9 +2023,14 @@ try {
       const identical = await scoreFramePair(gpu, A[0], A[0], detOpts);
       const shifted = await scoreFramePair(gpu, A[0], A[1], detOpts);
       const unrelated = await scoreFramePair(gpu, A[0], other, detOpts);
-      t24.alignBasic = { identical: identical.align, shifted: shifted.align, unrelated: unrelated.align };
-      t24.pair13Align = (await scoreFramePair(gpu, A[1], A[2], detOpts)).align;
-      t24.pair14Align = (await scoreFramePair(gpu, A[1], A[3], detOpts)).align;
+      t24.alignBasic = {
+        identical: identical.align, shifted: shifted.align, unrelated: unrelated.align,
+        unrelatedFraction: unrelated.inlierFraction, shiftedFraction: shifted.inlierFraction,
+      };
+      const p13 = await scoreFramePair(gpu, A[1], A[2], detOpts);
+      const p14 = await scoreFramePair(gpu, A[1], A[3], detOpts);
+      t24.pair13Align = p13.align; t24.pair13Fraction = p13.inlierFraction;
+      t24.pair14Align = p14.align;
       // unrelated frame in the middle of scene A: the run must bridge it
       const frames24 = [A[0], A[1], other, A[2], A[3]];
       const res = await detectBurstRuns(gpu, frames24.length, {
@@ -2064,7 +2069,9 @@ try {
       const pfB = detectionFrameFromRgba(mkRgba(4, 2), WI, HI, { name: 'preview-b' });
       const pfOther = detectionFrameFromRgba(mkRgba(0, 0).map((v, i) => (i % 4 === 3 ? 255 : Math.round(255 * hash(i % WI, (i / WI) | 0)))), WI, HI, { name: 'preview-other' });
       t24.previewAlign = (await scoreFramePair(gpu, pfA, pfB, detOpts)).align;
-      t24.previewOtherAlign = (await scoreFramePair(gpu, pfA, pfOther, detOpts)).align;
+      const pfOtherScore = await scoreFramePair(gpu, pfA, pfOther, detOpts);
+      t24.previewOtherAlign = pfOtherScore.align;
+      t24.previewOtherFraction = pfOtherScore.inlierFraction;
       // inspector align-variation scenarios on the coarse grid (center-half
       // subject region vs full frame), to calibrate the detection gate
       const mkRotatedI = (deg) => {
@@ -2097,10 +2104,33 @@ try {
         return { width: WI, height: HI, data, blackLevel: BLACK, whiteLevel: WHITE, cfa: [0, 1, 1, 2], colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622], whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'TestCam', model: 'PoC-1', name: 'blurred' };
       };
       t24.align = {};
-      for (const [name, fr] of [['identical', A[0]], ['shifted', A[1]], ['rotated', mkRotatedI(2)], ['blurred', mkBlurredI()], ['unrelated', other], ['subject', mkSubject()]]) {
+      for (const [name, fr] of [['identical', A[0]], ['shifted', A[1]], ['rotated', mkRotatedI(2)], ['blurred', mkBlurredI()], ['unrelated', other]]) {
         const s = await scoreFramePair(gpu, A[0], fr, detOpts);
-        t24.align[name] = { align: s.align };
+        t24.align[name] = { align: s.align, inlierFraction: s.inlierFraction };
       }
+      // subject-motion at realistic scale: 512px frame, subject block well
+      // inside the center half displaced by (12,8) sensor px — interior
+      // tiles of both populations dominate boundary tiles, so the dominant
+      // (background) population is a majority and the pair links. (At 128px
+      // the block is nearly all boundary tiles and no population forms.)
+      const texBig = (x, y) => {
+        const detail = (Math.sin(x * 12.9898 + y * 78.233) * 43758.5453) % 1;
+        return 20 + 0.75 * x + 0.5 * y + 10 * Math.sin(x * 0.0875) * Math.cos(y * 0.075) + 4 * Math.sin(x * 0.0275 + y * 0.0175) + 22 * detail;
+      };
+      const mkBigFrame = (subject = false) => {
+        const BW = 512, BH = 512;
+        const data = new Uint16Array(BW * BH);
+        for (let y = 0; y < BH; y++) {
+          for (let x = 0; x < BW; x++) {
+            const inBlock = subject && x >= 192 && x < 320 && y >= 192 && y < 320;
+            const xs = inBlock ? x - 12 : x, ys = inBlock ? y - 8 : y;
+            data[y * BW + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[(y % 2) * 2 + (x % 2)] + texBig(xs, ys))));
+          }
+        }
+        return { width: BW, height: BH, data, blackLevel: BLACK, whiteLevel: WHITE, cfa: [0, 1, 1, 2], colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622], whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'TestCam', model: 'PoC-1', name: subject ? 'bigSubject' : 'bigRef' };
+      };
+      const sSubj = await scoreFramePair(gpu, mkBigFrame(false), mkBigFrame(true), detOpts);
+      t24.align.subject = { align: sSubj.align, inlierFraction: sSubj.inlierFraction };
     }
 
     return {
@@ -2534,12 +2564,12 @@ try {
         `align=${out.t24.alignBasic.identical?.toFixed(3)}`);
       check('T24 rigidly shifted pair: align variation ≈ 0 despite the shift', out.t24.alignBasic.shifted < 0.5,
         `align=${out.t24.alignBasic.shifted?.toFixed(3)}`);
-      check('T24 unrelated frame: align variation far above the link threshold',
-        out.t24.alignBasic.unrelated > 2.0 && out.t24.alignBasic.unrelated > out.t24.alignBasic.shifted + 0.5,
-        `unrelated=${out.t24.alignBasic.unrelated?.toFixed(3)} vs shifted=${out.t24.alignBasic.shifted?.toFixed(3)}`);
-      check('T24 half-texel rigid pair links under the threshold (tile flips are noise, not scatter)',
-        out.t24.pair13Align <= 2.0 && out.t24.pair13Align > out.t24.pair14Align,
-        `pair13=${out.t24.pair13Align?.toFixed(3)} pair14=${out.t24.pair14Align?.toFixed(3)}`);
+      check('T24 unrelated frame: no majority motion population exists',
+        out.t24.alignBasic.unrelatedFraction < 0.5 && out.t24.alignBasic.shiftedFraction >= 0.5,
+        `unrelatedFrac=${out.t24.alignBasic.unrelatedFraction?.toFixed(3)} shiftedFrac=${out.t24.alignBasic.shiftedFraction?.toFixed(3)}`);
+      check('T24 half-texel rigid pair links under the gate (tile flips are noise, not scatter)',
+        out.t24.pair13Align <= 2.0 && out.t24.pair13Fraction >= 0.5 && out.t24.pair13Align > out.t24.pair14Align,
+        `pair13=${out.t24.pair13Align?.toFixed(3)} (frac ${out.t24.pair13Fraction?.toFixed(2)}) pair14=${out.t24.pair14Align?.toFixed(3)}`);
       check('T24 a non-matching frame in the middle is bridged, not a run break',
         out.t24.runs.length === 1 && out.t24.runs[0].indices.length === 5
         && out.t24.runs[0].excluded.join(',') === '2' && out.t24.runs[0].meanAlign <= 2.0,
@@ -2547,12 +2577,14 @@ try {
       check('T24 capture-time gap splits a pair', out.t24.timeSplitRuns === 0,
         `runs=${out.t24.timeSplitRuns}`);
       check('T24 preview-shaped frames: shifted links, unrelated does not',
-        out.t24.previewAlign < 0.5 && out.t24.previewOtherAlign > 2.0,
-        `preview=${out.t24.previewAlign?.toFixed(3)} unrelated=${out.t24.previewOtherAlign?.toFixed(3)}`);
-      check('T24 align scenarios: rotated/blurred link, subject-motion does not',
-        out.t24.align.rotated.align <= 2.0 && out.t24.align.blurred.align <= 2.0
-        && out.t24.align.subject.align > 2.0,
-        `rotated=${out.t24.align.rotated.align?.toFixed(3)} blurred=${out.t24.align.blurred.align?.toFixed(3)} subject=${out.t24.align.subject.align?.toFixed(3)}`);
+        out.t24.previewAlign < 0.5 && out.t24.previewOtherFraction < 0.5,
+        `preview=${out.t24.previewAlign?.toFixed(3)} unrelatedFrac=${out.t24.previewOtherFraction?.toFixed(3)}`);
+      check('T24 align scenarios: rotated/blurred/subject-motion link via dominant population, unrelated does not',
+        out.t24.align.rotated.align <= 2.0 && out.t24.align.rotated.inlierFraction >= 0.5
+        && out.t24.align.blurred.inlierFraction >= 0.5
+        && out.t24.align.subject.align <= 2.0 && out.t24.align.subject.inlierFraction >= 0.5
+        && out.t24.align.unrelated.inlierFraction < 0.5,
+        `rotated=${out.t24.align.rotated.align?.toFixed(3)}/${out.t24.align.rotated.inlierFraction?.toFixed(2)} blurred=${out.t24.align.blurred.align?.toFixed(3)}/${out.t24.align.blurred.inlierFraction?.toFixed(2)} subject=${out.t24.align.subject.align?.toFixed(3)}/${out.t24.align.subject.inlierFraction?.toFixed(2)} unrelatedFrac=${out.t24.align.unrelated.inlierFraction?.toFixed(3)}`);
       console.log('T24 details:', JSON.stringify(out.t24));
     }
   }

@@ -5,10 +5,11 @@
 // with the same coarse-to-fine pyramid alignment the merges use, but only on
 // the COARSE levels (the pyramid base is the half-size debayer pooling, and at
 // most `levels` levels are aligned). The pair's alignment quality is the
-// inspector's "align" score — mean deviation of tile shifts from the region
-// median shift over the centered-half subject region — computed on that
-// coarse grid (see scoreFramePair). Rigid pairs score ~0 whatever their
-// overall shift; unrelated content scatters the matcher and scores high.
+// inspector's "align" score adapted to detection: variation within the
+// dominant motion population of the centered-half subject region (the
+// mask-equivalent — see dominantAlignVariation). A rigidly translating
+// subject or background scores ~0 whatever the overall shift; unrelated
+// content scatters the matcher so no majority population exists.
 //
 // Detection frames are small luma images, not full RAWs: each file's embedded
 // preview is decoded (rotated to display orientation) and reduced to luma at
@@ -40,7 +41,7 @@
 import { prepareFrame } from './planes.js';
 import { buildPyramid, alignTextureEx } from './align.js';
 import { deriveAlignmentSetup, blackMean, frameMosaic } from './setup.js';
-import { alignmentVariationInRoi } from '../viz.js';
+import { subjectShiftsInRoi, medoidShift } from '../viz.js';
 
 // The inspector's default subject area (centered half of the frame): the
 // region whose alignment variation the inspector's "align" score measures.
@@ -58,6 +59,9 @@ export const DETECT_DEFAULTS = {
   alignThreshold: 2.0, // align variation (detection level-0 px) at/below links;
                       // calibrated in smoke T24: rigid pairs ≤1.65 (half-texel
                       // phase flips at small scales), unrelated ≈4.8
+  alignGate: 1.5,      // texels from the median shift that still count as the
+                      // dominant (subject-or-background) motion population
+  minInlierFraction: 0.5, // that population must be at least half the region
   histMaxDistance: 0.85, // histogram distance above this rejects a pair
   histSkipDistance: 0.97, // ... and above this the GPU alignment is skipped
   minFrames: 2,        // shortest run (span length, bridged frames included)
@@ -319,20 +323,50 @@ export function runAlignmentStats(run) {
   return { mean, max: Math.max(...scores), count: scores.length };
 }
 
+/**
+ * Mask-equivalent adaptation of the inspector's align score for detection.
+ * The inspector measures variation within a subject mask, where a rigidly
+ * translating subject scores ~0 (its tiles share one shift). Detection has
+ * no mask, so instead: take the centered-half tile shifts (selected exactly
+ * as alignmentVariationInRoi selects them), find their medoid shift (an
+ * actual tile shift minimizing total deviation — the same robust center
+ * subjectMedoidShiftInRoi uses; a per-axis median point can fall between
+ * two populations where no tile lives), and score the variation within
+ * the DOMINANT motion population — tiles within `gate` level-0 px of the
+ * medoid (whichever of subject/background is in the majority defines the
+ * medoid, so either can be the population).
+ * Returns {align, inlierFraction, tiles}, or null when the region has <4
+ * tiles. A rigidly-moving subject still links (its population is rigid);
+ * unrelated content scatters and no majority population exists
+ * (inlierFraction ≪ 0.5). Pure.
+ */
+export function dominantAlignVariation(texels, gw, gh, tileSize, downscaleFactor, roi, frameW, frameH, padX, padY, gate = DETECT_DEFAULTS.alignGate) {
+  const tiles = subjectShiftsInRoi(texels, gw, gh, tileSize, downscaleFactor, roi, frameW, frameH, padX, padY);
+  if (tiles.length < 4) return null;
+  const center = medoidShift(tiles);
+  if (!center) return null;
+  let sum = 0, inliers = 0;
+  for (const [dx, dy] of tiles) {
+    const d = Math.hypot(dx - center.dx, dy - center.dy);
+    if (d <= gate) { sum += d; inliers++; }
+  }
+  // the medoid tile itself is always an inlier (distance 0)
+  return { align: sum / inliers, inlierFraction: inliers / tiles.length, tiles: tiles.length };
+}
+
 // ---- GPU pair scoring ------------------------------------------------------
 
 /**
- * Alignment-quality score of one frame pair: the inspector's "align" score
- * (alignmentVariationInRoi — mean deviation of tile shifts from the region
- * median shift, in level-0 px) computed on the COARSE pyramid alignment
- * (≤ `levels` levels on the half-size debayer base) over the centered-half
- * subject region (DETECT_SUBJECT_ROI, the inspector's default subject). A
- * rigid pair scores ~0 regardless of its overall shift; unrelated content
- * scatters the tile matcher and scores several texels (calibrated in smoke
- * T24: rigid/rotated/blurred ≈ 0, unrelated ≈ 4.8). Returns
- * {compatible, align, ms}; `align` is null when the grid is too small to
- * score. Frames with different geometry score compatible:false without any
- * GPU work.
+ * Alignment-quality score of one frame pair: the mask-equivalent align
+ * score (dominantAlignVariation — the inspector's alignmentVariationInRoi
+ * restricted to the dominant motion population of the centered-half
+ * subject region) computed on the COARSE pyramid alignment (≤ `levels`
+ * levels on the half-size debayer base). Within a rigidly translating
+ * subject (or background) the variation is ~0 whatever the overall shift;
+ * unrelated content scatters the tile matcher so no majority population
+ * exists. Returns {compatible, align, inlierFraction, ms}; `align` is null
+ * when the grid is too small to score. Frames with different geometry score
+ * compatible:false without any GPU work.
  *
  * All buffers are created and destroyed here; nothing is retained.
  */
@@ -345,7 +379,7 @@ export async function scoreFramePair(gpu, refFrame, compFrame, {
   const mosaic = frameMosaic(refFrame);
   if (refFrame.width !== compFrame.width || refFrame.height !== compFrame.height
     || frameMosaic(compFrame) !== mosaic) {
-    return { compatible: false, align: null, ms: 0 };
+    return { compatible: false, align: null, inlierFraction: null, ms: 0 };
   }
   const setup = deriveAlignmentSetup(refFrame.width, refFrame.height, tileSize, searchDistance, mosaic);
   const nLevels = Math.max(1, Math.min(levels, setup.nLevels));
@@ -373,13 +407,13 @@ export async function scoreFramePair(gpu, refFrame, compFrame, {
     alignmentBuf = alignment.buf;
 
     const texels = new Int32Array(await gpu.readBack(alignmentBuf, alignment.w * alignment.h * 8));
-    // The inspector's "align" score on the coarse grid (see the doc comment):
-    // mean deviation of tile shifts from the centered-half region's median
-    // shift, in detection level-0 px.
-    const align = alignmentVariationInRoi(texels, alignment.w, alignment.h,
+    // Dominant-population align variation on the coarse grid (see the doc
+    // comment): variation within the majority motion of the centered-half
+    // subject region, in detection level-0 px.
+    const dom = dominantAlignVariation(texels, alignment.w, alignment.h,
       tileSizeArray[0], downscaleFactorArray[0], DETECT_SUBJECT_ROI,
       refFrame.width, refFrame.height, padX, padY);
-    return { compatible: true, align, ms: performance.now() - t0 };
+    return { compatible: true, align: dom?.align ?? null, inlierFraction: dom?.inlierFraction ?? null, ms: performance.now() - t0 };
   } finally {
     alignmentBuf?.destroy();
     for (const p of planes) p.destroy();
@@ -402,6 +436,7 @@ export async function detectBurstRuns(gpu, count, {
   maxBridge = DETECT_DEFAULTS.maxBridge,
   maxGapSeconds = DETECT_DEFAULTS.maxGapSeconds,
   alignThreshold = DETECT_DEFAULTS.alignThreshold,
+  minInlierFraction = DETECT_DEFAULTS.minInlierFraction,
   histMaxDistance = DETECT_DEFAULTS.histMaxDistance,
   histSkipDistance = DETECT_DEFAULTS.histSkipDistance,
   minFrames = DETECT_DEFAULTS.minFrames,
@@ -459,7 +494,7 @@ export async function detectBurstRuns(gpu, count, {
       const histDistance = histogramDistance(histograms[i], histograms[k]);
       const rec = {
         i, j: k, timeGapS, histDistance,
-        align: null, reasons: [], ms: 0,
+        align: null, inlierFraction: null, reasons: [], ms: 0,
       };
       pairByKey.set(i * count + k, rec);
       if (!a || !b) {
@@ -472,9 +507,11 @@ export async function detectBurstRuns(gpu, count, {
         try {
           const score = await scoreFramePair(gpu, a, b, { tileSize, searchDistance, levels });
           rec.align = score.align;
+          rec.inlierFraction = score.inlierFraction;
           rec.ms = score.ms;
           if (!score.compatible) rec.reasons.push('geometry');
-          else if (!(score.align != null && score.align <= alignThreshold)) rec.reasons.push('alignment');
+          else if (!(score.align != null && score.align <= alignThreshold
+            && score.inlierFraction >= minInlierFraction)) rec.reasons.push('alignment');
           if (histDistance != null && histDistance > histMaxDistance) rec.reasons.push('histogram');
         } catch (err) {
           rec.reasons.push('error');

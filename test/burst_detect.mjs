@@ -9,7 +9,7 @@ import { readFile } from 'node:fs/promises';
 import {
   parseCaptureTime, maxAdjacentGapSeconds, lumaHistogram, histogramDistance,
   buildBurstRuns, nextPairToScore, runAlignmentStats, DETECT_DEFAULTS,
-  detectionFrameFromRgba, detectionFrameFromRaw,
+  detectionFrameFromRgba, detectionFrameFromRaw, dominantAlignVariation, DETECT_SUBJECT_ROI,
 } from '../src/burst/detect.js';
 import { rotateRgbaData, pickPreviewIndex, decodePreviewRgba } from '../src/raw.js';
 
@@ -241,6 +241,45 @@ check('the nearest linked frame wins (no needless bridging)',
   const nef = new Uint8Array(await readFile(new URL('./fixtures/nikon-he-synthetic.nef', import.meta.url)));
   check('decodePreviewRgba rejects the 64px synthetic preview (fallback decode)',
     (await decodePreviewRgba(nef)) === null);
+}
+
+// ---- dominant-population align variation (mask-equivalent) ----
+// 17x17 grid, tileSize 32 (half-tile 16 l0 px), downscale 2, no padding, frame
+// 544x544: the centered-half inner tiles are tx,ty in 5..10 (36 tiles).
+{
+  const GW = 17, GH = 17, FW = 544;
+  const mkTexels = (fill) => {
+    const t = new Int32Array(GW * GH * 2);
+    for (let ty = 0; ty < GH; ty++) for (let tx = 0; tx < GW; tx++) {
+      const [dx, dy] = fill(tx, ty);
+      t[(ty * GW + tx) * 2] = dx; t[(ty * GW + tx) * 2 + 1] = dy;
+    }
+    return t;
+  };
+  const dom = (texels) => dominantAlignVariation(texels, GW, GH, 32, 2, DETECT_SUBJECT_ROI, FW, FW, 0, 0);
+  const rigid = dom(mkTexels(() => [3, -2]));
+  check('dominant align: rigid field scores 0 with fraction 1',
+    rigid.align === 0 && rigid.inlierFraction === 1, JSON.stringify(rigid));
+  // two rigid populations: columns 5..8 at (2,1), columns 9..10 at (9,7) ->
+  // median (2,1), inliers 24/36
+  const twoPop = dom(mkTexels((tx) => (tx <= 8 ? [2, 1] : [9, 7])));
+  check('dominant align: rigidly-translated minority population does not penalize',
+    twoPop.align < 0.01 && twoPop.inlierFraction >= 0.6, JSON.stringify(twoPop));
+  // same populations swapped: the subject population is now the majority
+  const subjPop = dom(mkTexels((tx) => (tx <= 8 ? [9, 7] : [2, 1])));
+  check('dominant align: majority subject population scores ~0 too',
+    subjPop.align < 0.01 && subjPop.inlierFraction >= 0.6, JSON.stringify(subjPop));
+  // deterministic scatter over [-6,6]^2: no majority population
+  const scatter = dom(mkTexels((tx, ty) => [
+    ((tx * 73 + ty * 149) % 13) - 6,
+    ((tx * 31 + ty * 57) % 13) - 6,
+  ]));
+  check('dominant align: scattered field has no majority population',
+    scatter.inlierFraction < 0.5, JSON.stringify(scatter));
+  check('dominant align: degenerate 1x1 grid is unscoreable (null)',
+    dominantAlignVariation(new Int32Array([1, 2]), 1, 1, 32, 2, DETECT_SUBJECT_ROI, FW, FW, 0, 0) === null);
+  check('link defaults: align gate 1.5 texels, majority fraction 0.5',
+    DETECT_DEFAULTS.alignGate === 1.5 && DETECT_DEFAULTS.minInlierFraction === 0.5);
 }
 
 // ---- run stats ----

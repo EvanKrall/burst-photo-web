@@ -467,9 +467,16 @@ export function priorFactor(fx, fy, pin, pout, alpha, sigma) {
  *        weight, so smoothing stops at semantic/depth boundaries even inside
  *        one subject side}
 
- * returns {flows: Float32Array(2n, updated copy), changedTiles, sweepsRun}
+ * ASYNC: yields to the event loop between sweeps and whenever a sweep runs
+ * past ~12 ms (rAF in browsers, setTimeout elsewhere), so long relaxations
+ * never block input/painting for seconds at a time. Results are identical
+ * to the synchronous loop (same energies, same order) — only the pauses
+ * are new. The static per-candidate prior energies and per-tile neighbor
+ * weights (both sweep-invariant) are precomputed once up front.
+ *
+ * resolves to {flows: Float32Array(2n, updated copy), changedTiles, sweepsRun}
  */
-export function relaxRegion(opts) {
+export async function relaxRegion(opts) {
   const {
     w, h, regionList, candIndex, candDx, candDy, candCost, candStride,
     initFlows, alpha, predIn, predOut, priorScale,
@@ -483,14 +490,44 @@ export function relaxRegion(opts) {
     predChosen[2 * i] = src[2 * i]; predChosen[2 * i + 1] = src[2 * i + 1];
   }
   const s2 = 2 * sigma * sigma;
-  const tileOf = (i) => [i % w, (i / w) | 0];
-  let sweepsRun = 0;
+  const R = regionList.length;
 
-  const candidateEnergy = (t, tx, ty, fx, fy) => {
-    const pin = [predIn[2 * t], predIn[2 * t + 1]];
-    const pout = [predOut[2 * t], predOut[2 * t + 1]];
-    let e = priorScale[t] * priorFactor(fx, fy, pin, pout, alpha[t], sigma);
-    if (pairStrength > 0 && priorScale[t] > 0) {
+  // --- precompute sweep-invariant terms -----------------------------------
+  // candPrior[ord*stride+c]: priorScale[t] * priorFactor(candidate) — the
+  // prior depends only on the (static) candidate flow, not on the evolving
+  // field, so it is computed once instead of per sweep. Float64 storage
+  // keeps values bitwise identical to recomputing them each sweep.
+  const candPrior = new Float64Array(R * candStride);
+  // neighbor terms per region ordinal: flat (ni, weight, dpx, dpy) tuples
+  // via start offsets; weight = pairStrength * priorScale[t] * sameSide,
+  // dpx/dpy = predChosen[t] - predChosen[ni] (all static during relaxation).
+  const neighNi = [];
+  const neighW = [];
+  const neighDpx = [];
+  const neighDpy = [];
+  const neighStart = new Int32Array(R + 1);
+  for (let ord = 0; ord < R; ord++) {
+    const t = regionList[ord];
+    const ps = priorScale[t];
+    const row = candIndex[t];
+    if (row >= 0 && ps > 0) {
+      const a = Math.min(0.999, Math.max(0.001, alpha[t]));
+      const pinx = predIn[2 * t], piny = predIn[2 * t + 1];
+      const poutx = predOut[2 * t], pouty = predOut[2 * t + 1];
+      const base = row * candStride;
+      for (let c = 0; c < candStride; c++) {
+        const fx = candDx[base + c], fy = candDy[base + c];
+        // priorFactor() inlined (identical operations)
+        const din = (fx - pinx) ** 2 + (fy - piny) ** 2;
+        const dout = (fx - poutx) ** 2 + (fy - pouty) ** 2;
+        const m = Math.min(din, dout);
+        const e = a * Math.exp(-(din - m) / s2) + (1 - a) * Math.exp(-(dout - m) / s2);
+        const deff2 = m - s2 * Math.log(Math.max(e, 1e-300));
+        candPrior[ord * candStride + c] = ps * (1 - Math.exp(-deff2 / s2));
+      }
+    }
+    if (pairStrength > 0 && ps > 0) {
+      const tx = t % w, ty = (t / w) | 0;
       const at = alpha[t];
       for (const [nx, ny] of [[tx - 1, ty], [tx + 1, ty], [tx, ty - 1], [tx, ty + 1]]) {
         if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
@@ -504,30 +541,53 @@ export function relaxRegion(opts) {
         }
         const same = (at * alpha[ni] + (1 - at) * (1 - alpha[ni])) * ew;
         if (same < 0.01) continue;
-        const ddx = (fx - flows[2 * ni]) - (predChosen[2 * t] - predChosen[2 * ni]);
-        const ddy = (fy - flows[2 * ni + 1]) - (predChosen[2 * t + 1] - predChosen[2 * ni + 1]);
-        e += pairStrength * priorScale[t] * same * (1 - Math.exp(-(ddx * ddx + ddy * ddy) / s2));
+        neighNi.push(ni);
+        neighW.push(pairStrength * ps * same);
+        neighDpx.push(predChosen[2 * t] - predChosen[2 * ni]);
+        neighDpy.push(predChosen[2 * t + 1] - predChosen[2 * ni + 1]);
       }
     }
-    return e;
-  };
+    neighStart[ord + 1] = neighNi.length;
+  }
+
+  const yieldNow = () => new Promise((res) => {
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => res());
+    else setTimeout(res, 0);
+  });
+  let sweepsRun = 0;
 
   for (let sweep = 0; sweep < sweeps; sweep++) {
     sweepsRun++;
     let changed = 0;
-    for (const t of regionList) {
+    let chunkStart = performance.now();
+    for (let ord = 0; ord < R; ord++) {
+      const t = regionList[ord];
       const row = candIndex[t];
       if (row < 0) continue;
-      const [tx, ty] = tileOf(t);
+      if ((ord & 127) === 0 && performance.now() - chunkStart > 12) {
+        await yieldNow();
+        chunkStart = performance.now();
+      }
       const curx = Math.round(flows[2 * t]), cury = Math.round(flows[2 * t + 1]);
       let bestE = Infinity, bestFx = null, bestFy = null;
       let curE = Infinity;
       const base = row * candStride;
+      const n0 = neighStart[ord], n1 = neighStart[ord + 1];
       for (let c = 0; c < candStride; c++) {
         const data = candCost[base + c];
         if (!Number.isFinite(data)) continue;
         const fx = candDx[base + c], fy = candDy[base + c];
-        const e = data + candidateEnergy(t, tx, ty, fx, fy);
+        let e = data + candPrior[ord * candStride + c];
+        for (let k = n0; k < n1; k++) {
+          const ni = neighNi[k];
+          const ddx = (fx - flows[2 * ni]) - neighDpx[k];
+          const ddy = (fy - flows[2 * ni + 1]) - neighDpy[k];
+          const d2 = ddx * ddx + ddy * ddy;
+          // exact shortcuts: d2==0 → term 0; d2/s2 ≥ 40 → exp underflows
+          // below float64 resolution at 1.0, so (1 - exp) is exactly 1
+          if (d2 > 40 * s2) e += neighW[k];
+          else if (d2 !== 0) e += neighW[k] * (1 - Math.exp(-d2 / s2));
+        }
         if (fx === curx && fy === cury) curE = e;
         if (e < bestE - 1e-12) { bestE = e; bestFx = fx; bestFy = fy; }
       }
@@ -541,6 +601,7 @@ export function relaxRegion(opts) {
     }
     onSweep?.(sweep, changed);
     if (!changed) break;
+    if (sweep + 1 < sweeps) await yieldNow();
   }
   let changedTiles = 0;
   for (const t of regionList) {

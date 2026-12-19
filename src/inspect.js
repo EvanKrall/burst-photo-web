@@ -1217,12 +1217,12 @@ export class InspectionSession {
         const src = alpha[i] >= 0.5 ? predIn : predOut;
         initPred[2 * i] = src[2 * i]; initPred[2 * i + 1] = src[2 * i + 1];
       }
-      const pass1 = relaxRegion({ ...relaxOpts, initFlows: initPred, predIn, sweeps: 2 });
+      const pass1 = await relaxRegion({ ...relaxOpts, initFlows: initPred, predIn, sweeps: 2 });
       if (!cancelled()) {
         const model2 = fitMotionModel(pass1.flows, w, h, coreIn, { seedModel });
         if (model2) predIn = evalAll(model2);
       }
-      const pass2 = relaxRegion({
+      const pass2 = await relaxRegion({
         ...relaxOpts, initFlows: pass1.flows, predIn, sweeps: 8,
         onSweep: (sweep, changed) => onProgress?.({ phase: 'relax', processed: regionList.length, updated: changed }),
       });

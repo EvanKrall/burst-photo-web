@@ -672,7 +672,7 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
   check('seg prior: bounded saturation', priorFactor(10, 0, pin, pout, 0.95, 1) <= 1);
 
   // ICM relaxation over explicit candidate sets
-  const relaxCase = ({ w, h, alphaV, pinV, poutV, costs, init, scale }) => {
+  const relaxCase = async ({ w, h, alphaV, pinV, poutV, costs, init, scale }) => {
     const n = w * h;
     const candDx = new Int16Array(n * 2), candDy = new Int16Array(n * 2), candCost = new Float32Array(n * 2);
     const candIndex = new Int32Array(n);
@@ -681,7 +681,7 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
       candDx[2 * t] = 0; candDy[2 * t] = 0; candCost[2 * t] = costs[t][0];
       candDx[2 * t + 1] = 2; candDy[2 * t + 1] = 1; candCost[2 * t + 1] = costs[t][1];
     }
-    return relaxRegion({
+    return await relaxRegion({
       w, h, regionList: [...Array(n).keys()], candIndex, candDx, candDy, candCost, candStride: 2,
       initFlows: Float32Array.from(init),
       alpha: new Float32Array(n).fill(alphaV),
@@ -696,19 +696,19 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
     const costs = Array.from({ length: 9 }, () => [10, 8]);
     costs[4] = [10, 10.4];
     const init = new Float32Array(18);
-    const r = relaxCase({ w: 3, h: 3, alphaV: 0.95, pinV: [2, 1], poutV: [0, 0], costs, init, scale: SEG_PRIOR_CAP_FRAC * 10 });
+    const r = await relaxCase({ w: 3, h: 3, alphaV: 0.95, pinV: [2, 1], poutV: [0, 0], costs, init, scale: SEG_PRIOR_CAP_FRAC * 10 });
     check('seg relax: prior flips the ambiguous center tile to the segment mode',
       r.flows[8] === 2 && r.flows[9] === 1, `center=(${r.flows[8]},${r.flows[9]}) changed=${r.changedTiles}`);
   }
   // strong data beats the capped prior: a bumpy-but-true flow survives
   {
-    const r = relaxCase({ w: 1, h: 1, alphaV: 0.95, pinV: [2, 1], poutV: [0, 0], costs: [[10, 13]], init: Float32Array.from([0, 0]), scale: SEG_PRIOR_CAP_FRAC * 10 });
+    const r = await relaxCase({ w: 1, h: 1, alphaV: 0.95, pinV: [2, 1], poutV: [0, 0], costs: [[10, 13]], init: Float32Array.from([0, 0]), scale: SEG_PRIOR_CAP_FRAC * 10 });
     check('seg relax: data margin beyond the cap keeps the discontinuous flow',
       r.flows[0] === 0 && r.flows[1] === 0, `flow=(${r.flows[0]},${r.flows[1]})`);
   }
   // tie at the boundary (equal wells, equal data) keeps the current flow
   {
-    const r = relaxCase({ w: 1, h: 1, alphaV: 0.5, pinV: [2, 1], poutV: [0, 0], costs: [[10, 10]], init: Float32Array.from([0, 0]), scale: SEG_PRIOR_CAP_FRAC * 10 });
+    const r = await relaxCase({ w: 1, h: 1, alphaV: 0.5, pinV: [2, 1], poutV: [0, 0], costs: [[10, 10]], init: Float32Array.from([0, 0]), scale: SEG_PRIOR_CAP_FRAC * 10 });
     check('seg relax: exact tie keeps the current flow', r.flows[0] === 0 && r.changedTiles === 0);
   }
 }
@@ -759,12 +759,12 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
 // the unary wells are exactly neutral, so only the pairwise term can flip
 // the ambiguous tile — and a zero edge weight between the tiles blocks it.
 {
-  const mkCase = (pairWeights) => {
+  const mkCase = async (pairWeights) => {
     const n = 2;
     const candDx = new Int16Array([0, 2, 0, 2]), candDy = new Int16Array([0, 1, 0, 1]);
     const candCost = new Float32Array([10, 7, 10, 10.4]); // tile0 firm for (2,1); tile1 data slightly prefers the wrong (0,0)
     const pin = new Float32Array([2, 1, 2, 1]), pout = new Float32Array(4);
-    return relaxRegion({
+    return await relaxRegion({
       w: 2, h: 1, regionList: [0, 1], candIndex: new Int32Array([0, 1]),
       candDx, candDy, candCost, candStride: 2,
       initFlows: Float32Array.from([2, 1, 0, 0]),
@@ -774,10 +774,10 @@ const hBlurTex = boxBlur(sharpTex, LW, LH, { horizontal: true });
       ...(pairWeights ? { pairWeights } : {}),
     });
   };
-  const coupled = mkCase({ hW: Float32Array.from([1]), vW: new Float32Array(0) });
+  const coupled = await mkCase({ hW: Float32Array.from([1]), vW: new Float32Array(0) });
   check('edge relax: same-side weight lets the pairwise term flip the ambiguous tile',
     coupled.flows[2] === 2 && coupled.flows[3] === 1, `tile1=(${coupled.flows[2]},${coupled.flows[3]})`);
-  const cut = mkCase({ hW: Float32Array.from([0]), vW: new Float32Array(0) });
+  const cut = await mkCase({ hW: Float32Array.from([0]), vW: new Float32Array(0) });
   check('edge relax: zero same-side weight (boundary) blocks the flip',
     cut.flows[2] === 0 && cut.flows[3] === 0, `tile1=(${cut.flows[2]},${cut.flows[3]})`);
 }

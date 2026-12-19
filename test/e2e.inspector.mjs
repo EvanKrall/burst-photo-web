@@ -3706,6 +3706,18 @@ try {
       'zz_clean2.dng': await enc(mkPixels(), latestOptions),
     };
     await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
+    // Progressive-display landmarks: when the runs pane first shows, when
+    // its first card appears, and when the completion log line lands.
+    await page.evaluate(() => {
+      window.__progMarks = {};
+      const mark = (name) => { if (window.__progMarks[name] == null) window.__progMarks[name] = performance.now(); };
+      const pane = document.getElementById('runsPane');
+      new MutationObserver(() => { if (!pane.hidden) mark('pane'); }).observe(pane, { attributes: true, attributeFilter: ['hidden'] });
+      const list = document.getElementById('runsList');
+      new MutationObserver(() => { if (list.children.length) mark('firstCard'); }).observe(list, { childList: true });
+      const logEl = document.getElementById('log');
+      new MutationObserver(() => { if (logEl.textContent.includes('Burst detection:')) mark('done'); }).observe(logEl, { childList: true, characterData: true, subtree: true });
+    });
     await page.evaluate((files) => {
       document.getElementById('autoDownload').checked = false;
       const toBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -3720,6 +3732,14 @@ try {
       input.dispatchEvent(new Event('change', { bubbles: true }));
     }, folderFiles);
     await page.waitForSelector('#runsPane:not([hidden])', { timeout: 120000 });
+    // the pane shows at scan start now; wait for the streamed cards + done log
+    await page.waitForFunction(() => document.querySelectorAll('.run-card').length === 3, { timeout: 120000 });
+    await page.waitForFunction(() => window.__progMarks?.done != null, { timeout: 120000 });
+    const progMarks = await page.evaluate(() => window.__progMarks);
+    check('folder: runs pane and first burst show before the scan completes (progressive)',
+      progMarks.pane != null && progMarks.firstCard != null
+      && progMarks.pane < progMarks.firstCard && progMarks.firstCard < progMarks.done,
+      JSON.stringify(progMarks));
     const runsInfo = await page.evaluate(() => ({
       cards: [...document.querySelectorAll('.run-card')].map((c) => c.textContent),
       summary: document.getElementById('runsSummary').textContent,
@@ -3865,6 +3885,42 @@ try {
     await page.click('#backToRuns');
     await page.waitForSelector('#runsPane:not([hidden])', { timeout: 10000 });
     check('folder: the inspector toolbar returns to the burst list', true);
+    // Folder picking via showDirectoryPicker (stubbed handle): the runs
+    // pane's Choose-another-folder button walks the picked directory,
+    // detects the single burst in it, and auto-loads it.
+    const pickedSubset = {
+      'a_ref.dng': folderFiles['a_ref.dng'],
+      'b_shifted.dng': folderFiles['b_shifted.dng'],
+      'bb_unrelated.dng': folderFiles['bb_unrelated.dng'],
+      'c_identical.dng': folderFiles['c_identical.dng'],
+      'd_subject.dng': folderFiles['d_subject.dng'],
+    };
+    await page.evaluate((files) => {
+      const toBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const entries = Object.entries(files).map(([name, b64]) => {
+        const f = new File([toBytes(b64)], name, { type: 'image/x-adobe-dng' });
+        return { kind: 'file', getFile: async () => f };
+      });
+      window.showDirectoryPicker = async () => ({
+        name: 'picked-folder',
+        kind: 'directory',
+        values: async function* () { yield* entries; },
+      });
+      // the inspector load clears the log, so observe the folder line live
+      window.__pickedFolderSeen = false;
+      const logEl = document.getElementById('log');
+      new MutationObserver(() => {
+        if (logEl.textContent.includes('from picked-folder')) window.__pickedFolderSeen = true;
+      }).observe(logEl, { childList: true, characterData: true, subtree: true });
+    }, pickedSubset);
+    await page.click('#runsChooseFolder');
+    await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 120000 });
+    const pickedInfo = await page.evaluate(() => ({
+      seen: window.__pickedFolderSeen,
+      rows: document.querySelectorAll('.insp-row').length,
+    }));
+    check('folder: showDirectoryPicker pick walks the directory and auto-loads its one burst',
+      pickedInfo.seen && pickedInfo.rows === 5, JSON.stringify(pickedInfo));
   }
 
   check('no page errors during e2e run', pageErrors.length === 0,

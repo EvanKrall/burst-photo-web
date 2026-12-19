@@ -743,7 +743,10 @@ Runs are grouped greedily. When frame N does not align to N+1 (a blurry shot, a
 hand in front of the lens), the detector still tries N+2, N+3 (up to three
 positions ahead): if one aligns, the run continues and the frames in between are
 carried along marked **excluded** — they load into the inspector unchecked,
-where they can be reviewed and re-enabled. Detected runs appear as cards
+where they can be reviewed and re-enabled. The runs pane opens as soon as the
+scan starts and bursts appear in it as each one is finished — no waiting for
+the whole folder to be processed (cards become loadable once the scan
+completes). Detected runs appear as cards
 ("Bursts in this folder" — each with a thumbnail from a representative frame's
 embedded preview, falling back to a developed half-size frame) with the frame
 range, time span, mean/max align variation

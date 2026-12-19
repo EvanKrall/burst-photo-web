@@ -321,6 +321,52 @@ export function nextPairToScore({ n, maxBridge = 3, known, currentJ = n - 1 }) {
   return null;
 }
 
+/**
+ * Replay the greedy grouping from anchor `from` over the links decided so
+ * far, emitting only the runs that are SEALED: every pair that could still
+ * extend them (up to maxBridge ahead of their last frame) has been decided
+ * within `currentJ`, so no future frame or pair can change them. Returns
+ * the newly sealed runs plus `next`, the first anchor not yet sealed past
+ * (pass it back as `from` on the next call). Sealed runs are always a
+ * prefix of what buildBurstRuns returns over the final link matrix — this
+ * is what lets the UI show bursts as the scan reaches them instead of
+ * waiting for the last frame. Pure; unit-tested in test/burst_detect.mjs.
+ */
+export function sealedBurstRuns({ n, maxBridge = 3, minFrames = 2, known, currentJ = n - 1, from = 0 }) {
+  const runs = [];
+  let i = from;
+  while (i < n) {
+    const indices = [i];
+    const excluded = [];
+    const links = [];
+    let cur = i;
+    let decided = true;
+    for (;;) {
+      let next = -1;
+      for (let g = 1; g <= maxBridge && cur + g < n; g++) {
+        const j = cur + g;
+        if (j > currentJ) { decided = false; break; }
+        const v = known(cur, j);
+        if (v === undefined) { decided = false; break; }
+        if (v) { next = j; break; }
+      }
+      if (!decided || next < 0) break;
+      for (let k = cur + 1; k < next; k++) { excluded.push(k); indices.push(k); }
+      indices.push(next);
+      links.push({ from: cur, to: next });
+      cur = next;
+    }
+    if (!decided) break; // a future frame/pair could still extend this run
+    if (links.length && indices.length >= minFrames) {
+      runs.push({ start: i, end: cur, indices, excluded, links });
+      i = cur + 1;
+    } else {
+      i += 1;
+    }
+  }
+  return { runs, next: i };
+}
+
 /** Mean/max align variation of a run's accepted links (null when it has none). */
 export function runAlignmentStats(run) {
   const scores = (run?.pairs ?? []).map((p) => p?.align).filter((v) => Number.isFinite(v));
@@ -450,9 +496,12 @@ export async function scoreFramePair(gpu, refFrame, compFrame, {
  * window plus the decode prefetch. Frames that fail to decode are skipped
  * (they can still be bridged over: the window is indexed, not compacted).
  *
- * onProgress({phase: 'decode'|'align'|'error', ...}) reports per-frame work.
- * Returns {runs, times, histograms, errors}, where each run carries its pair
- * records (`pairs`), the time span and the bridged/excluded frame indices.
+ * onProgress({phase: 'decode'|'align'|'error'|'run', ...}) reports per-frame
+ * work; a 'run' event fires the moment a run is sealed (see
+ * sealedBurstRuns), so callers can display bursts progressively while the
+ * scan is still running. Returns {runs, times, histograms, errors}, where
+ * each run carries its pair records (`pairs`), the time span and the
+ * bridged/excluded frame indices.
  */
 export async function detectBurstRuns(gpu, count, {
   decode,
@@ -481,6 +530,30 @@ export async function detectBurstRuns(gpu, count, {
     pending.set(i, Promise.resolve().then(() => decode(i)));
   };
 
+  const knownLink = (i, k) => {
+    const rec = pairByKey.get(i * count + k);
+    return rec ? rec.reasons.length === 0 : undefined;
+  };
+  const decorateRun = (run) => {
+    run.pairs = run.links.map(({ from, to }) => pairByKey.get(from * count + to));
+    const t0 = times[run.start], t1 = times[run.end];
+    run.timeSpanS = t0 != null && t1 != null ? Math.abs(t1 - t0) / 1000 : null;
+    run.startTimeMs = t0 ?? null;
+    return run;
+  };
+  // Progressive display: emit each run as soon as the lazy pairing loop has
+  // decided everything that could extend it (see sealedBurstRuns), so the
+  // caller can show bursts while later frames are still being scanned. The
+  // emitted runs are a prefix of the final buildBurstRuns result below.
+  let sealFrom = 0;
+  const emitSealedRuns = (currentJ) => {
+    const { runs: newly, next } = sealedBurstRuns({
+      n: count, maxBridge, minFrames, known: knownLink, currentJ, from: sealFrom,
+    });
+    sealFrom = next;
+    for (const run of newly) onProgress?.({ phase: 'run', run: decorateRun(run) });
+  };
+
   for (let j = 0; j < count; j++) {
     for (let k = j; k < Math.min(count, j + prefetch); k++) prefetchOne(k);
     if (!window.has(j) && pending.has(j)) {
@@ -504,10 +577,6 @@ export async function detectBurstRuns(gpu, count, {
     // wider gaps are aligned only when the nearest one failed. Retroactive
     // queries (a run closed, so a new one starts behind the scan) are still
     // inside the window and are scored the same way.
-    const knownLink = (i, k) => {
-      const rec = pairByKey.get(i * count + k);
-      return rec ? rec.reasons.length === 0 : undefined;
-    };
     for (;;) {
       const q = nextPairToScore({ n: count, maxBridge, known: knownLink, currentJ: j });
       if (!q) break;
@@ -544,6 +613,7 @@ export async function detectBurstRuns(gpu, count, {
       }
       onProgress?.({ phase: 'align', frame: j + 1, total: count, pair: [i, k], ms: rec.ms });
     }
+    emitSealedRuns(j);
 
     // release frames no later pair can reach
     const oldest = j - maxBridge;
@@ -557,10 +627,6 @@ export async function detectBurstRuns(gpu, count, {
       return !!rec && rec.reasons.length === 0;
     },
   });
-  for (const run of runs) {
-    run.pairs = run.links.map(({ from, to }) => pairByKey.get(from * count + to));
-    const t0 = times[run.start], t1 = times[run.end];
-    run.timeSpanS = t0 != null && t1 != null ? Math.abs(t1 - t0) / 1000 : null;
-  }
+  for (const run of runs) decorateRun(run);
   return { runs, times, histograms, errors, pairCount: pairByKey.size };
 }

@@ -13,7 +13,7 @@ import { planForAlgorithm, makePlan, mergeBurst } from './burst/orchestrator.js'
 import { detectBurstRuns, runAlignmentStats, detectionFrameFromRgba, detectionFrameFromRaw, parseCaptureTime } from './burst/detect.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
-import { decodeRaw, disposeFlashrawWorkers, cropBayerFrame, developBayer, fetchPreviewBytes, decodePreviewRgba } from './raw.js';
+import { decodeRaw, disposeFlashrawWorkers, cropBayerFrame, developBayer, decodePreviewRgba } from './raw.js';
 import { downsampleRGBA } from './viz.js';
 import { segmentSubject } from './segment.js';
 import { edgeMapForFrame } from './edge_prior.js';
@@ -43,6 +43,7 @@ const folderPick = document.getElementById('folderPick');
 const runsPane = document.getElementById('runsPane');
 const runsList = document.getElementById('runsList');
 const runsSummary = document.getElementById('runsSummary');
+const runsProgress = document.getElementById('runsProgress');
 const runsLoadAll = document.getElementById('runsLoadAll');
 const runsChooseFolder = document.getElementById('runsChooseFolder');
 const runsSort = document.getElementById('runsSort');
@@ -348,7 +349,8 @@ let loadedRefAnalysis = null; // analyzeReferenceSharpness(loadedFrames) for the
 let folderFiles = []; // RAW files of the last dropped folder (burst detection source)
 let folderRuns = []; // detected candidate runs, each with its files/pairs attached
 let folderActiveRun = -1; // run currently loaded in the inspector
-let runThumbUrls = []; // blob URLs of the current cards' thumbnails (revoked on re-render)
+let detectionInProgress = false; // a folder scan is running: folderRuns fills in as bursts seal
+let detectionScanned = 0; // frames read so far by the running scan (runs summary counts)
 let runThumbToken = 0; // bumped per renderRuns: stale async thumbnail fills check it
 let runPreviewState = null; // { run, k, pos, timer } while the hover preview is open
 let previewHoverThumb = false;
@@ -462,7 +464,7 @@ async function pickFolder() {
         }
       };
       await walk(dir, dir.name);
-      if (files.length) await loadFiles(files, { folder: true });
+      if (files.length) await loadFiles(files, { folder: true, folderName: dir.name });
     } catch (err) {
       if (err?.name !== 'AbortError') log(`Could not read the picked folder: ${err?.message || err}`);
     }
@@ -547,7 +549,7 @@ const RAW_EXTENSIONS = new Set([
   'kdc', 'dcr', 'dcs', 'erf', 'mef', 'x3f', 'ari',
 ]);
 
-async function loadFiles(fileList, { folder = false, carried = null, keepFolder = false, toInspector = false } = {}) {
+async function loadFiles(fileList, { folder = false, carried = null, keepFolder = false, toInspector = false, folderName = null } = {}) {
   let files = [...fileList].filter((f) => RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
   const rejected = [...fileList].filter((f) => !RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
   if (rejected.length) log(`Skipped ${rejected.length} unsupported file(s): ${rejected.map((f) => f.name).join(', ')}`);
@@ -563,7 +565,7 @@ async function loadFiles(fileList, { folder = false, carried = null, keepFolder 
   // picker nor a directory drop guarantees it: sort naturally for detection.
   if (folder) files = files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
   if (folder) {
-    await loadFolder(files);
+    await loadFolder(files, folderName);
     return;
   }
   const exts = new Set(files.map((f) => f.name.split('.').pop().toLowerCase()));
@@ -765,7 +767,7 @@ async function loadFiles(fileList, { folder = false, carried = null, keepFolder 
 // scores nearby pairs and the detected runs are offered in the runs pane.
 // Loading a run re-decodes just its files and hands them to the normal
 // inspector flow (frames bridged across a bad one arrive excluded).
-async function loadFolder(files) {
+async function loadFolder(files, pickedFolderName = null) {
   decoding = true;
   logEl.textContent = '';
   persistedLogText = '';
@@ -777,12 +779,18 @@ async function loadFolder(files) {
   disposeInspector();
   updateActionButton();
   resetProgress(0);
-  showPane('progress');
   folderFiles = files;
   folderRuns = [];
   folderActiveRun = -1;
   backToRuns.hidden = true;
-  const folderName = files[0]?.webkitRelativePath?.split('/')[0] || 'dropped folder';
+  // Show the runs pane immediately: bursts appear as the scan seals them
+  // (onProgress 'run' below) instead of after the last frame is processed.
+  detectionInProgress = true;
+  detectionScanned = 0;
+  if (runsProgress) runsProgress.textContent = '';
+  renderRuns();
+  showPane('runs');
+  const folderName = pickedFolderName || files[0]?.webkitRelativePath?.split('/')[0] || 'dropped folder';
   log(`Folder: ${files.length} RAW files from ${folderName}. Scanning for bursts…`);
   planStageWidths(files.length, algorithmSetting().algorithm, {
     zoom: algorithmSetting().zoom,
@@ -817,10 +825,20 @@ async function loadFolder(files) {
       maxGapSeconds,
       onProgress: (p) => {
         if (p.phase === 'decode') {
-          setProgress(stageProgress('decode', p.done / p.total), `reading ${p.done}/${p.total} for burst detection`);
+          detectionScanned = Math.max(detectionScanned, p.done);
+          if (runsProgress) runsProgress.textContent = `Reading ${p.done}/${p.total} for burst detection…`;
         } else if (p.phase === 'align') {
-          setProgress(stageProgress('inspect', p.frame / p.total),
-            `matching frames ${p.frame}/${p.total}${p.ms ? ` (pair ${p.pair[0] + 1}–${p.pair[1] + 1}, ${p.ms.toFixed(0)} ms)` : ''}`);
+          detectionScanned = Math.max(detectionScanned, p.frame);
+          if (runsProgress) runsProgress.textContent =
+            `Matching frames ${p.frame}/${p.total}${p.ms ? ` (pair ${p.pair[0] + 1}–${p.pair[1] + 1}, ${p.ms.toFixed(0)} ms)` : ''}…`;
+        } else if (p.phase === 'run') {
+          // A burst just sealed: append it canonically and show its card now.
+          const run = { ...p.run, files: p.run.indices.map((i) => files[i]), startTimeMs: p.run.startTimeMs ?? null };
+          const st = runAlignmentStats(run);
+          run.meanAlign = st?.mean ?? null;
+          run.maxAlign = st?.max ?? null;
+          folderRuns.push(run);
+          renderRuns();
         } else if (p.phase === 'error') {
           log(`Could not decode ${files[p.index]?.name ?? `file ${p.index + 1}`}: ${p.error}`);
         }
@@ -850,6 +868,7 @@ async function loadFolder(files) {
     console.error(err);
     failProgress('burst detection failed');
   } finally {
+    detectionInProgress = false;
     decoding = false;
   }
   const visibleRuns = folderRuns.map((run, k) => ({ run, k }))
@@ -868,8 +887,6 @@ function renderRuns() {
   previewHoverThumb = false;
   previewHoverPop = false;
   closeRunPreview();
-  for (const u of runThumbUrls) URL.revokeObjectURL(u);
-  runThumbUrls = [];
   const thumbToken = ++runThumbToken;
   runsList.textContent = '';
   backToRuns.hidden = folderRuns.length === 0;
@@ -880,13 +897,23 @@ function renderRuns() {
   const visible = folderRuns.map((run, k) => ({ run, k }))
     .filter(({ run }) => run.indices.length >= minFrames);
   if (runsSortRow) runsSortRow.hidden = visible.length < 2;
-  runsSummary.textContent = visible.length
-    ? (visible.length === folderRuns.length
-      ? `${visible.length} candidate burst${visible.length === 1 ? '' : 's'} among ${folderFiles.length} photos. Pick one to review in the inspector.`
-      : `${visible.length} of ${folderRuns.length} candidate bursts with at least ${minFrames} frames among ${folderFiles.length} photos. Pick one to review in the inspector.`)
-    : folderRuns.length
-      ? `No candidate bursts with at least ${minFrames} frames among ${folderFiles.length} photos. Lower the Minimum burst frames slider, or load everything as one burst.`
-      : `No burst-like runs found among ${folderFiles.length} photos. You can still load everything as one burst.`;
+  if (runsProgress) {
+    runsProgress.hidden = !detectionInProgress;
+    if (detectionInProgress && !runsProgress.textContent) {
+      runsProgress.textContent = `Scanning ${folderFiles.length} photos for bursts…`;
+    }
+  }
+  runsSummary.textContent = detectionInProgress
+    ? (visible.length
+      ? `${visible.length} candidate burst${visible.length === 1 ? '' : 's'} found so far among ${folderFiles.length} photos (scanned ${detectionScanned}/${folderFiles.length}). More may appear as the scan continues.`
+      : `Scanning ${folderFiles.length} photos for bursts…`)
+    : visible.length
+      ? (visible.length === folderRuns.length
+        ? `${visible.length} candidate burst${visible.length === 1 ? '' : 's'} among ${folderFiles.length} photos. Pick one to review in the inspector.`
+        : `${visible.length} of ${folderRuns.length} candidate bursts with at least ${minFrames} frames among ${folderFiles.length} photos. Pick one to review in the inspector.`)
+      : folderRuns.length
+        ? `No candidate bursts with at least ${minFrames} frames among ${folderFiles.length} photos. Lower the Minimum burst frames slider, or load everything as one burst.`
+        : `No burst-like runs found among ${folderFiles.length} photos. You can still load everything as one burst.`;
   // Display order follows the sort select; `k` stays the canonical
   // (chronological) burst index used by titles, logs and activateRun.
   const sortMode = runsSort?.value ?? 'time';
@@ -952,6 +979,7 @@ function renderRuns() {
     const btn = document.createElement('button');
     btn.className = 'primary';
     btn.textContent = 'Load in inspector';
+    btn.disabled = detectionInProgress; // sealed runs are final, but loading waits for the scan
     btn.addEventListener('click', () => activateRun(k));
     actions.append(btn);
     body.append(actions);
@@ -970,43 +998,20 @@ function representativeFramePos(run) {
 
 /**
  * Fill one card's thumbnail from a representative frame (the middle included
- * one): the file's embedded preview bytes when it has them (no RAW decode),
- * else a developed half-size frame downscaled to card size. Async fills from
- * a superseded render are dropped via the token.
+ * one), via loadLargeFrameImage: the file's embedded preview decoded and
+ * downscaled to ≤640 px when usable (no demosaic), else a developed
+ * half-size frame. Cached per File (shared with the hover preview), so the
+ * progressive re-renders during a scan reuse it instead of re-decoding.
+ * Async fills from a superseded render are dropped via the token.
  */
 async function fillRunThumbnail(img, run, token) {
   const file = folderFiles[run.indices[representativeFramePos(run)]];
   if (!file) return;
-  const live = () => token === runThumbToken && img.isConnected;
-  const developFallback = async () => {
-    try {
-      const frame = await decodeRaw(file, file.name);
-      const dev = await developBayer(frame, { demosaic: 'half-size' });
-      if (!live()) return;
-      const tw = 192;
-      const th = Math.max(1, Math.round((tw * dev.height) / dev.width));
-      const small = downsampleRGBA(dev.rgba, dev.width, dev.height, tw, th);
-      const c = document.createElement('canvas');
-      c.width = small.width; c.height = small.height;
-      c.getContext('2d').putImageData(new ImageData(small.rgba, small.width, small.height), 0, 0);
-      img.src = c.toDataURL('image/jpeg', 0.85);
-      img.classList.add('loaded');
-    } catch { /* leave the placeholder empty */ }
-  };
-  try {
-    const pv = await fetchPreviewBytes(file);
-    if (pv && live()) {
-      const url = URL.createObjectURL(new Blob([pv.data], { type: pv.mimeType || 'image/jpeg' }));
-      runThumbUrls.push(url);
-      // A preview encoding the browser claims to support but cannot decode
-      // (exotic HEIF/JXL builds) falls back to the developed thumbnail.
-      img.onerror = () => { img.onerror = null; img.classList.remove('loaded'); developFallback(); };
-      img.src = url;
-      img.classList.add('loaded');
-      return;
-    }
-  } catch { /* fall through to the develop fallback */ }
-  if (live()) await developFallback();
+  const url = await loadLargeFrameImage(file);
+  if (url && token === runThumbToken && img.isConnected) {
+    img.src = url;
+    img.classList.add('loaded');
+  }
 }
 
 /**
@@ -1188,7 +1193,7 @@ runsSort?.addEventListener('change', () => { saveSettings(); renderRuns(); });
 burstMinFramesInput?.addEventListener('input', updateBurstMinFramesLabel);
 burstMinFramesInput?.addEventListener('change', () => {
   saveSettings();
-  if (folderRuns.length) renderRuns();
+  if (folderRuns.length || detectionInProgress) renderRuns();
 });
 backToRuns.addEventListener('click', () => { renderRuns(); showPane('runs'); });
 

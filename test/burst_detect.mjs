@@ -8,7 +8,7 @@
 import { readFile } from 'node:fs/promises';
 import {
   parseCaptureTime, maxAdjacentGapSeconds, lumaHistogram, histogramDistance,
-  buildBurstRuns, nextPairToScore, runAlignmentStats, DETECT_DEFAULTS,
+  buildBurstRuns, nextPairToScore, sealedBurstRuns, runAlignmentStats, DETECT_DEFAULTS,
   detectionFrameFromRgba, detectionFrameFromRaw, populationAlignVariation, DETECT_SUBJECT_ROI,
 } from '../src/burst/detect.js';
 import { rotateRgbaData, pickPreviewIndex, decodePreviewRgba } from '../src/raw.js';
@@ -153,6 +153,68 @@ check('the nearest linked frame wins (no needless bridging)',
   const bridgeSim = simulateLazy(5, 3, 2, (i, j) => (j - i === 1 && i !== 1) || (i === 1 && j === 3));
   check('lazy: bridging pairs are scored when the adjacent one fails',
     bridgeSim.known && bridgeSim.known.get(1 * 5 + 3) === true);
+}
+
+// ---- sealed runs (progressive detection) ----
+{
+  check('sealed: nothing seals before any pair is decided',
+    JSON.stringify(sealedBurstRuns({ n: 5, known: () => undefined, currentJ: 0 })) === '{"runs":[],"next":0}');
+  check('sealed: an all-unlinked scan seals past every anchor with no runs',
+    JSON.stringify(sealedBurstRuns({ n: 5, known: () => false, currentJ: 4 })) === '{"runs":[],"next":5}');
+
+  // Simulate the detectBurstRuns scan shape: advance currentJ frame by
+  // frame, score whatever nextPairToScore asks for, then seal. The sealed
+  // list must be a growing prefix of the final grouping at every frontier,
+  // and the last seal must reproduce buildBurstRuns exactly.
+  const simulateSealed = (n, maxBridge, minFrames, linkAt) => {
+    const known = new Map();
+    const key = (i, j) => i * n + j;
+    const knownFn = (i, j) => (known.has(key(i, j)) ? known.get(key(i, j)) : undefined);
+    const finalRuns = buildBurstRuns({ n, maxBridge, minFrames, isLinked: linkAt });
+    const sealed = [];
+    let from = 0;
+    let firstSealedAt = -1;
+    let prefixOk = true;
+    for (let currentJ = 0; currentJ < n; currentJ++) {
+      for (;;) {
+        const q = nextPairToScore({ n, maxBridge, currentJ, known: knownFn });
+        if (!q) break;
+        known.set(key(q.i, q.j), !!linkAt(q.i, q.j));
+      }
+      const out = sealedBurstRuns({ n, maxBridge, minFrames, known: knownFn, currentJ, from });
+      from = out.next;
+      sealed.push(...out.runs);
+      if (sealed.length && firstSealedAt < 0) firstSealedAt = currentJ;
+      if (JSON.stringify(sealed) !== JSON.stringify(finalRuns.slice(0, sealed.length))) prefixOk = false;
+    }
+    return { sealed, finalRuns, from, firstSealedAt, prefixOk };
+  };
+  let st = 987654321;
+  const rnd = () => { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; return st / 4294967296; };
+  let sealedOk = true, sealedDetail = '';
+  for (let trial = 0; trial < 25 && sealedOk; trial++) {
+    const n = 48, maxBridge = 3, minFrames = trial % 3 === 0 ? 3 : 2;
+    const matrix = new Map();
+    for (let i = 0; i < n; i++) {
+      for (let g = 1; g <= maxBridge && i + g < n; g++) matrix.set(i * n + (i + g), rnd() < 0.4);
+    }
+    const sim = simulateSealed(n, maxBridge, minFrames, (i, j) => !!matrix.get(i * n + j));
+    if (!sim.prefixOk) { sealedOk = false; sealedDetail = `trial ${trial}: not a prefix`; }
+    else if (JSON.stringify(sim.sealed) !== JSON.stringify(sim.finalRuns)) { sealedOk = false; sealedDetail = `trial ${trial}: final seal mismatch`; }
+    else if (sim.from !== n) { sealedOk = false; sealedDetail = `trial ${trial}: seal pointer ${sim.from}`; }
+  }
+  check('sealed: random scans emit a growing prefix of the final grouping', sealedOk, sealedDetail);
+  // Two clusters with a dead zone between: the first burst must seal as
+  // soon as the pairs past its end are decided, long before the scan ends.
+  const twoClusters = simulateSealed(50, 3, 2, (i, j) => j === i + 1 && i !== 24 && !(i === 24 && j > 25));
+  check('sealed: a finished burst-exposing gap seals early (before the last frame)',
+    twoClusters.firstSealedAt > 0 && twoClusters.firstSealedAt < 49
+    && twoClusters.sealed.length === 2 && twoClusters.prefixOk,
+    `firstSealedAt=${twoClusters.firstSealedAt} runs=${twoClusters.sealed.length}`);
+  const chainSeal = simulateSealed(50, 3, 2, (i, j) => j === i + 1);
+  check('sealed: one unbroken chain seals only at the last frame, as one run',
+    chainSeal.firstSealedAt === 49 && chainSeal.sealed.length === 1 && chainSeal.prefixOk,
+    `firstSealedAt=${chainSeal.firstSealedAt}`);
 }
 
 // ---- preview picking + rotation + detection-frame synthesis ----

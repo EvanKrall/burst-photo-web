@@ -2564,6 +2564,79 @@ try {
     && fitPixels[1][0] === 0 && fitPixels[1][1] === 0 && fitPixels[1][2] === 0
     && !isCheckerGrey(fitPixels[2]),
     `hole=${JSON.stringify(fitPixels[0])} margin=${JSON.stringify(fitPixels[1])} sidebar=${JSON.stringify(fitPixels[2])}`);
+  // transparency backdrop menu (toolbar): white/black show through the hole,
+  // ignore drops the opacity, reference composites over the reference frame
+  const setBackdrop = async (v) => {
+    await page.evaluate((val) => {
+      const sel = document.getElementById('inspBackdrop');
+      sel.value = val;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    }, v);
+    await page.waitForFunction(() =>
+      window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy,
+      { timeout: 60000 });
+  };
+  const backdropState = () => page.evaluate(() => {
+    const insp = window.__inspector;
+    const c = insp.el.canvas;
+    const ctx = c.getContext('2d');
+    const px = (fx, fy) => {
+      const d = ctx.getImageData(Math.round(fx * c.width), Math.round(fy * c.height), 1, 1).data;
+      return [d[0], d[1], d[2], d[3]];
+    };
+    return {
+      ctlHidden: document.getElementById('inspBackdropCtl').hidden,
+      value: insp.state.transparencyBackdrop,
+      checker: insp.el.imageWrap.classList.contains('checkerboard'),
+      white: insp.el.imageWrap.classList.contains('backdrop-white'),
+      black: insp.el.imageWrap.classList.contains('backdrop-black'),
+      center: px(0.5, 0.5), corner: px(0.08, 0.08),
+    };
+  });
+  await setBackdrop('white');
+  const bdWhite = await backdropState();
+  const [holeWhite] = await shotPixels([[geomFit.centerX, geomFit.centerY]]);
+  check('transparency backdrop white: hole shows white (menu visible in Warped)',
+    !bdWhite.ctlHidden && bdWhite.value === 'white' && bdWhite.white && !bdWhite.checker
+    && holeWhite[0] === 255 && holeWhite[1] === 255 && holeWhite[2] === 255,
+    `hole=${JSON.stringify(holeWhite)} state=${JSON.stringify(bdWhite)}`);
+  await setBackdrop('black');
+  const bdBlack = await backdropState();
+  const [holeBlack] = await shotPixels([[geomFit.centerX, geomFit.centerY]]);
+  check('transparency backdrop black: hole shows black',
+    bdBlack.black && !bdBlack.checker
+    && holeBlack[0] === 0 && holeBlack[1] === 0 && holeBlack[2] === 0,
+    `hole=${JSON.stringify(holeBlack)} state=${JSON.stringify(bdBlack)}`);
+  await setBackdrop('ignore');
+  const bdIgnore = await backdropState();
+  check('transparency backdrop ignore: opacity suppressed (hole opaque again)',
+    bdIgnore.center[3] === 255 && bdIgnore.corner[3] === 255 && !bdIgnore.checker,
+    JSON.stringify(bdIgnore));
+  await setBackdrop('reference');
+  const bdRef = await backdropState();
+  const [holeRef] = await shotPixels([[geomFit.centerX, geomFit.centerY]]);
+  await page.evaluate(() => window.__inspector.setMode('reference'));
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'reference' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  const bdRefTab = await page.evaluate(() => ({
+    ctlHidden: document.getElementById('inspBackdropCtl').hidden,
+    checker: document.getElementById('inspImageWrap').classList.contains('checkerboard'),
+  }));
+  const [refTabPx] = await shotPixels([[geomFit.centerX, geomFit.centerY]]);
+  const nearPx = (a, b) => a && b && Math.abs(a[0] - b[0]) <= 2 && Math.abs(a[1] - b[1]) <= 2 && Math.abs(a[2] - b[2]) <= 2;
+  check('transparency backdrop reference: hole shows the reference pixels (menu hidden in Reference tab)',
+    bdRef.value === 'reference' && bdRef.center[3] === 255 && nearPx(holeRef, refTabPx)
+    && bdRefTab.ctlHidden === true,
+    `hole=${JSON.stringify(holeRef)} ref=${JSON.stringify(refTabPx)} state=${JSON.stringify(bdRef)} refTab=${JSON.stringify(bdRefTab)}`);
+  await page.evaluate(() => window.__inspector.setMode('warped'));
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  await setBackdrop('grid');
+  const bdGrid = await backdropState();
+  check('transparency backdrop grid restores the checkerboard hole',
+    bdGrid.checker && bdGrid.center[3] === 0, JSON.stringify(bdGrid));
   // window-fixed: at deep zoom (hole covering the viewport centre), scrolling
   // the wrap must not move the pattern at fixed viewport coordinates
   await page.evaluate(() => window.__inspector.setZoom(2.5));

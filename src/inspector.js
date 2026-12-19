@@ -42,10 +42,17 @@ const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'referen
 // apply there (the Reference tab shows a different frame; Merged is
 // burst-level/cropped; SR-diagnostic and LKR tabs are solver planes).
 const ROBUST_EDIT_MODES = ['alignment', 'difference', 'mask', 'original', 'warped'];
-// Tabs showing the effective robustness mask as OPACITY over the fixed
-// checkerboard (Alignment/Difference/Original/Warped). The Robustness tab
-// itself is excluded: there the mask is shown as brightness, opaque.
+// Tabs showing the effective robustness mask as OPACITY: low-weight areas
+// go transparent over a backdrop chosen in the toolbar (Alignment/
+// Difference/Original/Warped). The Robustness tab itself is excluded: there
+// the mask is shown as brightness, opaque.
 const OPACITY_MODES = ['alignment', 'difference', 'original', 'warped'];
+// What shows through discarded (low-robustness) areas in the opacity tabs:
+// composited over the reference frame's own render ("reference"), over the
+// holder background ("white"/"black"/"grid" — the checkerboard, the default
+// and historical look), or not at all ("ignore" — fully opaque, robustness
+// opacity suppressed). Persisted across inspections/sessions.
+const TRANSPARENCY_BACKDROPS = ['reference', 'white', 'black', 'grid', 'ignore'];
 // View modes that visualize the block-matching alignment grids (the alignment
 // field) or the selected merge algorithm's per-frame robustness weights.
 // LK-Reloaded computes its own affine alignment and robust weights inside the
@@ -144,6 +151,8 @@ export class InspectorUI {
       diffGain: $('inspDiffGain'),
       srControls: $('inspSrControls'),
       srGamma: $('inspSrGamma'),
+      backdropCtl: $('inspBackdropCtl'),
+      backdrop: $('inspBackdrop'),
       setAfRoi: $('inspSetAfRoi'),
       clearRoi: $('inspClearRoi'),
       roiColor: $('inspRoiColor'),
@@ -228,6 +237,12 @@ export class InspectorUI {
       diffShared: true,
       diffGain: 4.0,
       srDiagGamma: false, // SR diagnostic planes render linear by default; γ lifts holes but flattens magnitudes
+      transparencyBackdrop: (() => {
+        try {
+          const v = localStorage.getItem('bpw.transparencyBackdrop');
+          return TRANSPARENCY_BACKDROPS.includes(v) ? v : 'grid';
+        } catch { return 'grid'; }
+      })(), // opacity-tab backdrop for discarded areas (toolbar menu; persisted)
       debugViews: !!debugViews, // gate the Contribution/Weights/Σ Weights tabs (settings checkbox)
       scrollToZoom: !!scrollToZoom, // plain wheel zooms the image (settings checkbox); pinch always does
       matchExposure: true,
@@ -349,6 +364,7 @@ export class InspectorUI {
     this._segPreviewBusy = false; // the preview loop is running
     this._tintCache = new WeakMap(); // seg object -> {color, canvas} tint renders
     this._alphaCache = null; // cached subject-α grid for the band overlay
+    this._refBackdropCache = null; // {key, bitmap} reference render for the transparency backdrop
     this._cursor = null; // last pointer position over the image {u,v} fractions (brush cursor)
     this._cursorMod = null; // selection modifier at the cursor: 'add' (Shift) | 'subtract' (Alt) | null
     this._robustAlt = false; // Alt currently held: inverts the robustness include/exclude target (see _robustCtl)
@@ -797,6 +813,12 @@ export class InspectorUI {
     el.srGamma.addEventListener('change', () => {
       this.state.srDiagGamma = el.srGamma.checked;
       this.scheduleRender(); // main view + thumbnails both re-render via the param/key change
+    }, { signal });
+    el.backdrop?.addEventListener('change', () => {
+      this.state.transparencyBackdrop = el.backdrop.value;
+      try { localStorage.setItem('bpw.transparencyBackdrop', el.backdrop.value); } catch { /* ignore */ }
+      this.refreshToolbar(); // holder backdrop class + menu visibility follow immediately
+      this.scheduleRender(); // reference/ignore change the pixels, not just the CSS
     }, { signal });
     // subject box color: the select is the source of truth; restore the persisted choice
     try {
@@ -1303,8 +1325,8 @@ export class InspectorUI {
         hy: r.top + el.holder.offsetTop - el.imageWrap.scrollTop,
       };
       if (this._renderedCrop) {
-        const bitmap = this.session.cachedFitBitmap(this.state.mode, this.state.selectedIdx,
-          this.currentRenderParams().subject);
+        const subject = this.currentRenderParams().subject;
+        const bitmap = this.session.cachedFitBitmap(this.state.mode, this.state.selectedIdx, subject);
         if (bitmap) {
           const pc = el.previewCanvas;
           const full = this.fullCssSize();
@@ -1318,7 +1340,9 @@ export class InspectorUI {
           // Sync via the session's mask peek (the just-shown render populated
           // it); on a cache miss show opaque now and upgrade in place when
           // the mask arrives, if this preview is still the active one.
-          const wantsOpacity = OPACITY_MODES.includes(this.state.mode) && this.state.algorithm !== 'lkr';
+          const backdrop = this.state.transparencyBackdrop;
+          const wantsOpacity = OPACITY_MODES.includes(this.state.mode) && this.state.algorithm !== 'lkr'
+            && backdrop !== 'ignore';
           let peeked = null;
           if (wantsOpacity) {
             try {
@@ -1326,13 +1350,26 @@ export class InspectorUI {
                 this.state.algorithm, this.state.noiseReduction) ?? null;
             } catch { peeked = null; }
           }
-          putPreview(peeked ? this._opacityRgbaWithMask(bitmap, null, peeked) : bitmap.rgba);
+          let initial = peeked ? this._opacityRgbaWithMask(bitmap, null, peeked) : bitmap.rgba;
+          let composited = false;
+          if (peeked && backdrop === 'reference') {
+            // sync composite over the reference fit bitmap when it is cached;
+            // otherwise the async upgrade below renders it (fit params)
+            let refFit = null;
+            try { refFit = this.session.cachedFitBitmap(this.state.mode, this.session.refIdx, subject); } catch { refFit = null; }
+            if (refFit && refFit.width === bitmap.width && refFit.height === bitmap.height) {
+              initial = this._compositeOverBitmap(initial, refFit);
+              composited = true;
+            }
+          }
+          putPreview(initial);
           pc.style.width = `${Math.round(full.w)}px`;
           pc.style.height = `${Math.round(full.h)}px`;
           pc.style.display = 'block';
           el.canvas.style.visibility = 'hidden';
-          if (wantsOpacity && !peeked) {
-            this._applyRobustnessOpacity(bitmap, null, this.state.selectedIdx)
+          if (wantsOpacity && (!peeked || (backdrop === 'reference' && !composited))) {
+            const fitParams = { ...this.currentRenderParams(), crop: null, outWidth: bitmap.width, outHeight: bitmap.height };
+            this._applyRobustnessOpacity(bitmap, null, this.state.selectedIdx, fitParams)
               .then((upgraded) => {
                 if (upgraded !== bitmap.rgba && zoomPreviewGen === gen
                   && pc.style.display === 'block' && !this.aborted) putPreview(upgraded);
@@ -3648,7 +3685,19 @@ export class InspectorUI {
     // hardness (robustness panel) only the robustness brush.
     this._syncRobustPanel();
     this._syncSelectPanel();
-    el.imageWrap?.classList.toggle('checkerboard', OPACITY_MODES.includes(mode));
+    // transparency backdrop: the menu shows only in opacity tabs; the holder
+    // background (seen through the canvas's transparent pixels) follows the
+    // choice — checkerboard for grid, flat white/black; reference/ignore are
+    // composited in the render itself, so the holder stays plain
+    {
+      const bd = this.state.transparencyBackdrop;
+      const inOpacity = OPACITY_MODES.includes(mode);
+      el.imageWrap?.classList.toggle('checkerboard', inOpacity && bd === 'grid');
+      el.imageWrap?.classList.toggle('backdrop-white', inOpacity && bd === 'white');
+      el.imageWrap?.classList.toggle('backdrop-black', inOpacity && bd === 'black');
+      if (el.backdropCtl) el.backdropCtl.hidden = !inOpacity;
+      if (el.backdrop && el.backdrop.value !== bd) el.backdrop.value = bd;
+    }
     el.subjectTools?.querySelectorAll('button[data-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tool === this.state.subjectTool);
     });
@@ -4318,8 +4367,8 @@ export class InspectorUI {
    * Copy of bitmap.rgba with alpha from the frame's effective robustness
    * mask (computed weights blended with any painted override — the same
    * plane the Robustness tab shows): alpha = weight, so painted-exclude
-   * areas become transparent holes over the fixed checkerboard and
-   * discarded tiles fade to it. Returns the original buffer when no mask
+   * areas become transparent holes over the chosen transparency backdrop
+   * and discarded tiles fade to it. Returns the original buffer when no mask
    * applies (LK-Reloaded trust is closed-loop; mask unavailable).
    * Crop renders cover a normalized sub-rect of the frame.
    */
@@ -4340,13 +4389,60 @@ export class InspectorUI {
     return rgba;
   }
 
-  async _applyRobustnessOpacity(bitmap, crop, idx) {
+  /**
+   * Composite an alpha-modulated RGBA copy over an opaque backdrop bitmap
+   * (same dimensions), in place: out = fg·a + bg·(1−a), alpha forced to 255.
+   * Returns the input unchanged when the backdrop doesn't match its size.
+   */
+  _compositeOverBitmap(rgba, bg) {
+    if (!bg?.rgba || bg.rgba.length !== rgba.length) return rgba;
+    const b = bg.rgba;
+    for (let i = 0; i < rgba.length; i += 4) {
+      const a = rgba[i + 3] / 255;
+      if (a >= 1) continue;
+      const ia = 1 - a;
+      rgba[i] = rgba[i] * a + b[i] * ia;
+      rgba[i + 1] = rgba[i + 1] * a + b[i + 1] * ia;
+      rgba[i + 2] = rgba[i + 2] * a + b[i + 2] * ia;
+      rgba[i + 3] = 255;
+    }
+    return rgba;
+  }
+
+  /**
+   * The reference frame rendered with the SAME params as the foreground
+   * (mode, size, crop, subject…), so it registers pixel-for-pixel under it:
+   * Warped/Original composite over the reference photo, Alignment over its
+   * (black) zero field, Difference over its (black) self-difference.
+   * Cached by params key — the reference bitmap is frame-independent, so
+   * scrubbing frames reuses it.
+   */
+  async _referenceBackdropBitmap(params) {
+    const key = JSON.stringify(params, (k, v) => (k === 'subject' ? this._subjectRenderKey(v) : v));
+    const c = this._refBackdropCache;
+    if (c && c.key === key) return c.bitmap;
+    const { bitmap } = await this.session.renderFrame(this.session.refIdx, params);
+    this._refBackdropCache = { key, bitmap };
+    return bitmap;
+  }
+
+  async _applyRobustnessOpacity(bitmap, crop, idx, params = null) {
     if (this.state.algorithm === 'lkr') return bitmap.rgba;
+    const backdrop = this.state.transparencyBackdrop;
+    if (backdrop === 'ignore') return bitmap.rgba; // no transparency at all
     let m = null;
     try {
       m = await this.session.maskFor(idx, { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction });
     } catch { return bitmap.rgba; }
-    return this._opacityRgbaWithMask(bitmap, crop, m);
+    const modulated = this._opacityRgbaWithMask(bitmap, crop, m);
+    if (backdrop !== 'reference') return modulated; // white/black/grid: the holder background shows through
+    try {
+      const refBmp = await this._referenceBackdropBitmap(params ?? this.currentRenderParams());
+      if (refBmp.width === bitmap.width && refBmp.height === bitmap.height) {
+        return this._compositeOverBitmap(modulated, refBmp);
+      }
+    } catch { /* fall through to plain alpha */ }
+    return modulated;
   }
 
   async pumpRenders() {
@@ -4384,12 +4480,12 @@ export class InspectorUI {
       this.state.renderedInfo = info;
       const ctx = this.el.canvas.getContext('2d');
       // Opacity tabs (not Robustness/Reference/Merged): the effective
-      // robustness mask as opacity over the fixed checkerboard (copy, so
-      // cached bitmaps keep their alpha). Computed BEFORE resizing the
-      // canvas (which clears it), so the previous frame stays up during
+      // robustness mask as opacity over the chosen transparency backdrop
+      // (copy, so cached bitmaps keep their alpha). Computed BEFORE resizing
+      // the canvas (which clears it), so the previous frame stays up during
       // the async mask fetch.
       const rgba = OPACITY_MODES.includes(req.params.mode)
-        ? await this._applyRobustnessOpacity(bitmap, crop, req.idx)
+        ? await this._applyRobustnessOpacity(bitmap, crop, req.idx, req.params)
         : bitmap.rgba;
       this.el.canvas.width = bitmap.width;
       this.el.canvas.height = bitmap.height;

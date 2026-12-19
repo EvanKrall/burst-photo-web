@@ -225,6 +225,7 @@
     #inspColorPopover[hidden] { display: none; }
     #inspSegUndo:disabled, #inspSegBeforeAfterSeg button:disabled { opacity: 0.4; cursor: default; }
     #inspRoiColor, #inspMaskColor { font-size: 0.75rem; }
+    #inspBackdrop { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 6px; padding: 0.2rem 0.4rem; font-size: 0.78rem; }
     #inspMain { flex: 1; display: flex; min-height: 0; position: relative; }
     #inspSidebar {
       flex: 0 0 252px; display: flex; flex-direction: column; min-height: 0;
@@ -283,6 +284,11 @@
       background: repeating-conic-gradient(#c9c9c9 0% 25%, #8f8f8f 25% 50%) 0 0 / 48px 48px;
       background-attachment: fixed;
     }
+    /* transparency backdrop alternatives (toolbar menu): the robustness-opacity
+       canvas composites over the holder background, so a flat white/black
+       holder shows discarded areas as white/black instead of the grid */
+    #inspImageWrap.backdrop-white #inspCanvasHolder { background: #fff; }
+    #inspImageWrap.backdrop-black #inspCanvasHolder { background: #000; }
     /* collapsible tool panels under the frame list (select, robustness, refinement):
        sliders stacked, actions row. Expanded = that panel's tools own the
        pointer; collapsed = its tools are disabled (all three collapsed and
@@ -765,6 +771,15 @@
           </span>
           <label class="insp-ctl" id="inspSrControls" hidden title="Super-res diagnostic planes (Contribution / Weights / Σ Weights): linear brightness renders the weight magnitudes honestly (default). Gamma 1/2.2 lifts near-zero weights so keep/discard holes stay visible, but it flattens the Jacobian dimming you're trying to read.">
             <input type="checkbox" id="inspSrGamma"> γ 1/2.2</label>
+          <label class="insp-ctl" id="inspBackdropCtl" hidden title="How discarded (low-robustness) areas are shown in the Alignment/Difference/Original/Warped tabs — where the robustness mask is applied as opacity: composited over the reference frame, white, black, or the checkerboard grid, or ignore the transparency entirely. Applies to the main view and the zoom-in gesture preview.">transparency
+            <select id="inspBackdrop">
+              <option value="reference">reference</option>
+              <option value="white">white</option>
+              <option value="black">black</option>
+              <option value="grid" selected>grid</option>
+              <option value="ignore">ignore transparency</option>
+            </select>
+          </label>
         </div>
         <div id="inspMain">
           <div id="inspSidebar">

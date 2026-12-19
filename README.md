@@ -585,10 +585,12 @@ alignment grids. The session then renders, on demand and per selected frame:
   stays active regardless of which panel is open. Overrides live on
   the frame records, so they survive reference changes within the loaded burst. The
   Alignment/Difference/Original/Warped tabs additionally interpret the effective robustness
-  mask as opacity over a window-fixed grey checkerboard (the canvas holder's
-  `background-attachment: fixed` background — the browser clips it to the image bounds and
-  the viewport): discarded or painted-exclude areas become transparent holes, trusted areas
-  stay opaque. (The
+  mask as opacity: discarded or painted-exclude areas become transparent holes, trusted areas
+  stay opaque. What shows through the holes is chosen with the **transparency** menu in the
+  inspector toolbar — over the reference frame, white, black, or a window-fixed grey
+  checkerboard (the default; the canvas holder's `background-attachment: fixed` background,
+  which the browser clips to the image bounds and the viewport) — or **ignore transparency**
+  to suppress the opacity entirely. (The
   Robustness tab itself shows the mask as brightness, opaque, as before.)
 - **Original / Warped / Reference** — developed RGB previews of each frame
   (the original optionally shifted through the anchor's tile so it stays

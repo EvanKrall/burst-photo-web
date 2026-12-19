@@ -244,10 +244,11 @@ check('the nearest linked frame wins (no needless bridging)',
 }
 
 // ---- run stats ----
-const st = runAlignmentStats({ pairs: [{ ncc: 0.9 }, { ncc: 0.6 }, { ncc: null }] });
-check('run alignment stats: mean/min over valid NCCs',
-  st.count === 2 && Math.abs(st.mean - 0.75) < 1e-9 && Math.abs(st.min - 0.6) < 1e-9);
-check('no valid NCCs -> null stats', runAlignmentStats({ pairs: [{ ncc: null }] }) === null);
+const st = runAlignmentStats({ pairs: [{ align: 0.2 }, { align: 0.9 }, { align: null }] });
+check('run alignment stats: mean/max over valid align variations',
+  st.count === 2 && Math.abs(st.mean - 0.55) < 1e-9 && Math.abs(st.max - 0.9) < 1e-9);
+check('no valid align values -> null stats', runAlignmentStats({ pairs: [{ align: null }] }) === null);
+check('align link threshold is 2.0 detection level-0 px', DETECT_DEFAULTS.alignThreshold === 2.0);
 
 console.log(failures === 0 ? '\nAll burst-detection checks passed.' : `\n${failures} burst-detection check(s) FAILED`);
 process.exit(failures ? 1 : 0);

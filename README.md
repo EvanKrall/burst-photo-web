@@ -177,7 +177,7 @@ Automatic burst detection (`src/burst/detect.js`) is checked headlessly in
 histogram distance, greedy run grouping, lazy pairing, preview picking/
 rotation/synthesis, and a real preview decode that chooses the 1620×1080 CR3
 preview over the full-size one) and on GPU in the smoke test (T24:
-identical/shifted/unrelated pair NCC, bridging a non-matching middle frame,
+identical/shifted/unrelated align variation, bridging a non-matching middle frame,
 capture-time splitting, preview-synthesized frames).
 `npm run e2e` additionally drives the real page (decode → inspector → frame
 selection → merge → preview) with a synthetic DNG burst, including re-merges
@@ -495,7 +495,8 @@ src/inspect.js        alignment inspection session (port of inspect/inspect.swif
                       difference rendering, background calibration, ROI scoring
 src/burst/detect.js   folder scanning: preview-based detection frames
                       (embedded-preview luma, CFA-cell fallback), coarse
-                      pyramid pair alignment + NCC, time/histogram gating,
+                      pyramid pair alignment + align-variation gate, time/
+                      histogram gating,
                       greedy run grouping with bridging over non-matching
                       frames
 src/viz.js            CPU visualization + scoring math (port of viz/visualize.swift):
@@ -721,9 +722,12 @@ when that failed), so a healthy burst costs one alignment per frame instead of
 one per pair within the bridge limit. Each pair is scored with the same
 coarse-to-fine pyramid alignment the merges use, restricted
 to its coarse levels: the pyramid base is the half-size debayer pooling and at
-most three levels are aligned. The aligned pair is warped and compared over the
-overlapping content by normalized cross-correlation (gain/offset invariant, so
-exposure changes between shots don't matter).
+most three levels are aligned. The pair's alignment quality is the inspector's
+**align** score — mean deviation of tile shifts from the region's median shift
+over the centered-half subject region (the inspector's default subject),
+computed on that coarse grid: rigid pairs score ~0 whatever their overall
+shift, unrelated content scatters the tile matcher and scores several
+level-0 px (link threshold 2.0).
 
 Two extra signals gate a pair: EXIF capture time (default limit 1 s, the
 **Burst gap** setting; a bridged span is judged by its largest *adjacent* delta,

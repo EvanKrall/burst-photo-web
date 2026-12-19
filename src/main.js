@@ -761,15 +761,15 @@ async function loadFolder(files) {
     folderRuns = detected.runs.map((run) => ({ ...run, files: run.indices.map((i) => files[i]) }));
     for (const run of folderRuns) {
       const st = runAlignmentStats(run);
-      run.meanNcc = st?.mean ?? null;
-      run.minNcc = st?.min ?? null;
+      run.meanAlign = st?.mean ?? null;
+      run.maxAlign = st?.max ?? null;
     }
     const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
     const viaPreview = previewCount ? ` (${previewCount}/${files.length} via embedded preview${rawCount ? `, ${rawCount} full decode${rawCount > 1 ? 's' : ''}` : ''})` : '';
     log(`Burst detection: ${folderRuns.length} candidate burst(s) in ${elapsed} s (${detected.pairCount} pair alignment${detected.pairCount === 1 ? '' : 's'}, gap limit ${maxGapSeconds} s)${viaPreview}.`);
     folderRuns.forEach((r, k) => {
       const span = r.timeSpanS != null ? `, ${r.timeSpanS.toFixed(1)} s` : '';
-      const align = r.meanNcc != null ? `, alignment ${r.meanNcc.toFixed(2)} (min ${r.minNcc.toFixed(2)})` : '';
+      const align = r.meanAlign != null ? `, align ${r.meanAlign.toFixed(2)} (max ${r.maxAlign.toFixed(2)})` : '';
       const bridged = r.excluded.length ? `, ${r.excluded.length} bridged` : '';
       log(`  burst ${k + 1}: ${files[r.start].name} … ${files[r.end].name} (${r.indices.length} frames${span}${align}${bridged})`);
     });
@@ -825,7 +825,7 @@ function renderRuns() {
     meta.className = 'run-meta';
     const bits = [`${folderFiles[run.start].name} … ${folderFiles[run.end].name}`];
     if (run.timeSpanS != null) bits.push(`${run.timeSpanS.toFixed(1)} s`);
-    if (run.meanNcc != null) bits.push(`alignment ${run.meanNcc.toFixed(2)} (min ${run.minNcc.toFixed(2)})`);
+    if (run.meanAlign != null) bits.push(`align ${run.meanAlign.toFixed(2)} (max ${run.maxAlign.toFixed(2)})`);
     meta.textContent = bits.join(' · ');
     body.append(title, meta);
     if (run.excluded.length) {

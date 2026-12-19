@@ -2023,8 +2023,9 @@ try {
       const identical = await scoreFramePair(gpu, A[0], A[0], detOpts);
       const shifted = await scoreFramePair(gpu, A[0], A[1], detOpts);
       const unrelated = await scoreFramePair(gpu, A[0], other, detOpts);
-      t24.ncc = { identical: identical.ncc, shifted: shifted.ncc, unrelated: unrelated.ncc };
-      t24.shift = shifted.shift;
+      t24.alignBasic = { identical: identical.align, shifted: shifted.align, unrelated: unrelated.align };
+      t24.pair13Align = (await scoreFramePair(gpu, A[1], A[2], detOpts)).align;
+      t24.pair14Align = (await scoreFramePair(gpu, A[1], A[3], detOpts)).align;
       // unrelated frame in the middle of scene A: the run must bridge it
       const frames24 = [A[0], A[1], other, A[2], A[3]];
       const res = await detectBurstRuns(gpu, frames24.length, {
@@ -2032,7 +2033,7 @@ try {
         decode: async (i) => frames24[i],
       });
       t24.runs = res.runs.map((r) => ({
-        indices: r.indices, excluded: r.excluded, meanNcc: runAlignmentStats(r)?.mean ?? null,
+        indices: r.indices, excluded: r.excluded, meanAlign: runAlignmentStats(r)?.mean ?? null,
       }));
       // a capture-time gap longer than the limit must split the pair
       const timed = [
@@ -2062,8 +2063,44 @@ try {
       const pfA = detectionFrameFromRgba(mkRgba(), WI, HI, { name: 'preview-a' });
       const pfB = detectionFrameFromRgba(mkRgba(4, 2), WI, HI, { name: 'preview-b' });
       const pfOther = detectionFrameFromRgba(mkRgba(0, 0).map((v, i) => (i % 4 === 3 ? 255 : Math.round(255 * hash(i % WI, (i / WI) | 0)))), WI, HI, { name: 'preview-other' });
-      t24.previewNcc = (await scoreFramePair(gpu, pfA, pfB, detOpts)).ncc;
-      t24.previewOtherNcc = (await scoreFramePair(gpu, pfA, pfOther, detOpts)).ncc;
+      t24.previewAlign = (await scoreFramePair(gpu, pfA, pfB, detOpts)).align;
+      t24.previewOtherAlign = (await scoreFramePair(gpu, pfA, pfOther, detOpts)).align;
+      // inspector align-variation scenarios on the coarse grid (center-half
+      // subject region vs full frame), to calibrate the detection gate
+      const mkRotatedI = (deg) => {
+        const th = (deg * Math.PI) / 180, cos = Math.cos(th), sin = Math.sin(th);
+        const cx = (WI - 1) / 2, cy = (HI - 1) / 2;
+        const data = new Uint16Array(WI * HI);
+        for (let y = 0; y < HI; y++) {
+          for (let x = 0; x < WI; x++) {
+            const rx = x - cx, ry = y - cy;
+            const sx = Math.min(WI - 1, Math.max(0, Math.round(cx + rx * cos + ry * sin)));
+            const sy = Math.min(HI - 1, Math.max(0, Math.round(cy - rx * sin + ry * cos)));
+            data[y * WI + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[(y % 2) * 2 + (x % 2)] + texture(sx, sy))));
+          }
+        }
+        return { width: WI, height: HI, data, blackLevel: BLACK, whiteLevel: WHITE, cfa: [0, 1, 1, 2], colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622], whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'TestCam', model: 'PoC-1', name: 'rotated' };
+      };
+      const mkBlurredI = () => {
+        const data = new Uint16Array(WI * HI);
+        for (let y = 0; y < HI; y++) {
+          for (let x = 0; x < WI; x++) {
+            let s = 0, n = 0;
+            for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+              const xx = Math.min(WI - 1, Math.max(0, x + dx));
+              const yy = Math.min(HI - 1, Math.max(0, y + dy));
+              s += texture(xx, yy); n++;
+            }
+            data[y * WI + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[(y % 2) * 2 + (x % 2)] + s / n)));
+          }
+        }
+        return { width: WI, height: HI, data, blackLevel: BLACK, whiteLevel: WHITE, cfa: [0, 1, 1, 2], colorMatrix: [0.9505, 0, -0.0006, 0.3181, 0.7288, 0.0248, 0.0447, -0.0178, 0.9622], whiteBalance: [2.1, 1, 1.9, 1], orientation: 1, make: 'TestCam', model: 'PoC-1', name: 'blurred' };
+      };
+      t24.align = {};
+      for (const [name, fr] of [['identical', A[0]], ['shifted', A[1]], ['rotated', mkRotatedI(2)], ['blurred', mkBlurredI()], ['unrelated', other], ['subject', mkSubject()]]) {
+        const s = await scoreFramePair(gpu, A[0], fr, detOpts);
+        t24.align[name] = { align: s.align };
+      }
     }
 
     return {
@@ -2493,21 +2530,29 @@ try {
       console.log('T23 details:', JSON.stringify(out.t23));
     }
     if (out.t24) {
-      check('T24 identical frames score NCC ≈ 1', out.t24.ncc.identical > 0.99,
-        `ncc=${out.t24.ncc.identical?.toFixed(4)}`);
-      check('T24 shifted pair aligns and scores high', out.t24.ncc.shifted > 0.85,
-        `ncc=${out.t24.ncc.shifted?.toFixed(3)} shift=(${out.t24.shift?.meanX?.toFixed(1)},${out.t24.shift?.meanY?.toFixed(1)}) l0-px`);
-      check('T24 unrelated frame scores clearly lower', out.t24.ncc.unrelated < out.t24.ncc.shifted - 0.2,
-        `unrelated=${out.t24.ncc.unrelated?.toFixed(3)} vs shifted=${out.t24.ncc.shifted?.toFixed(3)}`);
+      check('T24 identical frames: align variation ≈ 0', out.t24.alignBasic.identical < 0.5,
+        `align=${out.t24.alignBasic.identical?.toFixed(3)}`);
+      check('T24 rigidly shifted pair: align variation ≈ 0 despite the shift', out.t24.alignBasic.shifted < 0.5,
+        `align=${out.t24.alignBasic.shifted?.toFixed(3)}`);
+      check('T24 unrelated frame: align variation far above the link threshold',
+        out.t24.alignBasic.unrelated > 2.0 && out.t24.alignBasic.unrelated > out.t24.alignBasic.shifted + 0.5,
+        `unrelated=${out.t24.alignBasic.unrelated?.toFixed(3)} vs shifted=${out.t24.alignBasic.shifted?.toFixed(3)}`);
+      check('T24 half-texel rigid pair links under the threshold (tile flips are noise, not scatter)',
+        out.t24.pair13Align <= 2.0 && out.t24.pair13Align > out.t24.pair14Align,
+        `pair13=${out.t24.pair13Align?.toFixed(3)} pair14=${out.t24.pair14Align?.toFixed(3)}`);
       check('T24 a non-matching frame in the middle is bridged, not a run break',
         out.t24.runs.length === 1 && out.t24.runs[0].indices.length === 5
-        && out.t24.runs[0].excluded.join(',') === '2',
+        && out.t24.runs[0].excluded.join(',') === '2' && out.t24.runs[0].meanAlign <= 2.0,
         JSON.stringify(out.t24.runs));
       check('T24 capture-time gap splits a pair', out.t24.timeSplitRuns === 0,
         `runs=${out.t24.timeSplitRuns}`);
-      check('T24 preview-shaped frames: shifted scores high, unrelated low',
-        out.t24.previewNcc > 0.85 && out.t24.previewOtherNcc < out.t24.previewNcc - 0.2,
-        `preview=${out.t24.previewNcc?.toFixed(3)} unrelated=${out.t24.previewOtherNcc?.toFixed(3)}`);
+      check('T24 preview-shaped frames: shifted links, unrelated does not',
+        out.t24.previewAlign < 0.5 && out.t24.previewOtherAlign > 2.0,
+        `preview=${out.t24.previewAlign?.toFixed(3)} unrelated=${out.t24.previewOtherAlign?.toFixed(3)}`);
+      check('T24 align scenarios: rotated/blurred link, subject-motion does not',
+        out.t24.align.rotated.align <= 2.0 && out.t24.align.blurred.align <= 2.0
+        && out.t24.align.subject.align > 2.0,
+        `rotated=${out.t24.align.rotated.align?.toFixed(3)} blurred=${out.t24.align.blurred.align?.toFixed(3)} subject=${out.t24.align.subject.align?.toFixed(3)}`);
       console.log('T24 details:', JSON.stringify(out.t24));
     }
   }

@@ -886,14 +886,14 @@ export class InspectionSession {
    * (clicked-seed / core-median / texture-voted modes scored by data cost),
    * in which case a click becomes merely a preferred hypothesis. params:
    * {strength, radius, band, sigma} (inspector sliders; SEG_REFINE_DEFAULTS).
-   * Returns { processed, updated, failed: 0, cancelled, rect, seedFlow,
-   * outside?, rejected? } — region tiles, tiles realigned, whether the run
-   * was cancelled (nothing is applied on cancel), the rewritten area's
-   * sensor-px bbox (null when nothing changed), the seed flow, whether the
-   * clicked tile lies outside the subject region, and whether the guard
-   * rejected the solve. onProgress: ({phase, processed, updated}) => void
+   * Returns a prepared state for the relaxation passes
+   * (refitRefinePredIn + finishRefineSegmented consume it), or
+   * {terminal: result} for the early exits (no subject / cancelled /
+   * clicked outside), where result has refineSegmented's return shape:
+   * { processed, updated, failed: 0, cancelled, rect, seedFlow,
+   * outside?, rejected? }. onProgress: ({phase, processed, updated}) => void
    */
-  async refineSegmented(idx, tileX, tileY, subject, params = {}, { onProgress = null, isCancelled = null } = {}) {
+  async prepareRefineSegmented(idx, tileX, tileY, subject, params = {}, { onProgress = null, isCancelled = null } = {}) {
     const f = this.frame(idx);
     if (!f || f.isRef) {
       throw new Error('alignment refinement needs a comparison frame (the reference is unwarped by definition)');
@@ -901,7 +901,7 @@ export class InspectionSession {
     if (!this.alignmentSetup) {
       throw new Error('refinement needs the alignment setup (session created by performInspection)');
     }
-    if (!subject) return { processed: 0, updated: 0, failed: 0, cancelled: false, rect: null, noSubject: true };
+    if (!subject) return { terminal: { processed: 0, updated: 0, failed: 0, cancelled: false, rect: null, noSubject: true } };
     const P = {
       strength: Math.max(0, params.strength ?? SEG_REFINE_DEFAULTS.strength),
       radius: Math.min(10, Math.max(1, Math.round(params.radius ?? SEG_REFINE_DEFAULTS.radius))),
@@ -909,7 +909,7 @@ export class InspectionSession {
       sigma: Math.max(0.25, params.sigma ?? SEG_REFINE_DEFAULTS.sigma),
     };
     await this.whenCalibrationIdle(); // the calibration pass reads the grids — don't race it
-    if (this.destroyed || isCancelled?.()) return { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null };
+    if (this.destroyed || isCancelled?.()) return { terminal: { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null } };
 
     const ti = this.tileInfo;
     const w = ti.w, h = ti.h;
@@ -941,7 +941,7 @@ export class InspectionSession {
       if (blurred[i] > 0.02) { region[i] = 1; regionList.push(i); }
     }
     if (clicked && !region[si]) {
-      return { processed: 0, updated: 0, failed: 0, cancelled: false, rect: null, outside: true };
+      return { terminal: { processed: 0, updated: 0, failed: 0, cancelled: false, rect: null, outside: true } };
     }
     // subject core for the affine fit: first coverage threshold with enough tiles
     let coreIn = null;
@@ -1001,7 +1001,7 @@ export class InspectionSession {
           [{ x: seedX, y: seedY, center: seedCur, prior: seedCur }], seedRadius, refL0, compL0);
         const clickFlow = [seedRes.best[0], seedRes.best[1]];
         hypotheses.push({ model: bgGradModel(seedX, seedY, clickFlow), label: 'click', bonus: 0.98 });
-        if (cancelled()) return { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null, seedFlow: clickFlow };
+        if (cancelled()) return { terminal: { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null, seedFlow: clickFlow } };
       }
       // (1b) core-median hypothesis: robust affine fit over the subject core
       const medianModel = fitMotionModel(initFlows, w, h, coreIn);
@@ -1062,7 +1062,7 @@ export class InspectionSession {
           hypotheses.push({ model: bgGradModel(refX, refY, [c.x, c.y]), label: 'vote', bonus: 1 });
         }
       }
-      if (cancelled()) return { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null };
+      if (cancelled()) return { terminal: { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null } };
       // dedupe near-identical models (probed at the reference tile ±8)
       const sameMode = (a, b) => {
         for (const [px, py] of [[refX, refY], [refX + 8, refY], [refX, refY + 8], [refX - 8, refY], [refX, refY - 8]]) {
@@ -1084,7 +1084,7 @@ export class InspectionSession {
         const scoreTiles = coreList.filter((_, i) => i % strideS === 0);
         let bestScore = Infinity;
         for (const hyp of uniq) {
-          if (cancelled()) return { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null };
+          if (cancelled()) return { terminal: { processed: 0, updated: 0, failed: 0, cancelled: true, rect: null } };
           const entriesH = scoreTiles.map((t) => {
             const [px, py] = evalMotionModel(hyp.model, t % w, (t / w) | 0);
             return {
@@ -1137,7 +1137,7 @@ export class InspectionSession {
       const nPos1d = 2 * P.radius + 1;
       const CHUNK = 4096;
       for (let start = 0; start < entries.length; start += CHUNK) {
-        if (cancelled()) return { processed: regionList.length, updated: 0, failed: 0, cancelled: true, rect: null, seedFlow };
+        if (cancelled()) return { terminal: { processed: regionList.length, updated: 0, failed: 0, cancelled: true, rect: null, seedFlow } };
         const chunk = entries.slice(start, start + CHUNK);
         const res = await this._refineSurfaces(chunk, P.radius, refL0, compL0);
         for (let k = 0; k < chunk.length; k++) {
@@ -1165,14 +1165,6 @@ export class InspectionSession {
       const candDy = new Int16Array(R * stride);
       const candCost = new Float32Array(R * stride).fill(Infinity);
       const dmin = new Float32Array(R);
-      const costAt = (ord, dx, dy) => {
-        const base = ord * stride;
-        for (let c = 0; c < stride; c++) {
-          if (candCost[base + c] === Infinity) continue;
-          if (candDx[base + c] === dx && candDy[base + c] === dy) return candCost[base + c];
-        }
-        return Infinity;
-      };
       for (let ord = 0; ord < R; ord++) {
         const map = candMaps[ord];
         let i = 0, mn = Infinity;
@@ -1196,12 +1188,9 @@ export class InspectionSession {
         priorScale[regionList[ord]]
           = P.strength * SEG_PRIOR_CAP_FRAC * Math.max(dmin[ord], 0.02 * medianD);
       }
-      const relaxOpts = {
-        w, h, regionList, candIndex, candDx, candDy, candCost, candStride: stride,
-        alpha, predOut, priorScale, sigma: P.sigma, pairStrength: 0.5,
-        ...(pairWeights ? { pairWeights } : {}),
-      };
-      // (4) ICM pass 1, affine refit on the relaxed field, pass 2. Sweep budgets
+      // (4) ICM relaxation happens in the caller (the refineSegmented wrapper
+      // below, or the inspector's parallel all-frames path via a worker pool):
+      // prepare ends here with everything the relax passes need. Sweep budgets
       // are generous because a self-consistent wrong patch flips from its boundary
       // inward (~one tile per sweep in the unfavorable raster direction) — too few
       // sweeps leaves island interiors untouched even at maximum prior strength.
@@ -1217,52 +1206,107 @@ export class InspectionSession {
         const src = alpha[i] >= 0.5 ? predIn : predOut;
         initPred[2 * i] = src[2 * i]; initPred[2 * i + 1] = src[2 * i + 1];
       }
-      const pass1 = await relaxRegion({ ...relaxOpts, initFlows: initPred, predIn, sweeps: 2 });
-      if (!cancelled()) {
-        const model2 = fitMotionModel(pass1.flows, w, h, coreIn, { seedModel });
-        if (model2) predIn = evalAll(model2);
-      }
-      const pass2 = await relaxRegion({
-        ...relaxOpts, initFlows: pass1.flows, predIn, sweeps: 8,
-        onSweep: (sweep, changed) => onProgress?.({ phase: 'relax', processed: regionList.length, updated: changed }),
-      });
-      const flows = pass2.flows;
-      if (cancelled()) return { processed: regionList.length, updated: 0, failed: 0, cancelled: true, rect: null, seedFlow };
-
-      // (5) data-cost guard: the summed data cost may rise by at most ~the
-      // capped prior allowance (pairwise terms justify the 2.5x slack)
-      let sumBefore = 0, sumAfter = 0, sumBest = 0;
-      for (let ord = 0; ord < R; ord++) {
-        const t = regionList[ord];
-        sumBefore += costAt(ord, texels[2 * t], texels[2 * t + 1]);
-        sumAfter += costAt(ord, Math.round(flows[2 * t]), Math.round(flows[2 * t + 1]));
-        sumBest += dmin[ord];
-      }
-      if (sumAfter > sumBefore + 2.5 * P.strength * SEG_PRIOR_CAP_FRAC * sumBest + 1e-3) {
-        return { processed: R, updated: 0, failed: 0, cancelled: false, rect: null, seedFlow, rejected: true };
-      }
-
-      const changedTiles = [];
-      let updated = 0;
-      for (const t of regionList) {
-        const fx = Math.round(flows[2 * t]), fy = Math.round(flows[2 * t + 1]);
-        if (texels[2 * t] !== fx || texels[2 * t + 1] !== fy) {
-          texels[2 * t] = fx; texels[2 * t + 1] = fy;
-          updated++;
-          changedTiles.push(t % w, (t / w) | 0);
-        }
-      }
-      if (updated > 0) {
-        this._afterRefinement(idx);
-        await this.recalibrateFrame(idx);
-      }
       return {
-        processed: R, updated, failed: 0, cancelled: false,
-        rect: this._tilesToSensorRect(changedTiles), seedFlow,
+        terminal: null,
+        idx, f, texels, w, h, P,
+        regionList, candIndex, candDx, candDy, candCost, candStride: stride,
+        alpha, predIn, predOut, priorScale, pairWeights: pairWeights ?? undefined,
+        sigma: P.sigma, pairStrength: 0.5,
+        initPred, coreIn, seedModel, seedFlow, evalAll, dmin, isCancelled,
       };
     } finally {
       compL0.buf.destroy();
     }
+  }
+
+  /** Affine refit between relaxation passes: re-fit the subject mode on the
+   *  pass-1 field; falls back to the seed predictions when no model fits. */
+  refitRefinePredIn(prep, flows1) {
+    const model2 = fitMotionModel(flows1, prep.w, prep.h, prep.coreIn, { seedModel: prep.seedModel });
+    return model2 ? prep.evalAll(model2) : prep.predIn;
+  }
+
+  /** Shared relaxation options for a prepared frame (pass-independent parts). */
+  _refineRelaxBase(prep) {
+    return {
+      w: prep.w, h: prep.h, regionList: prep.regionList, candIndex: prep.candIndex,
+      candDx: prep.candDx, candDy: prep.candDy, candCost: prep.candCost, candStride: prep.candStride,
+      alpha: prep.alpha, predOut: prep.predOut, priorScale: prep.priorScale,
+      sigma: prep.sigma, pairStrength: prep.pairStrength,
+      ...(prep.pairWeights ? { pairWeights: prep.pairWeights } : {}),
+    };
+  }
+
+  /**
+   * Apply a relaxed flow field for a prepared frame: data-cost guard, then
+   * write changed tiles back and recalibrate. Returns refineSegmented's
+   * result shape. A superseded/cancelled run applies nothing.
+   */
+  async finishRefineSegmented(prep, flows) {
+    const { idx, texels, w, P, regionList, candDx, candDy, candCost, candStride: stride, dmin, seedFlow } = prep;
+    const R = regionList.length;
+    if (this.destroyed || prep.isCancelled?.()) {
+      return { processed: R, updated: 0, failed: 0, cancelled: true, rect: null, seedFlow };
+    }
+    const costAt = (ord, dx, dy) => {
+      const base = ord * stride;
+      for (let c = 0; c < stride; c++) {
+        if (candCost[base + c] === Infinity) continue;
+        if (candDx[base + c] === dx && candDy[base + c] === dy) return candCost[base + c];
+      }
+      return Infinity;
+    };
+    // data-cost guard: the summed data cost may rise by at most ~the
+    // capped prior allowance (pairwise terms justify the 2.5x slack)
+    let sumBefore = 0, sumAfter = 0, sumBest = 0;
+    for (let ord = 0; ord < R; ord++) {
+      const t = regionList[ord];
+      sumBefore += costAt(ord, texels[2 * t], texels[2 * t + 1]);
+      sumAfter += costAt(ord, Math.round(flows[2 * t]), Math.round(flows[2 * t + 1]));
+      sumBest += dmin[ord];
+    }
+    if (sumAfter > sumBefore + 2.5 * P.strength * SEG_PRIOR_CAP_FRAC * sumBest + 1e-3) {
+      return { processed: R, updated: 0, failed: 0, cancelled: false, rect: null, seedFlow, rejected: true };
+    }
+    const changedTiles = [];
+    let updated = 0;
+    for (const t of regionList) {
+      const fx = Math.round(flows[2 * t]), fy = Math.round(flows[2 * t + 1]);
+      if (texels[2 * t] !== fx || texels[2 * t + 1] !== fy) {
+        texels[2 * t] = fx; texels[2 * t + 1] = fy;
+        updated++;
+        changedTiles.push(t % w, (t / w) | 0);
+      }
+    }
+    if (updated > 0) {
+      this._afterRefinement(idx);
+      await this.recalibrateFrame(idx);
+    }
+    return {
+      processed: R, updated, failed: 0, cancelled: false,
+      rect: this._tilesToSensorRect(changedTiles), seedFlow,
+    };
+  }
+
+  /**
+   * Full segment-aware refinement of one frame (prepare → relax passes →
+   * finish). The inspector's all-frames path instead pipelines the stages
+   * across frames with the relax passes in a worker pool. Returns
+   * { processed, updated, failed: 0, cancelled, rect, seedFlow,
+   * outside?, rejected?, noSubject? }.
+   */
+  async refineSegmented(idx, tileX, tileY, subject, params = {}, { onProgress = null, isCancelled = null } = {}) {
+    const prep = await this.prepareRefineSegmented(idx, tileX, tileY, subject, params, { onProgress, isCancelled });
+    if (prep.terminal) return prep.terminal;
+    const cancelled = () => this.destroyed || isCancelled?.();
+    const base = this._refineRelaxBase(prep);
+    const pass1 = await relaxRegion({ ...base, initFlows: prep.initPred, predIn: prep.predIn, sweeps: 2 });
+    const predIn2 = cancelled() ? prep.predIn : this.refitRefinePredIn(prep, pass1.flows);
+    const pass2 = await relaxRegion({
+      ...base, initFlows: pass1.flows, predIn: predIn2, sweeps: 8,
+      onSweep: (sweep, changed) => onProgress?.({ phase: 'relax', processed: prep.regionList.length, updated: changed }),
+    });
+    return this.finishRefineSegmented(prep, pass2.flows);
   }
 
   /**

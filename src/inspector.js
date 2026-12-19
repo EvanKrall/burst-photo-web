@@ -32,7 +32,8 @@
 import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap, lumaEdgeBitmap } from './viz.js';
 import { developBayer } from './raw.js';
 import { prepareSegmentation, decodeSegmentation } from './segment.js';
-import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions, edgeMapData } from './segment_prior.js';
+import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions, edgeMapData, relaxRegion } from './segment_prior.js';
+import { RelaxPool } from './relax-pool.js';
 import { edgeMapForFrame } from './edge_prior.js';
 import { fixedAfBox } from './af_area.js';
 import { createRobustnessOverride, robustnessPlaneDims, stampRobustnessDab, applyRobustnessCoverage, sampleFloatPlane } from './robustness.js';
@@ -404,6 +405,7 @@ export class InspectorUI {
     this._segAutoTimer = null; // debounce timer for automatic refinement re-runs
     this._segAutoPending = false; // a settings change arrived mid-run: re-run when it settles
     this._refineRun = 0;   // run token: in-flight refinements see themselves superseded
+    this._relaxPool = undefined; // lazy RelaxPool for parallel all-frames refinement (null = unavailable)
     this.pendingRemerge = null; // refined sensor-px rect awaiting a Merged-tab region update
     const first = this.state.selectedIdx;
     this.state.selection = new Set([first]);
@@ -1784,6 +1786,7 @@ export class InspectorUI {
     if (this.el.canvas) this.el.canvas.style.visibility = '';
     window.removeEventListener('keydown', this.keyHandler); // legacy no-op, kept for safety
     if (this._maskCrawlRaf != null) { cancelAnimationFrame(this._maskCrawlRaf); this._maskCrawlRaf = null; }
+    this._relaxPool?.dispose(); this._relaxPool = null; // worker pool ends with the view
     this.aborted = true;
   }
 
@@ -3497,6 +3500,20 @@ export class InspectorUI {
     this._runRefinement({ tileX: scene.tileX, tileY: scene.tileY });
   }
 
+  /** Lazy worker pool for parallel all-frames relaxation (null when workers are unavailable). */
+  _getRelaxPool() {
+    if (this._relaxPool === undefined) {
+      try {
+        const pool = new RelaxPool();
+        this._relaxPool = pool.available ? pool : null;
+        if (!this._relaxPool) pool.dispose();
+      } catch {
+        this._relaxPool = null;
+      }
+    }
+    return this._relaxPool;
+  }
+
   /**
    * Shared refinement run. clickTile = {tileX,tileY} for a manual click (its
    * seed becomes a preferred hypothesis) or null for an automatic run
@@ -3563,7 +3580,74 @@ export class InspectorUI {
       let union = null;
       let sawOutside = false, sawRejected = false;
       const updatedFrames = new Map();
-      for (let n = 0; n < targets.length; n++) {
+      const relaxPool = targets.length > 1 ? this._getRelaxPool() : null;
+      if (relaxPool) {
+        // Parallel all-frames path: prepare every frame on the main thread
+        // (GPU surfaces), run the CPU relaxation passes in the worker pool
+        // (pipelined across frames — each frame's affine refit happens on
+        // the main thread between its passes), and finish on the main
+        // thread as each frame lands. Superseded runs discard late results.
+        const prepared = [];
+        for (let n = 0; n < targets.length; n++) {
+          const t = targets[n];
+          if (this.aborted || run !== this._refineRun) break;
+          let prep;
+          try {
+            prep = await this.session.prepareRefineSegmented(t, clickTile?.tileX ?? null, clickTile?.tileY ?? null, subject,
+              { ...this.state.segRefine }, {
+                onProgress: (p) => setInfo(`${allFrames ? `all frames ${n + 1}/${targets.length} — ` : ''}frame ${String(t).padStart(2, '0')}: ${p.phase ?? 'refining'}…`),
+                isCancelled: () => this.aborted || run !== this._refineRun,
+              });
+          } catch (err) {
+            frameErrors += 1;
+            console.error(`alignment refinement failed for frame ${t}:`, err);
+            continue;
+          }
+          if (prep.terminal) {
+            if (prep.terminal.outside) { sawOutside = true; break; }
+            if (prep.terminal.cancelled) break;
+            continue;
+          }
+          prepared.push({ prep, n, t });
+        }
+        const relaxPass = async (opts, onProgress) => {
+          try {
+            return await relaxPool.run(opts, { onProgress });
+          } catch {
+            return relaxRegion(opts); // worker died mid-run: finish locally
+          }
+        };
+        const finishOne = async (prep, flows) => {
+          if (this.aborted || run !== this._refineRun) return;
+          const r = await this.session.finishRefineSegmented(prep, flows);
+          if (r.rejected) sawRejected = true;
+          totProcessed += r.processed;
+          totUpdated += r.updated;
+          totFailed += r.failed;
+          if (r.updated > 0) updatedFrames.set(prep.idx, snapshots.get(prep.idx));
+          if (r.rect) union = unionSensorRect(union, r.rect);
+          if (r.updated > 0 || prep.idx === targets[0]) {
+            this.lastThumbKey = null;
+            this.refreshScores();
+            this.lastQueuedKey = null;
+            this.scheduleRender();
+          }
+        };
+        await Promise.all(prepared.map(async ({ prep, n, t }) => {
+          try {
+            const base = this.session._refineRelaxBase(prep);
+            const pass1 = await relaxPass({ ...base, initFlows: prep.initPred, predIn: prep.predIn, sweeps: 2 }, null);
+            if (this.aborted || run !== this._refineRun) return;
+            const predIn2 = this.session.refitRefinePredIn(prep, pass1.flows);
+            const pass2 = await relaxPass({ ...base, initFlows: pass1.flows, predIn: predIn2, sweeps: 8 },
+              () => setInfo(`${allFrames ? `all frames ${n + 1}/${targets.length} — ` : ''}frame ${String(t).padStart(2, '0')}: relax…`));
+            await finishOne(prep, pass2.flows);
+          } catch (err) {
+            frameErrors += 1;
+            console.error(`alignment refinement failed for frame ${t}:`, err);
+          }
+        }));
+      } else for (let n = 0; n < targets.length; n++) {
         const t = targets[n];
         if (this.aborted || run !== this._refineRun) break;
         try {

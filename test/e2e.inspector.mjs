@@ -3725,6 +3725,11 @@ try {
     check('folder: the first burst spans 5 frames with the unrelated frame bridged',
       /5 frames/.test(runsInfo.cards[0] ?? '') && /1 bridged/.test(runsInfo.cards[0] ?? '')
       && /bb_unrelated\.dng/.test(runsInfo.cards[0] ?? ''), runsInfo.cards[0]);
+    await page.waitForFunction(() => {
+      const imgs = [...document.querySelectorAll('.run-card img.run-thumb.loaded')];
+      return imgs.length === 2 && imgs.every((im) => im.complete && im.naturalWidth > 0);
+    }, { timeout: 60000 });
+    check('folder: burst cards show a loaded thumbnail each', true);
     // load the first run
     await page.click('.run-card button');
     await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 120000 });

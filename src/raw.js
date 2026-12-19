@@ -201,6 +201,43 @@ export async function decodeRaw(input, name = 'frame') {
   }
 }
 
+/**
+ * The file's embedded preview bytes (usually JPEG) without decoding the RAW
+ * sensor data: pool.extractThumbnail/extractPreview (smallest first, so card
+ * thumbnails stay cheap) or the main-thread equivalents. Returns
+ * { data (copied out), mimeType, width, height, kind } or null when the file
+ * carries no usable preview — previews <8 px (e.g. our own placeholder
+ * thumbnails) and encodings a browser <img> cannot render (raw rgb8) are
+ * rejected so callers fall back to developing. The browser decodes the JPEG
+ * itself, so no demosaic ever runs.
+ */
+const RENDERABLE_PREVIEW_MIMES = new Set([
+  'image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/gif', 'image/jxl', 'image/heif', 'image/heic',
+]);
+function usablePreviewBytes(pv) {
+  return pv && pv.width >= 8 && pv.height >= 8 && RENDERABLE_PREVIEW_MIMES.has(pv.mimeType);
+}
+export async function fetchPreviewBytes(input) {
+  const pack = (pv) => ({ data: pv.data.slice(), mimeType: pv.mimeType, width: pv.width, height: pv.height, kind: pv.kind });
+  const pool = await getWorkerPool();
+  if (pool) {
+    const thumb = await pool.extractThumbnail(input).catch(() => null);
+    if (usablePreviewBytes(thumb)) return pack(thumb);
+    const pv = await pool.extractPreview(input).catch(() => null);
+    return usablePreviewBytes(pv) ? pack(pv) : null;
+  }
+  const { FlashRaw } = await loadFlashraw();
+  const raw = await FlashRaw.open(input);
+  try {
+    const thumb = await raw.thumbnail();
+    if (usablePreviewBytes(thumb)) return pack(thumb);
+    const pv = await raw.preview();
+    return usablePreviewBytes(pv) ? pack(pv) : null;
+  } finally {
+    raw.close();
+  }
+}
+
 // Post-process a decoded frame (from a pool worker or the main thread) plus its
 // RawMetadata into the app's frame record. `frame` is a DecodedFrame (main thread,
 // may zeroCopy-view WASM memory) or the pool's plain FrameFields object.

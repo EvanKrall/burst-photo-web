@@ -13,7 +13,7 @@ import { planForAlgorithm, makePlan, mergeBurst } from './burst/orchestrator.js'
 import { detectBurstRuns, runAlignmentStats } from './burst/detect.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
-import { decodeRaw, disposeFlashrawWorkers, cropBayerFrame, developBayer } from './raw.js';
+import { decodeRaw, disposeFlashrawWorkers, cropBayerFrame, developBayer, fetchPreviewBytes } from './raw.js';
 import { downsampleRGBA } from './viz.js';
 import { segmentSubject } from './segment.js';
 import { edgeMapForFrame } from './edge_prior.js';
@@ -323,6 +323,8 @@ let loadedRefAnalysis = null; // analyzeReferenceSharpness(loadedFrames) for the
 let folderFiles = []; // RAW files of the last dropped folder (burst detection source)
 let folderRuns = []; // detected candidate runs, each with its files/pairs attached
 let folderActiveRun = -1; // run currently loaded in the inspector
+let runThumbUrls = []; // blob URLs of the current cards' thumbnails (revoked on re-render)
+let runThumbToken = 0; // bumped per renderRuns: stale async thumbnail fills check it
 let idleGpu = null; // GPUContext left over from burst detection, reused by the next inspection
 // The bbox-align trial's winner of the most recent inspection ("Best
 // alignment" reference mode): reused when a later merge has to align from
@@ -772,6 +774,9 @@ async function loadFolder(files) {
 
 /** Fill the runs pane for the current folderRuns. */
 function renderRuns() {
+  for (const u of runThumbUrls) URL.revokeObjectURL(u);
+  runThumbUrls = [];
+  const thumbToken = ++runThumbToken;
   runsList.textContent = '';
   backToRuns.hidden = folderRuns.length === 0;
   runsLoadAll.hidden = folderFiles.length === 0;
@@ -781,6 +786,11 @@ function renderRuns() {
   folderRuns.forEach((run, k) => {
     const card = document.createElement('div');
     card.className = 'run-card' + (k === folderActiveRun ? ' active' : '');
+    const thumb = document.createElement('img');
+    thumb.className = 'run-thumb';
+    thumb.alt = '';
+    const body = document.createElement('div');
+    body.className = 'run-body';
     const title = document.createElement('div');
     title.className = 'run-title';
     title.append(`Burst ${k + 1}`);
@@ -800,12 +810,12 @@ function renderRuns() {
     if (run.timeSpanS != null) bits.push(`${run.timeSpanS.toFixed(1)} s`);
     if (run.meanNcc != null) bits.push(`alignment ${run.meanNcc.toFixed(2)} (min ${run.minNcc.toFixed(2)})`);
     meta.textContent = bits.join(' · ');
-    card.append(title, meta);
+    body.append(title, meta);
     if (run.excluded.length) {
       const skipped = document.createElement('div');
       skipped.className = 'run-skipped';
       skipped.textContent = `Bridged across (loaded unchecked): ${run.excluded.map((i) => folderFiles[i].name).join(', ')}`;
-      card.append(skipped);
+      body.append(skipped);
     }
     const actions = document.createElement('div');
     actions.className = 'run-actions';
@@ -814,9 +824,55 @@ function renderRuns() {
     btn.textContent = 'Load in inspector';
     btn.addEventListener('click', () => activateRun(k));
     actions.append(btn);
-    card.append(actions);
+    body.append(actions);
+    card.append(thumb, body);
     runsList.append(card);
+    fillRunThumbnail(thumb, run, thumbToken);
   });
+}
+
+/**
+ * Fill one card's thumbnail from a representative frame (the middle included
+ * one): the file's embedded preview bytes when it has them (no RAW decode),
+ * else a developed half-size frame downscaled to card size. Async fills from
+ * a superseded render are dropped via the token.
+ */
+async function fillRunThumbnail(img, run, token) {
+  const excluded = new Set(run.excluded);
+  const included = run.indices.filter((i) => !excluded.has(i));
+  const rep = included.length ? included[Math.floor(included.length / 2)] : run.indices[0];
+  const file = folderFiles[rep];
+  if (!file) return;
+  const live = () => token === runThumbToken && img.isConnected;
+  const developFallback = async () => {
+    try {
+      const frame = await decodeRaw(file, file.name);
+      const dev = await developBayer(frame, { demosaic: 'half-size' });
+      if (!live()) return;
+      const tw = 192;
+      const th = Math.max(1, Math.round((tw * dev.height) / dev.width));
+      const small = downsampleRGBA(dev.rgba, dev.width, dev.height, tw, th);
+      const c = document.createElement('canvas');
+      c.width = small.width; c.height = small.height;
+      c.getContext('2d').putImageData(new ImageData(small.rgba, small.width, small.height), 0, 0);
+      img.src = c.toDataURL('image/jpeg', 0.85);
+      img.classList.add('loaded');
+    } catch { /* leave the placeholder empty */ }
+  };
+  try {
+    const pv = await fetchPreviewBytes(file);
+    if (pv && live()) {
+      const url = URL.createObjectURL(new Blob([pv.data], { type: pv.mimeType || 'image/jpeg' }));
+      runThumbUrls.push(url);
+      // A preview encoding the browser claims to support but cannot decode
+      // (exotic HEIF/JXL builds) falls back to the developed thumbnail.
+      img.onerror = () => { img.onerror = null; img.classList.remove('loaded'); developFallback(); };
+      img.src = url;
+      img.classList.add('loaded');
+      return;
+    }
+  } catch { /* fall through to the develop fallback */ }
+  if (live()) await developFallback();
 }
 
 /** Load one detected run into the inspector (re-decoding only its files). */

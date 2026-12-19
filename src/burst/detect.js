@@ -8,6 +8,12 @@
 // its overlapping content with a normalized cross-correlation (NCC) — gain
 // and offset invariant, so exposure changes between shots don't matter.
 //
+// Detection frames are small luma images, not full RAWs: each file's embedded
+// preview is decoded (rotated to display orientation) and reduced to luma at
+// ≤ previewMaxDim px when a usable preview exists — no sensor decode, no
+// demosaic. Files without one fall back to a full decode reduced to CFA-cell
+// means (detectionFrameFromRgba / detectionFrameFromRaw).
+//
 // Extra signals:
 //  * capture time (EXIF): a pair spanning more than `maxGapSeconds` of wall
 //    time is split. Bridged pairs use the LARGEST adjacent delta in the span,
@@ -49,6 +55,7 @@ export const DETECT_DEFAULTS = {
   tileSize: 32,
   searchDistance: 64,
   prefetch: 4,         // decodes kept in flight while pairs are scored
+  previewMaxDim: 1280, // long-edge cap for detection frames (preview or RAW fallback)
 };
 
 // ---- pure helpers ----------------------------------------------------------
@@ -140,6 +147,86 @@ export function histogramDistance(a, b) {
   let inter = 0;
   for (let i = 0; i < a.length; i++) inter += Math.min(a[i], b[i]);
   return Math.max(0, Math.min(1, 1 - inter));
+}
+
+// ---- detection-frame synthesis ---------------------------------------------
+// Detection never needs full-resolution pixels: pairs are aligned on the
+// half-size base and compared by NCC, so a ≤previewMaxDim luma image (from the
+// embedded preview, or CFA-cell means of a full decode) carries everything
+// the scorer uses. The synthesized records pose as mosaic-2 frames (one luma
+// sample per "sensor" pixel, black 0 / white 65535) so scoreFramePair and
+// lumaHistogram consume them unchanged; their half-size pooling is then one
+// further 2× reduction of an already small image. Same-camera files land on
+// identical even dims (aspect preserved, long edge capped), which the pair
+// scorer's exact-dims compatibility check relies on.
+
+// Box-average a 0..1 luma plane down to even dims with long edge ≤ maxDim
+// (exact-partition pooling per output pixel). Returns a detection frame record.
+function pseudoFrameFromLuma01(src, sw, sh, { name, captureTimeMs, maxDim }) {
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  const tw = Math.max(2, 2 * Math.floor((sw * scale) / 2));
+  const th = Math.max(2, 2 * Math.floor((sh * scale) / 2));
+  const data = new Uint16Array(tw * th);
+  for (let oy = 0; oy < th; oy++) {
+    const y0 = Math.floor((oy * sh) / th), y1 = Math.max(y0 + 1, Math.floor(((oy + 1) * sh) / th));
+    for (let ox = 0; ox < tw; ox++) {
+      const x0 = Math.floor((ox * sw) / tw), x1 = Math.max(x0 + 1, Math.floor(((ox + 1) * sw) / tw));
+      let s = 0, n = 0;
+      for (let y = y0; y < y1; y++) {
+        const row = y * sw;
+        for (let x = x0; x < x1; x++) { s += src[row + x]; n++; }
+      }
+      data[oy * tw + ox] = Math.round(Math.min(1, Math.max(0, s / n)) * 65535);
+    }
+  }
+  return {
+    name, width: tw, height: th, mosaic: 2, data,
+    blackLevel: [0, 0, 0, 0], whiteLevel: 65535, cfa: [0, 1, 1, 2],
+    captureTimeMs,
+  };
+}
+
+/**
+ * Detection frame from a preview's RGBA8 pixels (any size): Rec.709 luma,
+ * box-averaged to even dims with long edge ≤ maxDim. `captureTimeMs` is the
+ * file's metadata capture time (epoch ms or null).
+ */
+export function detectionFrameFromRgba(rgba, width, height,
+  { name = 'frame', captureTimeMs = null, maxDim = DETECT_DEFAULTS.previewMaxDim } = {}) {
+  const luma = new Float32Array(width * height);
+  for (let i = 0, p = 0; i < width * height; i++, p += 4) {
+    luma[i] = (0.2126 * rgba[p] + 0.7152 * rgba[p + 1] + 0.0722 * rgba[p + 2]) / 255;
+  }
+  return pseudoFrameFromLuma01(luma, width, height, { name, captureTimeMs, maxDim });
+}
+
+/**
+ * Detection frame from a full RAW decode (the no-usable-preview fallback):
+ * per-CFA-cell means, black-subtracted and normalized by the frame's white
+ * level, box-averaged like the preview path. No demosaic is involved.
+ */
+export function detectionFrameFromRaw(frame, { maxDim = DETECT_DEFAULTS.previewMaxDim } = {}) {
+  const mosaic = frameMosaic(frame);
+  const cw = Math.floor(frame.width / mosaic), ch = Math.floor(frame.height / mosaic);
+  const white = frame.whiteLevel > 0 ? frame.whiteLevel : 65535;
+  const denom = Math.max(1, white - blackMean(frame));
+  const area = mosaic * mosaic;
+  const cells = new Float32Array(cw * ch);
+  const data = frame.data, bl = frame.blackLevel;
+  for (let cy = 0; cy < ch; cy++) {
+    for (let cx = 0; cx < cw; cx++) {
+      let s = 0;
+      for (let dy = 0; dy < mosaic; dy++) {
+        const row = (cy * mosaic + dy) * frame.width + cx * mosaic;
+        const brow = dy * mosaic;
+        for (let dx = 0; dx < mosaic; dx++) s += data[row + dx] - bl[brow + dx];
+      }
+      cells[cy * cw + cx] = s / (area * denom);
+    }
+  }
+  return pseudoFrameFromLuma01(cells, cw, ch, {
+    name: frame.name ?? 'frame', captureTimeMs: frameTimeMs(frame), maxDim,
+  });
 }
 
 /**

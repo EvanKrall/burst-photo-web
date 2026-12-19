@@ -10,10 +10,10 @@
 import { initGPU, GPUContext } from './gpu.js';
 import { WGSL } from './kernels.js';
 import { planForAlgorithm, makePlan, mergeBurst } from './burst/orchestrator.js';
-import { detectBurstRuns, runAlignmentStats } from './burst/detect.js';
+import { detectBurstRuns, runAlignmentStats, detectionFrameFromRgba, detectionFrameFromRaw, parseCaptureTime } from './burst/detect.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
-import { decodeRaw, disposeFlashrawWorkers, cropBayerFrame, developBayer, fetchPreviewBytes } from './raw.js';
+import { decodeRaw, disposeFlashrawWorkers, cropBayerFrame, developBayer, fetchPreviewBytes, decodePreviewRgba } from './raw.js';
 import { downsampleRGBA } from './viz.js';
 import { segmentSubject } from './segment.js';
 import { edgeMapForFrame } from './edge_prior.js';
@@ -728,8 +728,24 @@ async function loadFolder(files) {
     idleGpu = gpu; // the first inspection reuses this device
     const maxGapSeconds = Math.max(0.1, Number(burstGapInput?.value) || 1);
     const t0 = performance.now();
+    // Detection frames come from each file's embedded preview when usable
+    // (no RAW decode/demosaic); files without one fall back to a full decode
+    // reduced to CFA-cell means. Both paths land on the same ≤1280px luma
+    // frames, so pair compatibility is unaffected.
+    let previewCount = 0, rawCount = 0;
     const detected = await detectBurstRuns(gpu, files.length, {
-      decode: (i) => decodeRaw(files[i], files[i].name),
+      decode: async (i) => {
+        const f = files[i];
+        const pv = await decodePreviewRgba(f).catch(() => null);
+        if (pv) {
+          previewCount++;
+          return detectionFrameFromRgba(pv.rgba, pv.width, pv.height, {
+            name: f.name, captureTimeMs: parseCaptureTime(pv.captureTime),
+          });
+        }
+        rawCount++;
+        return detectionFrameFromRaw(await decodeRaw(f, f.name));
+      },
       maxGapSeconds,
       onProgress: (p) => {
         if (p.phase === 'decode') {
@@ -749,7 +765,8 @@ async function loadFolder(files) {
       run.minNcc = st?.min ?? null;
     }
     const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
-    log(`Burst detection: ${folderRuns.length} candidate burst(s) in ${elapsed} s (${detected.pairCount} pair alignment${detected.pairCount === 1 ? '' : 's'}, gap limit ${maxGapSeconds} s).`);
+    const viaPreview = previewCount ? ` (${previewCount}/${files.length} via embedded preview${rawCount ? `, ${rawCount} full decode${rawCount > 1 ? 's' : ''}` : ''})` : '';
+    log(`Burst detection: ${folderRuns.length} candidate burst(s) in ${elapsed} s (${detected.pairCount} pair alignment${detected.pairCount === 1 ? '' : 's'}, gap limit ${maxGapSeconds} s)${viaPreview}.`);
     folderRuns.forEach((r, k) => {
       const span = r.timeSpanS != null ? `, ${r.timeSpanS.toFixed(1)} s` : '';
       const align = r.meanNcc != null ? `, alignment ${r.meanNcc.toFixed(2)} (min ${r.minNcc.toFixed(2)})` : '';

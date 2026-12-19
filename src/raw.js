@@ -238,6 +238,63 @@ export async function fetchPreviewBytes(input) {
   }
 }
 
+/**
+ * Which embedded preview to decode for a coarse purpose (burst detection):
+ * the smallest preview whose long edge reaches `targetLongEdge`, else the
+ * largest available — but never one smaller than `minLongEdge` (a 1×1
+ * placeholder thumbnail is not a picture). Returns the descriptor index for
+ * PreviewOptions.index, or null when no preview qualifies. Pure.
+ */
+export function pickPreviewIndex(previews, targetLongEdge = 1024, minLongEdge = 256) {
+  if (!previews?.length) return null;
+  const sorted = [...previews].sort(
+    (a, b) => Math.max(a.width, a.height) - Math.max(b.width, b.height));
+  const chosen = sorted.find((p) => Math.max(p.width, p.height) >= targetLongEdge)
+    ?? sorted[sorted.length - 1];
+  return Math.max(chosen.width, chosen.height) >= minLongEdge ? chosen.index : null;
+}
+
+/**
+ * Decode a file's embedded preview to display-oriented RGBA8 (no RAW sensor
+ * decode, no demosaic) for burst detection. Returns { rgba, width, height,
+ * captureTime } or null when the file has no preview at/above the size floor
+ * (see pickPreviewIndex) — callers fall back to a full decode. The returned
+ * buffer is a standalone copy, valid after the file is closed.
+ */
+export async function decodePreviewRgba(input) {
+  const finish = (pv, captureTime) => {
+    if (!pv) return null;
+    const rot = rotateRgbaData(pv.data, pv.width, pv.height, pv.orientation);
+    return {
+      rgba: rot.data === pv.data ? pv.data.slice() : rot.data,
+      width: rot.width, height: rot.height,
+      captureTime: captureTime ?? null,
+    };
+  };
+  const pool = await getWorkerPool();
+  if (pool) {
+    const remote = await pool.open(input).catch(() => null);
+    if (!remote) return null;
+    try {
+      const idx = pickPreviewIndex(remote.metadata.previews);
+      if (idx == null) return null;
+      const pv = await remote.preview({ format: 'rgba8', index: idx }).catch(() => null);
+      return finish(pv, remote.metadata.captureTime);
+    } finally {
+      await remote.close().catch(() => {});
+    }
+  }
+  const { FlashRaw } = await loadFlashraw();
+  const raw = await FlashRaw.open(input);
+  try {
+    const idx = pickPreviewIndex(raw.metadata.previews);
+    if (idx == null) return null;
+    return finish(await raw.preview({ format: 'rgba8', index: idx }), raw.metadata.captureTime);
+  } finally {
+    raw.close();
+  }
+}
+
 // Post-process a decoded frame (from a pool worker or the main thread) plus its
 // RawMetadata into the app's frame record. `frame` is a DecodedFrame (main thread,
 // may zeroCopy-view WASM memory) or the pool's plain FrameFields object.
@@ -433,6 +490,30 @@ export function rotateMosaicData(data, width, height, orientation) {
         for (let x = 0; x < outW; x++) out[orow + x] = data[x * W + sx];
       }
       break;
+  }
+  return { data: out, width: outW, height: outH };
+}
+
+/**
+ * Rotate/flip an RGBA8 buffer by an EXIF orientation code so it is
+ * display-oriented (the 4-channel sibling of rotateMosaicData, using the
+ * shared orientationSrcXY dest→src mapping). Returns { data, width, height }
+ * (the input buffer and dims unchanged for orientation 1 or an invalid code).
+ */
+export function rotateRgbaData(data, width, height, orientation) {
+  if (!Number.isInteger(orientation) || orientation < 2 || orientation > 8) {
+    return { data, width, height };
+  }
+  const W = width, H = height;
+  const swap = orientation >= 5;
+  const outW = swap ? H : W, outH = swap ? W : H;
+  const out = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      const [sx, sy] = orientationSrcXY(x, y, W, H, orientation);
+      const s = (sy * W + sx) * 4, d = (y * outW + x) * 4;
+      out[d] = data[s]; out[d + 1] = data[s + 1]; out[d + 2] = data[s + 2]; out[d + 3] = data[s + 3];
+    }
   }
   return { data: out, width: outW, height: outH };
 }

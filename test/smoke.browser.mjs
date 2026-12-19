@@ -2003,7 +2003,7 @@ try {
     // ---- T24: automatic burst detection (coarse pyramid pair scoring) ----
     const t24 = {};
     {
-      const { detectBurstRuns, scoreFramePair, runAlignmentStats } = await import('/src/burst/detect.js');
+      const { detectBurstRuns, scoreFramePair, runAlignmentStats, detectionFrameFromRgba } = await import('/src/burst/detect.js');
       const detOpts = { tileSize: 16, searchDistance: 32 };
       // Scene A: the same textured scene, shifted a little per frame.
       const A = [mkFrameI(0, 0), mkFrameI(4, 2), mkFrameI(2, 1), mkFrameI(-2, 1)];
@@ -2043,6 +2043,27 @@ try {
         ...detOpts, maxGapSeconds: 1, decode: async (i) => timed[i],
       });
       t24.timeSplitRuns = resT.runs.length;
+      // preview-shaped detection frames (luma synthesized from RGBA, as the
+      // folder scan produces from embedded previews) score through the same
+      // GPU pair path: shifted scene high, unrelated scene low
+      const mkRgba = (dx = 0, dy = 0) => {
+        const rgba = new Uint8ClampedArray(WI * HI * 4);
+        for (let y = 0; y < HI; y++) {
+          for (let x = 0; x < WI; x++) {
+            const xs = Math.min(Math.max(x - dx, 0), WI - 1);
+            const ys = Math.min(Math.max(y - dy, 0), HI - 1);
+            const v = Math.max(0, Math.min(255, Math.round(texture(xs, ys) / 2)));
+            const o = (y * WI + x) * 4;
+            rgba[o] = v; rgba[o + 1] = v; rgba[o + 2] = v; rgba[o + 3] = 255;
+          }
+        }
+        return rgba;
+      };
+      const pfA = detectionFrameFromRgba(mkRgba(), WI, HI, { name: 'preview-a' });
+      const pfB = detectionFrameFromRgba(mkRgba(4, 2), WI, HI, { name: 'preview-b' });
+      const pfOther = detectionFrameFromRgba(mkRgba(0, 0).map((v, i) => (i % 4 === 3 ? 255 : Math.round(255 * hash(i % WI, (i / WI) | 0)))), WI, HI, { name: 'preview-other' });
+      t24.previewNcc = (await scoreFramePair(gpu, pfA, pfB, detOpts)).ncc;
+      t24.previewOtherNcc = (await scoreFramePair(gpu, pfA, pfOther, detOpts)).ncc;
     }
 
     return {
@@ -2484,6 +2505,9 @@ try {
         JSON.stringify(out.t24.runs));
       check('T24 capture-time gap splits a pair', out.t24.timeSplitRuns === 0,
         `runs=${out.t24.timeSplitRuns}`);
+      check('T24 preview-shaped frames: shifted scores high, unrelated low',
+        out.t24.previewNcc > 0.85 && out.t24.previewOtherNcc < out.t24.previewNcc - 0.2,
+        `preview=${out.t24.previewNcc?.toFixed(3)} unrelated=${out.t24.previewOtherNcc?.toFixed(3)}`);
       console.log('T24 details:', JSON.stringify(out.t24));
     }
   }

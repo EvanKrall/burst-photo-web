@@ -1,13 +1,17 @@
 // CPU checks for automatic burst detection (src/burst/detect.js): the pure
-// helpers only — capture-time parsing and bridging gaps, the luma histogram
-// distance, and the greedy run grouping (bridged frames, max bridge, minimum
-// length, nearest-link preference). The GPU pair scoring runs in
-// test/smoke.browser.mjs (T20).
+// helpers — capture-time parsing and bridging gaps, the luma histogram
+// distance, the greedy run grouping (bridged frames, max bridge, minimum
+// length, nearest-link preference), lazy pairing, preview-frame synthesis,
+// and a real preview decode of the fixture files. The GPU pair scoring runs
+// in test/smoke.browser.mjs (T24).
 
+import { readFile } from 'node:fs/promises';
 import {
   parseCaptureTime, maxAdjacentGapSeconds, lumaHistogram, histogramDistance,
   buildBurstRuns, nextPairToScore, runAlignmentStats, DETECT_DEFAULTS,
+  detectionFrameFromRgba, detectionFrameFromRaw,
 } from '../src/burst/detect.js';
+import { rotateRgbaData, pickPreviewIndex, decodePreviewRgba } from '../src/raw.js';
 
 let failures = 0;
 function check(label, ok, detail = '') {
@@ -149,6 +153,94 @@ check('the nearest linked frame wins (no needless bridging)',
   const bridgeSim = simulateLazy(5, 3, 2, (i, j) => (j - i === 1 && i !== 1) || (i === 1 && j === 3));
   check('lazy: bridging pairs are scored when the adjacent one fails',
     bridgeSim.known && bridgeSim.known.get(1 * 5 + 3) === true);
+}
+
+// ---- preview picking + rotation + detection-frame synthesis ----
+{
+  const cr3Like = [
+    { index: 0, width: 160, height: 120 },
+    { index: 1, width: 1620, height: 1080 },
+    { index: 2, width: 5088, height: 3392 },
+  ];
+  check('pickPreviewIndex chooses the ~1.6 MP preview, not the full-size one',
+    pickPreviewIndex(cr3Like) === 1);
+  check('pickPreviewIndex rejects sub-floor previews (placeholder thumbs)',
+    pickPreviewIndex([{ index: 0, width: 64, height: 48 }]) === null
+    && pickPreviewIndex([]) === null && pickPreviewIndex(null) === null);
+  check('pickPreviewIndex falls back to the largest below target',
+    pickPreviewIndex([{ index: 0, width: 800, height: 600 }, { index: 1, width: 400, height: 300 }]) === 0);
+
+  // 3x2 RGBA labeled by index in R (alpha 255): [0,1,2 / 3,4,5]
+  const mkRgbaLabels = (w, h) => {
+    const d = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) { d[i * 4] = i * 40; d[i * 4 + 3] = 255; }
+    return d;
+  };
+  const rot6 = rotateRgbaData(mkRgbaLabels(3, 2), 3, 2, 6); // 90 CW -> 2x3: dest(0,0)=src(0,1)=3, dest(1,0)=src(0,0)=0
+  check('rotateRgbaData 90 CW swaps dims and maps corners',
+    rot6.width === 2 && rot6.height === 3 && rot6.data[0] === 120 && rot6.data[4] === 0,
+    `${rot6.width}x${rot6.height} first=${rot6.data[0]}`);
+  const rot3 = rotateRgbaData(mkRgbaLabels(3, 2), 3, 2, 3); // 180: dest(0,0)=src(2,1)=5
+  check('rotateRgbaData 180 reverses', rot3.width === 3 && rot3.data[0] === 200);
+  const src1 = mkRgbaLabels(2, 2);
+  check('rotateRgbaData orientation 1 passes through', rotateRgbaData(src1, 2, 2, 1).data === src1);
+
+  // detection frame from RGBA: constant color -> constant luma, even dims
+  const solid = new Uint8ClampedArray(4 * 4 * 4);
+  for (let i = 0; i < 16; i++) { solid[i * 4] = 200; solid[i * 4 + 1] = 100; solid[i * 4 + 2] = 50; solid[i * 4 + 3] = 255; }
+  const dfSolid = detectionFrameFromRgba(solid, 4, 4, { name: 'solid' });
+  const expectLuma = Math.round(((0.2126 * 200 + 0.7152 * 100 + 0.0722 * 50) / 255) * 65535);
+  check('detectionFrameFromRgba: constant color -> constant normalized luma',
+    dfSolid.width === 4 && dfSolid.mosaic === 2 && dfSolid.data.every((v) => Math.abs(v - expectLuma) <= 1),
+    `v=${dfSolid.data[0]} expect=${expectLuma}`);
+  // downscale cap + even dims
+  const grad = new Uint8ClampedArray(8 * 4 * 4);
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 8; x++) {
+    const o = (y * 8 + x) * 4, v = x * 30;
+    grad[o] = v; grad[o + 1] = v; grad[o + 2] = v; grad[o + 3] = 255;
+  }
+  const dfGrad = detectionFrameFromRgba(grad, 8, 4, { maxDim: 4 });
+  check('detectionFrameFromRgba: long edge capped, dims even',
+    dfGrad.width === 4 && dfGrad.height === 2 && dfGrad.width % 2 === 0 && dfGrad.height % 2 === 0,
+    `${dfGrad.width}x${dfGrad.height}`);
+  check('detectionFrameFromRgba: gradient survives the box average',
+    dfGrad.data[0] < dfGrad.data[3] && dfGrad.data[0] < dfGrad.data[1]);
+  const dfOdd = detectionFrameFromRgba(new Uint8ClampedArray(5 * 5 * 4).fill(128), 5, 5);
+  check('detectionFrameFromRgba: odd dims become even', dfOdd.width === 4 && dfOdd.height === 4);
+
+  // detection frame from a RAW mosaic frame: cell means, black-subtracted,
+  // white-normalized (2x2 cells: signals 0 / 2500 / 5000 / 7500 over denom 10000)
+  const rawData = new Uint16Array(4 * 4);
+  const cellSignal = [[0, 2500], [5000, 7500]];
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
+    rawData[y * 4 + x] = 100 + cellSignal[(y / 2) | 0][(x / 2) | 0];
+  }
+  const dfRaw = detectionFrameFromRaw({
+    name: 'raw', width: 4, height: 4, mosaic: 2, data: rawData,
+    blackLevel: [100, 100, 100, 100], whiteLevel: 10100, exif: { captureTime: '2024:05:01 12:00:00' },
+  });
+  const expectRaw = [0, Math.round(0.25 * 65535), Math.round(0.5 * 65535), Math.round(0.75 * 65535)];
+  check('detectionFrameFromRaw: cell means normalized 0/¼/½/¾',
+    dfRaw.width === 2 && dfRaw.height === 2
+    && expectRaw.every((v, i) => Math.abs(dfRaw.data[i] - v) <= 1),
+    `got ${[...dfRaw.data]} expect ${expectRaw}`);
+  check('detectionFrameFromRaw: capture time carried over',
+    Date.parse('2024-05-01T12:00:00Z') - dfRaw.captureTimeMs < 16 * 60 * 60 * 1000
+    && dfRaw.captureTimeMs != null);
+}
+
+// ---- real preview decode (flashraw, no GPU) ----
+{
+  const cr3 = new Uint8Array(await readFile(new URL('./fixtures/canon-eos-r5-mark-ii.cr3', import.meta.url)));
+  const pv = await decodePreviewRgba(cr3);
+  check('decodePreviewRgba picks the 1620x1080 CR3 preview (not full-size)',
+    pv?.width === 1620 && pv?.height === 1080 && pv.rgba.length === 1620 * 1080 * 4,
+    pv ? `${pv.width}x${pv.height}` : 'null');
+  check('decodePreviewRgba returns the capture time',
+    typeof pv?.captureTime === 'string' && pv.captureTime.startsWith('2024-08-20'));
+  const nef = new Uint8Array(await readFile(new URL('./fixtures/nikon-he-synthetic.nef', import.meta.url)));
+  check('decodePreviewRgba rejects the 64px synthetic preview (fallback decode)',
+    (await decodePreviewRgba(nef)) === null);
 }
 
 // ---- run stats ----

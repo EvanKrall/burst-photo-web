@@ -174,9 +174,11 @@ and the affine/field seeds on warp_xtrans's normalized-span node centers (a
 Bayer-pitch regression lands the fitted rotation far off −θ).
 Automatic burst detection (`src/burst/detect.js`) is checked headlessly in
 `test/burst_detect.mjs` (capture-time parsing and adjacent-gap bridging,
-histogram distance, greedy run grouping) and on GPU in the smoke test (T24:
+histogram distance, greedy run grouping, lazy pairing, preview picking/
+rotation/synthesis, and a real preview decode that chooses the 1620×1080 CR3
+preview over the full-size one) and on GPU in the smoke test (T24:
 identical/shifted/unrelated pair NCC, bridging a non-matching middle frame,
-capture-time splitting).
+capture-time splitting, preview-synthesized frames).
 `npm run e2e` additionally drives the real page (decode → inspector → frame
 selection → merge → preview) with a synthetic DNG burst, including re-merges
 through the UI with the frequency-domain, super-resolution and LK-Reloaded
@@ -491,9 +493,11 @@ src/kernels.js        WGSL compute kernels (ports of the Metal kernels)
 src/inspect.js        alignment inspection session (port of inspect/inspect.swift):
                       align-only pass, per-frame alignment grids, on-demand warped/
                       difference rendering, background calibration, ROI scoring
-src/burst/detect.js   folder scanning: coarse pyramid pair alignment + NCC, time/
-                      histogram gating, greedy run grouping with bridging over
-                      non-matching frames
+src/burst/detect.js   folder scanning: preview-based detection frames
+                      (embedded-preview luma, CFA-cell fallback), coarse
+                      pyramid pair alignment + NCC, time/histogram gating,
+                      greedy run grouping with bridging over non-matching
+                      frames
 src/viz.js            CPU visualization + scoring math (port of viz/visualize.swift):
                       alignment-field renderer, robust brightness matching, ROI metrics
 src/reference_frame.js automatic reference-frame ranking: sampled-patch
@@ -707,7 +711,11 @@ Nikon AF-area maker-note parsing is covered by the WASM exiftool above.
 Dropping (or choosing) a **folder** scans it for bursts instead of treating every
 file as one burst (`src/burst/detect.js`). Files are sorted naturally by name and
 decoded in a bounded sliding window — only a few frames are ever resident, so a
-large folder costs the same working set as a small one. Pairs are scored lazily:
+large folder costs the same working set as a small one. Detection runs on each
+file's embedded preview when a usable one exists (rotated to display
+orientation, reduced to luma at ≤1280 px — no RAW decode, no demosaic); files
+without one fall back to a full decode reduced to CFA-cell means. Pairs are
+scored lazily:
 the greedy grouper asks for the next link it needs (adjacent first, wider only
 when that failed), so a healthy burst costs one alignment per frame instead of
 one per pair within the bridge limit. Each pair is scored with the same

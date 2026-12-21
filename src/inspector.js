@@ -33,7 +33,7 @@ import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldS
 import { developBayer } from './raw.js';
 import { prepareSegmentation, decodeSegmentation } from './segment.js';
 import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions, edgeMapData, relaxRegion } from './segment_prior.js';
-import { meshAlphaGrid } from './mesh_warp.js';
+import { meshAlphaGrid, optimizePinShifts } from './mesh_warp.js';
 import { RelaxPool } from './relax-pool.js';
 import { edgeMapForFrame } from './edge_prior.js';
 import { fixedAfBox } from './af_area.js';
@@ -223,6 +223,7 @@ export class InspectorUI {
       meshClear: $('inspMeshClear'),
       meshFineTune: $('inspMeshFineTune'),
       meshSaveState: $('inspMeshSaveState'),
+      meshOptimize: $('inspMeshOptimize'),
       meshInfo: $('inspMeshInfo'),
       robustPanel: $('inspRobustPanel'),
       robustPanelHead: $('inspRobustPanelHead'),
@@ -488,6 +489,7 @@ export class InspectorUI {
     this._relaxPool = undefined; // lazy RelaxPool for parallel all-frames refinement (null = unavailable)
     this.pendingRemerge = null; // refined sensor-px rect awaiting a Merged-tab region update
     this._meshDirtyRect = null; // union of mesh-edit changed-tile rects since the last final apply (live drag moves apply texels immediately, so the final apply's own diff is usually empty — the accumulated union is what the Merged region update needs)
+    this._meshOptimizing = false; // LK pin optimization running (button disabled)
     const first = this.state.selectedIdx;
     this.state.selection = new Set([first]);
     this.state.lastClicked = first;
@@ -1022,6 +1024,7 @@ export class InspectorUI {
     }, { signal });
     el.meshClear?.addEventListener('click', () => this.clearMeshWarp(), { signal });
     el.meshSaveState?.addEventListener('click', () => this.saveStateJson(), { signal });
+    el.meshOptimize?.addEventListener('click', () => { void this._optimizeMeshPins(); }, { signal });
     el.meshFineTune?.addEventListener('change', () => {
       this.state.meshFineTune = !!el.meshFineTune.checked;
       try { localStorage.setItem('bpw.meshFineTune', this.state.meshFineTune ? '1' : '0'); } catch { /* ignore */ }
@@ -2695,6 +2698,7 @@ export class InspectorUI {
     if (!warp) {
       this.el.meshInfo.textContent = 'no warp — press New';
       if (this.el.meshClear) this.el.meshClear.disabled = true;
+      if (this.el.meshOptimize) this.el.meshOptimize.disabled = true;
       return;
     }
     const n = warp.points?.length ?? 0;
@@ -2702,6 +2706,7 @@ export class InspectorUI {
       : warp.mask.kind === 'mask' ? 'mask' : 'box';
     this.el.meshInfo.textContent = `${warp.name}: ${n} pin${n === 1 ? '' : 's'} (all frames) · ${mask}`;
     if (this.el.meshClear) this.el.meshClear.disabled = n === 0;
+    if (this.el.meshOptimize) this.el.meshOptimize.disabled = n === 0 || this._meshOptimizing;
   }
 
   /** The shared pins array of a warp (same list on every frame). */
@@ -2931,6 +2936,65 @@ export class InspectorUI {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     return obj;
+  }
+
+  /** Rec.709 luma of a developed frame {rgba, width, height} (or null). */
+  _devLuma(dev) {
+    if (!dev?.rgba || !dev.width || !dev.height) return null;
+    const { rgba, width: w, height: h } = dev;
+    const out = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      const o = i * 4;
+      out[i] = 0.2126 * rgba[o] + 0.7152 * rgba[o + 1] + 0.0722 * rgba[o + 2];
+    }
+    return { luma: out, width: w, height: h };
+  }
+
+  /**
+   * Optimize the active warp's pins by Lucas–Kanade over the whole mask
+   * (see optimizePinShifts in mesh_warp.js): per comparison frame, the
+   * pins' target shifts are refined so the developed frame warped by the
+   * mesh field matches the developed reference across the mask. Anchors
+   * stay; the result is re-applied everywhere (and queues the usual
+   * Merged region update).
+   */
+  async _optimizeMeshPins() {
+    const warp = this._activeMeshWarp();
+    if (!warp?.points?.length || this._meshOptimizing || this.aborted) return;
+    this._meshOptimizing = true;
+    if (this.el.meshOptimize) this.el.meshOptimize.disabled = true;
+    try {
+      const ref = this._devLuma((await this.session.photoSource('reference', this.session.refIdx, null))?.dev);
+      if (!ref) throw new Error('reference develop unavailable');
+      const alpha = this._meshAlphaFor(warp);
+      const geom = this.session._meshGeom();
+      const ds = this.session.tileInfo.downscale;
+      const lambdaRel = ((warp.smoothness ?? 5) / 100) * 0.05;
+      for (const idx of this._meshAllIdxs()) {
+        if (this.aborted) break;
+        const comp = this._devLuma((await this.session.photoSource('original', idx, null))?.dev);
+        if (!comp || comp.width !== ref.width || comp.height !== ref.height) continue;
+        const ptsL0 = this.session._meshPointsToL0(this._meshPointsForFrame(warp, idx));
+        const res = optimizePinShifts({
+          refLuma: ref.luma, compLuma: comp.luma, width: comp.width, height: comp.height, geom,
+          points: ptsL0, alphaGrid: alpha, baseTexels: this.session.ensureMeshBase(idx), lambdaRel,
+        });
+        if (!Number.isFinite(res.rmsAfter)) continue;
+        res.points.forEach((p, i) => {
+          const pin = warp.points[i];
+          if (!pin) return;
+          const t = this._meshEnsurePinTarget(pin, idx);
+          t.dx = p.dx * ds; t.dy = p.dy * ds;
+        });
+        await new Promise((r) => setTimeout(r, 0)); // yield between frames
+      }
+      this._meshApplyScope({ final: true });
+    } catch (err) {
+      console.warn('mesh pin optimization failed', err);
+    } finally {
+      this._meshOptimizing = false;
+      this._syncMeshInfo();
+    }
   }
 
   /**

@@ -6,6 +6,7 @@
 import {
   nodeCenterL0, fractionToL0, l0ToFraction, sampleGridShift,
   solveResidualField, evalResidual, meshAlphaGrid, applyMeshWarpTexels,
+  optimizePinShifts,
 } from '../src/mesh_warp.js';
 
 let failures = 0;
@@ -302,6 +303,65 @@ for (let i = 0; i < base.length; i += 2) { base[i] = (i / 2) % 7 - 3; base[i + 1
   check('flow blend: alpha1=seed, alpha.5=lerp, alpha0=refined',
     vals[0] === 4 && vals[1] === 8 && vals[2] === 7 && vals[3] === 14 && vals[4] === 10 && vals[5] === 20,
     JSON.stringify([...vals]));
+}
+
+// ---- LK pin optimization over the whole mask (synthetic recovery) ----
+// Reference texture of smooth multi-sine detail; the comparison frame is
+// the reference displaced by the TPS field through TRUE pin shifts
+// (comp(p) ~ ref(p - F(p))). Starting from perturbed shifts, the optimizer
+// (whole-mask Gauss-Newton with exact TPS basis Jacobian) must recover the
+// true shifts, also under a comp gain/offset change.
+{
+  const FW = geom.frameW, FH = geom.frameH;
+  const texAt = (x, y) => 128
+    + 55 * Math.sin(0.09 * x + 1.7 * Math.sin(0.05 * y)) * Math.cos(0.07 * y + 0.8 * Math.sin(0.04 * x))
+    + 28 * Math.sin(0.23 * x + 0.4) * Math.sin(0.19 * y)
+    + 14 * Math.sin(0.41 * x - 0.3 * y) * Math.cos(0.33 * y + 0.2 * x);
+  const refL = new Float32Array(FW * FH);
+  for (let y = 0; y < FH; y++) for (let x = 0; x < FW; x++) refL[y * FW + x] = texAt(x, y);
+  const bilinear = (img, x, y) => {
+    const cx = Math.min(Math.max(x, 0), FW - 1), cy = Math.min(Math.max(y, 0), FH - 1);
+    const x0 = Math.floor(cx), y0 = Math.floor(cy);
+    const x1 = Math.min(FW - 1, x0 + 1), y1 = Math.min(FH - 1, y0 + 1);
+    const fx = cx - x0, fy = cy - y0;
+    return (img[y0 * FW + x0] * (1 - fx) + img[y0 * FW + x1] * fx) * (1 - fy)
+      + (img[y1 * FW + x0] * (1 - fx) + img[y1 * FW + x1] * fx) * fy;
+  };
+  const anchors = [
+    fractionToL0(0.25, 0.3, geom), fractionToL0(0.72, 0.25, geom),
+    fractionToL0(0.3, 0.75, geom), fractionToL0(0.75, 0.7, geom),
+  ];
+  const trueShifts = [[6, -2], [-4, 5], [3, 7], [-6, -4]];
+  const trueModel = solveResidualField(anchors.map((a, i) => ({ x: a.x, y: a.y, dx: trueShifts[i][0], dy: trueShifts[i][1] })));
+  const mkComp = (gain, off) => {
+    const comp = new Float32Array(FW * FH);
+    for (let y = 0; y < FH; y++) {
+      for (let x = 0; x < FW; x++) {
+        const c = fractionToL0(x / FW, y / FH, geom);
+        const [fx, fy] = evalResidual(trueModel, c.x, c.y);
+        comp[y * FW + x] = gain * bilinear(refL, x - fx * geom.downscale, y - fy * geom.downscale) + off;
+      }
+    }
+    return comp;
+  };
+  const startPts = anchors.map((a, i) => ({
+    x: a.x, y: a.y,
+    dx: trueShifts[i][0] + [2.5, -2, 1.5, -3][i],
+    dy: trueShifts[i][1] + [-2, 2.5, -3, 1.5][i],
+  }));
+  for (const [gain, off, tag] of [[1, 0, 'exact exposure'], [1.15, 12, 'gain+offset change']]) {
+    const res = optimizePinShifts({
+      refLuma: refL, compLuma: mkComp(gain, off), width: FW, height: FH, geom,
+      points: startPts, iterations: 8,
+    });
+    let maxErr = 0;
+    res.points.forEach((p, i) => {
+      maxErr = Math.max(maxErr, Math.abs(p.dx - trueShifts[i][0]), Math.abs(p.dy - trueShifts[i][1]));
+    });
+    check(`LK pin optimization recovers true shifts (${tag})`,
+      res.samples > 100 && res.rmsAfter < res.rmsBefore * 0.5 && maxErr < 1.0,
+      `rms ${res.rmsBefore.toFixed(2)} -> ${res.rmsAfter.toFixed(2)}, maxErr=${maxErr.toFixed(3)} l0 px, samples=${res.samples}`);
+  }
 }
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nall mesh_warp checks passed');

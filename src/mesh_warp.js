@@ -386,3 +386,207 @@ export function applyMeshWarpTexels(currentTexels, geom, points, alphaGrid = nul
   }
   return out;
 }
+
+/**
+ * Optimize pin TARGET SHIFTS by Lucas–Kanade over the WHOLE warp mask:
+ * Gauss–Newton on the photometric residual ref(x) vs comp(x + F(x)), where
+ * F is the TPS field through the pins (anchors fixed — only the per-frame
+ * shifts move, which moves each pin's material point). Because the field
+ * is linear in the pin values for fixed anchors, the Jacobian is exact
+ * from per-parameter basis fields (F(e_k) − F(0) through the same solver,
+ * degenerates included), so every pin is updated from the residual over
+ * the entire mask, not a local window around it. The applied field shape
+ * is honored: samples use base + α·(F − base) when baseTexels is given.
+ * A per-iteration gain+offset fit absorbs exposure differences between
+ * frames; Huber weights (MAD scale) reject occlusions/outliers.
+ *
+ * Inputs: refLuma/compLuma Float32Array(width·height) in sensor px;
+ * geom as elsewhere; points [{x,y,dx,dy}] padded level-0 px (only dx/dy
+ * are optimized; x/y returned unchanged); alphaGrid per node or null
+ * (whole frame). Returns {points (aligned with the input array),
+ * rmsBefore, rmsAfter, samples} with RMS in luma units (gain-adjusted,
+ * α-weighted). Invalid points pass through untouched.
+ */
+export function optimizePinShifts({
+  refLuma, compLuma, width, height, geom, points,
+  alphaGrid = null, baseTexels = null, lambdaRel = 0.002, iterations = 6,
+}) {
+  const input = points ?? [];
+  const validIdx = [];
+  input.forEach((p, i) => {
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.dx) && Number.isFinite(p.dy)) validIdx.push(i);
+  });
+  const P = validIdx.length;
+  const unchanged = () => ({ points: input.map((p) => ({ ...p })), rmsBefore: Infinity, rmsAfter: Infinity, samples: 0 });
+  if (!P || !refLuma || !compLuma || !(width > 0) || !(height > 0)) return unchanged();
+  const { gridW: gw, gridH: gh, tileSize, downscale: ds, frameW, frameH, padX = 0, padY = 0 } = geom;
+  const anchors = validIdx.map((i) => ({ x: input[i].x, y: input[i].y }));
+  let theta = new Float64Array(2 * P);
+  validIdx.forEach((src, k) => { theta[2 * k] = input[src].dx; theta[2 * k + 1] = input[src].dy; });
+
+  const sampleImg = (img, x, y) => {
+    const cx = clamp(x, 0, width - 1), cy = clamp(y, 0, height - 1);
+    const x0 = Math.floor(cx), y0 = Math.floor(cy);
+    const x1 = Math.min(width - 1, x0 + 1), y1 = Math.min(height - 1, y0 + 1);
+    const fx = cx - x0, fy = cy - y0;
+    const a = img[y0 * width + x0], b = img[y0 * width + x1];
+    const c = img[y1 * width + x0], d = img[y1 * width + x1];
+    return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+  };
+  // Bilinear over node values (alpha grid / base texels) at padded l0 (x, y),
+  // node-center geometry like sampleGridShift.
+  const half = tileSize / 2;
+  const nodeField = (get, x, y) => {
+    if (!gw || !gh) return get(0, 0);
+    const gx = clamp(x / half - 1, 0, gw - 1), gy = clamp(y / half - 1, 0, gh - 1);
+    const ix = Math.floor(gx), iy = Math.floor(gy);
+    const jx = Math.min(gw - 1, ix + 1), jy = Math.min(gh - 1, iy + 1);
+    const fx = gx - ix, fy = gy - iy;
+    const a = get(ix, iy), b = get(jx, iy), c = get(ix, jy), d = get(jx, jy);
+    if (Array.isArray(a)) {
+      return [
+        (a[0] * (1 - fx) + b[0] * fx) * (1 - fy) + (c[0] * (1 - fx) + d[0] * fx) * fy,
+        (a[1] * (1 - fx) + b[1] * fx) * (1 - fy) + (c[1] * (1 - fx) + d[1] * fx) * fy,
+      ];
+    }
+    return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+  };
+
+  // Sample set: sensor-space grid at ~half node pitch, alpha-gated, capped.
+  const buildSamples = (stepSensor) => {
+    const stepL0 = stepSensor / ds;
+    const list = [];
+    for (let ly = stepL0 / 2; ly < (frameH + padY * 2) / ds; ly += stepL0) {
+      for (let lx = stepL0 / 2; lx < (frameW + padX * 2) / ds; lx += stepL0) {
+        const sx = lx * ds - padX, sy = ly * ds - padY;
+        if (sx < 0 || sy < 0 || sx >= width || sy >= height) continue;
+        const a = alphaGrid ? clamp(nodeField((tx, ty) => alphaGrid[ty * gw + tx] || 0, lx, ly), 0, 1) : 1;
+        if (!(a > 0.02)) continue;
+        const [bx, by] = baseTexels ? nodeField((tx, ty) => {
+          const i = (ty * gw + tx) * 2; return [baseTexels[i] || 0, baseTexels[i + 1] || 0];
+        }, lx, ly) : [0, 0];
+        list.push({ lx, ly, sx, sy, a, bx, by, ref: sampleImg(refLuma, sx, sy) });
+      }
+    }
+    return list;
+  };
+  let stepSensor = Math.max(2, Math.floor((half * ds) / 2));
+  let samples = buildSamples(stepSensor);
+  const MAXS = 24000;
+  if (samples.length > MAXS) {
+    stepSensor *= Math.sqrt(samples.length / MAXS);
+    samples = buildSamples(stepSensor);
+  }
+  const S = samples.length;
+  if (!S) return unchanged();
+
+  // Basis fields: B[k] = F(e_k) − F(0) at the samples (level-0 px).
+  const ptsWith = (vals) => anchors.map((a, k) => ({ x: a.x, y: a.y, dx: vals[2 * k] || 0, dy: vals[2 * k + 1] || 0 }));
+  const evalAt = (model) => {
+    const out = new Float64Array(2 * S);
+    for (let i = 0; i < S; i++) {
+      const [fx, fy] = evalResidual(model, samples[i].lx, samples[i].ly);
+      out[2 * i] = fx; out[2 * i + 1] = fy;
+    }
+    return out;
+  };
+  const F0 = evalAt(solveResidualField(ptsWith(new Float64Array(2 * P)), { lambdaRel }));
+  const basis = [];
+  for (let k = 0; k < 2 * P; k++) {
+    const e = new Float64Array(2 * P); e[k] = 1;
+    const fk = evalAt(solveResidualField(ptsWith(e), { lambdaRel }));
+    for (let i = 0; i < 2 * S; i++) fk[i] -= F0[i];
+    basis.push(fk);
+  }
+
+  // Warped comp values + gain/offset fit + residual/RMS for a theta.
+  const cwArr = new Float64Array(S);
+  const evalResiduals = (th) => {
+    const model = solveResidualField(ptsWith(th), { lambdaRel });
+    let sw = 0, sr = 0, sc = 0, srr = 0, src = 0, scc = 0;
+    for (let i = 0; i < S; i++) {
+      const s = samples[i];
+      const [fx, fy] = evalResidual(model, s.lx, s.ly);
+      const shx = (s.bx + s.a * (fx - s.bx)) * ds, shy = (s.by + s.a * (fy - s.by)) * ds;
+      const cw = sampleImg(compLuma, s.sx + shx, s.sy + shy);
+      cwArr[i] = cw;
+      const w = s.a;
+      sw += w; sr += w * s.ref; sc += w * cw; srr += w * s.ref * s.ref; src += w * s.ref * cw; scc += w * cw * cw;
+    }
+    let g = 1, o = 0;
+    const mc = sc / sw, mr = sr / sw;
+    const varC = scc / sw - mc * mc, cov = src / sw - mc * mr;
+    if (varC > 1e-9 && sw > 0) { g = cov / varC; o = mr - g * mc; }
+    if (!Number.isFinite(g) || !Number.isFinite(o)) { g = 1; o = 0; }
+    let num = 0;
+    const eArr = new Float64Array(S);
+    for (let i = 0; i < S; i++) {
+      const e = g * cwArr[i] + o - samples[i].ref;
+      eArr[i] = e;
+      num += samples[i].a * e * e;
+    }
+    return { e: eArr, g, rms: sw > 0 ? Math.sqrt(num / sw) : Infinity, model };
+  };
+
+  let cur = evalResiduals(theta);
+  const rmsBefore = cur.rms;
+  const N = 2 * P;
+  for (let it = 0; it < iterations; it++) {
+    // Huber weights from the MAD of the current residuals.
+    const absE = [];
+    for (let i = 0; i < S; i++) if (samples[i].a > 0.02) absE.push(Math.abs(cur.e[i]));
+    absE.sort((a, b) => a - b);
+    const med = absE.length ? absE[Math.floor(absE.length / 2)] : 0;
+    const huberT = Math.max(2 * 1.4826 * med, 1e-6);
+    // Comp image gradients at the current warped positions.
+    const model = cur.model;
+    const H = new Float64Array(N * N);
+    const rhs = new Float64Array(N);
+    for (let i = 0; i < S; i++) {
+      const s = samples[i];
+      const e = cur.e[i];
+      const ae = Math.abs(e);
+      const wgt = s.a * (ae <= huberT ? 1 : huberT / ae);
+      if (!(wgt > 0)) continue;
+      const [fx, fy] = evalResidual(model, s.lx, s.ly);
+      const shx = (s.bx + s.a * (fx - s.bx)) * ds, shy = (s.by + s.a * (fy - s.by)) * ds;
+      const qx = s.sx + shx, qy = s.sy + shy;
+      const gx = (sampleImg(compLuma, qx + 1, qy) - sampleImg(compLuma, qx - 1, qy)) / 2;
+      const gy = (sampleImg(compLuma, qx, qy + 1) - sampleImg(compLuma, qx, qy - 1)) / 2;
+      const J = new Float64Array(N);
+      const gs = cur.g * ds * s.a;
+      for (let k = 0; k < N; k++) J[k] = gs * (gx * basis[k][2 * i] + gy * basis[k][2 * i + 1]);
+      for (let p = 0; p < N; p++) {
+        if (!J[p]) continue;
+        rhs[p] -= wgt * J[p] * e;
+        const Hp = p * N;
+        for (let q = p; q < N; q++) H[Hp + q] += wgt * J[p] * J[q];
+      }
+    }
+    for (let p = 0; p < N; p++) for (let q = p + 1; q < N; q++) H[q * N + p] = H[p * N + q];
+    let trace = 0;
+    for (let p = 0; p < N; p++) trace += H[p * N + p];
+    const damp = (N ? trace / N : 0) * 1e-3 + 1e-12;
+    for (let p = 0; p < N; p++) H[p * N + p] += damp;
+    const delta = solveLinear(H, rhs, N, 1);
+    if (!delta) break;
+    for (let k = 0; k < N; k++) delta[k] = clamp(delta[k], -8, 8);
+    // Backtracking: accept only RMS-improving steps.
+    let accepted = false;
+    let scale = 1;
+    for (let bt = 0; bt < 4; bt++) {
+      const trial = Float64Array.from(theta, (v, i) => v + delta[i] * scale);
+      const res = evalResiduals(trial);
+      if (res.rms < cur.rms) {
+        theta = trial; cur = res; accepted = true; break;
+      }
+      scale /= 2;
+    }
+    if (!accepted) break;
+    if (rmsBefore - cur.rms < 1e-9) break;
+  }
+
+  const out = input.map((p) => ({ ...p }));
+  validIdx.forEach((src, k) => { out[src].dx = theta[2 * k]; out[src].dy = theta[2 * k + 1]; });
+  return { points: out, rmsBefore, rmsAfter: cur.rms, samples: S };
+}

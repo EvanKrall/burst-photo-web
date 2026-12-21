@@ -975,6 +975,53 @@ try {
     && !sjson.includes('"texels"') && !sjson.includes('"pixels"'),
     JSON.stringify({ inputs: so.inputs, reference: so.reference, mask: { kind: w0?.mask?.kind, w: w0?.mask?.width, h: w0?.mask?.height, pngLen: w0?.mask?.png?.length }, pngW: saved.pngW, settings: so.merge?.settings }));
 
+  // Optimize pins (LK over the whole mask): perturb the first pin's target
+  // for the setup frame by +6 sensor px, compute the expected optimum by
+  // running the optimizer module directly from that state, then click the
+  // Optimize button — the pin must land on the same optimum (wiring proof;
+  // recovery correctness is headless-proven in test/mesh_warp.mjs).
+  const optExpect = await page.evaluate(async (idx) => {
+    const insp = window.__inspector;
+    const warp = insp._activeMeshWarp();
+    const p = warp?.points?.[0];
+    if (!p) return null;
+    const t = insp._meshEnsurePinTarget(p, idx);
+    t.dx += 6; // perturb
+    insp._meshApplyScope({ final: true });
+    const mod = await import('/src/mesh_warp.js');
+    const ref = insp._devLuma((await insp.session.photoSource('reference', insp.session.refIdx, null))?.dev);
+    const comp = insp._devLuma((await insp.session.photoSource('original', idx, null))?.dev);
+    const pts = insp.session._meshPointsToL0(insp._meshPointsForFrame(warp, idx));
+    const res = mod.optimizePinShifts({
+      refLuma: ref?.luma, compLuma: comp?.luma, width: comp?.width, height: comp?.height,
+      geom: insp.session._meshGeom(), points: pts, alphaGrid: insp._meshAlphaFor(warp),
+      baseTexels: insp.session.ensureMeshBase(idx),
+      lambdaRel: ((warp.smoothness ?? 5) / 100) * 0.05,
+    });
+    const ds = insp.session.tileInfo.downscale;
+    return {
+      dx: res.points[0].dx * ds, dy: res.points[0].dy * ds,
+      rmsB: res.rmsBefore, rmsA: res.rmsAfter, samples: res.samples,
+    };
+  }, setup.compIdx);
+  await page.click('#inspMeshOptimize');
+  await page.waitForFunction(
+    () => !document.getElementById('inspMeshOptimize')?.disabled
+      && !window.__inspector._meshOptimizing,
+    { timeout: 120000 });
+  const optAfter = await page.evaluate((idx) => {
+    const insp = window.__inspector;
+    const p = insp._activeMeshWarp()?.points?.[0];
+    const t = p ? insp._meshPinTarget(p, idx) : null;
+    return t ? { dx: t.dx, dy: t.dy } : null;
+  }, setup.compIdx);
+  check('optimize pins button lands on the LK optimum (and improves RMS)',
+    !!optExpect && !!optAfter
+    && optExpect.rmsA <= optExpect.rmsB && optExpect.samples > 0
+    && Math.abs(optAfter.dx - optExpect.dx) < 0.5
+    && Math.abs(optAfter.dy - optExpect.dy) < 0.5,
+    JSON.stringify({ optExpect, optAfter }));
+
   check('no page errors during mesh warp e2e', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | '));
 } catch (err) {
   console.log('FAIL  mesh warp e2e crashed —', String(err?.stack || err).slice(0, 1200));

@@ -692,7 +692,11 @@ button downloads a JSON file sufficient to recalculate the burst later —
 input filenames with their checked/reference status, merge algorithm +
 settings, and every warp (mask embedded as a PNG, feather/smoothness, pins
 with per-frame shifts); it contains no pixel data, and deliberately omits
-refinement/robustness edits and the subject selection mask. Alt+click
+refinement/robustness edits and the subject selection mask. *Optimize pins*
+refines the pins' per-frame target shifts with Lucas–Kanade over the whole
+mask (per frame: gain/offset-fit, Huber-robust Gauss–Newton on the exact
+TPS basis Jacobian — every pin sees the full-mask residual, anchors stay).
+Alt+click
 a pin (or select it and press Delete) removes it; *Clear pins* empties
 the active warp; *Delete* removes the warp itself. Grids stay **float**
 (level-0 px): float-aware merges (super-res and weighted-average LK

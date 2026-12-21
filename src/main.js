@@ -399,7 +399,7 @@ let panelAutoCollapseDone = false; // the settings panel auto-collapses once per
 // and anytime via the panel header toggle. The toggle state is not persisted.
 function setPanelCollapsed(collapsed) {
   appEl.classList.toggle('panel-collapsed', collapsed);
-  // the chevron SVG rotates with aria-expanded (CSS): down = open, up = stow
+  // the chevron SVG rotates with aria-expanded (CSS): left/right on desktop, down/up on small screens
   panelToggle.title = collapsed ? 'Show the settings panel' : 'Collapse the settings panel';
   panelToggle.setAttribute('aria-label', panelToggle.title);
   panelToggle.setAttribute('aria-expanded', String(!collapsed));

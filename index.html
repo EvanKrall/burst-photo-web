@@ -175,12 +175,15 @@
        Collapsed, the same dark panel box shrinks to just the toggle so it
        stays reachable; while the inspector is visible the toggle moves into
        the inspector toolbar instead (src/main.js placePanelToggle) and the
-       floating box is hidden entirely. The chevron SVG rotates with
-       aria-expanded: down = open the panel, up = stow it. */
+       floating box is hidden entirely. The chevron (drawn pointing down)
+       rotates with aria-expanded: on desktop the panel stows to the LEFT,
+       so expanded faces left and collapsed faces right ("open this way");
+       the small-screen media query restores down/up, where the stacked
+       panel collapses to the top instead. */
     #panelHead { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
     #panelToggle { flex: none; width: 26px; height: 28px; padding: 0; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
-    #panelToggle svg { display: block; transition: transform 0.15s; }
-    #panelToggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+    #panelToggle svg { display: block; transition: transform 0.15s; transform: rotate(-90deg); }
+    #panelToggle[aria-expanded="true"] svg { transform: rotate(90deg); }
     /* collapsed: the box shrinks to just the expand button and hangs from the
        viewport's top edge (body's top padding compensated), rounded downward */
     #app.panel-collapsed #panel {
@@ -468,6 +471,8 @@
        and the stage takes the rest */
     @media (max-width: 760px), (max-width: 1024px) and (orientation: portrait) {
       #app { flex-direction: column; }
+      #panelToggle svg { transform: none; }
+      #panelToggle[aria-expanded="true"] svg { transform: rotate(180deg); }
       #panel { flex: none; width: auto; max-height: 45dvh; }
       #stage { flex: 1 1 auto; width: 100%; }
       /* slimmer page padding; the panel box stays flush against the left edge */

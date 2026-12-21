@@ -292,6 +292,32 @@ try {
   const reopened = await page.evaluate(() =>
     !document.getElementById('app').classList.contains('panel-collapsed'));
   check('panel toggle reopens the collapsed panel', reopened);
+  // Desktop chevron directions: the down-drawn chevron rotated — expanded
+  // faces LEFT (stow direction), collapsed faces RIGHT ("open this way").
+  // (Small screens keep down/up via the stacked-layout media query.)
+  const chevDir = () => page.evaluate(() => {
+    const m = getComputedStyle(document.querySelector('#panelToggle svg')).transform;
+    const nums = m.match(/matrix\(([^)]+)\)/)?.[1].split(',').map(Number);
+    return nums ? { c: nums[2], d: nums[3] } : { raw: m };
+  });
+  await page.waitForFunction(() => {
+    const m = getComputedStyle(document.querySelector('#panelToggle svg')).transform;
+    const nums = m.match(/matrix\(([^)]+)\)/)?.[1].split(',').map(Number);
+    return nums && Math.abs(nums[2] + 1) < 0.1 && Math.abs(nums[3]) < 0.1;
+  }, { timeout: 30000 });
+  const chevOpen = await chevDir();
+  await page.click('#panelToggle');
+  await page.waitForFunction(() => {
+    const m = getComputedStyle(document.querySelector('#panelToggle svg')).transform;
+    const nums = m.match(/matrix\(([^)]+)\)/)?.[1].split(',').map(Number);
+    return nums && Math.abs(nums[2] - 1) < 0.1 && Math.abs(nums[3]) < 0.1;
+  }, { timeout: 30000 });
+  const chevClosed = await chevDir();
+  check('settings chevron faces left when open / right when collapsed (desktop)',
+    Math.abs(chevOpen.c + 1) < 0.1 && Math.abs(chevOpen.d) < 0.1
+    && Math.abs(chevClosed.c - 1) < 0.1 && Math.abs(chevClosed.d) < 0.1,
+    JSON.stringify({ chevOpen, chevClosed }));
+  await page.click('#panelToggle'); // restore expanded for the flow below
   await page.select('#noiseReduction', '8');
   const dirtyAction = await page.evaluate(() => {
     const b = document.getElementById('actionBtn');

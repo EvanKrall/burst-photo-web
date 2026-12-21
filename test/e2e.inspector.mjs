@@ -318,6 +318,27 @@ try {
     && Math.abs(chevClosed.c - 1) < 0.1 && Math.abs(chevClosed.d) < 0.1,
     JSON.stringify({ chevOpen, chevClosed }));
   await page.click('#panelToggle'); // restore expanded for the flow below
+  // Custom (advanced)… inherits Alignment/Trust/Merge/Zoom from the preset
+  // it was just switched from (sr1.5 → SR plan at 1.5×, then hq → freq plan).
+  const planSel = () => page.evaluate(() => ({
+    align: document.getElementById('planAlign').value,
+    trust: document.getElementById('planTrust').value,
+    merge: document.getElementById('planMerge').value,
+    zoom: document.getElementById('planZoom').value,
+  }));
+  await page.select('#mergeAlgorithm', 'sr1.5');
+  await page.select('#mergeAlgorithm', 'custom');
+  const seededSr = await planSel();
+  await page.select('#mergeAlgorithm', 'hq');
+  await page.select('#mergeAlgorithm', 'custom');
+  const seededHq = await planSel();
+  await page.select('#mergeAlgorithm', 'fast'); // restore for the flow below
+  check('Custom seeds Alignment/Trust/Merge/Zoom from the previous preset',
+    seededSr.align === 'pyramid+srLK' && seededSr.trust === 'srRhat'
+    && seededSr.merge === 'sr-gather' && seededSr.zoom === '1.5'
+    && seededHq.align === 'pyramid' && seededHq.trust === 'freqMismatch'
+    && seededHq.merge === 'freq-wiener' && seededHq.zoom === '1',
+    JSON.stringify({ seededSr, seededHq }));
   await page.select('#noiseReduction', '8');
   const dirtyAction = await page.evaluate(() => {
     const b = document.getElementById('actionBtn');

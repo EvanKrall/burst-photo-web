@@ -319,12 +319,14 @@ function planStageWidths(nShots, algorithm = 'fast', { zoom = 1, outMP = null, i
 // (LK-Reloaded and 3× SR have no main-menu presets anymore — they remain
 // available through the Custom selects; the lk/sr3 prefixes are still
 // decoded here so any stale programmatic value keeps working.)
-function algorithmSetting() {
-  const value = document.getElementById('mergeAlgorithm').value;
+function algorithmSettingForValue(value) {
   if (value === 'custom') return { algorithm: 'custom', zoom: Number(document.getElementById('planZoom')?.value) || 1 };
   if (value.startsWith('sr')) return { algorithm: 'sr', zoom: Number(value.slice(2)) || 1 };
   if (value.startsWith('lk')) return { algorithm: 'lkr', zoom: Number(value.slice(2)) || 1 };
   return { algorithm: value === 'hq' ? 'hq' : 'fast', zoom: 1 };
+}
+function algorithmSetting() {
+  return algorithmSettingForValue(document.getElementById('mergeAlgorithm').value);
 }
 
 // The plan the current UI selection describes (custom builds from the
@@ -2658,11 +2660,40 @@ function updateLkrPriorVisibility() {
 }
 
 loadSettings();
+// The last non-custom preset selected (seeded from the restored select, or
+// 'fast' when the restored state is Custom): switching to Custom seeds the
+// advanced selects from this preset's plan (see the mergeAlgorithm change
+// handler below), so Custom starts from what the user just had.
+let lastPresetAlgorithm = (() => {
+  const v = document.getElementById('mergeAlgorithm')?.value;
+  return v && v !== 'custom' ? v : 'fast';
+})();
+function seedCustomSelectsFromPreset(value) {
+  const algo = algorithmSettingForValue(value);
+  let plan;
+  try { plan = planForAlgorithm(algo.algorithm, algo.zoom); } catch { return; }
+  const set = (id, v) => {
+    const el = document.getElementById(id);
+    if (el && [...el.options].some((o) => o.value === String(v))) el.value = String(v);
+  };
+  set('planAlign', plan.align);
+  set('planTrust', plan.trust);
+  set('planMerge', plan.merge);
+  set('planZoom', plan.zoom);
+}
 updateBurstMinFramesLabel(); // in case a saved slider value was restored
 updateLkrPriorVisibility(); // in case a saved LK-Reloaded algorithm was restored
 updateJxlQualityVisibility(); // in case a saved Lossy compression was restored
 for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm', 'planAlign', 'planTrust', 'planMerge', 'planZoom']) {
   document.getElementById(id)?.addEventListener('change', () => {
+    // Custom (advanced)… inherits the Alignment/Trust/Merge/Zoom of the
+    // preset it was just switched from — seed BEFORE the handlers below
+    // read the plan (persist, inspector context, LKR visibility).
+    if (id === 'mergeAlgorithm') {
+      const sel = document.getElementById('mergeAlgorithm').value;
+      if (sel === 'custom') seedCustomSelectsFromPreset(lastPresetAlgorithm);
+      else lastPresetAlgorithm = sel;
+    }
     saveSettings();
     updateLkrPriorVisibility();
     updateActionButton(); // settings may no longer match the last merge

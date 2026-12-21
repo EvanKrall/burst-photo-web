@@ -693,9 +693,10 @@ input filenames with their checked/reference status, merge algorithm +
 settings, and every warp (mask embedded as a PNG, feather/smoothness, pins
 with per-frame shifts); it contains no pixel data, and deliberately omits
 refinement/robustness edits and the subject selection mask. *Load state*
-(next to it) reverses the process: pick the JSON, then the matching RAW
-files (matched by filename); settings, checked frames, reference and warps
-are restored and the burst re-aligned. *Optimize pins*
+(next to it, and linked from the intro drop box) reverses the process: pick
+the JSON, then the matching RAW files (matched by filename); settings,
+checked frames, reference and warps are restored and the burst re-aligned.
+*Optimize pins*
 refines the pins' per-frame target shifts with Lucas–Kanade over the whole
 mask (per frame: gain/offset-fit, Huber-robust Gauss–Newton on the exact
 TPS basis Jacobian — every pin sees the full-mask residual, anchors stay).

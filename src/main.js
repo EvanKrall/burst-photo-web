@@ -460,6 +460,12 @@ function disposeInspector() {
 // ---- drag & drop + right-pane switching ----
 drop.addEventListener('click', () => fileInput.click());
 folderPick.addEventListener('click', (e) => { e.stopPropagation(); void pickFolder(); });
+// Intro-screen entry to Load state (same flow as the inspector bottom-bar
+// button): the JSON picker, then the RAW-files picker matched by name.
+document.getElementById('statePick')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  stateFileInput?.click();
+});
 folderInput.addEventListener('change', () => {
   const files = [...folderInput.files];
   folderInput.value = ''; // re-picking the same folder must fire change again

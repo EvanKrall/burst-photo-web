@@ -1045,23 +1045,28 @@ try {
     await writeFile(p, Buffer.from(b64, 'base64'));
     tmpFiles[name] = p;
   }
+  const statePath = join(tmpDir, 'state.json');
+  await writeFile(statePath, JSON.stringify(stateForLoad));
   await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
   await page.evaluate(() => {
     localStorage.setItem('burst-photo-web-settings-v1', JSON.stringify({ inspectFirst: true }));
   });
   await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
-  const chooserP = page.waitForFileChooser({ timeout: 30000 }).catch(() => null);
-  await page.evaluate((obj) => {
-    const inp = document.getElementById('stateFileInput');
-    const dt = new DataTransfer();
-    dt.items.add(new File([JSON.stringify(obj)], 'state.json', { type: 'application/json' }));
-    inp.files = dt.files;
-    inp.dispatchEvent(new Event('change', { bubbles: true }));
-  }, stateForLoad);
+  // Drive the intro-screen entry: click "load a saved state…", accept the
+  // JSON chooser, then the frames chooser the handler opens next.
+  const jsonChooserP = page.waitForFileChooser({ timeout: 30000 }).catch(() => null);
+  await page.click('#statePick');
+  const jsonChooser = await jsonChooserP;
+  const framesChooserP = page.waitForFileChooser({ timeout: 30000 }).catch(() => null);
+  if (jsonChooser) await jsonChooser.accept([statePath]);
+  else {
+    const el = await page.$('#stateFileInput');
+    await el.uploadFile(statePath);
+  }
   const jsonOk = await page.waitForFunction(
     () => (document.getElementById('log')?.textContent ?? '').includes('State file loaded'),
     { timeout: 15000 }).then(() => true).catch(() => false);
-  const chooser = await chooserP;
+  const chooser = await framesChooserP;
   const shuffled = [tmpFiles['z_plain.dng'], tmpFiles['a_ref.dng'], tmpFiles['d_subject.dng']];
   if (chooser) await chooser.accept(shuffled);
   else {

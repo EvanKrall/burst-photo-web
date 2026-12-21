@@ -69,7 +69,7 @@ import {
   deriveAlignmentSetup, alignmentGridGeometry,
 } from './pipeline.js';
 import { srGuideBlock, frameCfa } from './burst/setup.js';
-import { buildLKGradHess, intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlowLK } from './burst/align.js';
+import { buildLKGradHess, intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlowLK, blendFlowPlaneTowardSeed } from './burst/align.js';
 import {
   SR_ROBUSTNESS, GAT_LUT_BINS, calibrateGatGains, srGuidePlane, fitSrNoiseModel,
   buildSrRefStats, buildSrKernelCovariance, computeSrTrust,
@@ -482,6 +482,12 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     if (DIAG) initialTexels = new Float32Array(await gpu.readBack(flow.buf, gridBytes));
     flow = refineFlowLK(gpu, { refL0, refGrad, hess }, compL0, flow,
       { lkTile, lkRatio, iterations: LK_ITERATIONS, label: `sr-lk-${f}` });
+    // Mesh-warp override: inside the mask (alpha=1) the prealigned seed flow
+    // (the inspector's mesh field) is kept exactly — no LK refinement there;
+    // the feather band lerps back to the refined flow outside.
+    if (pre && options.meshAlphaGrid?.length === nTilesX * nTilesY) {
+      flow = await blendFlowPlaneTowardSeed(gpu, flow, pre.texels, options.meshAlphaGrid, lkRatio, `sr-mesh-${f}`);
+    }
     compL0.buf.destroy();
     await device.queue.onSubmittedWorkDone();
     const tLk = performance.now();

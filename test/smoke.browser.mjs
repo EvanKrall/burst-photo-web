@@ -1853,7 +1853,7 @@ try {
       // "upper-left quadrant" bug this guards.
       {
         const GN = 16;
-        const gtex = new Int32Array(GN * GN * 2);
+        const gtex = new Float32Array(GN * GN * 2); // align_field_rgba8 reads vec2<f32>
         for (let ty = 0; ty < GN; ty++) for (let tx = 0; tx < GN; tx++) {
           gtex[(ty * GN + tx) * 2] = tx * 2;
         }

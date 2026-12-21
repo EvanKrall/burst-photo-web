@@ -227,7 +227,11 @@
     .seg.scope { display: flex; width: 100%; }
     .seg.scope button { flex: 1; min-width: 0; padding: 0.15rem 0.25rem; font-size: 0.62rem; white-space: nowrap; }
     .insp-scope-label { font-size: 0.68rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #8a929c; }
-    #inspSubjectTools svg, #inspRobustTools svg { display: block; }
+    #inspSubjectTools svg, #inspRobustTools svg, #inspMeshTools svg { display: block; }
+    /* tool rows hug their icons instead of stretching across the sidebar
+       (the panel bodies are flex columns, whose default stretch would
+       otherwise leave a long empty track right of the buttons) */
+    #inspSubjectTools, #inspRobustTools, #inspRefineTools, #inspMeshTools, #inspRobustIncludeSeg { align-self: flex-start; }
     #inspRobustTools[hidden], #inspRobustIncludeSeg[hidden], #inspSubjectTools[hidden] { display: none; }
     .insp-ctl { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: #8a929c; }
     .insp-ctl input[type="range"] { width: 110px; }
@@ -314,20 +318,21 @@
        exclusive — exactly one panel's tools own the pointer at a time —
        but the subject SELECTION itself stays active regardless of which
        panel is open (scoring/refinement/crop keep using it). */
-    #inspSelectPanel, #inspRefinePanel, #inspRobustPanel {
+    #inspSelectPanel, #inspRefinePanel, #inspRobustPanel, #inspMeshPanel {
       flex: none; border-top: 1px solid #22272e; background: #101317;
       padding: 0.5rem 0.6rem 0.6rem; display: flex; flex-direction: column; gap: 0.4rem;
     }
-    #inspSelectPanelTitle, #inspRefinePanelTitle, #inspRobustPanelTitle { font-size: 0.68rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #8a929c; }
+    #inspSelectPanelTitle, #inspRefinePanelTitle, #inspRobustPanelTitle, #inspMeshPanelTitle { font-size: 0.68rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #8a929c; }
     /* whole title bar is the click target: negative margins bleed the button
        into the panel padding (top/sides) and the gap below the text, with
        compensating padding so the title/toggle positions don't move */
-    #inspSelectPanelHead, #inspRefinePanelHead, #inspRobustPanelHead { display: flex; align-items: center; justify-content: space-between; width: auto; background: none; border: none; padding: 0.5rem 0.6rem 0.4rem; margin: -0.5rem -0.6rem -0.4rem; font: inherit; color: inherit; cursor: pointer; text-align: left; }
-    #inspSelectPanelHead:hover, #inspRefinePanelHead:hover, #inspRobustPanelHead:hover { background: rgba(255, 255, 255, 0.04); }
-    #inspSelectPanelToggle, #inspRefinePanelToggle, #inspRobustPanelToggle { color: #8a929c; font-size: 0.72rem; line-height: 1; padding: 0.15rem 0.35rem; }
-    #inspSelectPanelHead:hover #inspSelectPanelToggle, #inspRefinePanelHead:hover #inspRefinePanelToggle, #inspRobustPanelHead:hover #inspRobustPanelToggle { color: #c9d1d9; }
-    #inspSelectPanelBody, #inspRefinePanelBody, #inspRobustPanelBody { display: flex; flex-direction: column; gap: 0.4rem; }
-    #inspSelectPanel.collapsed #inspSelectPanelBody, #inspRefinePanel.collapsed #inspRefinePanelBody, #inspRobustPanel.collapsed #inspRobustPanelBody { display: none; }
+    #inspSelectPanelHead, #inspRefinePanelHead, #inspRobustPanelHead, #inspMeshPanelHead { display: flex; align-items: center; justify-content: space-between; width: auto; background: none; border: none; padding: 0.5rem 0.6rem 0.4rem; margin: -0.5rem -0.6rem -0.4rem; font: inherit; color: inherit; cursor: pointer; text-align: left; }
+    #inspSelectPanelHead:hover, #inspRefinePanelHead:hover, #inspRobustPanelHead:hover, #inspMeshPanelHead:hover { background: rgba(255, 255, 255, 0.04); }
+    #inspSelectPanelToggle, #inspRefinePanelToggle, #inspRobustPanelToggle, #inspMeshPanelToggle { color: #8a929c; font-size: 0.72rem; line-height: 1; padding: 0.15rem 0.35rem; }
+    #inspSelectPanelHead:hover #inspSelectPanelToggle, #inspRefinePanelHead:hover #inspRefinePanelToggle, #inspRobustPanelHead:hover #inspRobustPanelToggle, #inspMeshPanelHead:hover #inspMeshPanelToggle { color: #c9d1d9; }
+    #inspSelectPanelBody, #inspRefinePanelBody, #inspRobustPanelBody, #inspMeshPanelBody { display: flex; flex-direction: column; gap: 0.4rem; }
+    #inspSelectPanel.collapsed #inspSelectPanelBody, #inspRefinePanel.collapsed #inspRefinePanelBody, #inspRobustPanel.collapsed #inspRobustPanelBody, #inspMeshPanel.collapsed #inspMeshPanelBody { display: none; }
+    .insp-mesh-hint { font-size: 0.68rem; color: #8a929c; line-height: 1.35; }
     #inspSelectPanelBody .insp-ctl, #inspRobustPanel .insp-ctl { display: flex; align-items: center; gap: 6px; }
     #inspSelectActions { display: flex; gap: 6px; align-items: center; }
     #inspSegRefineWrap { display: flex; flex-direction: column; gap: 0.35rem; }
@@ -336,6 +341,10 @@
     #inspSegRefineWrap input[type="range"] { flex: 1; min-width: 60px; }
     #inspSegRefineWrap label.insp-ctl > span { min-width: 2.8em; text-align: right; }
     #inspRefinePanel .insp-refine-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    #inspMeshPanel .insp-ctl { display: flex; align-items: center; gap: 6px; }
+    #inspMeshPanel input[type="range"] { flex: 1; min-width: 60px; }
+    #inspMeshPanel .insp-refine-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    #inspMeshWarpList { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 6px; padding: 0.2rem 0.4rem; font-size: 0.78rem; flex: 1; min-width: 0; }
     .insp-row {
       display: flex; align-items: center; gap: 6px; padding: 4px;
       border-radius: 6px; cursor: pointer; margin-bottom: 2px;
@@ -800,11 +809,12 @@
               <option value="ignore">ignore transparency</option>
             </select>
           </label>
-          <label class="insp-ctl" id="inspOverlayCtl" hidden title="Overlay a reference-derived layer on this view: the reference frame itself, its luma edges (Sobel edge detection), or the semantic edge map behind the edge prior (SlimSAM/depth boundaries of the reference frame — computed on demand when the session aligned without the prior)">overlay
+          <label class="insp-ctl" id="inspOverlayCtl" hidden title="Overlay a reference-derived layer on this view: the reference frame itself, its luma edges (Sobel edge detection as an opacity mask over the reference image), its high-frequency detail (reference minus a 2px Gaussian-blurred copy; alpha = residual magnitude, flat areas transparent), or the semantic edge map behind the edge prior (SlimSAM/depth boundaries of the reference frame — computed on demand when the session aligned without the prior)">overlay
             <select id="inspOverlayKind">
               <option value="none" selected>none</option>
               <option value="reference">reference</option>
               <option value="refEdges">reference edges</option>
+              <option value="refHF">reference HF</option>
               <option value="semanticEdges">semantic edges</option>
             </select>
           </label>
@@ -939,6 +949,35 @@
                   <button id="inspSegBefore" disabled title="Show the alignment before the most recent refinement">Before</button><button id="inspSegAfter" class="active" disabled title="Show the alignment after the most recent refinement">After</button>
                 </span>
               </div>
+              </div>
+            </div>
+            <div id="inspMeshPanel" class="collapsed">
+              <button id="inspMeshPanelHead" aria-expanded="false" title="Expand/collapse the mesh warp panel. While expanded, clicking the image (Warped/Difference/Alignment tabs) drops a control point and dragging it warps the subject smoothly toward your pins; the correction is feathered by the current subject mask and the original alignment is kept bit-identical outside it. Alt+click a pin (or select it and press Delete) removes it">
+                <span id="inspMeshPanelTitle">Mesh warp</span>
+                <span id="inspMeshPanelToggle" aria-hidden="true">▸</span>
+              </button>
+              <div id="inspMeshPanelBody">
+                <span class="insp-mesh-hint">Each warp has its OWN mask (tools below — independent of the subject selection, so you can keep warping one object while selecting another) and its own pins, shared by every frame (same reference-space positions and target shifts — visible with any frame selected, including the reference). Inside its mask the warp's pins override the automatic alignment; outside, the original mesh is untouched.</span>
+                <span class="seg small" id="inspMeshWarpListWrap" title="Mesh warps in this burst, applied in list order (later warps blend over earlier ones where their masks overlap)">
+                  <select id="inspMeshWarpList" aria-label="Active mesh warp"></select>
+                  <button id="inspMeshNew" title="New mesh warp (empty mask = whole frame until you draw one)">New</button><button id="inspMeshDelete" title="Delete the active mesh warp (its region falls back to the previous warp / original alignment)">Delete</button>
+                </span>
+                <span class="seg small" id="inspMeshTools" title="Mesh warp tools — Pins: click the image (Warped/Difference/Alignment) to drop/drag control pins of the active warp. Box/Lasso/SlimSAM/Paint/Erase edit the ACTIVE warp's own mask with the same semantics as the Select tools (Shift adds, Alt subtracts; SlimSAM previews on hover) — the subject selection is never modified">
+                  <button data-mtool="pins" class="active" aria-label="Mesh warp pins" title="Pins: click the image (Warped/Difference/Alignment tabs) to drop a control pin, drag it to warp — the pictured content follows your hand. Alt+click a pin deletes it"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z"/></svg></button><button data-mtool="box" aria-label="Mesh mask box" title="Mesh-warp mask box: drag a rectangle to set the active warp's mask. Shift+drag adds the rectangle to the mask, Alt+drag subtracts it"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3a2 2 0 0 0-2 2"/><path d="M19 3a2 2 0 0 1 2 2"/><path d="M21 19a2 2 0 0 1-2 2"/><path d="M5 21a2 2 0 0 1-2-2"/><path d="M9 3h1"/><path d="M9 21h1"/><path d="M14 3h1"/><path d="M14 21h1"/><path d="M3 9v1"/><path d="M21 9v1"/><path d="M3 14v1"/><path d="M21 14v1"/></svg></button><button data-mtool="lasso" aria-label="Mesh mask lasso" title="Mesh-warp mask lasso: drag an outline around the warp region; releasing sets it as the mask. Shift adds the outline, Alt subtracts it"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.704 14.467a10 8 0 1 1 3.115 2.375"/><path d="M7 22a5 5 0 0 1-2-3.994"/><circle cx="5" cy="16" r="2"/></svg></button><button data-mtool="slimsam" aria-label="Mesh mask SlimSAM" title="Mesh-warp mask SlimSAM: hover to preview, click to segment the object there as the active warp's mask. Shift+click adds the segment, Alt+click subtracts it"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></svg></button><button data-mtool="paint" aria-label="Mesh mask paintbrush" title="Mesh-warp mask paintbrush: drag to add to the active warp's mask (starts a new mask when none exists). Alt+drag erases"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.622 17.897-10.68-2.913"/><path d="M18.376 2.622a1 1 0 1 1 3.002 3.002L17.36 9.643a.5.5 0 0 0 0 .707l.944.944a2.41 2.41 0 0 1 0 3.408l-.944.944a.5.5 0 0 1-.707 0L8.354 7.348a.5.5 0 0 1 0-.707l.944-.944a2.41 2.41 0 0 1 3.408 0l.944.944a.5.5 0 0 0 .707 0z"/><path d="M9 8c-1.804 2.71-3.97 3.46-6.583 3.948a.507.507 0 0 0-.302.819l7.32 8.883a1 1 0 0 0 1.185.204C12.735 20.405 16 16.792 16 15"/></svg></button><button data-mtool="erase" aria-label="Mesh mask eraser" title="Mesh-warp mask eraser: drag to remove parts of the active warp's mask. Shift+drag paints"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21"/><path d="m5.082 11.09 8.828 8.828"/></svg></button>
+                </span>
+                <span class="insp-ctl" id="inspMeshBrushWrap" hidden>
+                  <label title="Brush diameter as a percentage of the frame width (linked across panels)">brush
+                    <input type="range" id="inspMeshBrushSize" min="0.4" max="16" step="0.1" value="3"></label>
+                  <span id="inspMeshBrushSizeLabel"></span>
+                </span>
+                <label class="insp-ctl" title="Mask feather in tiles: how far outside this warp's mask the override blends back to the underlying alignment (0 = hard mask edge — the mesh itself still smooths the transition a little)">
+                  <input type="range" id="inspMeshFeather" min="0" max="6" step="1" value="2"><span>feather</span><span id="inspMeshFeatherLabel"></span></label>
+                <label class="insp-ctl" title="Thin-plate-spline smoothing: 0% interpolates the pins exactly, higher values relax toward a smoother field that need not pass through every pin">
+                  <input type="range" id="inspMeshSmooth" min="0" max="100" step="1" value="5"><span>smooth</span><span id="inspMeshSmoothLabel"></span></label>
+                <div class="insp-refine-actions">
+                  <button id="inspMeshClear" title="Remove all of the active warp's pins on every frame (the warp and its mask stay)">Clear pins</button>
+                  <span id="inspMeshInfo" class="insp-mesh-hint"></span>
+                </div>
               </div>
             </div>
           <div id="inspSbResize" role="separator" title="Drag to resize the frame list; click to collapse it or bring it back"></div>

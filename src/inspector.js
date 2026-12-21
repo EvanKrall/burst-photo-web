@@ -29,10 +29,11 @@
 // - Arrow keys scrub through frames IN LOCKSTEP with the preview: while a render is in flight,
 //   repeated steps coalesce into one pending move that is applied when the render finishes.
 
-import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap, lumaEdgeBitmap } from './viz.js';
+import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap, lumaEdgeBitmap, referenceHfBitmap } from './viz.js';
 import { developBayer } from './raw.js';
 import { prepareSegmentation, decodeSegmentation } from './segment.js';
 import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions, edgeMapData, relaxRegion } from './segment_prior.js';
+import { meshAlphaGrid } from './mesh_warp.js';
 import { RelaxPool } from './relax-pool.js';
 import { edgeMapForFrame } from './edge_prior.js';
 import { fixedAfBox } from './af_area.js';
@@ -82,6 +83,25 @@ const SR_MODES = ['contribution', 'weights', 'sumweights', 'srflow'];
 // merge), so unlike the SR diagnostics it is not tied to one algorithm —
 // but still a debug view, gated the same way.
 const EDGE_PRIOR_MODES = ['edgeprior'];
+// Mesh-warp pin interaction per tab (pins anchor at a reference-space
+// position {u,v} with a per-frame absolute target shift (perFrame[idx]);
+// WHAT a drag moves depends on the coordinate space the tab displays):
+//  - puppet (Warped/Difference — the comparison frame warped onto the
+//    reference): the pin's comparison-frame material point stays fixed and
+//    its reference end follows the hand (the pictured content follows).
+//  - ref-move (Alignment/Reference/Merged — all displayed in reference
+//    space: Alignment answers "for this output pixel, which input pixel?"):
+//    dragging moves only the reference-space anchor; the shift is unchanged.
+//  - original (Original — the input frame in its own coordinates, registered
+//    by the subject medoid shift): the inverse of puppet — the reference
+//    anchor stays fixed and dragging sets the shift from the input-space
+//    position (a reference point dragged to its corresponding input point).
+// Every other tab (Robustness 'mask', SR diagnostics, Edge prior, LKR
+// views) shows the pins greyed out and inert.
+const MESH_PUPPET_MODES = ['warped', 'difference'];
+const MESH_REF_MOVE_MODES = ['alignment', 'reference', 'merged'];
+const MESH_ORIGINAL_MODES = ['original'];
+const MESH_EDIT_MODES = [...MESH_PUPPET_MODES, ...MESH_REF_MOVE_MODES, ...MESH_ORIGINAL_MODES];
 // The per-frame accumulator planes + total denominator are debug views: gated
 // behind the "Enable debug views" settings checkbox (state.debugViews), unlike
 // srflow, which stays available for SR merges like the other algorithm views.
@@ -186,6 +206,22 @@ export class InspectorUI {
       refinePanel: $('inspRefinePanel'),
       refinePanelHead: $('inspRefinePanelHead'),
       refinePanelToggle: $('inspRefinePanelToggle'),
+      meshPanel: $('inspMeshPanel'),
+      meshPanelHead: $('inspMeshPanelHead'),
+      meshPanelToggle: $('inspMeshPanelToggle'),
+      meshWarpList: $('inspMeshWarpList'),
+      meshNew: $('inspMeshNew'),
+      meshDelete: $('inspMeshDelete'),
+      meshTools: $('inspMeshTools'),
+      meshBrushWrap: $('inspMeshBrushWrap'),
+      meshBrushSize: $('inspMeshBrushSize'),
+      meshBrushSizeLabel: $('inspMeshBrushSizeLabel'),
+      meshFeather: $('inspMeshFeather'),
+      meshFeatherLabel: $('inspMeshFeatherLabel'),
+      meshSmooth: $('inspMeshSmooth'),
+      meshSmoothLabel: $('inspMeshSmoothLabel'),
+      meshClear: $('inspMeshClear'),
+      meshInfo: $('inspMeshInfo'),
       robustPanel: $('inspRobustPanel'),
       robustPanelHead: $('inspRobustPanelHead'),
       robustPanelToggle: $('inspRobustPanelToggle'),
@@ -258,7 +294,7 @@ export class InspectorUI {
       overlayKind: (() => {
         try {
           const v = localStorage.getItem('bpw.overlayKind');
-          return ['none', 'reference', 'refEdges', 'semanticEdges'].includes(v) ? v : 'none';
+          return ['none', 'reference', 'refEdges', 'refHF', 'semanticEdges'].includes(v) ? v : 'none';
         } catch { return 'none'; }
       })(), // toolbar view overlay layer (persisted)
       overlayStrength: (() => {
@@ -291,6 +327,20 @@ export class InspectorUI {
       refinePanelOpen: (() => {
         try { return localStorage.getItem('bpw.refinePanelOpen') === '1'; } catch { return false; }
       })(),
+      // Mesh warp panel expanded (persisted, default closed): expanded =
+      // pin editing active (click drops a control point, drag warps) in
+      // MESH_EDIT_MODES. Mutually exclusive with the other tool panels.
+      meshPanelOpen: (() => {
+        try { return localStorage.getItem('bpw.meshPanelOpen') === '1'; } catch { return false; }
+      })(),
+      // Mesh warp pins are shared by every frame (one list per warp, same
+      // reference-space anchors + absolute targets on all comparison
+      // frames — see _newMeshWarpObject). Feather/smoothness are PER-WARP
+      // (stored on the warp objects in this.meshWarps).
+      // Mesh warp pointer tool: 'pins' (control points) or a mask-editing
+      // tool for the ACTIVE warp ('box'|'lasso'|'slimsam'|'paint'|'erase').
+      meshTool: 'pins',
+      meshActiveId: null, // id of the active warp in this.meshWarps
       // Robustness panel expanded (persisted, default closed): expanded =
       // robustness editing active in frame tabs (the pointer paints the
       // selected frame's robustness override instead of the subject).
@@ -374,6 +424,25 @@ export class InspectorUI {
       })(),
     };
     this.refining = false; // a segment refinement is running (button disabled meanwhile)
+    // Mesh warps (session-scoped): [{id, name, mask {kind:'mask',seg}|
+    // {kind:'box',roi}|null, maskVersion, featherTiles, smoothness,
+    // points: [{u,v,perFrame:{idx:{dx,dy}}}] — one shared reference-space
+    // anchor per pin, but ABSOLUTE target shifts stored PER FRAME, each
+    // seeded from that frame's own original alignment at creation (local
+    // deformation differs per frame); drags change only the drag frame's
+    // target — the anchor location is shared, shifts are not. Shown
+    // whichever frame is selected (including the reference)}]
+    // applied in list order. Deliberately separate from the subject
+    // selection: warping one object must not disturb scoring/other tools.
+    this.meshWarps = [];
+    this._meshWarpSeq = 0;
+    this._meshSelPin = { idx: -1, index: -1 }; // highlighted pin (Delete key target)
+    this._meshHoverPin = { idx: -1, index: -1 }; // pin under the cursor (Original-tab reference patch)
+    this._meshDraggingPin = { idx: -1, index: -1 }; // pin being dragged right now (same patch)
+    this._meshDragMedoid = null; // [mx,my] sensor px medoid frozen at drag start (Original tab)
+    this._meshAlphaCache = new Map(); // warpId -> {key, alpha} feathered mask grids
+    this._meshTimer = null; // debounce for drag-recalibration
+    this._meshParamTimer = null; // debounce for slider re-applies
     this._refineUndo = []; // stack of {frames: before-snapshots, after: after-snapshots, rect, auto} for Undo / Before-After
     this._refineBefore = false; // true while the preview shows the top entry's BEFORE grids
     this._beforeBusy = false; // a before/after swap is in flight
@@ -392,8 +461,12 @@ export class InspectorUI {
     this._maskCrawlLast = 0; // last crawl frame timestamp (throttled to ~30 fps)
     this._alphaCache = null; // cached subject-α grid for the band overlay
     this._refBackdropCache = null; // {key, bitmap} reference render for the transparency backdrop
-    this._viewOverlayCache = null; // {key, canvas|null} view-overlay layer (null canvas = load failed)
-    this._viewOverlayLoad = null; // {key, promise} in-flight overlay bitmap load (deduped)
+    this._viewOverlayCache = new Map(); // key -> canvas|null view-overlay layers (per-key, capped; null = load failed)
+    this._meshRefPatchCache = null; // {key, canvas|null} mesh-patch reference canvas (own slot — see _meshReferencePatchCanvas)
+    this._meshRefPatchLoad = null; // in-flight patch canvas load promise (single-flight)
+    this._meshRefPatchPending = false; // a newer patch size was wanted mid-load
+    this._viewOverlayLoad = null; // {key, promise} the ONE in-flight overlay load (single-flight)
+    this._viewOverlayPending = null; // {kind, key} latest overlay load wanted while one is in flight
     this._semanticEdgeCache = null; // {key, data|null} on-demand semantic edge map (session map preferred)
     this._semanticEdgeLoad = null; // {key, promise} in-flight semantic edge computation
     this._cursor = null; // last pointer position over the image {u,v} fractions (brush cursor)
@@ -407,6 +480,7 @@ export class InspectorUI {
     this._refineRun = 0;   // run token: in-flight refinements see themselves superseded
     this._relaxPool = undefined; // lazy RelaxPool for parallel all-frames refinement (null = unavailable)
     this.pendingRemerge = null; // refined sensor-px rect awaiting a Merged-tab region update
+    this._meshDirtyRect = null; // union of mesh-edit changed-tile rects since the last final apply (live drag moves apply texels immediately, so the final apply's own diff is usually empty — the accumulated union is what the Merged region update needs)
     const first = this.state.selectedIdx;
     this.state.selection = new Set([first]);
     this.state.lastClicked = first;
@@ -425,8 +499,12 @@ export class InspectorUI {
     this._restoreView = (initialViewCenter && Number.isFinite(initialViewCenter.x) && Number.isFinite(initialViewCenter.y))
       ? { x: clamp(initialViewCenter.x, 0, 1), y: clamp(initialViewCenter.y, 0, 1) } : null;
     // pre-seed the fit scale from the pane target so zoomed-crop geometry is
-    // valid before the first bitmap lands (recomputed on dims change anyway)
-    this.baseScale = this.baseScaleFor(this.renderTargetSize());
+    // valid before the first bitmap lands (recomputed on dims change anyway).
+    // NOTE: renderTargetSize() returns {outWidth,outHeight} while
+    // baseScaleFor reads a bitmap-like {width,height} — pass the right shape
+    // (the wrong one silently seeded NaN until the first render landed).
+    const paneTarget = this.renderTargetSize();
+    this.baseScale = this.baseScaleFor({ width: paneTarget.outWidth, height: paneTarget.outHeight });
 
     this.rows = new Map(); // idx -> row element
     this._sharpKey = null; // subject render key the cached sharpScores were computed for (see _refreshSharpnessScores)
@@ -441,7 +519,11 @@ export class InspectorUI {
         this.state[key] = false;
         try { localStorage.setItem(lsKey, '0'); } catch { /* ignore */ }
       };
-      if (this.state.refinePanelOpen) {
+      if (this.state.meshPanelOpen) {
+        if (this.state.refinePanelOpen) closePersisted('refinePanelOpen', 'bpw.refinePanelOpen');
+        if (this.state.robustPanelOpen) closePersisted('robustPanelOpen', 'bpw.robustPanelOpen');
+        if (this.state.selectPanelOpen) closePersisted('selectPanelOpen', 'bpw.selectPanelOpen');
+      } else if (this.state.refinePanelOpen) {
         if (this.state.robustPanelOpen) closePersisted('robustPanelOpen', 'bpw.robustPanelOpen');
         if (this.state.selectPanelOpen) closePersisted('selectPanelOpen', 'bpw.selectPanelOpen');
       } else if (this.state.robustPanelOpen && this.state.selectPanelOpen) {
@@ -903,6 +985,36 @@ export class InspectorUI {
     el.refinePanelHead?.addEventListener('click', () => {
       this.setRefinePanelOpen(!this.state.refinePanelOpen);
     }, { signal });
+    el.meshPanelHead?.addEventListener('click', () => {
+      this.setMeshPanelOpen(!this.state.meshPanelOpen);
+    }, { signal });
+    // mesh warp controls: warp list/new/delete, pointer tools, and
+    // the ACTIVE warp's feather/smoothness sliders (debounced re-apply)
+    el.meshWarpList?.addEventListener('change', () => {
+      const warp = this.meshWarps.find((w) => w.id === Number(el.meshWarpList.value));
+      if (!warp) return;
+      this.state.meshActiveId = warp.id;
+      this._meshSelPin = { idx: -1, index: -1 };
+      this._syncMeshControls();
+      this.drawOverlay();
+    }, { signal });
+    el.meshNew?.addEventListener('click', () => this._addMeshWarp(), { signal });
+    el.meshDelete?.addEventListener('click', () => this._deleteMeshWarp(), { signal });
+    el.meshTools?.querySelectorAll('button[data-mtool]').forEach((b) => {
+      b.addEventListener('click', () => this.setMeshTool(b.dataset.mtool), { signal });
+    });
+    el.meshFeather?.addEventListener('input', () => {
+      const warp = this._activeMeshWarp();
+      if (warp) warp.featherTiles = Math.round(Number(el.meshFeather.value));
+      this._meshParamsChanged();
+    }, { signal });
+    el.meshSmooth?.addEventListener('input', () => {
+      const warp = this._activeMeshWarp();
+      if (warp) warp.smoothness = Number(el.meshSmooth.value);
+      this._meshParamsChanged();
+    }, { signal });
+    el.meshClear?.addEventListener('click', () => this.clearMeshWarp(), { signal });
+    this._syncMeshControls();
     el.robustPanelHead?.addEventListener('click', () => {
       this.setRobustPanelOpen(!this.state.robustPanelOpen);
     }, { signal });
@@ -949,6 +1061,7 @@ export class InspectorUI {
     brushInput(el.brushSize, (v) => { this.state.brush.size = v / 100; });
     brushInput(el.refineBrushSize, (v) => { this.state.brush.size = v / 100; });
     brushInput(el.robustBrushSize, (v) => { this.state.brush.size = v / 100; });
+    brushInput(el.meshBrushSize, (v) => { this.state.brush.size = v / 100; });
     brushInput(el.brushHard, (v) => { this.state.brush.hardness = v / 100; });
     this._syncBrushControls();
     // robustness editing tools (only visible in the Robustness tab)
@@ -1003,28 +1116,158 @@ export class InspectorUI {
     // image area: drag = mark subject area, plain click = nothing (Box tool), double-click = reset zoom
     let drag = null; // {startX, startY, isRoi, liveRect, clickCount}
     let lastClickTime = 0;
+    // Generation counter for async fresh-pin creation (the refined-aligner
+    // seed may resolve after pointerup): bumped on every pointerdown/up/
+    // cancel so a late seed knows whether its pointer is still down.
+    let meshPinGen = 0;
     const overlay = el.overlay;
-    overlay.addEventListener('pointerdown', (e) => {
+    overlay.addEventListener('pointerdown', async (e) => {
       if (e.button !== 0) return;
       try { overlay.setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer */ }
       const rect = this.fittedRect();
       const pos = this.overlayPos(e);
       const inside = pos.x >= rect.x && pos.x <= rect.x + rect.w && pos.y >= rect.y && pos.y <= rect.y + rect.h;
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
-      const tool = this.state.subjectTool;
-      // selection modifier (captured at drag start): Shift = add to the
-      // selection, Alt/Option = subtract; defaults per tool (Paint adds,
-      // Erase subtracts, Box/Lasso/SlimSAM replace)
-      const modOp = e.altKey ? 'subtract' : e.shiftKey ? 'add'
-        : tool === 'paint' ? 'add' : tool === 'erase' ? 'subtract' : 'replace';
       // Robustness tab: the pointer edits the displayed frame's robustness
       // override instead of the subject (box/lasso/SlimSAM/paint; target =
       // Include/Exclude toggle, inverted while Alt is held — sync the flag
       // from this event so synthetic/stale key state can't diverge)
       this._robustAlt = e.altKey;
       const robust = inside ? this._robustCtl() : null;
-      const select = inside ? this._subjectEditCtl() : null;
-      if (robust && robust.tool === 'paint') {
+      // No warp by default — but the first explicit pin click / mask stroke
+      // IS the user creating one: auto-create here (pointerdown only, never
+      // on hover) instead of silently swallowing the gesture.
+      if (inside && this.state.meshPanelOpen && !this._activeMeshWarp()) {
+        const selIdx = this.state.selectedIdx;
+        const pinsOk = this.state.meshTool === 'pins'
+          && MESH_EDIT_MODES.includes(this.state.mode)
+          && !(this.state.mode === 'merged' && !this.mergedResult)
+          && selIdx !== this.session.refIdx && !!this.session.frame(selIdx);
+        if (pinsOk || this.state.meshTool !== 'pins') this._addMeshWarp();
+      }
+      const select = inside ? this._selectionEditCtl() : null;
+      const mesh = inside ? this._meshCtl() : null; // pins tool only (mask tools ride `select`)
+      // Effective selection tool (mesh mask tools report their own tool via
+      // the selection context; subject/refine share state.subjectTool).
+      const tool = select?.tool ?? this.state.subjectTool;
+      // selection modifier (captured at drag start): Shift = add to the
+      // selection, Alt/Option = subtract; defaults per tool (Paint adds,
+      // Erase subtracts, Box/Lasso/SlimSAM replace)
+      const modOp = e.altKey ? 'subtract' : e.shiftKey ? 'add'
+        : tool === 'paint' ? 'add' : tool === 'erase' ? 'subtract' : 'replace';
+      if (mesh) {
+        // Pin editing owns the pointer: Alt+click on a pin deletes it;
+        // clicking elsewhere drops a new pin. What the drag then moves
+        // depends on the tab's coordinate space (mesh.kind):
+        //  - 'puppet' (Warped/Difference): the pin's comparison-frame
+        //    material point (compX/compY = ref + absolute target shift)
+        //    stays fixed; its reference end follows the hand.
+        //  - 'ref' (Alignment/Reference/Merged, all reference-space):
+        //    only the reference anchor follows the hand; the shift is
+        //    left exactly as it was.
+        //  - 'original' (input space): the reference anchor stays fixed
+        //    and the hand sets the shift (material point = cursor input
+        //    position, medoid registration included) — the inverse of
+        //    puppet. A fresh pin seeds its anchor by inverting the
+        //    ORIGINAL alignment field (selected aligner, pre-mesh) at the
+        //    clicked material point — and its shift from that same field
+        //    for the other kinds — so dropping a pin starts exactly on the
+        //    original alignment (no visible change until dragged, modulo
+        //    the TPS-through-targets approximation elsewhere in the mask).
+        const W = this.session.width, H = this.session.height;
+        this.session.ensureMeshBase(mesh.idx);
+        const pins = this._meshWarpPins(mesh.warp);
+        const hit = this._meshHitPin(pos, rect);
+        if (e.altKey && hit >= 0) {
+          pins.splice(hit, 1);
+          this._meshSelPin = { idx: mesh.idx, index: -1 };
+          drag = { meshHandled: true };
+          this._meshApplyScope({ final: true });
+        } else {
+          let pinIdx = hit, compX, compY;
+          // dragMed is the starting frame's original-alignment medoid
+          // (sensor px): Original-tab drags freeze the medoid registration
+          // at this value (live, it would chase the pin's own field and
+          // amplify the hand motion), and Original-tab creation converts
+          // through it. Pin targets themselves are per-frame absolutes.
+          const dragMed = this._meshOriginalMedoidSensor(mesh.idx);
+          if (mesh.kind === 'original') {
+            // Freeze the medoid registration for the whole drag (session-
+            // level, so the Original RENDER stops re-registering as the
+            // pin's field moves the live medoid — see freezeMedoidShift).
+            const ds = this.session.tileInfo.downscale;
+            this.session.freezeMedoidShift(mesh.idx, dragMed[0] / ds, dragMed[1] / ds);
+          }
+          if (hit >= 0) {
+            const p = pins[hit];
+            // the material point from THIS frame's absolute target
+            const t = this._meshEnsurePinTarget(p, mesh.idx);
+            compX = p.u * W + t.dx;
+            compY = p.v * H + t.dy;
+          } else {
+            // Fresh pin: anchor from the click (inverting the ORIGINAL
+            // field in the Original tab), then seed EVERY frame's target
+            // from that frame's own original alignment of the selected
+            // aligner at the anchor (pyramid grid, or the refined display
+            // grid computed off the pre-mesh base — session.meshOriginal-
+            // AlignTexels). The local deformation differs per frame, so
+            // each frame seeds from its own shift, not the click frame's.
+            // The generation guard tells us whether the pointer is still
+            // down when the seed lands: a quick click (down+up inside the
+            // await) still drops the pin, just without starting a drag.
+            const gen = ++meshPinGen;
+            const seedTexels = await this.session.meshOriginalAlignTexels(mesh.idx);
+            if (!this.aborted) {
+              let au, av;
+              if (mesh.kind === 'original') {
+                const [mx, my] = dragMed;
+                const matX = clamp(u, 0, 1) * W + mx, matY = clamp(v, 0, 1) * H + my;
+                // invert the original field: ref ≈ material − origShift(ref)
+                let gu = clamp(matX / W, 0, 1), gv = clamp(matY / H, 0, 1);
+                for (let k = 0; k < 4; k++) {
+                  const b = this.session.meshOriginalShiftAt(mesh.idx, gu, gv, seedTexels);
+                  gu = clamp((matX - b[0]) / W, 0, 1);
+                  gv = clamp((matY - b[1]) / H, 0, 1);
+                }
+                au = gu; av = gv;
+                compX = matX; compY = matY;
+              } else {
+                const rf = this._meshRefFracFromDisplay(clamp(u, 0, 1), clamp(v, 0, 1));
+                au = clamp(rf.u, 0, 1); av = clamp(rf.v, 0, 1);
+              }
+              const perFrame = {};
+              for (const fidx of this._meshAllIdxs()) {
+                const tx = fidx === mesh.idx
+                  ? seedTexels : await this.session.meshOriginalAlignTexels(fidx);
+                const b = this.session.meshOriginalShiftAt(fidx, au, av, tx);
+                perFrame[fidx] = { dx: b[0], dy: b[1] };
+              }
+              pinIdx = pins.length;
+              pins.push({ u: au, v: av, perFrame });
+              if (mesh.kind !== 'original') {
+                compX = au * W + perFrame[mesh.idx].dx;
+                compY = av * H + perFrame[mesh.idx].dy;
+              }
+              this._meshSelPin = { idx: mesh.idx, index: pinIdx };
+              if (gen === meshPinGen) {
+                this._meshDraggingPin = { idx: mesh.idx, index: pinIdx };
+                this._meshDragMedoid = mesh.kind === 'original' ? dragMed : null;
+                drag = { meshPin: true, idx: mesh.idx, pinIdx, kind: mesh.kind, compX, compY, medX: dragMed[0], medY: dragMed[1] };
+              } else {
+                this.session.clearFrozenMedoid(mesh.idx); // drag already ended (quick click)
+                this._meshApplyScope({ final: true }); // click already ended: stationary pin
+              }
+            }
+          }
+          if (hit >= 0) {
+            this._meshSelPin = { idx: mesh.idx, index: pinIdx };
+            this._meshDraggingPin = { idx: mesh.idx, index: pinIdx };
+            this._meshDragMedoid = mesh.kind === 'original' ? dragMed : null;
+            drag = { meshPin: true, idx: mesh.idx, pinIdx, kind: mesh.kind, compX, compY, medX: dragMed[0], medY: dragMed[1] };
+          }
+        }
+        this.drawOverlay();
+      } else if (robust && robust.tool === 'paint') {
         const started = this._beginRobustStroke(u, v);
         drag = { startX: pos.x, startY: pos.y, inside, robustBrush: started, modOp };
       } else if (robust && robust.tool === 'lasso') {
@@ -1033,10 +1276,10 @@ export class InspectorUI {
       } else if (robust) {
         drag = { startX: pos.x, startY: pos.y, isRoi: false, liveRect: null, inside, modOp, robustBox: robust.tool === 'box' };
       } else if (select && (tool === 'paint' || tool === 'erase')) {
-        const started = this._beginBrushStroke(u, v, modOp === 'subtract', !!select.viaRefine);
+        const started = this._beginBrushStroke(u, v, modOp === 'subtract', select.target, select.warpId ?? null);
         drag = { startX: pos.x, startY: pos.y, inside, brush: started, modOp };
       } else if (select && tool === 'lasso') {
-        drag = { startX: pos.x, startY: pos.y, inside: true, lasso: true, viaRefine: !!select.viaRefine, modOp };
+        drag = { startX: pos.x, startY: pos.y, inside: true, lasso: true, target: select.target, warpId: select.warpId ?? null, modOp };
         this._lassoPoints = [{ u, v }];
       } else if (e.pointerType === 'touch' && this.state.zoom > 1) {
         // Touch pan: with no panel owning the pointer, one finger pans the
@@ -1084,6 +1327,48 @@ export class InspectorUI {
         this.drawOverlay();
         return;
       }
+      if (drag?.meshPin) {
+        const warp = this._activeMeshWarp();
+        const pins = this._meshWarpPins(warp);
+        const p = pins[drag.pinIdx];
+        if (p) {
+          const cu = clamp(u, 0, 1), cv = clamp(v, 0, 1);
+          const kind = drag.kind ?? this._meshPinKind();
+          if (kind === 'original') {
+            // reference anchor fixed; the cursor's input-space material
+            // point (display + medoid registration) sets the shift:
+            // shift = material − ref (the inverse of the Warped drag).
+            // The medoid is the one frozen at drag start (drag.medX/medY):
+            // the live value chases this pin's own field (see pointerdown).
+            const [mx, my] = (drag.medX != null && drag.medY != null)
+              ? [drag.medX, drag.medY] : this._meshOriginalMedoidSensor(drag.idx);
+            // drag frame's target only (material − ref, through the
+            // medoid frozen at drag start — the registration froze at the
+            // same value, so the handle tracks the hand); other frames'
+            // targets are untouched
+            const t = this._meshEnsurePinTarget(p, drag.idx);
+            t.dx = cu * this.session.width + mx - p.u * this.session.width;
+            t.dy = cv * this.session.height + my - p.v * this.session.height;
+          } else if (kind === 'ref') {
+            // reference-space anchor follows the hand (Merged crop mapped
+            // back to full-frame fractions); the shift is untouched
+            const rf = this._meshRefFracFromDisplay(cu, cv);
+            p.u = clamp(rf.u, 0, 1);
+            p.v = clamp(rf.v, 0, 1);
+          } else {
+            // puppet: comp material point fixed (on the drag frame), ref
+            // end follows the hand; only the drag frame's target changes —
+            // the anchor moves for every frame, other frames' shifts don't
+            p.u = cu; p.v = cv;
+            const t = this._meshEnsurePinTarget(p, drag.idx);
+            t.dx = drag.compX - cu * this.session.width;
+            t.dy = drag.compY - cv * this.session.height;
+          }
+          this._meshApplyScope({});
+        }
+        this.drawOverlay();
+        return;
+      }
       if (drag?.lasso || drag?.robustLasso) {
         const pts = this._lassoPoints;
         if (pts && this._cursor) {
@@ -1095,11 +1380,23 @@ export class InspectorUI {
       }
       if (!drag) {
         const robust = this._robustCtl();
+        const selCtl = this._selectionEditCtl();
         if (robust) {
           if (robust.tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v);
           else this.drawOverlay(); // robust brush cursor / +/- badge follows
-        } else if (this._subjectEditCtl() && (tool === 'paint' || tool === 'erase')) this.drawOverlay(); // brush cursor follows
-        else if (this._subjectEditCtl() && tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v); // hover preview
+        } else if (selCtl && (selCtl.tool === 'paint' || selCtl.tool === 'erase')) this.drawOverlay(); // brush cursor follows (subject/refine/mesh-mask)
+        else if (selCtl?.tool === 'slimsam' && this._cursor) this._previewSegmentAt(u, v); // hover preview (all selection targets)
+        else if (this.state.meshPanelOpen && this.state.meshTool === 'pins' && this._meshPinKind() === 'original' && this._cursor) {
+          // Original-tab pin hover: draws the reference patch circle at the
+          // hovered pin (see drawOverlay) — track only changes to avoid
+          // redrawing on every motion event
+          const hit = this._meshHitPin(pos, rect);
+          const hov = hit >= 0 ? { idx: this.state.selectedIdx, index: hit } : { idx: -1, index: -1 };
+          if (hov.index !== this._meshHoverPin.index || hov.idx !== this._meshHoverPin.idx) {
+            this._meshHoverPin = hov;
+            this.drawOverlay();
+          }
+        }
         return;
       }
       if (drag.toolMode === 'none') return; // no panel owns the pointer: drags do nothing
@@ -1131,12 +1428,25 @@ export class InspectorUI {
     overlay.addEventListener('pointerleave', () => {
       this._cursor = null;
       this._cursorMod = null;
-      if (this._segPreviewActive() || this.state.subjectTool === 'slimsam') { this._clearSegPreview(); this.drawOverlay(); }
-      else if (this.state.robustTool === 'paint' || this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase') this.drawOverlay();
+      if (this._meshHoverPin.index >= 0) { this._meshHoverPin = { idx: -1, index: -1 }; this.drawOverlay(); }
+      if (this._segPreviewActive() || this.state.subjectTool === 'slimsam' || this.state.meshTool === 'slimsam') { this._clearSegPreview(); this.drawOverlay(); }
+      else if (this.state.robustTool === 'paint' || this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase'
+        || this.state.meshTool === 'paint' || this.state.meshTool === 'erase') this.drawOverlay();
     }, { signal });
     overlay.addEventListener('pointerup', (e) => {
+      meshPinGen++; // a still-pending fresh-pin seed lands without a drag
       if (!drag) return;
       if (drag.panTouch) { drag = null; return; } // touch pan: no click/selection semantics
+      if (drag.meshPin) {
+        this.session.clearFrozenMedoid(drag.idx);
+        drag = null;
+        this._meshDraggingPin = { idx: -1, index: -1 };
+        this._meshDragMedoid = null;
+        this._meshApplyScope({ final: true });
+        this.drawOverlay();
+        return;
+      }
+      if (drag.meshHandled) { drag = null; return; } // Alt+click pin delete already applied
       if (drag.toolMode === 'none') { drag = null; return; } // all panels collapsed: clicks do nothing
       if (drag.robustBrush) {
         drag = null;
@@ -1154,11 +1464,13 @@ export class InspectorUI {
         const pts = this._lassoPoints;
         const lassoOp = drag.modOp ?? 'replace';
         const robustLasso = !!drag.robustLasso;
-        const lassoRefine = !!drag.viaRefine;
         this._lassoPoints = null;
         if (pts && pts.length > 2) {
+          const lassoTarget = drag.target ?? 'subject';
+          const lassoWarpId = drag.warpId ?? null;
           drag = null;
-          if (robustLasso) this._finishRobustLasso(pts); else this._finishLasso(pts, lassoOp, lassoRefine);
+          if (robustLasso) this._finishRobustLasso(pts);
+          else this._finishLasso(pts, lassoOp, lassoTarget, lassoWarpId);
           this.drawOverlay();
           return;
         }
@@ -1176,17 +1488,19 @@ export class InspectorUI {
           if (live && !roiIsDegenerate(live)) this._applyRobustRect(live);
           return;
         }
-        const ctl = this._subjectEditCtl();
-        if (!ctl) return; // drags edit a selection only via Select/Refinement tools
+        const ctl = this._selectionEditCtl();
+        if (!ctl) return; // drags edit a selection only via a selection panel's tools
         // finished a selection-area drag; ignore degenerate rects (>4 px but still tiny).
         // Shift/Alt at drag start made it an add/subtract edit instead of a new box.
-        // Via Refinement the edit lands on the refine AREA (subject untouched).
+        // The edit lands on the panel's target (subject / refine area / mesh mask).
         if (live && !roiIsDegenerate(live)) {
           if (modOp === 'add' || modOp === 'subtract') {
-            if (ctl.viaRefine) this._refineBoxOp(live, modOp);
-            else this._applyBoxOp(live, modOp);
-          } else if (ctl.viaRefine) {
+            this._applySelectionBoxOp(live, modOp, ctl.target, ctl.warpId ?? null);
+          } else if (ctl.target === 'refine') {
             this._setRefineBox(live);
+          } else if (ctl.target === 'mesh') {
+            const warp = this.meshWarps.find((w) => w.id === ctl.warpId) ?? this._activeMeshWarp();
+            if (warp) this._setMeshMask(warp, { kind: 'box', roi: { ...live } });
           } else {
             this.setRoi(live);
           }
@@ -1202,7 +1516,7 @@ export class InspectorUI {
         // just a second refinement on the same spot (either still running —
         // the refining guard swallows it — or a harmless no-op); zoom reset
         // stays available by collapsing the panel / switching tool
-        if (!this._refineClickActive() && !this._robustCtl() && this._subjectEditCtl()) this.setZoom(1);
+        if (!this._refineClickActive() && !this._robustCtl() && this._selectionEditCtl()) this.setZoom(1);
         return;
       }
       const rect = this.fittedRect();
@@ -1221,26 +1535,28 @@ export class InspectorUI {
         }
         return;
       }
-      const editCtl = this._subjectEditCtl();
+      const editCtl = this._selectionEditCtl();
       if (editCtl?.tool === 'slimsam') {
         // apply the fresh hover preview instantly when it matches the click (replace only;
-        // add/subtract go through segmentAt's combine path). Via Refinement
-        // the segment becomes the refine area, not the subject mask.
+        // add/subtract go through segmentAt's combine path). The segment lands
+        // on the panel's target (subject mask / refine area / mesh warp mask).
         if (modOp === 'replace' && this._segPreviewSeg && this._segPreviewPos
           && Math.hypot(u - this._segPreviewPos.u, v - this._segPreviewPos.v) < 0.01) {
           const seg = this._segPreviewSeg;
           this._clearSegPreview();
-          if (editCtl.viaRefine) {
+          if (editCtl.target === 'refine') {
             this._setRefineMask(seg);
-            this.state.refineInfo = `refine area mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
+          } else if (editCtl.target === 'mesh') {
+            const warp = this.meshWarps.find((w) => w.id === editCtl.warpId) ?? this._activeMeshWarp();
+            if (warp) this._setMeshMask(warp, { kind: 'mask', seg });
           } else {
             this.applySubjectMask(seg);
-            this.state.refineInfo = `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
           }
+          this.state.refineInfo = `${this._selectionTargetName(editCtl.target)}: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
           this.refreshStatsText();
           return;
         }
-        this.segmentAt(u, v, modOp, !!editCtl.viaRefine);
+        this.segmentAt(u, v, modOp, editCtl.target, editCtl.warpId ?? null);
         return;
       }
       if (this._refineClickActive()) {
@@ -1250,7 +1566,13 @@ export class InspectorUI {
       // plain click with the Box tool: nothing (alignment views are subject-medoid-relative)
     }, { signal });
     overlay.addEventListener('pointercancel', () => {
+      meshPinGen++;
+      const wasMeshPin = !!drag?.meshPin;
+      if (wasMeshPin) this.session.clearFrozenMedoid(drag.idx);
       drag = null;
+      this._meshDraggingPin = { idx: -1, index: -1 };
+      this._meshDragMedoid = null;
+      if (wasMeshPin) this._meshApplyScope({ final: true });
       this._endRobustStroke(false); // discard in-progress robustness stroke
       this._endBrushStroke(false); // discard the in-progress stroke
       this._lassoPoints = null;
@@ -1663,7 +1985,11 @@ export class InspectorUI {
           if (!(gestureActive && !gestureSuppressed)) {
             touchPinchStart = { zoom: this.state.zoom, dist, frac: this.contentFractionsAt(cx, cy) };
           }
+          if (drag?.meshPin) this.session.clearFrozenMedoid(drag.idx);
           drag = null; // cancel any single-finger ROI drag
+          meshPinGen++;
+          this._meshDraggingPin = { idx: -1, index: -1 };
+          this._meshDragMedoid = null;
           this.drawOverlay();
         }
       }
@@ -1752,12 +2078,27 @@ export class InspectorUI {
           // include/exclude toggle is the sign; 'e' is a no-op here)
           const t = { b: 'box', l: 'lasso', s: 'slimsam', p: 'paint' }[e.key];
           if (t) this.setRobustTool(t);
+        } else if (this.state.meshPanelOpen) {
+          // mesh tools: Box / Lasso / SlimSAM / Paint / Erase for the active
+          // warp's mask (the Pins tool has no letter shortcut)
+          this.setMeshTool({ b: 'box', l: 'lasso', s: 'slimsam', p: 'paint', e: 'erase' }[e.key]);
         } else if (this.state.selectPanelOpen || this.state.refinePanelOpen) {
           // subject tools (Select or Refinement panel expanded — shared
           // tool state): Box / Lasso / SlimSAM / Paint / Erase
           this.setSubjectTool({ b: 'box', l: 'lasso', s: 'slimsam', p: 'paint', e: 'erase' }[e.key]);
         }
         // all panels those shortcuts belong to are collapsed: keys do nothing
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && this.state.meshPanelOpen && this._meshPinKind()) {
+        const sel = this._meshSelPin;
+        const warp = this._activeMeshWarp();
+        const pins = warp ? this._meshWarpPins(warp) : [];
+        if (sel.index >= 0 && sel.index < pins.length) {
+          e.preventDefault();
+          pins.splice(sel.index, 1);
+          this._meshSelPin = { idx: sel.idx, index: -1 };
+          this._meshApplyScope({ final: true });
+          this.drawOverlay();
+        }
       } else if (e.key === ' ') {
         e.preventDefault();
         this.toggleIncluded(this.state.selectedIdx);
@@ -1786,6 +2127,8 @@ export class InspectorUI {
     if (this.el.canvas) this.el.canvas.style.visibility = '';
     window.removeEventListener('keydown', this.keyHandler); // legacy no-op, kept for safety
     if (this._maskCrawlRaf != null) { cancelAnimationFrame(this._maskCrawlRaf); this._maskCrawlRaf = null; }
+    if (this._meshTimer) { clearTimeout(this._meshTimer); this._meshTimer = null; }
+    if (this._meshParamTimer) { clearTimeout(this._meshParamTimer); this._meshParamTimer = null; }
     this._relaxPool?.dispose(); this._relaxPool = null; // worker pool ends with the view
     this.aborted = true;
   }
@@ -1989,6 +2332,7 @@ export class InspectorUI {
       }
     }
     if (lkr && this.state.refinePanelOpen) this.setRefinePanelOpen(false); // manual refinement edits the block grids LKR does not use
+    if (lkr && this.state.meshPanelOpen) this.setMeshPanelOpen(false); // mesh warp edits the block grids LKR does not use
     if (lkr && this.state.robustPanelOpen) this.setRobustPanelOpen(false); // robustness overrides are ignored by the closed-loop LKR solver
     if (lkr) {
       if (!this.modesForAlgorithm('lkr').includes(this.state.mode)) this.setMode('lkr-alignment');
@@ -2040,6 +2384,7 @@ export class InspectorUI {
     this.session._developCache.delete('merged');
     this.mergedResult = merged;
     this.pendingRemerge = null; // a fresh merge already used the refined grids
+    this._meshDirtyRect = null; // (same reason — any unflushed mesh edits are in this merge)
     this.el.mergedMode.hidden = false;
     this.onMergeStateChange?.(); // the action button now offers the DNG download
     if (this.state.mode === 'merged') {
@@ -2162,12 +2507,539 @@ export class InspectorUI {
     this._syncRefinePanel();
     if (open && this.state.robustPanelOpen) this.setRobustPanelOpen(false); // mutually exclusive tool panels
     if (open && this.state.selectPanelOpen) this.setSelectPanelOpen(false);
+    if (open && this.state.meshPanelOpen) this.setMeshPanelOpen(false);
     if (!open) {
       if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
       this._segAutoPending = false;
       if (this._refineBefore) this._restoreRefinedState(true); // back to the refined grids (+ Merged patch)
     }
     this.refreshStatsText();
+  }
+
+  // ----------------------------------------------------------- mesh warp
+  // Multiple control-point warps (this.meshWarps), each with its OWN mask
+  // (edited by the panel's mask tools — never the subject selection), its
+  // own feather/smoothness, and pins [{u, v, perFrame}] sharing one
+  // reference-space anchor across frames but carrying PER-FRAME absolute
+  // target shifts, each seeded from that frame's own original alignment
+  // (local deformation differs per frame); drags change only the drag
+  // frame's target (the anchor location is shared). session.applyMeshWarps
+  // composes them in list order over the original grid: inside a warp's
+  // mask its TPS field overrides the pyramid field; outside, the incoming
+  // grid stands.
+
+  /** Reflect state.meshPanelOpen in the panel DOM (class + toggle glyph/aria). */
+  _syncMeshPanel() {
+    const open = !!this.state.meshPanelOpen;
+    if (this.el.meshPanel) this.el.meshPanel.classList.toggle('collapsed', !open);
+    if (this.el.meshPanelHead) this.el.meshPanelHead.setAttribute('aria-expanded', String(open));
+    if (this.el.meshPanelToggle) this.el.meshPanelToggle.textContent = open ? '▾' : '▸';
+  }
+
+  /** Expand/collapse the mesh warp panel (persisted; expanded = pin editing). */
+  setMeshPanelOpen(open) {
+    open = !!open;
+    if (open === this.state.meshPanelOpen) { this._syncMeshPanel(); return; }
+    this.state.meshPanelOpen = open;
+    try { localStorage.setItem('bpw.meshPanelOpen', open ? '1' : '0'); } catch { /* ignore */ }
+    this._syncMeshPanel();
+    if (open) {
+      if (this.state.robustPanelOpen) this.setRobustPanelOpen(false);
+      if (this.state.refinePanelOpen) this.setRefinePanelOpen(false);
+      if (this.state.selectPanelOpen) this.setSelectPanelOpen(false);
+    }
+    if (!open && this._meshTimer) { clearTimeout(this._meshTimer); this._meshTimer = null; }
+    if (open) {
+      this._syncMeshControls(); // no warp exists until the user presses New / drops a pin
+      // Pre-warm the original-alignment seed cache (refined display
+      // aligners compute it burst-wide, async) so the first pin click
+      // seeds instantly; pin creation awaits it either way.
+      void this.session?.meshOriginalAlignTexels(this.state.selectedIdx)?.catch(() => {});
+    }
+    this._syncMeshInfo();
+    this.refreshStatsText();
+    this.drawOverlay();
+  }
+
+  /** The active warp object, or null when the list is empty. */
+  _activeMeshWarp() {
+    return this.meshWarps.find((w) => w.id === this.state.meshActiveId) ?? null;
+  }
+
+  _newMeshWarpObject() {
+    const id = ++this._meshWarpSeq;
+    return {
+      id, name: `Warp ${id}`,
+      mask: null, maskVersion: 0,
+      featherTiles: 2, smoothness: 5,
+      points: [], // shared across all frames: [{u,v,dx,dy}] ref-space anchor + absolute sensor-px target shift
+    };
+  }
+
+  _addMeshWarp() {
+    const warp = this._newMeshWarpObject();
+    this.meshWarps.push(warp);
+    this.state.meshActiveId = warp.id;
+    this._meshSelPin = { idx: -1, index: -1 };
+    this._syncMeshControls();
+    this._syncMeshInfo();
+    this.drawOverlay();
+    return warp;
+  }
+
+  _deleteMeshWarp() {
+    const active = this._activeMeshWarp();
+    if (!active) return;
+    this.meshWarps = this.meshWarps.filter((w) => w.id !== active.id);
+    this._meshAlphaCache.delete(active.id);
+    this.state.meshActiveId = this.meshWarps[0]?.id ?? null;
+    this._meshSelPin = { idx: -1, index: -1 };
+    this._syncMeshControls();
+    // region falls back to earlier warps/base on EVERY frame
+    this._meshApplyScope({ final: true });
+    this.drawOverlay();
+  }
+
+  setMeshTool(tool) {
+    if (!['pins', 'box', 'lasso', 'slimsam', 'paint', 'erase'].includes(tool)) return;
+    this.state.meshTool = tool;
+    this._meshHoverPin = { idx: -1, index: -1 };
+    if (tool !== 'slimsam') this._clearSegPreview();
+    this._syncMeshControls();
+    this.refreshStatsText();
+    this.drawOverlay();
+  }
+
+  /** Commit a new mask for a warp and re-apply (mask edits are final). */
+  _setMeshMask(warp, mask) {
+    if (!warp) return;
+    warp.mask = mask;
+    warp.maskVersion++;
+    // Paint/erase/lasso/combine edits mutate the seg's data IN PLACE (same
+    // object): the cached overlay tint (keyed by seg identity) would keep
+    // showing the pre-stroke mask — the stroke appears to vanish on release.
+    // Invalidate it like applySubjectMask does for the subject seg.
+    if (mask?.kind === 'mask') {
+      this._tintCache.delete(mask.seg);
+      this._maskOutlineCache.delete(mask.seg);
+    }
+    this._meshAlphaCache.delete(warp.id);
+    this._syncMeshInfo();
+    this.drawOverlay();
+    // a mask change affects every frame's grid, whichever frame is showing
+    this._meshApplyScope({ final: true, idxs: this.session.comparisonFrames().map((f) => f.idx) });
+  }
+
+  _syncMeshControls() {
+    const el = this.el;
+    const warp = this._activeMeshWarp();
+    // warp list (rebuilt when membership/active changed)
+    if (el.meshWarpList) {
+      const want = this.meshWarps.map((w) => w.id).join(',');
+      if (el.meshWarpList.dataset.ids !== want) {
+        el.meshWarpList.dataset.ids = want;
+        el.meshWarpList.textContent = '';
+        for (const w of this.meshWarps) {
+          const opt = document.createElement('option');
+          opt.value = String(w.id);
+          opt.textContent = w.name;
+          el.meshWarpList.appendChild(opt);
+        }
+      }
+      if (warp && el.meshWarpList.value !== String(warp.id)) el.meshWarpList.value = String(warp.id);
+    }
+    if (el.meshDelete) el.meshDelete.disabled = !warp;
+    // No warp yet (the default): sliders inert until one exists (the first
+    // pin click / mask stroke auto-creates one — see pointerdown — so the
+    // tool buttons stay enabled).
+    if (el.meshFeather) el.meshFeather.disabled = !warp;
+    if (el.meshSmooth) el.meshSmooth.disabled = !warp;
+    const feather = warp?.featherTiles ?? 2;
+    const smooth = warp?.smoothness ?? 5;
+    if (el.meshFeather && Math.round(Number(el.meshFeather.value)) !== feather) el.meshFeather.value = feather;
+    if (el.meshFeatherLabel) el.meshFeatherLabel.textContent = `${feather} tiles`;
+    if (el.meshSmooth && Math.round(Number(el.meshSmooth.value)) !== Math.round(smooth)) el.meshSmooth.value = Math.round(smooth);
+    if (el.meshSmoothLabel) el.meshSmoothLabel.textContent = `${Math.round(smooth)}%`;
+    el.meshTools?.querySelectorAll('button[data-mtool]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.mtool === this.state.meshTool);
+    });
+    const brushTool = this.state.meshTool === 'paint' || this.state.meshTool === 'erase';
+    if (el.meshBrushWrap) el.meshBrushWrap.hidden = !brushTool;
+    this._syncMeshInfo();
+  }
+
+  _syncMeshInfo() {
+    if (!this.el.meshInfo) return;
+    const warp = this._activeMeshWarp();
+    if (!warp) {
+      this.el.meshInfo.textContent = 'no warp — press New';
+      if (this.el.meshClear) this.el.meshClear.disabled = true;
+      return;
+    }
+    const n = warp.points?.length ?? 0;
+    const mask = !warp.mask ? 'no mask — whole frame'
+      : warp.mask.kind === 'mask' ? 'mask' : 'box';
+    this.el.meshInfo.textContent = `${warp.name}: ${n} pin${n === 1 ? '' : 's'} (all frames) · ${mask}`;
+    if (this.el.meshClear) this.el.meshClear.disabled = n === 0;
+  }
+
+  /** The shared pins array of a warp (same list on every frame). */
+  _meshWarpPins(warp) {
+    if (!warp) return [];
+    warp.points ??= [];
+    return warp.points;
+  }
+
+  /** Every comparison frame: pins are frame-global, so every mesh edit
+   *  re-applies to all of them (the reference frame has no grid). */
+  _meshAllIdxs() {
+    return this.session.comparisonFrames().map((f) => f.idx);
+  }
+
+  /** Cached feathered alpha for one warp's mask (null mask = whole frame). */
+  _meshAlphaFor(warp) {
+    if (!warp?.mask) return null;
+    const ti = this.session.tileInfo;
+    const maskKey = warp.mask.kind === 'mask'
+      ? 'mask'
+      : `box:${JSON.stringify(warp.mask.roi)}`;
+    const key = `${warp.id}|v${warp.maskVersion}|${maskKey}|f${warp.featherTiles}|${ti.w}x${ti.h}`;
+    const hit = this._meshAlphaCache.get(warp.id);
+    if (hit?.key === key) return hit.alpha;
+    const geom = gridGeomFrom({
+      gridW: ti.w, gridH: ti.h, tileSize: ti.tileSize, downscale: ti.downscale,
+      frameW: this.session.width, frameH: this.session.height,
+      padX: this.session.padX, padY: this.session.padY,
+    });
+    // subjectCoverageGrid expects {kind:'mask', mask: seg}; warp masks store
+    // the seg under `seg` (mirroring refineSel), so wrap it here — passing
+    // warp.maskthrough unresolved would yield an all-zero coverage grid.
+    const subjLike = warp.mask.kind === 'mask' ? { kind: 'mask', mask: warp.mask.seg } : warp.mask;
+    const alpha = meshAlphaGrid(subjectCoverageGrid(subjLike, geom), ti.w, ti.h, warp.featherTiles);
+    this._meshAlphaCache.set(warp.id, { key, alpha });
+    return alpha;
+  }
+
+  /** Debounced recalibration after live drags (scores/thumbs catch up). */
+  _meshScheduleRecalibrate(idxs, delay = 250) {
+    if (this._meshTimer) clearTimeout(this._meshTimer);
+    this._meshTimer = setTimeout(() => {
+      this._meshTimer = null;
+      this._meshFlushRecalibrate(idxs);
+    }, delay);
+  }
+
+  async _meshFlushRecalibrate(idxs) {
+    for (const idx of idxs) {
+      if (this.aborted || this.session.destroyed) return;
+      await this.session.recalibrateFrame(idx);
+    }
+    if (this.aborted) return;
+    this.lastThumbKey = null;
+    this.refreshScores();
+    this.scheduleRender();
+    this.onMergeStateChange?.(); // the grids changed: any Merged result is stale
+  }
+
+  /**
+   * Recompute every comparison frame's grid under ALL warps (in list
+   * order; synchronous texel write, recalibration debounced or flushed).
+   * Pins share one anchor but carry per-frame absolute targets, picked
+   * per frame here (see _meshPointsForFrame). Returns the union rect.
+   */
+  _meshApplyScope({ final = false, idxs: idxsOverride = null } = {}) {
+    const idxs = idxsOverride ?? this._meshAllIdxs();
+    if (!idxs.length || this.aborted) return null;
+    const warps = this.meshWarps.map((w) => ({
+      points: null, // filled per frame below (that frame's own targets)
+      alphaGrid: this._meshAlphaFor(w),
+      lambdaRel: (w.smoothness / 100) * 0.05,
+      warp: w,
+    }));
+    let union = null;
+    for (const idx of idxs) {
+      const perFrame = warps.map((w) => ({ ...w, points: this._meshPointsForFrame(w.warp, idx) }));
+      const r = this.session.applyMeshWarps(idx, perFrame);
+      if (r.rect) union = unionSensorRect(union, r.rect);
+    }
+    if (union) this._meshDirtyRect = unionSensorRect(this._meshDirtyRect, union);
+    this.lastThumbKey = null;
+    this.lastQueuedKey = null;
+    this.scheduleRender();
+    this._syncMeshInfo();
+    if (final) {
+      if (this._meshTimer) { clearTimeout(this._meshTimer); this._meshTimer = null; }
+      void this._meshFlushRecalibrate(idxs);
+      // Flush the ACCUMULATED union (this apply's own rect is often empty
+      // after a live drag — see _meshDirtyRect): queue the Merged region
+      // update now, or defer it until the Merged tab is opened.
+      const rect = this._meshDirtyRect;
+      this._meshDirtyRect = null;
+      if (rect && this.mergedResult && this.onRemerge) {
+        if (this.state.mode === 'merged') this.onRemerge(rect);
+        else this.pendingRemerge = unionSensorRect(this.pendingRemerge, rect);
+      }
+    } else {
+      this._meshScheduleRecalibrate(idxs);
+    }
+    return union;
+  }
+
+  /** Refresh labels after a slider change (debounced re-apply). */
+  _meshParamsChanged(reapply = true) {
+    const warp = this._activeMeshWarp();
+    if (warp) this._meshAlphaCache.delete(warp.id); // feather may have changed
+    this._syncMeshControls();
+    this.drawOverlay();
+    if (!reapply || this.aborted) return;
+    if (this._meshParamTimer) clearTimeout(this._meshParamTimer);
+    this._meshParamTimer = setTimeout(() => {
+      this._meshParamTimer = null;
+      if (!this.state.meshPanelOpen || this.aborted) return;
+      this._meshApplyScope({ final: true });
+    }, 200);
+  }
+
+  /** Remove ALL of the ACTIVE warp's pins (shared list; warp + mask stay)
+   *  and re-apply on every frame. */
+  clearMeshWarp() {
+    const warp = this._activeMeshWarp();
+    if (!warp || !warp.points?.length || this.aborted) return;
+    warp.points = [];
+    this._meshSelPin = { idx: -1, index: -1 };
+    this._meshApplyScope({ final: true });
+  }
+
+  /**
+   * How a pin drag in the current tab moves the pin: 'puppet' | 'ref' |
+   * 'original', or null on tabs where pins are shown greyed and inert
+   * (Robustness and the diagnostics planes). See the mode lists at the top.
+   */
+  _meshPinKind(mode = this.state.mode) {
+    if (MESH_PUPPET_MODES.includes(mode)) return 'puppet';
+    if (MESH_REF_MOVE_MODES.includes(mode)) return 'ref';
+    if (MESH_ORIGINAL_MODES.includes(mode)) return 'original';
+    return null;
+  }
+
+  /** Subject-medoid registration (sensor px) the Original view applies to
+   *  `idx`, computed on the ORIGINAL (pre-mesh) alignment — the display-
+   *  material offset pin positions in that tab need. */
+  _meshOriginalMedoidSensor(idx) {
+    const subj = this.currentSubject();
+    const f = this.session.frame(idx);
+    if (!subj || !f || f.isRef) return [0, 0];
+    const tex = this.session.medoidReferenceTexelsCached?.(idx) ?? f.texels;
+    const [dx, dy] = this.session.subjectMedoidShift(idx, subj, tex);
+    const ds = this.session.tileInfo.downscale;
+    return [dx * ds, dy * ds];
+  }
+
+  /**
+   * A pin's ABSOLUTE target shift for frame `idx` (read-only peek). Pins
+   * carry per-frame targets seeded from each frame's OWN original
+   * alignment at creation (the local deformation differs per frame, so
+   * no single shared shift can seed them all); a drag changes only the
+   * drag frame's target — the anchor (u, v) is shared, shifts are not.
+   * Legacy/manual pins without perFrame fall back to their shared
+   * {dx,dy}.
+   */
+  _meshPinTarget(p, idx) {
+    return p.perFrame?.[idx] ?? { dx: p.dx ?? 0, dy: p.dy ?? 0 };
+  }
+
+  /** Ensure `p.perFrame[idx]` exists (mutating) and return it: seeded
+   *  from frame idx's own original alignment at the pin via the sync
+   *  peek (creation seeds all frames with awaited texels, so this is
+   *  only a fallback), or from a legacy shared {dx,dy}. */
+  _meshEnsurePinTarget(p, idx) {
+    if (!p.perFrame) p.perFrame = {};
+    if (!p.perFrame[idx]) {
+      if (p.dx != null || p.dy != null) {
+        p.perFrame[idx] = { dx: p.dx ?? 0, dy: p.dy ?? 0 };
+      } else {
+        const [bx, by] = this.session.meshOriginalShiftAt(idx, p.u, p.v);
+        p.perFrame[idx] = { dx: bx, dy: by };
+      }
+    }
+    return p.perFrame[idx];
+  }
+
+  /** A warp's pins as ABSOLUTE target points for frame `idx` (the
+   *  session applyMeshWarps input shape). */
+  _meshPointsForFrame(warp, idx) {
+    return this._meshWarpPins(warp).map((p) => {
+      const t = this._meshEnsurePinTarget(p, idx);
+      return { u: p.u, v: p.v, dx: t.dx, dy: t.dy };
+    });
+  }
+
+  /** Merged-output crop for the tabs whose bitmap is the merged result
+   *  (or its SR diagnostics), whose fractions run over the crop only. */
+  _meshCrop() {
+    if (!['merged', 'contribution', 'weights', 'sumweights', 'srflow', 'lkr-alignment', 'lkr-weights'].includes(this.state.mode)) return null;
+    return this.mergedResult?.crop ?? this.session.mergedResult?.crop ?? null;
+  }
+
+  /**
+   * A pin's on-screen position (overlay CSS px within `rect`, plus its
+   * display fractions) in the current tab: reference-space tabs anchor at
+   * {u,v} (Merged mapped through the crop); Original anchors at the pin's
+   * input-space material point (ref + shift − medoid registration).
+   */
+  _meshPinDisplayPos(p, rect, idx = this.state.selectedIdx, pinIndex = -1) {
+    let fu = p.u, fv = p.v;
+    if (this.state.mode === 'original') {
+      // the pin being dragged uses the medoid frozen at drag start, so its
+      // handle stays under the hand (see pointerdown); all others live.
+      // display = this frame's material point − registration medoid
+      const frozen = this._meshDragMedoid && this._meshDraggingPin.idx === idx
+        && (pinIndex < 0 || pinIndex === this._meshDraggingPin.index);
+      const [mx, my] = frozen ? this._meshDragMedoid : this._meshOriginalMedoidSensor(idx);
+      const t = this._meshPinTarget(p, idx);
+      fu = (p.u * this.session.width + t.dx - mx) / this.session.width;
+      fv = (p.v * this.session.height + t.dy - my) / this.session.height;
+    } else {
+      const crop = this._meshCrop();
+      if (crop && crop.x1 > crop.x0 && crop.y1 > crop.y0) {
+        fu = (p.u * crop.fullWidth - crop.x0) / (crop.x1 - crop.x0);
+        fv = (p.v * crop.fullHeight - crop.y0) / (crop.y1 - crop.y0);
+      }
+    }
+    return { x: rect.x + fu * rect.w, y: rect.y + fv * rect.h, fu, fv };
+  }
+
+  /** Display fractions (Merged crop space) -> full-frame reference fractions. */
+  _meshRefFracFromDisplay(fu, fv) {
+    const crop = this._meshCrop();
+    if (crop && crop.x1 > crop.x0 && crop.y1 > crop.y0) {
+      return {
+        u: (crop.x0 + fu * (crop.x1 - crop.x0)) / crop.fullWidth,
+        v: (crop.y0 + fv * (crop.y1 - crop.y0)) / crop.fullHeight,
+      };
+    }
+    return { u: fu, v: fv };
+  }
+
+  /** Index of the active warp's pin nearest overlay point (pos), or -1.
+   *  Uses the per-tab display positions (input-space in Original). */
+  _meshHitPin(pos, rect) {
+    const warp = this._activeMeshWarp();
+    const pins = warp ? this._meshWarpPins(warp) : [];
+    let best = -1, bestD = 14;
+    pins.forEach((p, i) => {
+      const { x, y } = this._meshPinDisplayPos(p, rect, this.state.selectedIdx, i);
+      const d = Math.hypot(x - pos.x, y - pos.y);
+      if (d < bestD) { bestD = d; best = i; }
+    });
+    return best;
+  }
+
+  /**
+   * Pin-editing context for the pointer, or null: Mesh panel open with the
+   * Pins tool, in a tab with an editable pin kind, started from a
+   * comparison frame. Pins themselves are shared and drawn on every frame
+   * (including the reference — shown there, edited from a comparison
+   * frame); grey tabs (Robustness/diagnostics) return null — their pins
+   * are drawn but never hit/dragged/deleted. (The mask tools go through
+   * _selectionEditCtl like every other selection tool.)
+   */
+  _meshCtl() {
+    if (!this.state.meshPanelOpen || this.state.meshTool !== 'pins') return null;
+    const kind = this._meshPinKind();
+    if (!kind) return null;
+    if (this.state.mode === 'merged' && !this.mergedResult) return null;
+    const warp = this._activeMeshWarp();
+    if (!warp) return null;
+    const idx = this.state.selectedIdx;
+    if (!this.session.frame(idx) || idx === this.session.refIdx) return null;
+    return { idx, warp, kind };
+  }
+
+  /**
+   * Reference-image canvas for the Original-tab pin patch (the reference
+   * frame rendered as the Warped view at the current size). Returns null
+   * until the async load lands (its completion redraws the overlay).
+   *
+   * This MUST keep its own cache slot, separate from _viewOverlayCache:
+   * the shared single slot holds whichever overlay kind loaded last, so
+   * borrowing it for 'reference' evicted a 'refEdges' toolbar overlay —
+   * whose reload (a full-frame lumaEdgeBitmap) evicted the patch in
+   * turn, ping-ponging reloads on every overlay redraw and locking up
+   * the main thread while a pin was hovered in Original.
+   */
+  _meshReferencePatchCanvas() {
+    const key = this._viewOverlayKey('reference');
+    const hit = this._meshRefPatchCache;
+    if (hit?.key === key) return hit.canvas; // canvas, or null while loading/failed
+    // Single-flight (mirrors _loadViewOverlay): never queue a second
+    // patch render behind the in-flight one — remember the want and let
+    // the completion re-check the then-current key.
+    if (this._meshRefPatchLoad) { this._meshRefPatchPending = true; return null; }
+    const entry = { key, canvas: null };
+    this._meshRefPatchCache = entry;
+    this._meshRefPatchLoad = (async () => {
+      try {
+        const { bitmap } = await this.session.renderFrame(this.session.refIdx, this._viewOverlayParams());
+        const canvas = this._bitmapToCanvas(bitmap);
+        if (!this.aborted && this._meshRefPatchCache === entry) {
+          entry.canvas = canvas;
+          this.drawOverlay();
+        }
+      } catch {
+        // leave canvas null (failed): drawOverlay simply skips the patch;
+        // the entry stays so redraws don't retry in a tight loop. A size
+        // change (new key) retries with a fresh entry.
+        if (this._meshRefPatchCache === entry) this.drawOverlay();
+      } finally {
+        this._meshRefPatchLoad = null;
+        if (this._meshRefPatchPending && !this.aborted) {
+          this._meshRefPatchPending = false;
+          this._meshRefPatchCache = null; // force re-evaluation at the current key
+          this._meshReferencePatchCanvas();
+        }
+      }
+    })();
+    return null;
+  }
+
+  /**
+   * Circular reference patch for an Original-tab pin: the reference image
+   * centered on the pin's reference anchor, drawn (screen-space circle)
+   * at the pin's input-space position — when the patch content aligns
+   * with the surrounding input image, the pin's offset is correct.
+   */
+  _drawMeshRefPatch(ctx, rect, p, x, y) {
+    const cv = this._meshReferencePatchCanvas();
+    if (!cv || !rect.w || !rect.h) return;
+    const R = 46; // CSS px radius of the patch circle
+    const cx = p.u * cv.width, cy = p.v * cv.height;
+    const shx = (R * cv.width) / rect.w, shy = (R * cv.height) / rect.h;
+    // source sub-rect clamped to the canvas, destination adjusted in step
+    let sx0 = cx - shx, sy0 = cy - shy, sw = 2 * shx, sh = 2 * shy;
+    let dx0 = x - R, dy0 = y - R, dw = 2 * R, dh = 2 * R;
+    const kx = dw / sw, ky = dh / sh;
+    if (sx0 < 0) { const ex = -sx0; sx0 = 0; sw -= ex; dx0 += ex * kx; dw -= ex * kx; }
+    if (sx0 + sw > cv.width) { const ex = sx0 + sw - cv.width; sw -= ex; dw -= ex * kx; }
+    if (sy0 < 0) { const ey = -sy0; sy0 = 0; sh -= ey; dy0 += ey * ky; dh -= ey * ky; }
+    if (sy0 + sh > cv.height) { const ey = sy0 + sh - cv.height; sh -= ey; dh -= ey * ky; }
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(x, y, R, 0, 2 * Math.PI);
+    ctx.clip();
+    ctx.drawImage(cv, sx0, sy0, sw, sh, dx0, dy0, dw, dh);
+    ctx.restore();
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(x, y, R, 0, 2 * Math.PI);
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+    ctx.restore();
   }
 
   /**
@@ -2247,7 +3119,13 @@ export class InspectorUI {
 
   /** Full per-frame snapshot for Undo/Before-After entries: texels + derived data. */
   _captureFrameSnap(idx) {
-    return { texels: Int32Array.from(this.session.frame(idx).texels), meas: this._snapshotMeas(idx) };
+    const tex = this.session.frame(idx).texels;
+    // preserve the array type: mesh-warped (float) grids must not quantize
+    // through an undo snapshot
+    return {
+      texels: tex instanceof Float32Array ? Float32Array.from(tex) : Int32Array.from(tex),
+      meas: this._snapshotMeas(idx),
+    };
   }
 
   /** The selected frame's developed-photo cache entries (w:/p: keys) for preservation. */
@@ -2304,7 +3182,9 @@ export class InspectorUI {
     for (const [idx, snap] of src) {
       const f = this.session.frame(idx);
       if (!f || f.isRef || !snap) continue;
-      f.texels.set(snap.texels);
+      // replace (not set): the snapshot's array type (int vs mesh-float) wins
+      f.texels = snap.texels instanceof Float32Array
+        ? Float32Array.from(snap.texels) : Int32Array.from(snap.texels);
       this.session._afterRefinement(idx); // stats + cache invalidation (cheap CPU)
       if (snap.meas?.frameData) this.session.frameData.set(idx, this._cloneFrameData(snap.meas.frameData));
       else missing.push(idx);
@@ -2413,14 +3293,87 @@ export class InspectorUI {
     this.drawOverlay();
   }
 
-  /** Active selection-editing context, or null: the Select panel (tools
-   *  edit the subject selection) OR the Refinement panel (its cloned tools
-   *  edit the separate refine area — viaRefine distinguishes), gated by
-   *  mutual exclusivity so exactly one context is ever live. Null while
-   *  Robustness is open or all panels collapsed. */
-  _subjectEditCtl() {
-    if (!this.state.selectPanelOpen && !this.state.refinePanelOpen) return null;
-    return { tool: this.state.subjectTool, viaRefine: this.state.refinePanelOpen };
+  /**
+   * Active selection-editing context, or null. One shared tool pipeline
+   * (box/lasso/SlimSAM/paint/erase with Shift=add / Alt=subtract) serves
+   * THREE targets, distinguished by `target`:
+   *  - 'subject' (Select panel): the subject mask/box used for scoring/crop
+   *  - 'refine' (Refinement panel): the temporary refine area
+   *  - 'mesh' (Mesh warp panel mask tools): the ACTIVE warp's own mask
+   * Gated by panel mutual exclusivity so exactly one context is ever live.
+   * Null while Robustness is open (its include/exclude tools are a separate
+   * pipeline), while the Mesh panel's Pins tool is active (pin editing),
+   * or while all panels are collapsed.
+   */
+  _selectionEditCtl() {
+    if (this.state.meshPanelOpen && this.state.meshTool !== 'pins') {
+      const warp = this._activeMeshWarp();
+      return warp ? { tool: this.state.meshTool, target: 'mesh', warpId: warp.id } : null;
+    }
+    if (this.state.selectPanelOpen) return { tool: this.state.subjectTool, target: 'subject' };
+    if (this.state.refinePanelOpen) return { tool: this.state.subjectTool, target: 'refine' };
+    return null;
+  }
+
+  /** Display name of a selection target for info lines. */
+  _selectionTargetName(target) {
+    return target === 'refine' ? 'refine area' : target === 'mesh' ? 'mesh warp mask' : 'subject mask';
+  }
+
+  /** The mask seg an add/subtract edit mutates for a target (see
+   *  _editableMaskBase/_refineMaskBase for the subject/refine rules; the
+   *  mesh target mirrors them on the captured warp's mask). */
+  _maskBaseFor(op, target, warpId = null) {
+    if (target === 'subject') return this._editableMaskBase(op);
+    if (target === 'refine') return this._refineMaskBase(op);
+    const warp = this.meshWarps.find((w) => w.id === warpId) ?? this._activeMeshWarp();
+    if (!warp) return null;
+    if (warp.mask?.kind === 'mask') return warp.mask.seg;
+    if (warp.mask?.kind === 'box') {
+      const seg = this._blankMask();
+      this._fillMaskRect(seg, warp.mask.roi, 1);
+      this._recomputeMaskStats(seg);
+      return seg;
+    }
+    if (op === 'subtract') {
+      this.state.refineInfo = 'nothing to subtract from — draw a mesh warp mask first.';
+      this.refreshStatsText();
+      return null;
+    }
+    return this._blankMask();
+  }
+
+  /** Shared tail dispatcher: route a finished mask edit to its target. */
+  _applySelectionEditResult(seg, label, target, warpId = null, emptyLabel = undefined) {
+    if (target === 'refine') return this._applyRefineMaskEditResult(seg, label, emptyLabel);
+    if (target === 'mesh') {
+      const warp = this.meshWarps.find((w) => w.id === warpId) ?? this._activeMeshWarp();
+      if (!warp) return false;
+      const covered = this._recomputeMaskStats(seg);
+      if (!covered) {
+        this._setMeshMask(warp, null);
+        this.state.refineInfo = emptyLabel ?? 'mesh warp mask emptied.';
+        this.refreshStatsText();
+        return false;
+      }
+      this._setMeshMask(warp, { kind: 'mask', seg });
+      this.state.refineInfo = `${label}: coverage ${(seg.coverage * 100).toFixed(1)}%`;
+      this.refreshStatsText();
+      return true;
+    }
+    return this._applyMaskEditResult(seg, label, emptyLabel);
+  }
+
+  /** Unified box add/subtract edit for any selection target. */
+  _applySelectionBoxOp(rect, op, target, warpId = null) {
+    const base = this._maskBaseFor(op, target, warpId);
+    if (!base) return;
+    this._fillMaskRect(base, rect, op === 'subtract' ? 0 : 1);
+    base.score = null;
+    const what = this._selectionTargetName(target);
+    this._applySelectionEditResult(base,
+      op === 'subtract' ? `box subtracted from ${what}` : `box added to ${what}`,
+      target, warpId);
   }
 
   /** Reflect state.selectPanelOpen in the panel DOM (class + toggle glyph/aria). */
@@ -2447,6 +3400,7 @@ export class InspectorUI {
       // tools own the pointer at a time (which tool is active stays unambiguous)
       if (this.state.robustPanelOpen) this.setRobustPanelOpen(false);
       if (this.state.refinePanelOpen) this.setRefinePanelOpen(false);
+      if (this.state.meshPanelOpen) this.setMeshPanelOpen(false);
     }
     if (!open) this._clearSegPreview();
     this.refreshToolbar();
@@ -2469,6 +3423,7 @@ export class InspectorUI {
       [el.brushSize, el.brushSizeLabel],
       [el.refineBrushSize, el.refineBrushSizeLabel],
       [el.robustBrushSize, el.robustBrushSizeLabel],
+      [el.meshBrushSize, el.meshBrushSizeLabel],
     ]) {
       if (slider && Math.abs(Number(slider.value) - b.size * 100) > 1e-9) slider.value = b.size * 100;
       if (label) label.textContent = `${(b.size * 100).toFixed(1)}%`;
@@ -2597,15 +3552,6 @@ export class InspectorUI {
     return true;
   }
 
-  /** Apply a box-rectangle add/subtract edit to the subject selection. */
-  _applyBoxOp(rect, op) {
-    const base = this._editableMaskBase(op);
-    if (!base) return;
-    this._fillMaskRect(base, rect, op === 'subtract' ? 0 : 1);
-    base.score = null;
-    this._applyMaskEditResult(base, op === 'subtract' ? 'box subtracted from subject mask' : 'box added to subject mask');
-  }
-
   // ---- refine area (Refinement panel tools) ----
   // The refine area is deliberately separate from the subject selection:
   // these helpers mirror the subject edit helpers above but read/write
@@ -2676,15 +3622,6 @@ export class InspectorUI {
     return true;
   }
 
-  /** Apply a box-rectangle add/subtract edit to the refine area. */
-  _refineBoxOp(rect, op) {
-    const base = this._refineMaskBase(op);
-    if (!base) return;
-    this._fillMaskRect(base, rect, op === 'subtract' ? 0 : 1);
-    base.score = null;
-    this._applyRefineMaskEditResult(base, op === 'subtract' ? 'box subtracted from refine area' : 'box added to refine area');
-  }
-
   /** Scanline-fill a lasso outline (frame fractions, auto-closed) into a 0/1 plane. */
   _rasterizePolygon(data, mw, mh, points) {
     const px = points.map((p) => [p.u * mw, p.v * mh]);
@@ -2705,15 +3642,27 @@ export class InspectorUI {
   }
 
   /** Begin a paint/erase stroke at frame fraction (u,v); false when not
-   *  applicable. refine=true targets the Refinement panel's refine area
-   *  instead of the subject mask. */
-  _beginBrushStroke(u, v, erase, refine = false) {
-    const r = this.state.refineSel;
-    let seg = refine ? (r?.kind === 'mask' ? r.seg : null) : this.session.subjectMask;
+   *  applicable. `target` selects whose mask is edited ('subject' |
+   *  'refine' | 'mesh', with warpId for the mesh target); the stroke
+   *  captures it so a mid-stroke panel switch can't redirect the edit. */
+  _beginBrushStroke(u, v, erase, target = 'subject', warpId = null) {
+    if (target === true) target = 'refine'; // legacy boolean refine flag
+    else if (!target) target = 'subject';
+    let seg = null;
+    if (target === 'refine') {
+      const r = this.state.refineSel;
+      seg = r?.kind === 'mask' ? r.seg : null;
+    } else if (target === 'mesh') {
+      const warp = this.meshWarps.find((w) => w.id === warpId) ?? this._activeMeshWarp();
+      seg = warp?.mask?.kind === 'mask' ? warp.mask.seg : null;
+    } else {
+      seg = this.session.subjectMask;
+    }
     if (erase && !seg) {
-      this.state.refineInfo = refine
-        ? 'eraser: no refine-area mask to erase — paint, lasso, or segment one first.'
-        : 'eraser: no subject mask to erase — paint, lasso, or segment one first.';
+      const what = this._selectionTargetName(target);
+      this.state.refineInfo = target === 'subject'
+        ? 'eraser: no subject mask to erase — paint, lasso, or segment one first.'
+        : `eraser: no ${what} to erase — paint, lasso, or segment one first.`;
       this.refreshStatsText();
       return false;
     }
@@ -2722,7 +3671,7 @@ export class InspectorUI {
     const src = seg.mask ?? seg.data;
     const alpha = new Float32Array(mw * mh);
     for (let i = 0; i < alpha.length; i++) alpha[i] = src[i] ? 1 : 0;
-    this._brushStroke = { erase, alpha, mw, mh, seg, refine, points: [{ u, v }], lastU: u, lastV: v };
+    this._brushStroke = { erase, alpha, mw, mh, seg, target, warpId, points: [{ u, v }], lastU: u, lastV: v };
     this._stampBrush(alpha, mw, mh, u, v, erase);
     return true;
   }
@@ -2752,15 +3701,13 @@ export class InspectorUI {
     const data = seg.mask ?? seg.data;
     for (let i = 0; i < data.length; i++) data[i] = st.alpha[i] >= 0.5 ? 1 : 0;
     seg.score = null; // hand-edited: any model score no longer describes it
-    if (st.refine) {
-      this._applyRefineMaskEditResult(seg,
-        `refine area ${st.erase ? 'erased' : 'painted'}`,
-        'refine area erased completely.');
-    } else {
-      this._applyMaskEditResult(seg,
-        `subject mask ${st.erase ? 'erased' : 'painted'}`,
-        'mask erased completely — subject cleared.');
-    }
+    const what = this._selectionTargetName(st.target);
+    const empty = st.target === 'subject'
+      ? 'mask erased completely — subject cleared.'
+      : st.target === 'refine'
+        ? 'refine area erased completely.'
+        : 'mesh warp mask erased completely.';
+    this._applySelectionEditResult(seg, `${what} ${st.erase ? 'erased' : 'painted'}`, st.target, st.warpId, empty);
   }
 
   // ---------------------------------------------------------- robustness editing
@@ -2886,7 +3833,7 @@ export class InspectorUI {
   /** SlimSAM hover preview is showing for whichever tool owns it right now. */
   _segPreviewActive() {
     if (this._robustCtl()) return this.state.robustTool === 'slimsam';
-    return !!this._subjectEditCtl() && this.state.subjectTool === 'slimsam';
+    return this._selectionEditCtl()?.tool === 'slimsam';
   }
 
   /** Reflect state.robustPanelOpen in the panel DOM (class + toggle glyph/aria). */
@@ -2906,6 +3853,7 @@ export class InspectorUI {
     this._syncRobustPanel();
     if (open && this.state.refinePanelOpen) this.setRefinePanelOpen(false); // mutually exclusive tool panels
     if (open && this.state.selectPanelOpen) this.setSelectPanelOpen(false);
+    if (open && this.state.meshPanelOpen) this.setMeshPanelOpen(false);
     if (!open) this._clearSegPreview(); // a robustness SlimSAM preview ends with the panel
     this.refreshToolbar();
     this.refreshStatsText();
@@ -3148,7 +4096,9 @@ export class InspectorUI {
    * makes a new mask subject; 'add' unions the outline into the current
    * subject; 'subtract' cuts it out (Shift/Alt at drag start).
    */
-  _finishLasso(points, op = 'replace', refine = false) {
+  _finishLasso(points, op = 'replace', target = 'subject', warpId = null) {
+    if (target === true) target = 'refine'; // legacy boolean refine flag
+    else if (!target) target = 'subject';
     this._lassoPoints = null;
     if (!points || points.length < 3) return false;
     if (op === 'replace') {
@@ -3161,20 +4111,20 @@ export class InspectorUI {
         return false;
       }
       seg.score = null;
-      return refine
-        ? this._applyRefineMaskEditResult(seg, 'refine area lasso')
-        : this._applyMaskEditResult(seg, 'lasso mask');
+      const label = target === 'refine' ? 'refine area lasso'
+        : target === 'mesh' ? 'mesh warp mask lasso' : 'lasso mask';
+      return this._applySelectionEditResult(seg, label, target, warpId);
     }
-    const base = refine ? this._refineMaskBase(op) : this._editableMaskBase(op);
+    const base = this._maskBaseFor(op, target, warpId);
     if (!base) return false;
     const poly = { mask: new Uint8Array(base.width * base.height), width: base.width, height: base.height };
     this._rasterizePolygon(poly.mask, poly.width, poly.height, points);
     this._combineMaskInto(base, poly, op);
     base.score = null;
-    const what = refine ? 'refine area' : 'subject mask';
-    return refine
-      ? this._applyRefineMaskEditResult(base, op === 'subtract' ? `lasso subtracted from ${what}` : `lasso added to ${what}`)
-      : this._applyMaskEditResult(base, op === 'subtract' ? `lasso subtracted from ${what}` : `lasso added to ${what}`);
+    const what = this._selectionTargetName(target);
+    return this._applySelectionEditResult(base,
+      op === 'subtract' ? `lasso subtracted from ${what}` : `lasso added to ${what}`,
+      target, warpId);
   }
 
   /** Cached SlimSAM image encode of the reference frame (one per session/ref). */
@@ -3262,6 +4212,13 @@ export class InspectorUI {
       console.warn('SlimSAM hover preview failed:', err);
     } finally {
       this._segPreviewBusy = false;
+      // the loop may exit (tool switched mid-encode) with the spinner still
+      // showing the encode text — don't leave it stuck on screen
+      const sp = this.el.spinner;
+      if (sp && sp.textContent.startsWith('encoding image')) {
+        sp.hidden = true;
+        sp.textContent = 'rendering…';
+      }
     }
   }
 
@@ -3330,7 +4287,9 @@ export class InspectorUI {
    * reference frame. op 'replace' (default) makes it the subject; 'add'
    * unions it into the current subject; 'subtract' cuts it out (Shift/Alt).
    */
-  async segmentAt(u, v, op = 'replace', refine = false) {
+  async segmentAt(u, v, op = 'replace', target = 'subject', warpId = null) {
+    if (target === true) target = 'refine'; // legacy boolean refine flag
+    else if (!target) target = 'subject';
     if (this._segmenting || this.aborted) return;
     this._clearSegPreview(); // the click supersedes any hover preview
     this._segmenting = true;
@@ -3343,31 +4302,31 @@ export class InspectorUI {
       const seg = handle ? await this._decodePromptLocked(handle, { cx: u, cy: v, box }) : null;
       if (this.aborted || runId !== this._segmentRun) return;
       if (!seg) {
-        this.state.refineInfo = refine
-          ? 'segmentation failed — keeping the current refine area'
-          : 'segmentation failed — keeping the current subject';
+        this.state.refineInfo = target === 'subject'
+          ? 'segmentation failed — keeping the current subject'
+          : `segmentation failed — keeping the current ${this._selectionTargetName(target)}`;
         this.refreshStatsText();
         return;
       }
       if (op === 'replace') {
-        if (refine) {
+        if (target === 'refine') {
           this._setRefineMask(seg);
+        } else if (target === 'mesh') {
+          const warp = this.meshWarps.find((w) => w.id === warpId) ?? this._activeMeshWarp();
+          if (warp) this._setMeshMask(warp, { kind: 'mask', seg });
         } else {
           this.applySubjectMask(seg);
         }
-        this.state.refineInfo = refine
-          ? `refine area mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`
-          : `subject mask: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
+        this.state.refineInfo = `${this._selectionTargetName(target)}: coverage ${(seg.coverage * 100).toFixed(1)}%${seg.score != null ? `, score ${seg.score.toFixed(2)}` : ''}`;
         this.refreshStatsText();
       } else {
-        const base = refine ? this._refineMaskBase(op) : this._editableMaskBase(op);
+        const base = this._maskBaseFor(op, target, warpId);
         if (!base) return;
         this._combineMaskInto(base, seg, op);
         base.score = null;
-        const what = refine ? 'refine area' : 'subject mask';
+        const what = this._selectionTargetName(target);
         const label = op === 'subtract' ? `segment subtracted from ${what}` : `segment added to ${what}`;
-        if (refine) this._applyRefineMaskEditResult(base, label);
-        else this._applyMaskEditResult(base, label);
+        this._applySelectionEditResult(base, label, target, warpId);
       }
     } catch (err) {
       console.warn('click-to-segment failed:', err);
@@ -3870,8 +4829,8 @@ export class InspectorUI {
       syncScopeSeg(el.robustScopeSeg, 'rscope', this.state.robustScope);
       syncScopeSeg(el.refineScopeSeg, 'fscope', this.state.refineScope);
     }
-    const brushTool = !!this._subjectEditCtl()
-      && (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase');
+    const selCtlNow = this._selectionEditCtl();
+    const brushTool = !!selCtlNow && (selCtlNow.tool === 'paint' || selCtlNow.tool === 'erase');
     const robustActive = this.state.robustPanelOpen && ROBUST_EDIT_MODES.includes(mode);
     const robustBrush = robustActive && this.state.robustTool === 'paint';
     // per-panel brush-size sliders (linked state): each shows only while
@@ -3887,7 +4846,7 @@ export class InspectorUI {
     // pointer (Robustness editing / Select / Refinement click-to-seed);
     // the DEFAULT cursor when all three panels are collapsed.
     const brushCursorShown = this._robustCtl() ? robustBrush : brushTool;
-    const anyToolPanel = !!this._robustCtl() || !!this._subjectEditCtl() || this.state.refinePanelOpen;
+    const anyToolPanel = !!this._robustCtl() || !!this._selectionEditCtl() || this.state.refinePanelOpen || this.state.meshPanelOpen;
     if (el.overlay) el.overlay.style.cursor = brushCursorShown ? 'none' : anyToolPanel ? '' : 'default';
     if (el.maskColor && el.maskColor.value !== this.state.maskColor) el.maskColor.value = this.state.maskColor;
   }
@@ -4389,6 +5348,84 @@ export class InspectorUI {
       }
     }
 
+    // active warp's mask region (Mesh warp panel): box stroke or mask tint,
+    // under the pin drawing below — the region where this warp overrides.
+    if (this.state.meshPanelOpen && !liveRect) {
+      const warp = this._activeMeshWarp();
+      if (warp?.mask?.kind === 'box') {
+        const b = warp.mask.roi;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255, 178, 64, 0.9)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(rect.x + b.x0 * rect.w, rect.y + b.y0 * rect.h,
+          Math.max(0, (b.x1 - b.x0) * rect.w), Math.max(0, (b.y1 - b.y0) * rect.h));
+        ctx.restore();
+      } else if (warp?.mask?.kind === 'mask') {
+        const tint = this._tintCanvasFor(warp.mask.seg);
+        if (tint) {
+          ctx.save();
+          ctx.globalAlpha = 0.3;
+          ctx.drawImage(tint, rect.x, rect.y, rect.w, rect.h);
+          ctx.restore();
+        }
+      }
+    }
+
+    // mesh-warp pins (Mesh warp panel): numbered circles shown on EVERY
+    // tab — at the per-tab display position (reference anchor, or the
+    // input-space material point in Original) with an arrow along each
+    // pin's deviation from the original alignment (absolute target minus
+    // the selected aligner's original shift at the pin). Tabs without pin
+    // editing (Robustness, diagnostics) draw them greyed and inert.
+    if (this.state.meshPanelOpen && !liveRect && !(this.state.mode === 'merged' && !this.mergedResult)) {
+      const warp = this._activeMeshWarp();
+      const pins = warp ? this._meshWarpPins(warp) : [];
+      const sel = this._meshSelPin;
+      const kind = this._meshPinKind();
+      const grey = !kind;
+      pins.forEach((p, i) => {
+        const { x, y } = this._meshPinDisplayPos(p, rect, this.state.selectedIdx, i);
+        const [bx, by] = this.session.meshOriginalShiftAt(this.state.selectedIdx, p.u, p.v);
+        // deviation of this frame's target from its original alignment
+        const t = this._meshPinTarget(p, this.state.selectedIdx);
+        const ex = x + ((t.dx - bx) / this.session.width) * rect.w;
+        const ey = y + ((t.dy - by) / this.session.height) * rect.h;
+        const active = !grey && sel.index === i;
+        // Original tab: the reference patch circle follows the hovered or
+        // dragged pin (drawn first, the pin marker on top of it)
+        if (kind === 'original'
+          && (this._meshHoverPin.index === i || this._meshDraggingPin.index === i)) {
+          this._drawMeshRefPatch(ctx, rect, p, x, y);
+        }
+        ctx.save();
+        if (Math.hypot(ex - x, ey - y) > 2) {
+          ctx.strokeStyle = grey ? 'rgba(170, 176, 184, 0.8)' : 'rgba(255, 178, 64, 0.95)';
+          ctx.lineWidth = 2;
+          if (grey) ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x, y);
+          ctx.lineTo(ex, ey);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(x, y, 7, 0, 2 * Math.PI);
+        ctx.fillStyle = grey ? 'rgba(96, 100, 106, 0.65)' : active ? 'rgba(255, 140, 0, 0.95)' : 'rgba(20, 20, 20, 0.55)';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = grey ? '#aab0b8' : active ? '#ffffff' : 'rgba(255, 178, 64, 0.95)';
+        ctx.stroke();
+        ctx.fillStyle = grey ? '#c9ced4' : '#ffffff';
+        ctx.beginPath();
+        ctx.arc(x, y, 2, 0, 2 * Math.PI);
+        ctx.fill();
+        ctx.font = '10px sans-serif';
+        if (grey) ctx.fillStyle = '#aab0b8';
+        ctx.fillText(String(i + 1), x + 9, y - 8);
+        ctx.restore();
+      });
+    }
+
     // committed displayed area: box boundary only (color from the toolbar setting), no
     // darkened surround — the photo views must stay readable inside and outside the box
     const roi = dispRoi && dispRoi.x1 > dispRoi.x0 && dispRoi.y1 > dispRoi.y0 ? dispRoi : null;
@@ -4424,8 +5461,10 @@ export class InspectorUI {
       ctx.stroke();
     }
 
-    // brush stroke preview + circular brush cursor (radius = brush size)
-    if (!this._robustCtl() && this._subjectEditCtl() && (this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase')) {
+    // brush stroke preview + circular brush cursor (radius = brush size) —
+    // shared by the subject / refine-area / mesh-mask brush tools
+    const selCtlDraw = this._selectionEditCtl();
+    if (!this._robustCtl() && selCtlDraw && (selCtlDraw.tool === 'paint' || selCtlDraw.tool === 'erase')) {
       const rOutCss = (this.state.brush.size * rect.w) / 2;
       const st = this._brushStroke;
       if (st?.points?.length) {
@@ -4525,7 +5564,7 @@ export class InspectorUI {
       ctx.fillText(isPlus ? '+' : '−', px, py + 0.5);
     };
     const robustCtlNow = this._robustCtl();
-    if (this._cursor && this._cursorMod && !robustCtlNow && this._subjectEditCtl() && !this._refineClickActive()) {
+    if (this._cursor && this._cursorMod && !robustCtlNow && this._selectionEditCtl() && !this._refineClickActive()) {
       drawModBadge(this._cursorMod === 'add',
         this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase');
     }
@@ -4754,27 +5793,36 @@ export class InspectorUI {
   }
 
   /** Reference photo render params for the view overlay: the reference frame
-   *  as the Warped view (itself, unwarped) at the current fit/pane size, no
-   *  crop — the overlay canvas maps the full-frame rect, so it registers
-   *  under every tab (photo crops included). */
-  _viewOverlayParams() {
+   *  as the Warped view (itself, unwarped) at the current fit/pane size.
+   *  With cropAware (the toolbar overlay), a zoomed view's visible-window
+   *  crop rides along so the bitmap is rendered at pane resolution over
+   *  just that window — like the main photo renders — instead of a
+   *  full-frame bitmap stretched over the zoomed rect (badly pixelated).
+   *  The Original-tab pin patch uses the full-frame variant (its canvas
+   *  is sampled in full-frame fractions). */
+  _viewOverlayParams(cropAware = false) {
     const p = this._lastRenderParams ?? this.currentRenderParams();
-    return { mode: 'warped', outWidth: p.outWidth, outHeight: p.outHeight };
+    const params = { mode: 'warped', outWidth: p.outWidth, outHeight: p.outHeight };
+    if (cropAware && p.crop) params.crop = p.crop;
+    return params;
   }
 
   _semanticUseDepth() {
     return !!document.getElementById('depthEdgePrior')?.checked;
   }
 
-  _viewOverlayKey(kind) {
+  _viewOverlayKey(kind, cropAware = false) {
     if (kind === 'semanticEdges') {
       // the semantic canvas is built at the edge map's own resolution
       return edgeMapData(this.session.edgeMap)
         ? 'semanticEdges:session'
         : `semanticEdges:${this.session.refIdx}:${this._semanticUseDepth() ? 'depth' : 'sam'}`;
     }
-    const p = this._viewOverlayParams();
-    return `${kind}:${p.outWidth}x${p.outHeight}`;
+    const p = this._viewOverlayParams(cropAware);
+    const c = cropAware && p.crop
+      ? `c${p.crop.x.toFixed(4)},${p.crop.y.toFixed(4)},${p.crop.w.toFixed(4)},${p.crop.h.toFixed(4)}:`
+      : '';
+    return `${kind}:${c}${p.outWidth}x${p.outHeight}`;
   }
 
   _bitmapToCanvas(bmp) {
@@ -4828,14 +5876,37 @@ export class InspectorUI {
     }
   }
 
+  /** Cache an overlay canvas under its key (Map, insertion-ordered, capped
+   *  so a pane-size canvas or two per kind at most — null = load failed). */
+  _viewOverlayCacheSet(key, canvas) {
+    const c = this._viewOverlayCache;
+    if (c.has(key)) c.delete(key);
+    c.set(key, canvas);
+    while (c.size > 6) c.delete(c.keys().next().value);
+  }
+
   /**
-   * Load the overlay layer canvas for `key` (deduped + serialized against
-   * other overlay loads; the session develop cache dedupes the render
-   * itself). On completion the canvas is cached (null on failure) and the
-   * overlay redraws — guarded against aborts and superseded keys.
+   * Load the overlay layer canvas for `key`. SINGLE-FLIGHT: at most one
+   * load runs at a time; a request arriving mid-load becomes the pending
+   * (latest-wins) load started when the current one lands. Results are
+   * cached PER KEY (never discarded for being superseded), so a key that
+   * flip-flops (e.g. fit-size vs crop-size render params during a mode
+   * switch + pin drag) hits the cache instead of recomputing a full-frame
+   * lumaEdgeBitmap on every redraw — the previous queue-per-key design
+   * could saturate the main thread with back-to-back edge computations
+   * whose results were all thrown away as "superseded". On completion the
+   * canvas is cached (null on failure) and the overlay redraws.
    */
-  _loadViewOverlay(kind, key) {
-    if (this._viewOverlayLoad?.key === key) return;
+  _loadViewOverlay(kind, key, cropAware = false) {
+    if (this._viewOverlayCache.has(key)) return;
+    if (this._viewOverlayLoad) {
+      this._viewOverlayPending = { kind, key, cropAware };
+      return;
+    }
+    this._viewOverlayStartLoad(kind, key, cropAware);
+  }
+
+  _viewOverlayStartLoad(kind, key, cropAware = false) {
     const run = async () => {
       let canvas = null;
       try {
@@ -4843,22 +5914,28 @@ export class InspectorUI {
           const em = await this._semanticEdgeData();
           if (em) canvas = this._semanticEdgeCanvas(em);
         } else {
-          const { bitmap } = await this.session.renderFrame(this.session.refIdx, this._viewOverlayParams());
+          const { bitmap } = await this.session.renderFrame(this.session.refIdx, this._viewOverlayParams(cropAware));
           canvas = this._bitmapToCanvas(kind === 'refEdges'
             ? lumaEdgeBitmap(bitmap.rgba, bitmap.width, bitmap.height)
-            : bitmap);
+            : kind === 'refHF'
+              ? referenceHfBitmap(bitmap.rgba, bitmap.width, bitmap.height)
+              : bitmap);
         }
       } catch { canvas = null; }
-      if (!this.aborted && key === this._viewOverlayKey(kind)) {
-        this._viewOverlayCache = { key, canvas };
+      if (!this.aborted) {
+        this._viewOverlayCacheSet(key, canvas);
         this.drawOverlay();
       }
     };
-    const promise = (this._viewOverlayChain ?? Promise.resolve()).then(run, run);
-    this._viewOverlayChain = promise.catch(() => {});
+    const promise = run();
     this._viewOverlayLoad = { key, promise };
     promise.catch(() => {}).finally(() => {
       if (this._viewOverlayLoad?.promise === promise) this._viewOverlayLoad = null;
+      const pending = this._viewOverlayPending;
+      if (pending && !this.aborted) {
+        this._viewOverlayPending = null;
+        if (!this._viewOverlayCache.has(pending.key)) this._viewOverlayStartLoad(pending.kind, pending.key, pending.cropAware);
+      }
     });
   }
 
@@ -4867,10 +5944,9 @@ export class InspectorUI {
   _viewOverlayCanvas() {
     const kind = this.state.overlayKind;
     if (kind === 'none' || !OVERLAY_MODES.includes(this.state.mode)) return null;
-    const key = this._viewOverlayKey(kind);
-    const hit = this._viewOverlayCache;
-    if (hit && hit.key === key) return hit.canvas;
-    this._loadViewOverlay(kind, key);
+    const key = this._viewOverlayKey(kind, true);
+    if (this._viewOverlayCache.has(key)) return this._viewOverlayCache.get(key);
+    this._loadViewOverlay(kind, key, true);
     return null;
   }
 
@@ -4879,7 +5955,23 @@ export class InspectorUI {
     if (!cv) return;
     ctx.save();
     ctx.globalAlpha = clamp(this.state.overlayStrength, 0, 1);
-    ctx.drawImage(cv, rect.x, rect.y, rect.w, rect.h);
+    // Zoomed photo views render only the visible crop: the reference-kind
+    // canvases are themselves that crop (drawn into the crop's sub-rect of
+    // the full-image rect); the semantic canvas is full-frame, so its
+    // source is sub-rect cropped instead. At fit (no crop) both are the
+    // plain full-rect draw.
+    const crop = this._lastRenderParams?.crop;
+    if (!crop) {
+      ctx.drawImage(cv, rect.x, rect.y, rect.w, rect.h);
+    } else {
+      const dx = rect.x + crop.x * rect.w, dy = rect.y + crop.y * rect.h;
+      const dw = crop.w * rect.w, dh = crop.h * rect.h;
+      if (this.state.overlayKind === 'semanticEdges') {
+        ctx.drawImage(cv, crop.x * cv.width, crop.y * cv.height, crop.w * cv.width, crop.h * cv.height, dx, dy, dw, dh);
+      } else {
+        ctx.drawImage(cv, dx, dy, dw, dh);
+      }
+    }
     ctx.restore();
   }
 
@@ -4953,9 +6045,13 @@ export class InspectorUI {
       // canvas 1:1 onto the screen already (their deep-zoom magnification is the
       // sampler's nearest-neighbor degenerate case — downsampleRGBAWindow samples one
       // source px per output px), while the full-frame field views CSS-scale the canvas
-      // and switch to image-rendering: pixelated past ~2 CSS px per bitmap pixel
+      // and switch to image-rendering: pixelated past ~2 CSS px per bitmap pixel.
+      // The alignment field views are exempt: their content is a smooth interpolated
+      // field, so CSS smoothing (not nearest blocks) is the truthful rendering.
       this.el.holder.classList.toggle('pixelated',
-        req.params.mode === 'mask' || (!this._renderedCrop && this.displayScale() > 2));
+        req.params.mode === 'mask'
+        || (!this._renderedCrop && this.displayScale() > 2
+          && req.params.mode !== 'alignment' && req.params.mode !== 'lkr-alignment'));
       // baseScale belongs to the full-image bitmap, not the zoom level: recompute when
       // the FULL-render dims change (mode switches — alignment's tile-grid bitmap is tiny
       // compared to the photo views) or the pane box changed since the last fit. Crop
@@ -5041,7 +6137,7 @@ export class InspectorUI {
         // alias the flow wheel, and the per-tile look communicates the grid structure
         const texels = f.isRef ? new Int32Array(this.session.tileInfo.w * this.session.tileInfo.h * 2) : (this.session.displayTexelsCached?.(f.idx) ?? f.texels);
         let ox = 0, oy = 0;
-        if (subject && !f.isRef) [ox, oy] = this.session.subjectMedoidShift(f.idx, subject, texels);
+        if (subject && !f.isRef) [ox, oy] = this.session.subjectMedoidShift(f.idx, subject, this.session.medoidReferenceTexelsCached?.(f.idx) ?? texels);
         bitmap = renderAlignmentField(texels, this.session.tileInfo.w, this.session.tileInfo.h, {
           scale, offsetX: ox, offsetY: oy,
         });
@@ -5219,6 +6315,7 @@ export class InspectorUI {
 
   refreshStatsText() {
     this._syncRunButton(); // Refine selection greys out without a selection / while running
+    this._syncMeshInfo(); // pin count/mask label follows the selected frame + subject
     const s = this.state;
     const f = this.session.frame(s.selectedIdx);
     // "Make reference" acts on the selected frame — enabled unless it already is the reference
@@ -5239,7 +6336,7 @@ export class InspectorUI {
     const subjNow = this.currentSubject();
     if (subjNow && !f.isRef && (s.mode === 'alignment' || s.mode === 'original')) {
       const [dx, dy] = this.session.subjectMedoidShift(s.selectedIdx, subjNow,
-        this.session.displayTexelsCached?.(s.selectedIdx) ?? f.texels);
+        this.session.medoidReferenceTexelsCached?.(s.selectedIdx) ?? f.texels);
       const factor = this.session.tileInfo.downscale;
       medoidText = ` · subject medoid shift (${dx}, ${dy}) l0-px = (${(dx * factor).toFixed(0)}, ${(dy * factor).toFixed(0)}) sensor px`;
     }
@@ -5260,7 +6357,15 @@ export class InspectorUI {
             : `ROBUSTNESS BOX: drag a rectangle to set it ${robustTarget} on this frame`)
       : this._refineClickActive()
       ? 'REFINE MODE (panel open): drag/paint = draw the temporary refine area (subject selection untouched, area not shown once drawn); finishing it runs refinement automatically — click inside it to seed a run, or press Refine selection to re-run the whole area'
-      : !this._subjectEditCtl()
+      : s.meshPanelOpen && !this._activeMeshWarp()
+        ? 'MESH WARP (panel open): click the image to create a warp and drop a pin (or press New), then draw its mask and pins'
+      : s.meshPanelOpen
+        ? (s.meshTool === 'pins'
+          ? (this._meshPinKind() === 'puppet'
+            ? 'MESH WARP (panel open): click = drop a control pin, drag it = warp its region toward your hand (pins override the automatic alignment inside this warp\'s mask; original mesh kept outside); Alt+click a pin or Delete removes it'
+            : (this._meshPinKind() === 'ref' ? 'MESH WARP (panel open): click = drop a control pin, drag it = move its reference-space position (its shift stays the same, so the field re-anchors there); Alt+click a pin or Delete removes it' : this._meshPinKind() === 'original' ? 'MESH WARP (panel open): click = drop a control pin in the input frame, drag it = set its offset with the reference position fixed (the inverse of the Warped tab; hover or drag shows the reference patch at the pin); Alt+click a pin or Delete removes it' : 'MESH WARP (panel open): pins are shown greyed and cannot be edited in this tab — switch to Warped, Difference, Alignment, Original, Reference, or Merged to edit them'))
+          : `MESH MASK (panel open): ${s.meshTool} edits the active warp\'s own mask — the subject selection in Select is untouched and stays usable for scoring/other tools`) 
+      : !this._selectionEditCtl()
         ? 'no panel open: expand Select to edit the subject, Robustness to paint weights, or Refinement to refine'
         : s.subjectTool === 'slimsam'
         ? 'SLIMSAM: click = segment the object there as the subject (Shift adds · Alt subtracts)'
@@ -5272,7 +6377,7 @@ export class InspectorUI {
               ? 'ERASE: drag to remove from the subject mask (Shift paints)'
               : 'drag = subject area (Shift/Alt+drag add/subtract a box)';
     const refineText = s.refineInfo ? ` · ${s.refineInfo}` : '';
-    const dblReset = !!this._subjectEditCtl() && !robustCtx && !this._refineClickActive();
+    const dblReset = !!this._selectionEditCtl() && !robustCtx && !this._refineClickActive();
     const actionsShown = s.refinePanelOpen && !robustCtx && !this._refineClickActive()
       ? `${actions} · then press Refine selection` : actions;
     this.infoText = [s.renderedInfo, medoidText].filter(Boolean).join('')

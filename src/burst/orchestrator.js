@@ -186,6 +186,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             tileSize: options.tileSize ?? 32,
             searchDistance: options.searchDistance ?? 64,
             prealigned: options.prealigned ?? null,
+            meshAlphaGrid: options.meshAlphaGrid ?? null,
           }),
         };
       }
@@ -209,6 +210,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             tileSize: options.tileSize ?? 32,
             searchDistance: options.searchDistance ?? 64,
             prealigned: options.prealigned ?? null,
+            meshAlphaGrid: options.meshAlphaGrid ?? null,
           }),
         };
       }

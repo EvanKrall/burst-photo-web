@@ -1075,7 +1075,8 @@ fn warp_xtrans(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // interpolated shift BEFORE the mapping, so the reference offset (the subject
 // medoid) renders as zero (the reference's zero grid is uniform black).
 // Interpolation runs in level-0 px: the warps' per-node ×downscale distributes
-// over the blend.
+// over the blend. The grid is FLOAT texels, so smooth mesh/refined gradients
+// render continuously (integer grids upload as exact float values).
 // Params: in_w, in_h (padded sensor dims), out_w, out_h, n_tiles_x, n_tiles_y,
 //         half_tile (sensor px; Bayer pitch / X-Trans tile width), xtrans,
 //         scale, offset_x, offset_y (level-0 px)
@@ -1084,7 +1085,7 @@ struct Af8Params {
     n_tiles_x: i32, n_tiles_y: i32, half_tile: i32, xtrans: i32,
     scale: f32, offset_x: f32, offset_y: f32,
 };
-@group(0) @binding(0) var<storage, read>       af8_grid: array<vec2<i32>>;
+@group(0) @binding(0) var<storage, read>       af8_grid: array<vec2<f32>>;
 @group(0) @binding(1) var<storage, read_write> af8_out:  array<u32>;
 @group(0) @binding(2) var<uniform>             af8_p:    Af8Params;
 
@@ -2696,6 +2697,20 @@ fn sr_grid_i32_to_f32(@builtin(global_invocation_id) gid3: vec3<u32>) {
     // workgroups write past the grid and WebGPU clamps those writes back INTO the
     // buffer, corrupting neighboring texels (seen as 1.06e9-valued flow texels)
     gi_out[gid3.x] = vec2<f32>(gi_in[gid3.x]) * gi_p.scale;
+}
+
+// Float-input twin of sr_grid_i32_to_f32: scale a float alignment grid
+// (e.g. a mesh-warped session grid with sub-texel precision) into LK-plane
+// px without an integer round-trip.
+struct GfParams { n: u32, scale: f32, };
+@group(0) @binding(0) var<storage, read>       gf_in:  array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read_write> gf_out: array<vec2<f32>>;
+@group(0) @binding(2) var<uniform>             gf_p:   GfParams;
+
+@compute @workgroup_size(64)
+fn sr_grid_f32_to_f32(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    if (gid3.x >= gf_p.n) { return; }  // exact-dispatch guard (see sr_grid_i32_to_f32)
+    gf_out[gid3.x] = gf_in[gid3.x] * gf_p.scale;
 }
 
 // ============================================ reduce_artifacts_tile_border

@@ -7,7 +7,7 @@
     "start": "node server.mjs",
     "dev": "node server.mjs",
     "build": "node scripts/build.mjs",
-    "test": "node test/roundtrip.mjs && node test/preview.mjs && node test/downsample.mjs && node test/formats.mjs && node test/ljpeg.mjs && node test/jxl.mjs && node test/lkr.mjs && node test/plan.mjs && node test/progress.mjs && node test/reference.mjs && node test/burst_detect.mjs",
+    "test": "node test/roundtrip.mjs && node test/preview.mjs && node test/downsample.mjs && node test/formats.mjs && node test/ljpeg.mjs && node test/jxl.mjs && node test/lkr.mjs && node test/plan.mjs && node test/progress.mjs && node test/reference.mjs && node test/burst_detect.mjs && node test/mesh_warp.mjs",
     "vendor": "node scripts/vendor.mjs",
     "fetch-models": "node scripts/fetch-models.mjs",
     "postinstall": "node scripts/vendor.mjs",
@@ -16,7 +16,8 @@
     "test:compare": "node test/compare.zoom.mjs",
     "test:safari": "node test/safari/run.mjs",
     "safari:pinch-capture": "node test/safari/recorder.mjs",
-    "test:lkr": "node test/lkr.gpu.mjs"
+    "test:lkr": "node test/lkr.gpu.mjs",
+    "test:mesh": "node test/mesh_warp_e2e.mjs"
   },
   "dependencies": {
     "@cornerstonejs/codec-libjxl": "^1.2.0",

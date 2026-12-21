@@ -61,6 +61,7 @@ import {
   alignmentGridGeometry, deriveAlignmentSetup,
 } from './pipeline.js';
 import { TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup } from './burst/setup.js';
+import { roundTexels } from './mesh_warp.js';
 import {
   placeF32, convertToRGBA, calculateRms, calculateAbsDiff, calculateMismatch, normalizeMismatch,
   computeFrequencyMismatch, uploadRobustnessPlanes, applyRobustnessMismatch,
@@ -238,7 +239,7 @@ async function alignMergeFrequencyDomainImpl(gpu, frames, options, onProgress) {
     onProgress?.({ stage: 'align', frame: f, total: nImages - 1 });
     const pre = prealigned ? prealigned[f] : null;
     if (pre) {
-      gridBuffers.set(f, { buf: gpu.storageFromData(`falign-reuse-${f}`, pre.texels), w: pre.w, h: pre.h });
+      gridBuffers.set(f, { buf: gpu.storageFromData(`falign-reuse-${f}`, roundTexels(pre.texels)), w: pre.w, h: pre.h }); // float grids round for the integer warp
     } else {
       const compPadded = await prepareFrame(gpu, frames[f], alignment.padX, alignment.padY);
       const { warped, alignment: grid } = alignTextureEx(gpu, refPyramid, compPadded, {

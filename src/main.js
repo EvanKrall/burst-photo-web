@@ -1582,7 +1582,9 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       }
       const grids = new Map(session.frameList.map((f) =>
         [f.idx, f.isRef ? null : { texels: f.texels, w: session.tileInfo.w, h: session.tileInfo.h }]));
-      return { refCaptureIdx: session.refIdx, grids };
+      // Mesh-warp override alpha (per tile node): SR/LK refinement in the merge
+      // blends back to the seed flow where this is 1 (no refinement in-mask).
+      return { refCaptureIdx: session.refIdx, grids, meshAlpha: session.meshCombinedAlphaGrid?.() ?? null };
     };
     inspectionReuse = alignmentReuse; // also used by the bottom-right action button
     // The auto-merge shares the action button's path: reuse the inspection
@@ -1878,7 +1880,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
       }
     : null;
 
-  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, ...(edgeMap ? { edgeMap } : {}), ...(frameLoader ? { frameLoader } : {}), ...(wantStreaming && frameCacheDir && (plan.merge === 'sr-gather' || plan.merge === 'freq-wiener') ? { outDir: frameCacheDir } : {}) }, (p) => {
+  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, meshAlphaGrid: reuse?.meshAlpha ?? null, ...(edgeMap ? { edgeMap } : {}), ...(frameLoader ? { frameLoader } : {}), ...(wantStreaming && frameCacheDir && (plan.merge === 'sr-gather' || plan.merge === 'freq-wiener') ? { outDir: frameCacheDir } : {}) }, (p) => {
     if (quiet) return;
     // Per-pipeline event sequences differ (frequency restarts its frame
     // counter per iteration; striped wrappers report per band): fold them

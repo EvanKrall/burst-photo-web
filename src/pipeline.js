@@ -27,6 +27,7 @@ import {
 import { deriveAlignmentSetup, alignmentGridGeometry } from './burst/setup.js';
 import { buildPyramid, alignTextureEx, alignTexture, warpWithGrid, warpPlane } from './burst/align.js';
 import { colorDifference, buildSpatialRefState, computeSpatialWeight, spatialRobustnessFromNR, uploadRobustnessPlanes, applyRobustnessBlend } from './burst/trust.js';
+import { roundTexels } from './mesh_warp.js';
 
 // Plane/stage helpers and the alignment-setup derivation now live in
 // src/burst/{planes,setup}.js (REFACTOR-COMPOSABLE-MERGE.md phase 1) and are
@@ -115,7 +116,7 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
     let alignedPadded, preBuf = null;
     const pre = prealigned ? prealigned[f] : null;
     if (pre) {
-      preBuf = gpu.storageFromData(`align-reuse-${f}`, pre.texels);
+      preBuf = gpu.storageFromData(`align-reuse-${f}`, roundTexels(pre.texels)); // float (mesh-warped) grids round for the integer warp
       alignedPadded = warpWithGrid(gpu, refPyramid, compPadded, new Plane(preBuf, pre.w, pre.h),
         {
           downscaleFactorArray, tileSizeArray,

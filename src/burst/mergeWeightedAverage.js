@@ -25,6 +25,7 @@ import {
 import {
   buildPyramid, alignTextureEx, warpWithGrid, buildLKGradHess,
   intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlowLK, sampleAffineLocalGrids,
+  blendFlowPlaneTowardSeed,
 } from './align.js';
 import {
   buildSpatialRefState, computeSpatialWeight, buildFrequencyMaskState,
@@ -34,6 +35,7 @@ import {
 import { ITERATION_SHIFTS } from './setup.js';
 import { placeF32, convertToRGBA } from './trust.js';
 import { convertToBayer } from '../merge_frequency.js';
+import { roundTexels } from '../mesh_warp.js';
 
 function makeOnes(gpu, w, h, label) {
   const plane = new Plane(gpu.zeros(label, w * h * 4), w, h);
@@ -129,11 +131,15 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
 
     let alignedPadded = null;
     let flow = null; // float grid plane (owned here when created)
-    const refineFlow = (gridFloat) => {
+    const refineFlow = async (gridFloat, seedTexels = null) => {
       const compL0 = avgPool(gpu, compPadded, lkScale, frameBlackMean(comp));
-      const refined = refineFlowLK(gpu, lkRef, compL0, gridFloat,
+      let refined = refineFlowLK(gpu, lkRef, compL0, gridFloat,
         { lkTile, lkRatio, label: `wa-lk-${f}` });
       compL0.buf.destroy();
+      // Mesh-warp override: keep the seed flow inside the mask (see merge_superres).
+      if (seedTexels && options.meshAlphaGrid?.length === nTilesX * nTilesY) {
+        refined = await blendFlowPlaneTowardSeed(gpu, refined, seedTexels, options.meshAlphaGrid, lkRatio, `wa-mesh-${f}`);
+      }
       return refined;
     };
 
@@ -153,7 +159,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
         grid32.buf.destroy();
       }
       if (floatAlign) {
-        flow = refineFlow(gridFloat);
+        flow = await refineFlow(gridFloat, pre?.texels ?? null);
       } else {
         // sampled level-0 texels -> LK units (packed warp + srRhat trust)
         const texLK = Float32Array.from(affineSampled[f], (v) => v * lkRatio);
@@ -179,7 +185,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
         if (pre.w !== nTilesX || pre.h !== nTilesY) {
           throw new Error(`weighted-average merge: prealigned grid ${pre.w}×${pre.h} does not match the derived tile grid ${nTilesX}×${nTilesY}`);
         }
-        const preBuf = gpu.storageFromData(`wa-reuse-${f}`, pre.texels);
+        const preBuf = gpu.storageFromData(`wa-reuse-${f}`, roundTexels(pre.texels)); // float grids round for the integer warp path
         grid32Plane = new Plane(preBuf, pre.w, pre.h, 'vec2i');
         alignedPadded = warpWithGrid(gpu, refPyramid, compPadded, grid32Plane,
           { downscaleFactorArray, tileSizeArray });
@@ -192,7 +198,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
         grid32Plane = alignment;
       }
       if (trustKind === 'srRhat') {
-        flow = refineFlow(intGridPlaneToFloatFlow(gpu, grid32Plane, lkRatio, `wa-grid-${f}`));
+        flow = await refineFlow(intGridPlaneToFloatFlow(gpu, grid32Plane, lkRatio, `wa-grid-${f}`), pre?.texels ?? null);
       }
       grid32Plane.buf.destroy();
     }

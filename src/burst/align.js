@@ -507,11 +507,20 @@ export function intGridPlaneToFloatFlow(gpu, src, lkRatio, label = 'sr-grid') {
   return grid;
 }
 
-// Retained inspection texels (Int32Array) -> float flow plane. Same dispatch
-// as intGridPlaneToFloatFlow after a one-off upload.
+// Retained inspection texels -> float flow plane. Int32Array texels go
+// through intGridPlaneToFloatFlow; Float32Array texels (mesh-warped grids
+// with sub-texel precision) keep their fractions via sr_grid_f32_to_f32.
 export function texelsToFloatFlow(gpu, texels, w, h, lkRatio, label = 'sr-grid') {
   const inBuf = gpu.storageFromData(`${label}-in`, texels);
-  const grid = intGridPlaneToFloatFlow(gpu, new Plane(inBuf, w, h, 'vec2i'), lkRatio, label);
+  let grid;
+  if (texels instanceof Float32Array) {
+    grid = new Plane(gpu.zeros(label, w * h * 8), w, h, 'vec2f');
+    gpu.dispatch('sr_grid_f32_to_f32', [{ buffer: inBuf }, { buffer: grid.buf },
+      { buffer: packUniforms(['u32', 'f32'], [w * h, lkRatio]) }],
+      [Math.ceil(w * h / 64), 1, 1]);
+  } else {
+    grid = intGridPlaneToFloatFlow(gpu, new Plane(inBuf, w, h, 'vec2i'), lkRatio, label);
+  }
   inBuf.destroy(); // dispatch submits synchronously
   return grid;
 }
@@ -535,6 +544,38 @@ export function refineFlowLK(gpu, lkRef, compL0, flow, { lkTile, lkRatio, iterat
   return flow;
 }
 
+/**
+ * Blend refined flow values back toward the seed (pre-refinement) texels
+ * by per-node mesh alpha: out = refined + α·(seed·scale − refined). α=1
+ * keeps the seed exactly (no refinement effect inside a mesh-warp mask),
+ * α=0 keeps the refinement. `values` is a flat [dx0, dy0, ...] array in
+ * flow units; `seedTexels` are level-0 alignment texels (int or float);
+ * `alphaGrid` is per-node [0,1] at the same grid dims. Mutates/returns
+ * `values`.
+ */
+export function blendFlowArrayTowardSeed(values, seedTexels, alphaGrid, seedScale = 1) {
+  if (!values || !seedTexels || !alphaGrid) return values;
+  const n = Math.min(alphaGrid.length, seedTexels.length / 2, values.length / 2);
+  for (let i = 0; i < n; i++) {
+    const a = Math.min(1, Math.max(0, alphaGrid[i] || 0));
+    if (!(a > 0)) continue;
+    values[2 * i] += a * (seedTexels[2 * i] * seedScale - values[2 * i]);
+    values[2 * i + 1] += a * (seedTexels[2 * i + 1] * seedScale - values[2 * i + 1]);
+  }
+  return values;
+}
+
+/** GPU-plane twin of blendFlowArrayTowardSeed (flow plane in LK-plane px,
+ *  seed texels level-0 px scaled by lkRatio — the texelsToFloatFlow
+ *  conversion). Consumes `flow`; returns the blended plane. */
+export async function blendFlowPlaneTowardSeed(gpu, flow, seedTexels, alphaGrid, lkRatio, label = 'sr-meshblend') {
+  if (!flow || !seedTexels || !alphaGrid) return flow;
+  const tex = new Float32Array(await gpu.readBack(flow.buf, flow.w * flow.h * 8));
+  blendFlowArrayTowardSeed(tex, seedTexels, alphaGrid, lkRatio);
+  flow.buf.destroy();
+  return new Plane(gpu.storageFromData(label, tex), flow.w, flow.h, 'vec2f');
+}
+
 // Sub-pixel refinement of one frame's integer grid by Gauss-Newton
 // translation steps against the reference level-0 plane (lk_grid_refine),
 // with a 3x3 component-wise median prefilter for integer texels. Returns
@@ -544,7 +585,12 @@ export function refineFlowLK(gpu, lkRef, compL0, flow, { lkTile, lkRatio, iterat
 export async function refineGridSubpixel(gpu, tex, { frame, refL0, downscale, tileSize0, nTilesX, nTilesY, padX, padY, huber, preparedPadded = null }) {
   const w = nTilesX, h = nTilesY;
   const median3 = (v) => v.sort((a, b) => a - b)[4];
-  const med = tex instanceof Float32Array ? tex : new Int32Array(tex.length);
+  // The lk_grid_refine seed is vec2<i32>: float seeds (mesh-warped grids)
+  // round here — the GN iterations then re-derive the sub-pixel part from
+  // image data, clamped to ±3 texels of this seed.
+  const med = tex instanceof Float32Array
+    ? Int32Array.from(tex, (v) => Math.round(v))
+    : new Int32Array(tex.length);
   if (!(tex instanceof Float32Array)) {
     for (let ty = 0; ty < h; ty++)
       for (let tx = 0; tx < w; tx++) {
@@ -621,7 +667,7 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false }) {
   if (align === 'pyramid+affineLocal') {
     const sampled = await sampleAffineLocalGrids(gpu, frames, { tileSize, searchDistance, prealigned });
     const mosaic0 = frames[0].mosaic ?? 2;
@@ -630,9 +676,15 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       Math.floor((frames[0].width + 2 * st.padX) / mosaic0),
       Math.floor((frames[0].height + 2 * st.padY) / mosaic0),
       st.downscaleFactorArray, st.tileSizeArray);
-    return sampled.map((tex) => tex ? {
-      texels: Int32Array.from(tex, (v) => Math.round(v)), w: gg.nTilesX, h: gg.nTilesY,
-    } : null);
+    return sampled.map((tex, f) => {
+      if (!tex) return null;
+      // Mesh override: blend the sampled refinement back toward the
+      // prealigned (mesh-warped) seed inside the mask.
+      const blend = (prealigned?.[f]?.texels && meshAlphaGrid?.length === tex.length / 2)
+        ? blendFlowArrayTowardSeed(Float32Array.from(tex), prealigned[f].texels, meshAlphaGrid, 1)
+        : tex;
+      return { texels: floatGrids ? Float32Array.from(blend) : Int32Array.from(blend, (v) => Math.round(v)), w: gg.nTilesX, h: gg.nTilesY };
+    });
   }
   if (align !== 'pyramid+srLK' && align !== 'pyramid+gnRefine') {
     throw new Error(`computeRoundedRefinedGrids: unsupported aligner '${align}'`);
@@ -693,8 +745,14 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       compPadded.buf.destroy();
       const tex = new Float32Array(await gpu.readBack(flow.buf, nTilesX * nTilesY * 8));
       flow.buf.destroy();
-      // LK-plane px -> level-0 px (divide by lkRatio), then round
-      rounded = Int32Array.from(tex, (v) => Math.round(v / lkRatio));
+      // Mesh override: inside the mask the seed (mesh) flow wins over the
+      // LK refinement (texInt is the prealigned seed in LK px via lkRatio).
+      if (meshAlphaGrid?.length === nTilesX * nTilesY) blendFlowArrayTowardSeed(tex, texInt, meshAlphaGrid, lkRatio);
+      // LK-plane px -> level-0 px (divide by lkRatio), then round (unless
+      // floatGrids — the subpixel warped view consumes the float texels)
+      rounded = floatGrids
+        ? Float32Array.from(tex, (v) => v / lkRatio)
+        : Int32Array.from(tex, (v) => Math.round(v / lkRatio));
     } else {
       const floatTex = await refineGridSubpixel(gpu, texInt, {
         frame: comp, refL0: refPyramid[0], downscale: downscale0,
@@ -702,7 +760,8 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         preparedPadded: compPadded,
       });
       compPadded?.buf.destroy();
-      rounded = Int32Array.from(floatTex, (v) => Math.round(v));
+      if (meshAlphaGrid?.length === nTilesX * nTilesY) blendFlowArrayTowardSeed(floatTex, texInt, meshAlphaGrid, 1);
+      rounded = floatGrids ? Float32Array.from(floatTex) : Int32Array.from(floatTex, (v) => Math.round(v));
     }
     grids[f] = { texels: rounded, w: nTilesX, h: nTilesY };
   }

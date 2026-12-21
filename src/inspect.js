@@ -32,7 +32,7 @@ import {
   alignmentStats, alignmentRoughness, alignmentVariationInRoi, alignmentVariationInMask, diffScoreInMask, normalizeRoi,
   subjectMedoidShiftInRoi, subjectMedoidShiftInMask, subjectSampleFractions, medoidShift, maskAt,
   brightnessMatchValues, robustBrightnessMatchValues, medianOfSorted,
-  downsampleValues, grayBitmapFromValues, rgbaFromPackedU32, downsampleU16, downsampleRGBA, downsampleRGBAWindow,
+  downsampleValues, grayBitmapFromValues, rgbaFromPackedU32, downsampleU16, downsampleRGBA, downsampleRGBAWindow, warpRgbaWindow,
   renderLkrMotionField, renderLkrWeights, lkrMotionAt as lkrMotionAtWrap,
   srDiagRGBBitmap, srFlowBitmap, srFlowWhite,
 } from './viz.js';
@@ -43,6 +43,9 @@ import {
   fitMotionModel, evalMotionModel, localMedianPrediction, relaxRegion,
   tileEdgeWeights, tileCenterFractions, edgeMapData, sampleGridBilinear,
 } from './segment_prior.js';
+import {
+  fractionToL0, sampleGridShift, meshAlphaGrid, applyMeshWarpTexels, roundTexels,
+} from './mesh_warp.js';
 
 const WORKGROUP = 8;
 
@@ -579,6 +582,17 @@ export class InspectionSession {
     this._displayGridPromise = null; // {key, promise<Map<idx, Int32Array>>}
     this._displayTexelsByIdx = null;
     this._displayGridBuffers = new Map(); // idx -> GPUBuffer (rounded grids)
+    // Mesh-warp pin seeds: the ORIGINAL alignment of the selected aligner
+    // (pre-mesh; see meshOriginalAlignTexels) — cached separately from the
+    // display grids because mesh applies must not invalidate it (the base
+    // grid it derives from doesn't change under mesh warps), while
+    // external refinements / aligner changes do (via _meshOrigAlignVersion).
+    this._meshOrigAlignVersion = 0;
+    this._meshOrigAlignCache = null; // {key, promise}
+    this._meshOrigAlignMap = null; // resolved Map<idx, texels> of the current key
+    this._meshWarpSpecs = []; // last applyMeshWarps specs [{points, alphaGrid, lambdaRel}] — refined display grids apply these over the refined-original instead of re-refining the mesh seed
+    this._meshWarpSpecsByIdx = new Map(); // idx -> specs as applied FOR that frame (inspector passes per-frame pin targets)
+    this._frozenMedoid = null; // {idx, dx, dy} level-0 px medoid freeze during Original pin drags
 
     this.frameList = []; // [{idx, name, isRef, texels, stats}]
     this.byIdx = new Map();
@@ -684,9 +698,27 @@ export class InspectionSession {
    * [0,0] for the reference frame, no subject, or an unselectable subject.
    * texelsOverride supplies the grid the caller renders (display texels).
    */
+  /** Freeze a frame's medoid shift (level-0 px) until cleared: while set,
+   *  subjectMedoidShift returns it verbatim for that frame, keeping the
+   *  Original view's registration stable. The inspector freezes it for the
+   *  duration of an Original-tab mesh-pin drag — the drag's own field would
+   *  otherwise move the medoid (and with it the whole registered image)
+   *  under the user's hand. */
+  freezeMedoidShift(idx, dx, dy) {
+    this._frozenMedoid = { idx, dx, dy };
+  }
+
+  /** Clear a frozen medoid (for `idx`, or any when omitted). */
+  clearFrozenMedoid(idx = null) {
+    if (!idx || this._frozenMedoid?.idx === idx) this._frozenMedoid = null;
+  }
+
   subjectMedoidShift(idx, subject, texelsOverride = null) {
     const f = this.frame(idx);
     if (!f || f.isRef || !subject) return [0, 0];
+    if (this._frozenMedoid && this._frozenMedoid.idx === idx) {
+      return [this._frozenMedoid.dx, this._frozenMedoid.dy];
+    }
     const texels = texelsOverride ?? f.texels;
     if (!texels) return [0, 0];
     const ti = this.tileInfo;
@@ -1363,6 +1395,10 @@ export class InspectionSession {
   _afterRefinement(idx) {
     const f = this.frame(idx);
     if (!f || f.isRef) return;
+    // External grid writes (segment refinement, undo swaps) invalidate the
+    // mesh-warp base snapshot; mesh warp itself sets _meshApplying around
+    // its own call so re-applying points always starts from the same base.
+    if (!this._meshApplying) { f.meshBaseTexels = null; this._meshOrigAlignVersion++; }
     f.stats = alignmentStats(f.texels);
     this.refreshAlignmentScale();
     const old = this.gridBuffers.get(idx);
@@ -1421,6 +1457,281 @@ export class InspectionSession {
     if (means.length) this.medianDiffMean = medianOfSorted(means);
   }
 
+  // ------------------------------------------------- control-point mesh warp
+  // Manual fine-tuning (inspector Mesh warp panel): each warp's control
+  // points carry ABSOLUTE target shifts (sensor px) that a thin-plate-spline
+  // field (src/mesh_warp.js) spreads over the tile grid, OVERRIDING the
+  // pyramid alignment inside the warp's own mask and feathering back to the
+  // incoming grid outside it — with no warps the grid is the snapshot base,
+  // bit-identical. applyMeshWarps always recomputes from f.meshBaseTexels
+  // (taken lazily on first use, dropped when the warp list empties and by
+  // external grid writes via _afterRefinement), so dragging a point never
+  // accumulates drift. Results are FLOAT32 texels; integer-warp consumers
+  // round at upload (roundTexels), float-aware ones keep the precision.
+  // Synchronous texel write + cache invalidation ONLY — the caller owns
+  // recalibration (the inspector debounces recalibrateFrame during drags).
+
+  _meshGeom() {
+    const ti = this.tileInfo;
+    return gridGeomFrom({
+      gridW: ti.w, gridH: ti.h, tileSize: ti.tileSize, downscale: ti.downscale,
+      frameW: this.width, frameH: this.height, padX: this.padX, padY: this.padY,
+    });
+  }
+
+  /** Snapshot (once) the grid mesh warps are computed from, as floats
+   *  (the pyramid grid is integer-valued; float keeps one code path). */
+  ensureMeshBase(idx) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) return null;
+    f.meshBaseTexels ??= Float32Array.from(f.texels);
+    return f.meshBaseTexels;
+  }
+
+  /** Base-grid shift (sensor px) interpolated at frame fractions (u, v). */
+  meshBaseShiftAt(idx, u, v) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) return [0, 0];
+    return this._shiftAtTexels(f.meshBaseTexels ?? f.texels, u, v);
+  }
+
+  /** Shift (sensor px) of an arbitrary texel grid interpolated at (u, v). */
+  _shiftAtTexels(texels, u, v) {
+    if (!texels) return [0, 0];
+    const p = fractionToL0(u, v, this._meshGeom());
+    const [dx, dy] = sampleGridShift(texels, this._meshGeom(), p.x, p.y);
+    const ds = this.tileInfo.downscale;
+    return [dx * ds, dy * ds];
+  }
+
+  /** True when the selected display aligner IS the session grid (pyramid
+   *  family): its "original alignment" is the mesh-base texels verbatim. */
+  _meshOrigIsIntegerAlign() {
+    const align = this.displayPlan?.align;
+    return !align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb';
+  }
+
+  /**
+   * The ORIGINAL alignment texels of the selected aligner, before any mesh
+   * warp: for integer aligners the mesh-base texels (pyramid grid as
+   * refined by segment refinement); for the refined display aligners
+   * (pyramid+srLK / +gnRefine / +affineLocal) the rounded refined grids
+   * computed with the mesh-BASE texels as the prealigned seed — NOT the
+   * current (possibly mesh-warped) texels the Warped-view display grids
+   * seed from. Mesh-pin creation seeds its shifts from here, so a fresh
+   * pin starts exactly on the selected algorithm's alignment. Cached
+   * burst-wide; mesh applies don't invalidate it (the base is unchanged),
+   * external refinements and aligner changes do (version bumps). Falls
+   * back to the base texels when the refined compute fails.
+   */
+  async meshOriginalAlignTexels(idx) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) return null;
+    for (const cf of this.comparisonFrames()) this.ensureMeshBase(cf.idx);
+    if (this._meshOrigIsIntegerAlign()) return this.ensureMeshBase(idx);
+    const align = this.displayPlan?.align;
+    const key = `${align}|v${this._meshOrigAlignVersion}`;
+    if (this._meshOrigAlignCache?.key !== key) {
+      const promise = (async () => {
+        const orderedIdx = [this.refIdx, ...this.framesIn.map((_, i) => i).filter((i) => i !== this.refIdx)];
+        const orderedFrames = orderedIdx.map((i) => this.framesIn[i]);
+        const orderedPre = orderedIdx.map((i) => i === this.refIdx ? null : {
+          texels: this.frame(i).meshBaseTexels ?? this.frame(i).texels, w: this.tileInfo.w, h: this.tileInfo.h,
+        });
+        const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
+          align, tileSize: this.tileInfo.tileSize,
+          searchDistance: this.searchDistance, prealigned: orderedPre,
+        });
+        const map = new Map();
+        orderedIdx.forEach((i, k) => { if (grids[k]) map.set(i, grids[k].texels); });
+        if (this._meshOrigAlignCache?.key === key) this._meshOrigAlignMap = map;
+        return map;
+      })();
+      this._meshOrigAlignCache = { key, promise };
+    }
+    try {
+      const map = await this._meshOrigAlignCache.promise;
+      return map.get(idx) ?? this.ensureMeshBase(idx);
+    } catch (err) {
+      console.warn(`original refined alignment failed (${align}); seeding pins from the base grid`, err);
+      this._meshOrigAlignCache = null;
+      this._meshOrigAlignMap = null;
+      return this.ensureMeshBase(idx);
+    }
+  }
+
+  /**
+   * Original-alignment shift (sensor px) at (u, v) — the pin-seed sampler.
+   * With `texels` given (from meshOriginalAlignTexels) it samples those;
+   * without, it peeks synchronously: base texels for integer aligners, the
+   * cached refined map when warm, else the base texels (pre-warm fallback).
+   */
+  meshOriginalShiftAt(idx, u, v, texels = null) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) return [0, 0];
+    const tx = texels ?? this.originalAlignTexelsCached(idx);
+    return this._shiftAtTexels(tx, u, v);
+  }
+
+  /** Synchronous peek at the ORIGINAL (pre-mesh) alignment texels of the
+   *  selected aligner: base snapshot for integer aligners, cached refined
+   *  map (else base) for refined ones. */
+  originalAlignTexelsCached(idx) {
+    const f = this.frame(idx);
+    if (!f) return null;
+    if (f.isRef) return f.texels;
+    if (this._meshOrigIsIntegerAlign()) return f.meshBaseTexels ?? f.texels;
+    return this._meshOrigAlignMap?.get(idx) ?? f.meshBaseTexels ?? f.texels;
+  }
+
+  /**
+   * Texels a subject-medoid must be computed from. With mesh warps active
+   * that is the ORIGINAL alignment — computing it on the mesh-warped grid
+   * lets the warp move the medoid (and with it the Alignment view's zero
+   * or the Original view's registration). Without warps, the display
+   * texels exactly as before.
+   */
+  async medoidReferenceTexels(idx) {
+    if (this._meshWarpSpecs?.length) return this.meshOriginalAlignTexels(idx);
+    return this.displayTexels(idx);
+  }
+
+  medoidReferenceTexelsCached(idx) {
+    if (this._meshWarpSpecs?.length) return this.originalAlignTexelsCached(idx);
+    return this.displayTexelsCached(idx);
+  }
+
+  /**
+   * Recompute one frame's grid from its mesh-base snapshot under a list of
+   * mesh warps, applied in order: each warp [{points, alphaGrid, lambdaRel}]
+   * OVERRIDES the running grid inside its mask (points: [{u, v, dx, dy}]
+   * frame fractions + ABSOLUTE target shift in sensor px; alphaGrid null =
+   * whole frame). Warps with no points are skipped; with no effective
+   * points at all the base grid is restored (as integer texels) and the
+   * snapshot dropped. The result otherwise stays FLOAT32 texels —
+   * float-aware merges keep the sub-texel precision, integer-warp merges
+   * round at upload (roundTexels). Returns {updated, rect} (changed-tile
+   * count + sensor-px bbox for the Merged-view region update).
+   */
+  applyMeshWarps(idx, warps) {
+    const f = this.frame(idx);
+    if (!f || f.isRef || !f.texels) return { updated: 0, rect: null };
+    const ti = this.tileInfo;
+    const geom = this._meshGeom();
+    const base = this.ensureMeshBase(idx);
+    const list = (warps ?? []).filter((w) => w?.points?.length);
+    // Remember the active specs: refined display grids (displayTexels) apply
+    // them over the refined-ORIGINAL grid so the mesh field overrides the
+    // display refinement instead of being re-refined away from the seed.
+    this._meshWarpSpecs = list.map((w) => ({
+      points: w.points, alphaGrid: w.alphaGrid ?? null, lambdaRel: w.lambdaRel ?? 0.002,
+    }));
+    this._meshWarpSpecsByIdx.set(idx, this._meshWarpSpecs);
+    const changedTiles = [];
+    let updated = 0;
+    const countChanged = (next) => {
+      updated = 0; changedTiles.length = 0;
+      for (let t = 0; t < ti.w * ti.h; t++) {
+        if (Math.abs(f.texels[2 * t] - next[2 * t]) > 1e-4 || Math.abs(f.texels[2 * t + 1] - next[2 * t + 1]) > 1e-4) {
+          updated++;
+          changedTiles.push(t % ti.w, (t / ti.w) | 0);
+        }
+      }
+    };
+    if (!list.length) {
+      const restored = roundTexels(base); // base is integer-valued: exact
+      countChanged(restored);
+      if (!updated) { f.meshBaseTexels = null; return { updated: 0, rect: null }; }
+      f.texels = Int32Array.from(restored);
+      this._meshApplying = true;
+      try { this._afterRefinement(idx); } finally { this._meshApplying = false; }
+      f.meshBaseTexels = null; // cleared: the base IS the grid now
+      return { updated, rect: this._tilesToSensorRect(changedTiles) };
+    }
+    let current = Float32Array.from(base);
+    for (const w of list) {
+      const ptsL0 = this._meshPointsToL0(w.points);
+      if (!ptsL0.length) continue;
+      current = applyMeshWarpTexels(current, geom, ptsL0, w.alphaGrid ?? null,
+        { lambdaRel: w.lambdaRel ?? 0.002 });
+    }
+    countChanged(current);
+    if (!updated) return { updated: 0, rect: null };
+    f.texels = current;
+    this._meshApplying = true;
+    try { this._afterRefinement(idx); } finally { this._meshApplying = false; }
+    return { updated, rect: this._tilesToSensorRect(changedTiles) };
+  }
+
+  /** Single-warp convenience wrapper (subject-feathered). */
+  applyMeshWarp(idx, points, subject, { alphaGrid = null, featherTiles = 2, lambdaRel = 0.002 } = {}) {
+    const ti = this.tileInfo;
+    const alpha = alphaGrid ?? (subject
+      ? meshAlphaGrid(subjectCoverageGrid(subject, this._meshGeom()), ti.w, ti.h, featherTiles)
+      : null);
+    return this.applyMeshWarps(idx, [{ points: points ?? [], alphaGrid: alpha, lambdaRel }]);
+  }
+
+  /** Inspector points ({u,v,dx,dy} fractions + sensor-px shifts) converted
+   *  to solver points (padded level-0 px). */
+  _meshPointsToL0(points) {
+    const geom = this._meshGeom();
+    const ti = this.tileInfo;
+    return (points ?? [])
+      .filter((p) => p && Number.isFinite(p.u) && Number.isFinite(p.v))
+      .map((p) => {
+        const c = fractionToL0(p.u, p.v, geom);
+        return { x: c.x, y: c.y, dx: (p.dx || 0) / ti.downscale, dy: (p.dy || 0) / ti.downscale };
+      });
+  }
+
+  /** Apply the stored mesh-warp specs over an arbitrary texel grid (used for
+   *  refined display grids: mesh over the refined-original, so the TPS field
+   *  — e.g. a one-pin constant — stays uniform inside the mask instead of
+   *  being re-refined per-tile by the display aligner). The TPS result is
+   *  taken as-is (float); `round` exists only for the integer-kernel map —
+   *  rounding here would quantize the field per texel and reintroduce the
+   *  stairstep plateaus (flat within a texel, one-texel lerp between
+   *  levels) in the float views. Unchanged input when no specs are active. */
+  _applyMeshWarpSpecs(texels, idx = null, { round = false } = {}) {
+    const specs = (idx != null ? this._meshWarpSpecsByIdx?.get(idx) : null) ?? this._meshWarpSpecs;
+    if (!texels || !specs?.length) return texels;
+    const geom = this._meshGeom();
+    let current = Float32Array.from(texels);
+    for (const spec of specs) {
+      const ptsL0 = this._meshPointsToL0(spec.points);
+      if (!ptsL0.length) continue;
+      current = applyMeshWarpTexels(current, geom, ptsL0, spec.alphaGrid ?? null,
+        { lambdaRel: spec.lambdaRel ?? 0.002 });
+    }
+    return round ? roundTexels(current) : current;
+  }
+
+  /** Combined mesh-override alpha per tile node: 1 − Π(1 − α_warps) over
+   *  the stored specs (a whole-frame warp contributes α=1 everywhere).
+   *  Merge-time refinement blending uses it to keep the mesh seed flow
+   *  where warps override (α=1) and the refined flow elsewhere. Null when
+   *  no mesh warps are active. */
+  meshCombinedAlphaGrid() {
+    if (!this._meshWarpSpecs?.length) return null;
+    const ti = this.tileInfo;
+    const n = ti.w * ti.h;
+    const rem = new Float32Array(n).fill(1);
+    for (const spec of this._meshWarpSpecs) {
+      const ag = spec.alphaGrid;
+      if (!ag) return new Float32Array(n).fill(1);
+      for (let i = 0; i < n; i++) rem[i] *= 1 - Math.min(1, Math.max(0, ag[i] || 0));
+    }
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) out[i] = 1 - rem[i];
+    return out;
+  }
+
+  /** Restore a frame's pre-mesh-warp grid (drops the base snapshot). */
+  clearMeshWarp(idx) {
+    return this.applyMeshWarps(idx, []);
+  }
+
   // ------------------------------------------------------------------ GPU plumbing
 
   gridBufferFor(idx) {
@@ -1434,7 +1745,8 @@ export class InspectionSession {
     }
     let buf = this.gridBuffers.get(idx);
     if (!buf) {
-      buf = this.gpu.storageFromData(`align-grid-${idx}`, f.texels);
+      // float (mesh-warped) texels round for the integer warp kernels
+      buf = this.gpu.storageFromData(`align-grid-${idx}`, roundTexels(f.texels));
       this.gridBuffers.set(idx, buf);
     }
     return buf;
@@ -1451,6 +1763,9 @@ export class InspectionSession {
     this.displayPlan = plan ?? null;
     if (changed) {
       this._invalidateDisplayGrids();
+      this._meshOrigAlignVersion++;
+      this._meshOrigAlignCache = null;
+      this._meshOrigAlignMap = null;
       this.maskCache.clear();
     }
     return changed;
@@ -1460,6 +1775,8 @@ export class InspectionSession {
     this._displayGridVersion++;
     this._displayGridPromise = null;
     this._displayTexelsByIdx = null;
+    this._floatDisplayGridPromise = null;
+    this._displayFloatTexelsByIdx = null;
     for (const b of this._displayGridBuffers.values()) b.destroy();
     this._displayGridBuffers.clear();
   }
@@ -1471,15 +1788,20 @@ export class InspectionSession {
       const promise = (async () => {
         const orderedIdx = [this.refIdx, ...this.framesIn.map((_, i) => i).filter((i) => i !== this.refIdx)];
         const orderedFrames = orderedIdx.map((i) => this.framesIn[i]);
+        // Seed from the mesh-BASE (pre-mesh) texels, then re-apply the mesh
+        // specs over the refined-original result: the displayed grid is the
+        // selected aligner's alignment with the mesh warp overriding it —
+        // not a re-refinement of the mesh-warped seed (which per-tile LK
+        // updates would make patchy inside the mask again).
         const orderedPre = orderedIdx.map((i) => i === this.refIdx ? null : {
-          texels: this.frame(i).texels, w: this.tileInfo.w, h: this.tileInfo.h,
+          texels: this.frame(i).meshBaseTexels ?? this.frame(i).texels, w: this.tileInfo.w, h: this.tileInfo.h,
         });
         const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
           align, tileSize: this.tileInfo.tileSize,
           searchDistance: this.searchDistance, prealigned: orderedPre,
         });
         const map = new Map();
-        orderedIdx.forEach((idx, k) => { if (grids[k]) map.set(idx, grids[k].texels); });
+        orderedIdx.forEach((idx, k) => { if (grids[k]) map.set(idx, this._applyMeshWarpSpecs(grids[k].texels, idx, { round: true })); });
         this._displayTexelsByIdx = map;
         return map;
       })();
@@ -1501,6 +1823,51 @@ export class InspectionSession {
       return map.get(idx) ?? f.texels;
     } catch (err) {
       console.warn(`rounded display alignment failed (${align}); showing seed grid`, err);
+      return f.texels;
+    }
+  }
+
+  /** Float twin of _roundedDisplayTexelsMap: the same refined grids WITHOUT
+   *  the integer rounding, for the subpixel Warped view (warpRgbaWindow).
+   *  Computed lazily on first use per plan version (the rounded map stays
+   *  the integer-kernel source; both are invalidated together). */
+  async _floatDisplayTexelsMap() {
+    const align = this.displayPlan?.align;
+    const key = `${align}|v${this._displayGridVersion}`;
+    if (!this._floatDisplayGridPromise || this._floatDisplayGridPromise.key !== key) {
+      const promise = (async () => {
+        const orderedIdx = [this.refIdx, ...this.framesIn.map((_, i) => i).filter((i) => i !== this.refIdx)];
+        const orderedFrames = orderedIdx.map((i) => this.framesIn[i]);
+        const orderedPre = orderedIdx.map((i) => i === this.refIdx ? null : {
+          texels: this.frame(i).meshBaseTexels ?? this.frame(i).texels, w: this.tileInfo.w, h: this.tileInfo.h,
+        });
+        const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
+          align, tileSize: this.tileInfo.tileSize,
+          searchDistance: this.searchDistance, prealigned: orderedPre, floatGrids: true,
+        });
+        const map = new Map();
+        orderedIdx.forEach((idx, k) => { if (grids[k]) map.set(idx, this._applyMeshWarpSpecs(grids[k].texels, idx)); });
+        this._displayFloatTexelsByIdx = map;
+        return map;
+      })();
+      this._floatDisplayGridPromise = { key, promise };
+    }
+    return this._floatDisplayGridPromise.promise;
+  }
+
+  /** Float display texels for the subpixel Warped view: session grids for
+   *  integer aligners (float when mesh-warped), unrounded refined grids
+   *  otherwise. Falls back to the session grid on compute failure. */
+  async displayFloatTexels(idx) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) return f?.texels ?? null;
+    const align = this.displayPlan?.align;
+    if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') return f.texels;
+    try {
+      const map = await this._floatDisplayTexelsMap();
+      return map.get(idx) ?? f.texels;
+    } catch (err) {
+      console.warn(`float display alignment failed (${align}); showing seed grid warp`, err);
       return f.texels;
     }
   }
@@ -2070,8 +2437,9 @@ export class InspectionSession {
     let dx = 0, dy = 0;
     const f = this.frame(idx);
     if (mode === 'original' && subject && !f.isRef) {
-      // register by the subject medoid shift on the same display texels the Warped view uses
-      [dx, dy] = this.subjectMedoidShift(idx, subject, await this.displayTexels(idx));
+      // register by the subject medoid shift (on the ORIGINAL alignment
+      // when mesh warps are active — see medoidReferenceTexels)
+      [dx, dy] = this.subjectMedoidShift(idx, subject, await this.medoidReferenceTexels(idx));
     }
     const key = this._photoKey(mode, idx, dx, dy);
     const dev = await this.developSourceCached(key, async () => {
@@ -2100,14 +2468,58 @@ export class InspectionSession {
     let dx = 0, dy = 0;
     const f = this.frame(idx);
     if (mode === 'original' && subject && !f.isRef) {
-      [dx, dy] = this.subjectMedoidShift(idx, subject, this.displayTexelsCached(idx) ?? f.texels);
+      [dx, dy] = this.subjectMedoidShift(idx, subject, this.medoidReferenceTexelsCached(idx) ?? f.texels);
     }
     const key = this._photoKey(mode, idx, dx, dy);
     return this._rgbCache.get(key)?.bitmap ?? null;
   }
 
+  /**
+   * Subpixel Warped view bitmap: warp the DEVELOPED (unwarped) frame by the
+   * float display grid directly at output resolution (warpRgbaWindow), so
+   * fractional shifts render fractionally at every zoom — smooth at fit
+   * zoom, block-accurate when magnified — instead of the integer mosaic
+   * warp's stairsteps (shifts quantized to whole mosaic periods). The
+   * developed source is the Original view's cache entry (shared). Results
+   * cache in _rgbCache under the warped key exactly like the mosaic path
+   * (fit sizes only; zoom crops are per-position). Null → caller falls
+   * back to the mosaic-warp path.
+   */
+  async _subpixelWarpedBitmap(idx, outW, outH, crop) {
+    const f = this.frame(idx);
+    if (!f) return null;
+    const key = this._photoKey('warped', idx);
+    const size = `${outW}x${outH}`;
+    if (!crop) {
+      if (this._rgbCacheSize !== size) {
+        this._rgbCache.clear();
+        this._rgbCacheSize = size;
+      }
+      const hit = this._rgbCache.get(key);
+      if (hit) return hit;
+    }
+    const { dev } = await this.photoSource('original', idx, null);
+    const grid = await this.displayFloatTexels(idx);
+    if (!grid || !dev?.rgba) return null;
+    let x0 = 0, y0 = 0, x1 = dev.width, y1 = dev.height;
+    if (crop) {
+      x0 = Math.round(crop.x * dev.width); y0 = Math.round(crop.y * dev.height);
+      x1 = Math.max(x0 + 1, Math.round((crop.x + crop.w) * dev.width));
+      y1 = Math.max(y0 + 1, Math.round((crop.y + crop.h) * dev.height));
+    }
+    const bitmap = warpRgbaWindow(dev.rgba, dev.width, dev.height, grid, this._meshGeom(), outW, outH, x0, y0, x1, y1);
+    const entry = { bitmap, dx: 0, dy: 0 };
+    if (!crop) this._rgbCache.set(key, entry);
+    return entry;
+  }
+
   async developedPhotoView(mode, idx, outW, outH, subject, crop = null) {
     try {
+      if (mode === 'warped') {
+        const sub = await this._subpixelWarpedBitmap(idx, outW, outH, crop)
+          .catch((err) => { console.warn('subpixel warped view failed; using mosaic warp', err); return null; });
+        if (sub) return sub;
+      }
       // develop source (cached, full resolution); the expensive part stays identical for
       // full-frame and crop renders
       const { dev, dx, dy } = await this.photoSource(mode, idx, subject);
@@ -2735,15 +3147,18 @@ export class InspectionSession {
         // hue = shift direction, brightness = magnitude (the reference's zero grid is black)
         const ti = this.tileInfo;
         const halfTile = ti.downscale === 2 ? ti.tileSize : ti.downscale * ti.tileSize;
-        const dispTexels = f.isRef ? null : await this.displayTexels(idx);
+        const dispTexels = f.isRef ? null : await this.displayFloatTexels(idx);
         const gridBuf = f.isRef
           ? this.gpu.zeros('align-field-grid', ti.w * ti.h * 8)  // zero grid → uniform black
-          : this.gpu.storageFromData('align-field-grid', dispTexels);
+          // float texels (vec2<f32> kernel): mesh/refined gradients stay
+          // smooth between nodes instead of quantizing to integer levels
+          // with one-tile lerp bands; integer grids convert exactly.
+          : this.gpu.storageFromData('align-field-grid', Float32Array.from(dispTexels));
         // subject-relative display: subtract the subject medoid shift (computed on the
         // same display texels being rendered); explicit offsets remain as a legacy path
         let offsetX = params.offsetX || 0, offsetY = params.offsetY || 0;
         if (params.subject && !f.isRef) {
-          [offsetX, offsetY] = this.subjectMedoidShift(idx, params.subject, dispTexels);
+          [offsetX, offsetY] = this.subjectMedoidShift(idx, params.subject, await this.medoidReferenceTexels(idx));
         }
         const outW = params.outWidth, outH = params.outHeight;
         const out = this.gpu.zeros('align-rgba8', outW * outH * 4);
@@ -2855,7 +3270,7 @@ export class InspectionSession {
               // shift the unwarped frame by the subject medoid shift, so it stays
               // registered with the reference over the subject (like the alignment
               // views, which treat the subject medoid as zero)
-              const [dx, dy] = this.subjectMedoidShift(idx, params.subject, await this.displayTexels(idx));
+              const [dx, dy] = this.subjectMedoidShift(idx, params.subject, await this.medoidReferenceTexels(idx));
               const grid = this.constantGridBuffer(dx, dy);
               const out = new Plane(this.gpu.zeros('shifted', compPadded.size), compPadded.w, compPadded.h);
               const halfTile = this.tileInfo.downscale === 2 ? this.tileInfo.tileSize : this.tileInfo.downscale * this.tileInfo.tileSize;

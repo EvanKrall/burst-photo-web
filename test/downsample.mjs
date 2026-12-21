@@ -2,7 +2,7 @@
 // source. Integer cell sizes once dropped the right/bottom remainder (a 6064-wide
 // develop pooled to a 1552-wide target covered only 77% — the photo views showed
 // the top-left ~2/3 of the image, scaled up).
-import { downsampleRGBA, downsampleU16, lumaEdgeBitmap, medoidShift } from '../src/viz.js';
+import { downsampleRGBA, downsampleU16, lumaEdgeBitmap, referenceHfBitmap, warpRgbaWindow, medoidShift } from '../src/viz.js';
 
 let failures = 0;
 const check = (label, ok, detail = '') => {
@@ -73,16 +73,96 @@ check('downsampleRGBA: upsampling is nearest-neighbor',
   }
   const eb = lumaEdgeBitmap(step, EW, EH);
   const alphaAt = (x, y) => eb.rgba[4 * (y * EW + x) + 3];
-  check('lumaEdgeBitmap: step boundary is opaque white, flat areas transparent',
+  check('lumaEdgeBitmap: step boundary masks the source image (RGB preserved, flat areas transparent)',
     eb.width === EW && eb.height === EH
     && alphaAt(EW / 2 - 1, 3) > 200 && alphaAt(EW / 2, 3) > 200
-    && eb.rgba[4 * (3 * EW + EW / 2)] === 255
+    && eb.rgba[4 * (3 * EW + EW / 2 - 1)] === 0 && eb.rgba[4 * (3 * EW + EW / 2)] === 255
     && alphaAt(1, 3) === 0 && alphaAt(EW - 2, 3) === 0,
     `left=${alphaAt(EW / 2 - 1, 3)} right=${alphaAt(EW / 2, 3)} flat=${alphaAt(1, 3)}/${alphaAt(EW - 2, 3)}`);
   const flat = lumaEdgeBitmap(new Uint8ClampedArray(EW * EH * 4).fill(128), EW, EH);
   let anyAlpha = false;
   for (let i = 3; i < flat.rgba.length; i += 4) if (flat.rgba[i] !== 0) { anyAlpha = true; break; }
   check('lumaEdgeBitmap: a constant image has no edges', !anyAlpha);
+}
+
+// referenceHfBitmap (inspector "reference HF" overlay): alpha = magnitude of
+// (image − 2px Gaussian blur). Flat and smoothly-linear areas are transparent,
+// a hard step / 1px checkerboard is opaque.
+{
+  const EW = 32, EH = 16;
+  const mk = (fn) => {
+    const img = new Uint8ClampedArray(EW * EH * 4);
+    for (let y = 0; y < EH; y++) {
+      for (let x = 0; x < EW; x++) {
+        const o = 4 * (y * EW + x);
+        const v = fn(x, y);
+        img[o] = img[o + 1] = img[o + 2] = v; img[o + 3] = 255;
+      }
+    }
+    return img;
+  };
+  const hfAt = (bmp, x, y) => bmp.rgba[4 * (y * EW + x) + 3];
+  const flat = referenceHfBitmap(mk(() => 128), EW, EH);
+  let anyAlpha = false;
+  for (let i = 3; i < flat.rgba.length; i += 4) if (flat.rgba[i] !== 0) { anyAlpha = true; break; }
+  check('referenceHfBitmap: a constant image is fully transparent', !anyAlpha);
+  const step = referenceHfBitmap(mk((x) => (x < EW / 2 ? 0 : 255)), EW, EH);
+  check('referenceHfBitmap: step boundary opaque, far flat areas transparent',
+    hfAt(step, EW / 2 - 1, 8) > 100 && hfAt(step, EW / 2, 8) > 100
+    && hfAt(step, 0, 8) === 0 && hfAt(step, EW - 1, 8) === 0
+    && step.rgba[4 * (8 * EW + EW / 2)] === 255,
+    `left=${hfAt(step, EW / 2 - 1, 8)} right=${hfAt(step, EW / 2, 8)} far=${hfAt(step, 0, 8)}/${hfAt(step, EW - 1, 8)}`);
+  const ramp = referenceHfBitmap(mk((x) => x * 4), EW, EH);
+  check('referenceHfBitmap: a smooth linear ramp has no HF in the interior',
+    hfAt(ramp, EW / 2, 8) === 0, `center=${hfAt(ramp, EW / 2, 8)}`);
+  const checker = referenceHfBitmap(mk((x, y) => (((x + y) % 2) ? 255 : 0)), EW, EH);
+  check('referenceHfBitmap: 1px checkerboard is strong HF everywhere',
+    hfAt(checker, EW / 2, 8) > 150 && hfAt(checker, 3, 3) > 150,
+    `center=${hfAt(checker, EW / 2, 8)} corner=${hfAt(checker, 3, 3)}`);
+}
+
+// warpRgbaWindow (subpixel Warped view): float grid warped at output
+// resolution — identity at 1:1, fractional shifts interpolate when
+// minifying and displace blocks by whole output px when magnified.
+{
+  const W = 16, H = 16;
+  const src = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const o = 4 * (y * W + x);
+      const v = x < 8 ? 0 : 255;
+      src[o] = src[o + 1] = src[o + 2] = v; src[o + 3] = 255;
+    }
+  }
+  const geom = { gridW: 4, gridH: 4, tileSize: 16, downscale: 2, padX: 0, padY: 0 };
+  const constGrid = (dx, dy) => {
+    const g = new Float32Array(4 * 4 * 2);
+    for (let i = 0; i < 16; i++) { g[2 * i] = dx; g[2 * i + 1] = dy; }
+    return g;
+  };
+  const at = (bmp, ow, x, y) => bmp.rgba[4 * (y * ow + x)];
+  const id = warpRgbaWindow(src, W, H, constGrid(0, 0), geom, W, H);
+  check('warpRgbaWindow: zero shift at 1:1 is the identity',
+    id.rgba.every((v, i) => v === src[i]));
+  // 8x magnification: step boundary at out x=64 unshifted; a −0.25 sensor px
+  // shift (texel −0.125 l0 × downscale 2) moves content +2 output px → 66.
+  const mag0 = warpRgbaWindow(src, W, H, constGrid(0, 0), geom, 128, 128);
+  const magS = warpRgbaWindow(src, W, H, constGrid(-0.125, 0), geom, 128, 128);
+  const firstBright = (bmp, ow, y) => { for (let x = 0; x < ow; x++) if (at(bmp, ow, x, y) === 255) return x; return -1; };
+  check('warpRgbaWindow: at 8x a 0.25px shift displaces blocks by exactly 2 output px',
+    firstBright(mag0, 128, 64) === 64 && firstBright(magS, 128, 64) === 66
+    && at(magS, 128, 65, 64) === 0 && at(magS, 128, 66, 64) === 255,
+    `still=${firstBright(mag0, 128, 64)} shifted=${firstBright(magS, 128, 64)}`);
+  // 2x minification (fw=2): a +0.5 sensor px shift lands half the boundary
+  // output pixel's area on each side → an intermediate value there only.
+  const min0 = warpRgbaWindow(src, W, H, constGrid(0, 0), geom, 8, 16);
+  const minS = warpRgbaWindow(src, W, H, constGrid(0.25, 0), geom, 8, 16);
+  const row0 = [...Array(8)].map((_, x) => at(min0, 8, x, 8));
+  const rowS = [...Array(8)].map((_, x) => at(minS, 8, x, 8));
+  check('warpRgbaWindow: minified fractional shift interpolates only at the boundary pixel',
+    row0[3] === 0 && row0[4] === 255
+    && rowS[2] === 0 && rowS[3] > 0 && rowS[3] < 255 && rowS[4] === 255,
+    `still=[${row0}] shifted=[${rowS}]`);
 }
 
 // medoidShift: exact on small sets (aggregation + first-wins ties), sampled

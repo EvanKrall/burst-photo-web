@@ -331,6 +331,88 @@ export function downsampleRGBAWindow(rgba, width, height, x0, y0, x1, y1, outW, 
   return { rgba: out, width: outW, height: outH };
 }
 
+/**
+ * Warp a developed RGBA image by a FLOAT alignment grid, rendering directly
+ * at output resolution — the inspector's subpixel Warped view. For each
+ * output pixel: map its center into the source window [x0,x1)×[y0,y1)
+ * (index coords, pixel i covers [i, i+1)), sample the grid shift there
+ * (bilinear over node centers, warp_bayer geometry, l0 px), convert to
+ * sensor px, and sample the source at center + shift:
+ *  - minifying (output footprint ≥ 1 source px): area-box sampling over the
+ *    shifted footprint, so fractional shifts interpolate smoothly (the
+ *    low-zoom behavior — no stairsteps from quantized shifts);
+ *  - magnifying (footprint < 1 source px): nearest sampling, so source
+ *    pixel blocks stay sharp but land at their true fractional position
+ *    (quantized only to output px — e.g. at 8× zoom a 0.25px shift moves
+ *    blocks by exactly 2 output px).
+ * At integer shifts this reproduces downsampleRGBAWindow's exact cell
+ * partition. `grid` is float (or int) l0 texels [dx,dy,...]; `geom` is
+ * {gridW, gridH, tileSize, downscale, padX, padY}. Alpha is forced opaque.
+ */
+export function warpRgbaWindow(rgba, width, height, grid, geom, outW, outH, x0 = 0, y0 = 0, x1 = width, y1 = height) {
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  const { gridW: gw, gridH: gh, tileSize, downscale, padX = 0, padY = 0 } = geom;
+  const ww = Math.max(1, x1 - x0), wh = Math.max(1, y1 - y0);
+  const fw = ww / outW, fh = wh / outH;
+  const half = tileSize / 2;
+  const shiftAt = (cx, cy) => { // cx, cy: source pixel-center coords
+    if (!grid || !gw || !gh) return [0, 0];
+    const gx = Math.min(Math.max(((cx + padX) / downscale) / half - 1, 0), gw - 1);
+    const gy = Math.min(Math.max(((cy + padY) / downscale) / half - 1, 0), gh - 1);
+    const ix = Math.floor(gx), iy = Math.floor(gy);
+    const jx = Math.min(gw - 1, ix + 1), jy = Math.min(gh - 1, iy + 1);
+    const fx = gx - ix, fy = gy - iy;
+    const at = (tx, ty) => { const i = (ty * gw + tx) * 2; return [grid[i] || 0, grid[i + 1] || 0]; };
+    const [ax, ay] = at(ix, iy), [bx, by] = at(jx, iy);
+    const [cx2, cy2] = at(ix, jy), [dx2, dy2] = at(jx, jy);
+    return [
+      ((ax * (1 - fx) + bx * fx) * (1 - fy) + (cx2 * (1 - fx) + dx2 * fx) * fy) * downscale,
+      ((ay * (1 - fx) + by * fx) * (1 - fy) + (cy2 * (1 - fx) + dy2 * fx) * fy) * downscale,
+    ];
+  };
+  // Separable sample weights along one axis: footprint [c−f/2, c+f/2] in
+  // index coords (area) or the single nearest pixel (magnified). Returns
+  // [startIndex, weights[]] over clamped source indices.
+  const axisWeights = (c, f, len) => {
+    if (f < 1) {
+      const i = Math.min(len - 1, Math.max(0, Math.floor(c)));
+      return [i, [1]];
+    }
+    const lo = Math.max(0, c - f / 2), hi = Math.min(len, c + f / 2);
+    const start = Math.max(0, Math.floor(lo)), end = Math.min(len - 1, Math.ceil(hi) - 1);
+    const ws = [];
+    for (let i = start; i <= end; i++) {
+      ws.push(Math.max(0, Math.min(hi, i + 1) - Math.max(lo, i)));
+    }
+    return [start, ws];
+  };
+  for (let oy = 0; oy < outH; oy++) {
+    const cyIdx = y0 + (oy + 0.5) * fh; // window-relative index coord; +y0 below via center
+    for (let ox = 0; ox < outW; ox++) {
+      const cxIdx = x0 + (ox + 0.5) * fw;
+      const [sdx, sdy] = shiftAt(cxIdx - 0.5, cyIdx - 0.5);
+      const qx = cxIdx + sdx, qy = cyIdx + sdy;
+      const [xStart, xw] = axisWeights(qx, fw, width);
+      const [yStart, yw] = axisWeights(qy, fh, height);
+      let r = 0, g = 0, b = 0, tot = 0;
+      for (let j = 0; j < yw.length; j++) {
+        const wy = yw[j];
+        if (!wy) continue;
+        let i = 4 * ((yStart + j) * width + xStart);
+        for (let k = 0; k < xw.length; k++, i += 4) {
+          const w = wy * xw[k];
+          if (!w) continue;
+          r += w * rgba[i]; g += w * rgba[i + 1]; b += w * rgba[i + 2]; tot += w;
+        }
+      }
+      const o = 4 * (oy * outW + ox);
+      if (tot > 0) { out[o] = r / tot; out[o + 1] = g / tot; out[o + 2] = b / tot; }
+      out[o + 3] = 255;
+    }
+  }
+  return { rgba: out, width: outW, height: outH };
+}
+
 // ------------------------------------------------------------------ ROI scoring
 
 /**
@@ -711,12 +793,15 @@ export function grayBitmapFromValues(values, width, height, whitePoint) {
 }
 
 /**
- * White-on-transparent Sobel edge bitmap of an RGBA image's luma (Rec.709),
- * for the inspector's "reference edges" overlay: alpha carries the edge
- * magnitude normalized by a sampled 99th percentile of the nonzero
+ * Sobel edge bitmap of an RGBA image's luma (Rec.709), for the inspector's
+ * "reference edges" overlay: the edge detection is used as an OPACITY MASK
+ * for the image itself — RGB is preserved from the source and alpha carries
+ * the edge magnitude normalized by a sampled 99th percentile of the nonzero
  * magnitudes, so a few hot pixels (speculars, clipped highlights) don't
- * wash the rest out. Flat areas are fully transparent; border pixels
- * replicate-clamp their neighborhood. Returns {rgba, width, height}.
+ * wash the rest out. Composited over a view, the reference image shows only
+ * along its edges, strongest where the edge is strongest; flat areas are
+ * fully transparent. Border pixels replicate-clamp their neighborhood.
+ * Returns {rgba, width, height}.
  */
 export function lumaEdgeBitmap(rgba, width, height) {
   const out = new Uint8ClampedArray(width * height * 4);
@@ -746,8 +831,79 @@ export function lumaEdgeBitmap(rgba, width, height) {
   const scale = Math.max(p99 * 1.25, 1e-6);
   for (let i = 0; i < mag.length; i++) {
     const o = i * 4;
-    out[o] = 255; out[o + 1] = 255; out[o + 2] = 255;
+    out[o] = rgba[o]; out[o + 1] = rgba[o + 1]; out[o + 2] = rgba[o + 2];
     out[o + 3] = Math.round(clamp01(mag[i] / scale) * 255);
+  }
+  return { rgba: out, width, height };
+}
+
+/**
+ * White-on-transparent high-frequency bitmap of an RGBA image, for the
+ * inspector's "reference HF" overlay: the per-channel residual against a
+ * Gaussian-blurred copy (σ = 2px, separable, border replicate-clamp),
+ * magnitude = max channel |orig − blurred|. Alpha carries the magnitude
+ * normalized by a sampled 99th percentile of the nonzero magnitudes (the
+ * same mapping as lumaEdgeBitmap), so identical/flat areas are fully
+ * transparent (sub-LSB residuals count as zero) and larger differences
+ * turn increasingly opaque. Returns {rgba, width, height}.
+ */
+export function referenceHfBitmap(rgba, width, height, sigma = 2) {
+  const out = new Uint8ClampedArray(width * height * 4);
+  if (width < 3 || height < 3) return { rgba: out, width, height };
+  const radius = Math.max(1, Math.ceil(sigma * 3));
+  const kernel = new Float32Array(2 * radius + 1);
+  let kSum = 0;
+  for (let k = -radius; k <= radius; k++) {
+    const w = Math.exp(-(k * k) / (2 * sigma * sigma));
+    kernel[k + radius] = w; kSum += w;
+  }
+  for (let k = 0; k < kernel.length; k++) kernel[k] /= kSum;
+  const np = width * height;
+  const tmp = new Float32Array(np * 3);
+  const blur = new Float32Array(np * 3);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let r = 0, g = 0, b = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const xx = Math.min(width - 1, Math.max(0, x + k));
+        const o = 4 * (row + xx), w = kernel[k + radius];
+        r += w * rgba[o]; g += w * rgba[o + 1]; b += w * rgba[o + 2];
+      }
+      const d = 3 * (row + x);
+      tmp[d] = r; tmp[d + 1] = g; tmp[d + 2] = b;
+    }
+  }
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let r = 0, g = 0, b = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const yy = Math.min(height - 1, Math.max(0, y + k));
+        const o = 3 * (yy * width + x), w = kernel[k + radius];
+        r += w * tmp[o]; g += w * tmp[o + 1]; b += w * tmp[o + 2];
+      }
+      const d = 3 * (y * width + x);
+      blur[d] = r; blur[d + 1] = g; blur[d + 2] = b;
+    }
+  }
+  const mag = new Float32Array(np);
+  for (let i = 0; i < np; i++) {
+    const o = 4 * i, d = 3 * i;
+    mag[i] = Math.max(
+      Math.abs(rgba[o] - blur[d]),
+      Math.abs(rgba[o + 1] - blur[d + 1]),
+      Math.abs(rgba[o + 2] - blur[d + 2]));
+  }
+  const stride = Math.max(1, Math.floor(np / 200000));
+  const samples = [];
+  for (let i = 0; i < mag.length; i += stride) if (mag[i] >= 0.5) samples.push(mag[i]);
+  samples.sort((a, b) => a - b);
+  const p99 = samples.length ? samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.99))] : 0;
+  const scale = Math.max(p99 * 1.25, 1e-6);
+  for (let i = 0; i < np; i++) {
+    const o = 4 * i;
+    out[o] = 255; out[o + 1] = 255; out[o + 2] = 255;
+    out[o + 3] = mag[i] < 0.5 ? 0 : Math.round(clamp01(mag[i] / scale) * 255);
   }
   return { rgba: out, width, height };
 }

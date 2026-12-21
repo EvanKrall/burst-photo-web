@@ -521,6 +521,11 @@ src/segment_prior.js  segmentation-aware alignment prior (pure JS): per-tile sub
                       coverage/α grids, robust per-segment affine motion fits, the
                       bimodal (subject/background) edge prior, and the ICM relaxation
                       behind the inspector's segment-aware refinement
+src/mesh_warp.js      control-point mesh warp (pure JS): thin-plate-spline field
+                      through user pins' absolute targets, overriding the pyramid
+                      grid inside each warp's own mask (feathered back to the
+                      incoming grid outside it); float texels, rounded only for
+                      integer-warp consumers (see "Mesh warp" below)
 src/af_area.js        reference-frame autofocus-area detection via WASM exiftool
                       (@uswriting/exiftool under zeroperl — lazy-loaded, ~25 MB, run on
                       the reference frame only) → default inspector subject area
@@ -652,6 +657,50 @@ auto-seeded hypothesis scoring). On the owl burst this cuts the in-mask
 alignment variation of
 DSC_4557 (vs DSC_4555) from 0.065 to 0.036 level-0 px, changing only
 in-region tiles.
+
+**Mesh warp** (the collapsible **Mesh warp** panel in the sidebar):
+manual fine-tuning of a subject's alignment with control points, as one
+of possibly several independent warps. Each warp has its **own mask**
+(edited with the panel's Box/Lasso/SlimSAM/Paint/Erase tools — the same
+shared selection-tool pipeline as Select/Refinement: same icons, Shift=add /
+Alt=subtract, SlimSAM hover preview — but writing to the warp's mask instead
+of the subject selection, so you can warp one object while
+scoring/selecting another; no mask yet = whole frame), its own feather/
+smoothness, and pins with one **shared reference-space anchor** but
+**per-frame absolute target shifts**: each frame's shift is seeded from
+that frame's own original alignment at creation (the local deformation
+differs per frame), and a drag changes only the drag frame's shift —
+except that moving the anchor moves it for every frame. Pins are shown
+whichever frame is selected — including the reference frame. In the Warped/Difference/Alignment tab
+with the Pins tool, click to drop a pin and drag it: the pictured content
+follows your hand (puppet semantics — the pin's comparison-frame material
+point stays fixed while its reference end moves). Each pin carries a
+per-frame **absolute target shift**, and a thin-plate spline (`src/mesh_warp.js`,
+with a *smooth* slider for ridge relaxation and constant/affine/RBF
+fallbacks for 1–2 or collinear pins) spreads those targets smoothly over
+the tile mesh. The result **overrides the pyramid alignment inside the
+warp's mask** (the pyramid field contributes nothing there; it only seeds
+a fresh pin's per-frame initial targets), feathered by the mask (full override on
+majority-covered tiles, falling off over the *feather* slider's tiles
+outside the mask): inside the mask the grid follows the
+pins, and outside the feather band the incoming grid stands
+**bit-identical** — with no warps active that is the original alignment
+exactly. Warps compose in list order (later warps blend over earlier ones
+where masks overlap). Alt+click
+a pin (or select it and press Delete) removes it; *Clear pins* empties
+the active warp; *Delete* removes the warp itself. Grids stay **float**
+(level-0 px): float-aware merges (super-res and weighted-average LK
+seeds, the LK-Reloaded seed paths) keep the sub-texel precision, while
+the integer-warp merges (spatial/frequency) round at upload — the same
+mosaic-multiple shifts they always used. Dragging re-solves live from a
+snapshot base grid, so edits never accumulate; the results feed the merge
+grids exactly like refinement (LK-Reloaded excepted — it closes its own
+loop, so the panel closes with that algorithm), and the Merged view
+patches in the changed region. Verified headlessly (`test/mesh_warp.mjs`:
+TPS interpolation/smoothness, override + mask feathering, multi-warp
+composition, snapshot restore) and in the browser (`npm run test:mesh`:
+warp-local box mask with the subject untouched, pin drag → in-mask grid
+change, second warp create/delete, clear-restore).
 
 After a refinement that changed something, the inspector asks the app for
 a background **region update of the Merged view** (immediately when that

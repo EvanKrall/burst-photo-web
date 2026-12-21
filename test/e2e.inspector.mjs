@@ -2106,7 +2106,7 @@ try {
   const undoDepthBefore = await page.evaluate(() => window.__inspector._refineUndo.length);
   await page.evaluate(() => {
     window.__inspector._finishLasso(
-      [{ u: 0.3, v: 0.3 }, { u: 0.7, v: 0.3 }, { u: 0.7, v: 0.7 }, { u: 0.3, v: 0.7 }], 'replace', true);
+      [{ u: 0.3, v: 0.3 }, { u: 0.7, v: 0.3 }, { u: 0.7, v: 0.7 }, { u: 0.3, v: 0.7 }], 'replace', 'refine');
   });
   await page.waitForFunction(() =>
     !window.__inspector.refining && window.__inspector.infoText.includes('refine done (all'),
@@ -2853,6 +2853,50 @@ try {
   });
   check('view overlay reference edges: strong edge pixels present in the overlay canvas',
     edgeStats.max > 150 && edgeStats.strong > 5, JSON.stringify(edgeStats));
+  await setOverlay('refHF', 100);
+  await page.waitForFunction(() => {
+    const ov = window.__inspector.el.overlay;
+    const d = ov.getContext('2d').getImageData(0, 0, ov.width, ov.height).data;
+    let strong = 0;
+    for (let i = 3; i < d.length; i += 4 * 37) if (d[i] > 150) strong++;
+    return strong > 5;
+  }, { timeout: 60000 });
+  const hfStats = await page.evaluate(() => {
+    const ov = window.__inspector.el.overlay;
+    const d = ov.getContext('2d').getImageData(0, 0, ov.width, ov.height).data;
+    let max = 0, strong = 0, transparent = 0, n = 0;
+    for (let i = 3; i < d.length; i += 4 * 37) {
+      n++;
+      if (d[i] > max) max = d[i];
+      if (d[i] > 150) strong++;
+      if (d[i] === 0) transparent++;
+    }
+    return { max, strong, transparent, n };
+  });
+  check('view overlay reference HF: strong residual pixels present, some areas transparent',
+    hfStats.max > 150 && hfStats.strong > 5 && hfStats.transparent > 0, JSON.stringify(hfStats));
+  // Zoomed: the reference overlay must render the visible crop at pane
+  // resolution (crop-keyed canvas sized like the main render), not a
+  // full-frame bitmap stretched over the zoomed rect.
+  await setOverlay('reference', 100);
+  await page.evaluate(() => window.__inspector.setZoom(4));
+  await page.waitForFunction(() =>
+    window.__inspector._lastRenderParams?.crop
+    && [...window.__inspector._viewOverlayCache.entries()]
+      .some(([k, v]) => k.startsWith('reference:c') && !!v),
+    { timeout: 60000 });
+  const zoomOv = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const e = [...insp._viewOverlayCache.entries()].find(([k]) => k.startsWith('reference:c'));
+    return { key: e?.[0], cw: e?.[1]?.width, ch: e?.[1]?.height, ow: insp._lastRenderParams.outWidth, oh: insp._lastRenderParams.outHeight, hasCrop: !!insp._lastRenderParams.crop };
+  });
+  check('view overlay reference zoomed: crop-rendered at pane resolution',
+    zoomOv.hasCrop && zoomOv.cw === zoomOv.ow && zoomOv.ch === zoomOv.oh,
+    JSON.stringify(zoomOv));
+  await page.evaluate(() => window.__inspector.setZoom(1));
+  await page.waitForFunction(() => window.__inspector.state.zoom === 1
+    && window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
   // semantic edges: inject a synthetic session edge map (the on-demand
   // SlimSAM/depth compute path is covered by the edge-prior unit flows)
   await page.evaluate(() => {

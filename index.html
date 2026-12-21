@@ -978,7 +978,6 @@
                   <input type="checkbox" id="inspMeshFineTune"> fine tune pins</label>
                 <div class="insp-refine-actions">
                   <button id="inspMeshClear" title="Remove all of the active warp's pins on every frame (the warp and its mask stay)">Clear pins</button>
-                  <button id="inspMeshSaveState" title="Download a JSON state file sufficient to recalculate this burst later: input filenames with which frames are checked, the reference frame, merge algorithm + settings, and every mesh warp (mask as an embedded PNG, feather/smoothness, pins with per-frame shifts). No pixel data. Refinement/robustness edits and the subject selection mask are NOT saved">Save state</button>
                   <button id="inspMeshOptimize" title="Optimize the active warp's pins with Lucas–Kanade over the WHOLE mask: per frame, the pins' target shifts (anchors stay) are refined so the warped frame matches the reference across the mask (gain/offset-fit, robust to outliers). Runs on every comparison frame">Optimize pins</button>
                   <span id="inspMeshInfo" class="insp-mesh-hint"></span>
                 </div>
@@ -997,6 +996,7 @@
           <div id="inspZoomBadge" hidden></div>
         </div>
         <div id="inspMergeBar">
+          <button id="inspMeshSaveState" title="Download a JSON state file sufficient to recalculate this burst later: input filenames with which frames are checked, the reference frame, merge algorithm + settings, and every mesh warp (mask as an embedded PNG, feather/smoothness, pins with per-frame shifts). No pixel data. Refinement/robustness edits and the subject selection mask are NOT saved">Save state</button>
           <span id="inspMergeText"></span>
           <button id="inspMakeRef" title="Designate the selected frame as the reference frame and re-align the burst against it (r)">Make reference</button>
           <span id="actionSplit">

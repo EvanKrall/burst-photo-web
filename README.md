@@ -687,7 +687,7 @@ pins, and outside the feather band the incoming grid stands
 **bit-identical** — with no warps active that is the original alignment
 exactly. Warps compose in list order (later warps blend over earlier ones
 where masks overlap). The *fine tune pins* checkbox scales pin-drag travel
-to 1/10 (in every tab) for sub-pixel adjustments. The panel's *Save state*
+to 1/10 (in every tab) for sub-pixel adjustments. The bottom bar's *Save state*
 button downloads a JSON file sufficient to recalculate the burst later —
 input filenames with their checked/reference status, merge algorithm +
 settings, and every warp (mask embedded as a PNG, feather/smoothness, pins

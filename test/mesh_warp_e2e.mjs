@@ -950,7 +950,10 @@ try {
       await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = m.png; });
       pngW = img.naturalWidth; pngH = img.naturalHeight;
     }
-    return { obj, pngW, pngH };
+    const btn = document.getElementById('inspMeshSaveState');
+    const bar = document.getElementById('inspMergeBar');
+    const inBarFirst = !!btn && bar?.firstElementChild === btn;
+    return { obj, pngW, pngH, inBarFirst };
   }, setup.otherIdx);
   const so = saved.obj;
   const sjson = JSON.stringify(so);
@@ -960,7 +963,8 @@ try {
   const w0 = so.meshWarps?.[0];
   const p0 = w0?.points?.[0];
   check('save state JSON: inputs/reference/merge/warps, mask PNG, omissions',
-    so.format === 'burst-photo-web/state' && so.version === 1
+    saved.inBarFirst
+    && so.format === 'burst-photo-web/state' && so.version === 1
     && !Number.isNaN(Date.parse(so.savedAt))
     && so.inputs?.length === 3 && so.inputs.every((i) => typeof i.name === 'string' && i.name.length > 0)
     && refIn?.isReference === true && refIn.name === so.reference.name

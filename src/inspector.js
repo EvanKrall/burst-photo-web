@@ -221,6 +221,7 @@ export class InspectorUI {
       meshSmooth: $('inspMeshSmooth'),
       meshSmoothLabel: $('inspMeshSmoothLabel'),
       meshClear: $('inspMeshClear'),
+      meshFineTune: $('inspMeshFineTune'),
       meshInfo: $('inspMeshInfo'),
       robustPanel: $('inspRobustPanel'),
       robustPanelHead: $('inspRobustPanelHead'),
@@ -341,6 +342,11 @@ export class InspectorUI {
       // tool for the ACTIVE warp ('box'|'lasso'|'slimsam'|'paint'|'erase').
       meshTool: 'pins',
       meshActiveId: null, // id of the active warp in this.meshWarps
+      // Fine-tune pin drags (persisted): the effective cursor travel is
+      // scaled to 1/10 of the actual drag in every pin-drag kind.
+      meshFineTune: (() => {
+        try { return localStorage.getItem('bpw.meshFineTune') === '1'; } catch { return false; }
+      })(),
       // Robustness panel expanded (persisted, default closed): expanded =
       // robustness editing active in frame tabs (the pointer paints the
       // selected frame's robustness override instead of the subject).
@@ -1014,6 +1020,10 @@ export class InspectorUI {
       this._meshParamsChanged();
     }, { signal });
     el.meshClear?.addEventListener('click', () => this.clearMeshWarp(), { signal });
+    el.meshFineTune?.addEventListener('change', () => {
+      this.state.meshFineTune = !!el.meshFineTune.checked;
+      try { localStorage.setItem('bpw.meshFineTune', this.state.meshFineTune ? '1' : '0'); } catch { /* ignore */ }
+    }, { signal });
     this._syncMeshControls();
     el.robustPanelHead?.addEventListener('click', () => {
       this.setRobustPanelOpen(!this.state.robustPanelOpen);
@@ -1252,7 +1262,7 @@ export class InspectorUI {
               if (gen === meshPinGen) {
                 this._meshDraggingPin = { idx: mesh.idx, index: pinIdx };
                 this._meshDragMedoid = mesh.kind === 'original' ? dragMed : null;
-                drag = { meshPin: true, idx: mesh.idx, pinIdx, kind: mesh.kind, compX, compY, medX: dragMed[0], medY: dragMed[1] };
+                drag = { meshPin: true, idx: mesh.idx, pinIdx, kind: mesh.kind, compX, compY, medX: dragMed[0], medY: dragMed[1], startU: clamp(u, 0, 1), startV: clamp(v, 0, 1), fine: !!this.state.meshFineTune };
               } else {
                 this.session.clearFrozenMedoid(mesh.idx); // drag already ended (quick click)
                 this._meshApplyScope({ final: true }); // click already ended: stationary pin
@@ -1263,7 +1273,7 @@ export class InspectorUI {
             this._meshSelPin = { idx: mesh.idx, index: pinIdx };
             this._meshDraggingPin = { idx: mesh.idx, index: pinIdx };
             this._meshDragMedoid = mesh.kind === 'original' ? dragMed : null;
-            drag = { meshPin: true, idx: mesh.idx, pinIdx, kind: mesh.kind, compX, compY, medX: dragMed[0], medY: dragMed[1] };
+            drag = { meshPin: true, idx: mesh.idx, pinIdx, kind: mesh.kind, compX, compY, medX: dragMed[0], medY: dragMed[1], startU: clamp(u, 0, 1), startV: clamp(v, 0, 1), fine: !!this.state.meshFineTune };
           }
         }
         this.drawOverlay();
@@ -1332,7 +1342,15 @@ export class InspectorUI {
         const pins = this._meshWarpPins(warp);
         const p = pins[drag.pinIdx];
         if (p) {
-          const cu = clamp(u, 0, 1), cv = clamp(v, 0, 1);
+          const cu0 = clamp(u, 0, 1), cv0 = clamp(v, 0, 1);
+          // Fine tune (captured at drag start): the effective cursor
+          // travels 1/10 of the actual drag from its start point, in
+          // every drag kind (puppet/ref/original all consume cu/cv).
+          const FINE = 0.1;
+          const cu = (drag.fine && drag.startU != null)
+            ? clamp(drag.startU + (cu0 - drag.startU) * FINE, 0, 1) : cu0;
+          const cv = (drag.fine && drag.startV != null)
+            ? clamp(drag.startV + (cv0 - drag.startV) * FINE, 0, 1) : cv0;
           const kind = drag.kind ?? this._meshPinKind();
           if (kind === 'original') {
             // reference anchor fixed; the cursor's input-space material
@@ -2660,6 +2678,7 @@ export class InspectorUI {
     if (el.meshFeatherLabel) el.meshFeatherLabel.textContent = `${feather} tiles`;
     if (el.meshSmooth && Math.round(Number(el.meshSmooth.value)) !== Math.round(smooth)) el.meshSmooth.value = Math.round(smooth);
     if (el.meshSmoothLabel) el.meshSmoothLabel.textContent = `${Math.round(smooth)}%`;
+    if (el.meshFineTune) el.meshFineTune.checked = !!this.state.meshFineTune;
     el.meshTools?.querySelectorAll('button[data-mtool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.mtool === this.state.meshTool);
     });

@@ -974,6 +974,8 @@
                   <input type="range" id="inspMeshFeather" min="0" max="6" step="1" value="2"><span>feather</span><span id="inspMeshFeatherLabel"></span></label>
                 <label class="insp-ctl" title="Thin-plate-spline smoothing: 0% interpolates the pins exactly, higher values relax toward a smoother field that need not pass through every pin">
                   <input type="range" id="inspMeshSmooth" min="0" max="100" step="1" value="5"><span>smooth</span><span id="inspMeshSmoothLabel"></span></label>
+                <label class="insp-ctl" title="Fine tune pins: pin drags (in every tab) move the pin only 1/10 as far as the drag — for sub-pixel adjustments">
+                  <input type="checkbox" id="inspMeshFineTune"> fine tune pins</label>
                 <div class="insp-refine-actions">
                   <button id="inspMeshClear" title="Remove all of the active warp's pins on every frame (the warp and its mask stay)">Clear pins</button>
                   <span id="inspMeshInfo" class="insp-mesh-hint"></span>

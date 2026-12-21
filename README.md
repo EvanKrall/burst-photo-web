@@ -686,7 +686,8 @@ outside the mask): inside the mask the grid follows the
 pins, and outside the feather band the incoming grid stands
 **bit-identical** — with no warps active that is the original alignment
 exactly. Warps compose in list order (later warps blend over earlier ones
-where masks overlap). Alt+click
+where masks overlap). The *fine tune pins* checkbox scales pin-drag travel
+to 1/10 (in every tab) for sub-pixel adjustments. Alt+click
 a pin (or select it and press Delete) removes it; *Clear pins* empties
 the active warp; *Delete* removes the warp itself. Grids stay **float**
 (level-0 px): float-aware merges (super-res and weighted-average LK

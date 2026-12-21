@@ -907,6 +907,35 @@ try {
     && flushed.rect.y0 < pinDest.v * H && flushed.rect.y1 > pin0.v * H,
     JSON.stringify({ pin0, pinDest, deferred, flushed }));
 
+  // Fine tune pins: with the checkbox on, a pin drag moves the pin only
+  // 1/10 as far as the drag (puppet semantics in the Warped tab).
+  await page.evaluate(() => { window.__inspector.setMode('warped'); window.__inspector.setMeshTool('pins'); });
+  await page.waitForFunction(() => window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy, { timeout: 60000 });
+  const ftBefore = await page.evaluate(() => {
+    const p = window.__inspector._activeMeshWarp()?.points?.[0];
+    return p ? { u: p.u, v: p.v } : null;
+  });
+  await page.click('#inspMeshFineTune');
+  const ftDrag = { du: 0.1, dv: 0.05 };
+  await dragFrac(ftBefore.u, ftBefore.v, Math.min(0.92, ftBefore.u + ftDrag.du), Math.min(0.92, ftBefore.v + ftDrag.dv));
+  await waitPinSettled();
+  const ftAfter = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const p = insp._activeMeshWarp()?.points?.[0];
+    return {
+      u: p?.u, v: p?.v,
+      on: insp.state.meshFineTune,
+      checked: document.getElementById('inspMeshFineTune')?.checked,
+      stored: localStorage.getItem('bpw.meshFineTune'),
+    };
+  });
+  check('fine tune pins: drag moves pin 1/10 as far (and persists)',
+    ftAfter.on && ftAfter.checked && ftAfter.stored === '1'
+    && Math.abs((ftAfter.u - ftBefore.u) - ftDrag.du * 0.1) < 0.004
+    && Math.abs((ftAfter.v - ftBefore.v) - ftDrag.dv * 0.1) < 0.004,
+    JSON.stringify({ ftBefore, ftAfter }));
+  await page.click('#inspMeshFineTune'); // restore off
+
   check('no page errors during mesh warp e2e', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | '));
 } catch (err) {
   console.log('FAIL  mesh warp e2e crashed —', String(err?.stack || err).slice(0, 1200));

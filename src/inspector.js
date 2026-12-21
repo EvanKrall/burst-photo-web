@@ -222,6 +222,7 @@ export class InspectorUI {
       meshSmoothLabel: $('inspMeshSmoothLabel'),
       meshClear: $('inspMeshClear'),
       meshFineTune: $('inspMeshFineTune'),
+      meshSaveState: $('inspMeshSaveState'),
       meshInfo: $('inspMeshInfo'),
       robustPanel: $('inspRobustPanel'),
       robustPanelHead: $('inspRobustPanelHead'),
@@ -1020,6 +1021,7 @@ export class InspectorUI {
       this._meshParamsChanged();
     }, { signal });
     el.meshClear?.addEventListener('click', () => this.clearMeshWarp(), { signal });
+    el.meshSaveState?.addEventListener('click', () => this.saveStateJson(), { signal });
     el.meshFineTune?.addEventListener('change', () => {
       this.state.meshFineTune = !!el.meshFineTune.checked;
       try { localStorage.setItem('bpw.meshFineTune', this.state.meshFineTune ? '1' : '0'); } catch { /* ignore */ }
@@ -2827,6 +2829,108 @@ export class InspectorUI {
     warp.points = [];
     this._meshSelPin = { idx: -1, index: -1 };
     this._meshApplyScope({ final: true });
+  }
+
+  /** Grayscale PNG data URL of a seg mask ({mask|data, width, height};
+   *  values >0 inside, normalized 0..255) for the state save. */
+  _segPngDataUrl(seg) {
+    const data = seg?.mask ?? seg?.data;
+    if (!data || !seg.width || !seg.height) return null;
+    const n = seg.width * seg.height;
+    let max = 0;
+    for (let i = 0; i < n; i++) if (data[i] > max) max = data[i];
+    const scale = max > 0 && max <= 1 ? 255 : 1;
+    const cv = document.createElement('canvas');
+    cv.width = seg.width; cv.height = seg.height;
+    const ctx = cv.getContext('2d');
+    const img = ctx.createImageData(seg.width, seg.height);
+    for (let i = 0; i < n; i++) {
+      const g = Math.max(0, Math.min(255, Math.round((data[i] || 0) * scale)));
+      const o = i * 4;
+      img.data[o] = img.data[o + 1] = img.data[o + 2] = g; img.data[o + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    return cv.toDataURL('image/png');
+  }
+
+  /**
+   * Serializable burst state sufficient to recalculate the pixel data
+   * later: input filenames + which frames are checked, the reference
+   * frame, merge algorithm + settings (raw select values and the decoded
+   * plan), frame dims, and every mesh warp (mask as embedded PNG, box ROI,
+   * feather/smoothness, pins with per-frame absolute shifts keyed by input
+   * index). NO pixel data, and deliberately NOT included: refinement and
+   * robustness edits, the subject selection/mask, and view state.
+   */
+  buildStateJson() {
+    const s = this.session;
+    const frames = [...s.frameList].sort((a, b) => a.idx - b.idx);
+    const inputs = frames.map((f) => {
+      const src = s.framesIn?.[f.idx];
+      return {
+        index: f.idx,
+        name: f.name ?? src?.name ?? null,
+        included: !this.state.excluded.has(f.idx),
+        isReference: !!f.isRef,
+        width: src?.width ?? s.width,
+        height: src?.height ?? s.height,
+      };
+    });
+    const ref = frames.find((f) => f.isRef);
+    const settings = {};
+    for (const id of ['mergeAlgorithm', 'planAlign', 'planTrust', 'planMerge', 'planZoom',
+                      'noiseReduction', 'tileSize', 'searchDistance', 'refMode']) {
+      const el = document.getElementById(id);
+      if (el) settings[id] = el.value;
+    }
+    const compIdxs = this._meshAllIdxs();
+    return {
+      format: 'burst-photo-web/state',
+      version: 1,
+      savedAt: new Date().toISOString(),
+      frame: { width: s.width, height: s.height },
+      inputs,
+      reference: ref ? { index: ref.idx, name: ref.name ?? null } : null,
+      merge: {
+        algorithm: this.state.algorithm ?? settings.mergeAlgorithm ?? null,
+        plan: this.state.plan ?? null,
+        settings,
+      },
+      displayAlign: s.displayPlan?.align ?? null,
+      meshWarps: this.meshWarps.map((w) => ({
+        name: w.name,
+        featherTiles: w.featherTiles,
+        smoothness: w.smoothness,
+        mask: !w.mask ? null
+          : w.mask.kind === 'box' ? { kind: 'box', roi: { ...w.mask.roi } }
+          : { kind: 'mask', width: w.mask.seg.width, height: w.mask.seg.height, png: this._segPngDataUrl(w.mask.seg) },
+        points: (w.points ?? []).map((p) => {
+          const perFrame = {};
+          for (const idx of compIdxs) {
+            const t = this._meshPinTarget(p, idx);
+            perFrame[String(idx)] = { dx: t.dx, dy: t.dy };
+          }
+          return { u: p.u, v: p.v, perFrame };
+        }),
+      })),
+    };
+  }
+
+  /** Download buildStateJson() as a .json file; returns the object. */
+  saveStateJson() {
+    const obj = this.buildStateJson();
+    const refName = obj.reference?.name;
+    const base = refName ? refName.replace(/\.[^.]+$/, '') : 'burst';
+    const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${base}-state.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return obj;
   }
 
   /**

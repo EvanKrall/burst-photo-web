@@ -936,6 +936,45 @@ try {
     JSON.stringify({ ftBefore, ftAfter }));
   await page.click('#inspMeshFineTune'); // restore off
 
+  // Save state: JSON with inputs/checked/reference/merge settings/warps
+  // (mask as embedded PNG), no pixel data, no refinement/robustness/subject.
+  const saved = await page.evaluate(async (otherIdx) => {
+    const insp = window.__inspector;
+    if (otherIdx >= 0) insp.state.excluded.add(otherIdx);
+    const obj = insp.saveStateJson();
+    if (otherIdx >= 0) insp.state.excluded.delete(otherIdx);
+    const m = obj.meshWarps?.[0]?.mask;
+    let pngW = 0, pngH = 0;
+    if (m?.png) {
+      const img = new Image();
+      await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = m.png; });
+      pngW = img.naturalWidth; pngH = img.naturalHeight;
+    }
+    return { obj, pngW, pngH };
+  }, setup.otherIdx);
+  const so = saved.obj;
+  const sjson = JSON.stringify(so);
+  const refIn = so.inputs?.find((i) => i.index === so.reference?.index);
+  const otherIn = so.inputs?.find((i) => i.index === setup.otherIdx);
+  const compIn = so.inputs?.find((i) => i.index === setup.compIdx);
+  const w0 = so.meshWarps?.[0];
+  const p0 = w0?.points?.[0];
+  check('save state JSON: inputs/reference/merge/warps, mask PNG, omissions',
+    so.format === 'burst-photo-web/state' && so.version === 1
+    && !Number.isNaN(Date.parse(so.savedAt))
+    && so.inputs?.length === 3 && so.inputs.every((i) => typeof i.name === 'string' && i.name.length > 0)
+    && refIn?.isReference === true && refIn.name === so.reference.name
+    && (setup.otherIdx < 0 || (otherIn?.included === false && compIn?.included === true))
+    && so.merge?.settings?.mergeAlgorithm === 'sr1' && !!so.merge?.plan
+    && !!so.merge?.settings?.tileSize && !!so.merge?.settings?.searchDistance
+    && w0?.mask?.kind === 'mask' && w0.mask.png?.startsWith('data:image/png;base64,')
+    && saved.pngW === w0.mask.width && saved.pngH === w0.mask.height && saved.pngW > 0
+    && typeof p0?.perFrame?.[String(setup.compIdx)]?.dx === 'number'
+    && (setup.otherIdx < 0 || typeof p0?.perFrame?.[String(setup.otherIdx)]?.dy === 'number')
+    && !('subject' in so) && !('subjectMask' in so) && !('refinement' in so) && !('robustness' in so)
+    && !sjson.includes('"texels"') && !sjson.includes('"pixels"'),
+    JSON.stringify({ inputs: so.inputs, reference: so.reference, mask: { kind: w0?.mask?.kind, w: w0?.mask?.width, h: w0?.mask?.height, pngLen: w0?.mask?.png?.length }, pngW: saved.pngW, settings: so.merge?.settings }));
+
   check('no page errors during mesh warp e2e', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | '));
 } catch (err) {
   console.log('FAIL  mesh warp e2e crashed —', String(err?.stack || err).slice(0, 1200));

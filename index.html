@@ -170,6 +170,15 @@
       background: #111418; border: 1px solid #22272e; border-radius: 8px;
       font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.75rem;
       padding: 0.75rem; height: 180px; overflow-y: auto; white-space: pre-wrap;
+      /* always at least ~5 lines tall: as a flex item the log could
+         otherwise shrink toward one line in short windows */
+      flex: none; min-height: calc(5 * 1.4 * 0.75rem + 1.5rem);
+    }
+    /* transient status on the intro page (the settings panel — and its
+       log — may be collapsed when a state load needs the user's attention) */
+    #introStatus {
+      color: #d8dde4; background: #111418; border: 1px solid #2a323c; border-radius: 8px;
+      padding: 0.6rem 0.9rem; margin-top: 1rem; text-align: center;
     }
     /* collapsible left panel: the toggle lives in the panel's own header row.
        Collapsed, the same dark panel box shrinks to just the toggle so it
@@ -673,6 +682,7 @@
              the plain RAW picker and race the state pickers) -->
         <input id="stateFileInput" type="file" accept=".json,application/json" hidden>
         <input id="stateFramesInput" type="file" accept=".dng,.nef,.nrw,.arw,.srf,.sr2,.arq,.cr2,.cr3,.crw,.raf,.rwl,.rw2,.orf,.ori,.pef,.srw,.mrw,.iiq,.mos,.3fr,.fff,.kdc,.dcr,.dcs,.erf,.mef,.x3f,.ari" multiple hidden>
+        <p id="introStatus" hidden></p>
 
         <h2>Instructions</h2>
         <ol>
@@ -1007,7 +1017,7 @@
         </div>
         <div id="inspMergeBar">
           <button id="inspMeshSaveState" title="Download a JSON state file sufficient to recalculate this burst later: input filenames with which frames are checked, the reference frame, merge algorithm + settings, and every mesh warp (mask as an embedded PNG, feather/smoothness, pins with per-frame shifts). No pixel data. Refinement/robustness edits and the subject selection mask are NOT saved">Save state</button>
-          <button id="inspLoadState" title="Load a state file saved with Save state: first pick the .json, then pick the matching RAW files (matched by filename); merge settings, checked frames, reference and mesh warps are restored and the burst re-aligned">Load state</button>
+          <button id="inspLoadState" title="Load a state file saved with Save state: first pick the .json, then the matching RAW files (matched by filename — the RAW folder can be remembered so later loads find them automatically); merge settings, checked frames, reference and mesh warps are restored and the burst re-aligned">Load state</button>
           <span id="inspMergeText"></span>
           <button id="inspMakeRef" title="Designate the selected frame as the reference frame and re-align the burst against it (r)">Make reference</button>
           <span id="actionSplit">

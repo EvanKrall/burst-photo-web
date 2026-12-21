@@ -1054,6 +1054,9 @@ try {
   await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
   // Drive the intro-screen entry: click "load a saved state…", accept the
   // JSON chooser, then the frames chooser the handler opens next.
+  // (Force the <input> picker path: Puppeteer's chooser interception makes
+  // the FS Access pickers abort — the same seam pattern as __detectAfAreaRoi.)
+  await page.evaluate(() => { delete window.showOpenFilePicker; delete window.showDirectoryPicker; });
   const jsonChooserP = page.waitForFileChooser({ timeout: 30000 }).catch(() => null);
   await page.click('#statePick');
   const jsonChooser = await jsonChooserP;
@@ -1066,6 +1069,9 @@ try {
   const jsonOk = await page.waitForFunction(
     () => (document.getElementById('log')?.textContent ?? '').includes('State file loaded'),
     { timeout: 15000 }).then(() => true).catch(() => false);
+  // The same guidance must be visible on the intro page itself (the
+  // settings panel/log may be collapsed).
+  const introMsg = await page.evaluate(() => document.getElementById('introStatus')?.textContent ?? '');
   const chooser = await framesChooserP;
   const shuffled = [tmpFiles['z_plain.dng'], tmpFiles['a_ref.dng'], tmpFiles['d_subject.dng']];
   if (chooser) await chooser.accept(shuffled);
@@ -1084,6 +1090,7 @@ try {
     const w = insp.meshWarps?.[0];
     const p0 = w?.points?.[0];
     return {
+      logMinH: parseFloat(getComputedStyle(document.getElementById('log')).minHeight),
       logTail: (document.getElementById('log')?.textContent ?? '').slice(-600),
       refIdx: insp.session.refIdx,
       refName: insp.session.frameList.find((f) => f.isRef)?.name,
@@ -1096,7 +1103,7 @@ try {
     };
   }, stateForLoad.meshWarps[0]);
   check('load state: reference/exclusions/merge settings/warps restored',
-    jsonOk && !!chooser
+    jsonOk && !!chooser && introMsg.includes('State file loaded') && loaded.logMinH >= 100
     && loaded.refIdx === stateForLoad.reference.index
     && loaded.refName === stateForLoad.reference.name
     && loaded.algo === 'sr1'

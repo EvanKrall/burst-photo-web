@@ -526,17 +526,172 @@ fileInput.addEventListener('change', () => loadFiles(fileInput.files));
 // re-inspect the burst currently on screen), then the normal load path
 // runs with the saved reference forced and the warps restored into the
 // fresh inspector (runInspection's state hook).
+//
+// Pickers: <input type=file> cannot suggest a starting directory (browser
+// security), so where available (Chromium) the File System Access pickers
+// are used — the frames picker starts in the state file's folder (startIn:
+// its handle) and both pickers share an id, which Chrome remembers per
+// picker anyway. Better still, the RAW-files DIRECTORY can be remembered:
+// a FileSystemDirectoryHandle persists in IndexedDB across reloads; with
+// a re-granted read permission (requested on the Load-state click, while
+// its transient activation is live) the frames step scans that folder for
+// the state's filenames and loads them with no picker at all. Elsewhere
+// the hidden inputs are clicked (their change handlers feed the same
+// onState* functions). User-cancel is AbortError in both worlds: a
+// cancelled FS pick must NOT fall back to the input.
 let pendingStateObj = null;
+let lastStateJsonHandle = null; // FS handle of the picked state file (frames-picker startIn)
+let framesDirHandle = null; // remembered RAW-files directory (IndexedDB)
+let framesDirGranted = false;
+let _stateIdbP = null;
+function stateIdb() {
+  _stateIdbP ??= new Promise((res, rej) => {
+    const r = indexedDB.open('bpw-state-load', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  return _stateIdbP;
+}
+async function idbGet(key) {
+  const db = await stateIdb();
+  return new Promise((res, rej) => {
+    const rq = db.transaction('kv', 'readonly').objectStore('kv').get(key);
+    rq.onsuccess = () => res(rq.result ?? null);
+    rq.onerror = () => rej(rq.error);
+  });
+}
+async function idbSet(key, value) {
+  const db = await stateIdb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction('kv', 'readwrite');
+    tx.objectStore('kv').put(value, key);
+    tx.oncomplete = () => res();
+    tx.onerror = () => rej(tx.error);
+  });
+}
+async function loadFramesDirHandle() {
+  if (framesDirHandle) return framesDirHandle;
+  try { framesDirHandle = await idbGet('framesDir'); } catch { framesDirHandle = null; }
+  return framesDirHandle;
+}
+async function ensureFramesDirPermission(handle) {
+  try {
+    if (!handle?.queryPermission) return false;
+    if (await handle.queryPermission({ mode: 'read' }) === 'granted') return true;
+    return await handle.requestPermission({ mode: 'read' }) === 'granted';
+  } catch { return false; }
+}
+/** All named files from a directory handle, or null when any is absent. */
+async function scanDirForFiles(dir, names) {
+  const files = [];
+  for (const name of names) {
+    try {
+      const fh = await dir.getFileHandle(name);
+      files.push(await fh.getFile());
+    } catch { return null; }
+  }
+  return files;
+}
 function applyStateMergeSettings(settings) {
   for (const [id, v] of Object.entries(settings ?? {})) {
     const el = document.getElementById(id);
     if (el && el.value !== String(v)) el.value = String(v);
   }
 }
-loadStateBtn?.addEventListener('click', () => stateFileInput?.click());
-stateFileInput?.addEventListener('change', async () => {
-  const f = stateFileInput.files?.[0];
-  stateFileInput.value = '';
+/** Transient status on the intro page (the settings log may be collapsed). */
+function setIntroStatus(msg) {
+  const el = document.getElementById('introStatus');
+  if (!el) return;
+  el.textContent = msg ?? '';
+  el.hidden = !msg;
+}
+/** FS-Access pick: {files, handles} | {cancelled:true} | null (fall back to the input). */
+async function pickFilesFS({ multiple, types, startIn }) {
+  if (!window.showOpenFilePicker) return null;
+  try {
+    const handles = await window.showOpenFilePicker({
+      multiple, id: 'bpw-state-load',
+      ...(types ? { types } : {}),
+      ...(startIn ? { startIn } : {}),
+    });
+    return { files: await Promise.all(handles.map((h) => h.getFile())), handles };
+  } catch (err) {
+    if (err?.name === 'AbortError') return { cancelled: true };
+    return null;
+  }
+}
+const STATE_JSON_TYPES = [{ description: 'Burst state JSON', accept: { 'application/json': ['.json'] } }];
+async function chooseStateJson() {
+  // Refresh the remembered folder's permission NOW, while the Load-state
+  // click's transient activation is live (it has usually expired by the
+  // frames step, after the JSON picker).
+  framesDirHandle = await loadFramesDirHandle();
+  if (framesDirHandle) framesDirGranted = await ensureFramesDirPermission(framesDirHandle);
+  const picked = await pickFilesFS({
+    multiple: false, types: STATE_JSON_TYPES,
+    startIn: lastStateJsonHandle ?? framesDirHandle ?? undefined,
+  });
+  if (picked?.cancelled) return;
+  if (picked) {
+    lastStateJsonHandle = picked.handles[0] ?? null;
+    await onStateJsonFile(picked.files[0]);
+    return;
+  }
+  stateFileInput?.click();
+}
+async function chooseStateFrames() {
+  const obj = pendingStateObj;
+  if (obj) {
+    // 1) Remembered directory: scan it for the named RAW files — no picker.
+    framesDirHandle = await loadFramesDirHandle();
+    if (framesDirHandle && (framesDirGranted || await ensureFramesDirPermission(framesDirHandle))) {
+      framesDirGranted = true;
+      const files = await scanDirForFiles(framesDirHandle, obj.inputs.map((i) => i.name));
+      if (files) {
+        const msg = `Load state: found all ${files.length} RAW files in the remembered folder.`;
+        log(msg);
+        await onStateFramesFiles(files);
+        return;
+      }
+      log('Load state: the remembered folder no longer contains all the named RAW files — pick them manually.');
+    }
+    // 2) Directory picker: choose the RAW folder once; it is remembered.
+    if (window.showDirectoryPicker) {
+      try {
+        const dir = await window.showDirectoryPicker({ id: 'bpw-state-load-frames' });
+        framesDirHandle = dir;
+        framesDirGranted = true;
+        try { await idbSet('framesDir', dir); } catch { /* memory-only */ }
+        const files = await scanDirForFiles(dir, obj.inputs.map((i) => i.name));
+        if (files) {
+          await onStateFramesFiles(files);
+          return;
+        }
+        log('Load state: that folder is missing some named RAW files — pick them manually.');
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          pendingStateObj = null;
+          setIntroStatus(null);
+          return;
+        }
+        // e.g. no transient activation left after the JSON picker — fall through
+      }
+    }
+  }
+  // 3) File picker (FS Access where available, else the hidden input).
+  const picked = await pickFilesFS({
+    multiple: true, types: undefined,
+    startIn: lastStateJsonHandle ?? framesDirHandle ?? undefined,
+  });
+  if (picked?.cancelled) return;
+  if (picked) {
+    await onStateFramesFiles(picked.files);
+    return;
+  }
+  stateFramesInput?.click();
+}
+async function onStateJsonFile(f) {
   if (!f) return;
   try {
     const obj = JSON.parse(await f.text());
@@ -544,28 +699,44 @@ stateFileInput?.addEventListener('change', async () => {
       throw new Error('not a burst-photo-web state file');
     }
     pendingStateObj = obj;
-    log(`State file loaded (${obj.inputs.length} frames, reference ${obj.reference?.name ?? '?'}). Now choose the matching RAW files…`);
-    stateFramesInput?.click();
+    const msg = `State file loaded (${obj.inputs.length} frames, reference ${obj.reference?.name ?? '?'}). Now choose the matching RAW files…`;
+    log(msg);
+    setIntroStatus(msg);
+    await chooseStateFrames();
   } catch (err) {
-    log(`Could not load the state file: ${err.message}`);
+    const msg = `Could not load the state file: ${err.message}`;
+    log(msg);
+    setIntroStatus(msg);
   }
-});
-stateFramesInput?.addEventListener('change', async () => {
-  const files = [...(stateFramesInput.files ?? [])];
-  stateFramesInput.value = '';
+}
+async function onStateFramesFiles(files) {
   const obj = pendingStateObj;
   pendingStateObj = null;
   if (!obj || !files.length) return;
   const byName = new Map(files.map((f) => [f.name, f]));
   const missing = obj.inputs.filter((i) => !byName.has(i.name));
   if (missing.length) {
-    log(`Load state: missing input file(s): ${missing.map((i) => i.name).join(', ')} — choose all ${obj.inputs.length} RAW files named in the state file.`);
+    const msg = `Load state: missing input file(s): ${missing.map((i) => i.name).join(', ')} — choose all ${obj.inputs.length} RAW files named in the state file.`;
+    log(msg);
+    setIntroStatus(msg);
     return;
   }
   const ordered = [...obj.inputs].sort((a, b) => a.index - b.index).map((i) => byName.get(i.name));
   applyStateMergeSettings(obj.merge?.settings);
+  setIntroStatus(null); // the progress pane takes over from here
   log(`Load state: loading ${ordered.length} frames (reference ${obj.reference?.name ?? '?'}) with the saved merge settings and ${obj.meshWarps?.length ?? 0} mesh warp(s)…`);
   await loadFiles(ordered, { state: obj });
+}
+loadStateBtn?.addEventListener('click', () => { void chooseStateJson(); });
+stateFileInput?.addEventListener('change', async () => {
+  const f = stateFileInput.files?.[0];
+  stateFileInput.value = '';
+  await onStateJsonFile(f);
+});
+stateFramesInput?.addEventListener('change', async () => {
+  const files = [...(stateFramesInput.files ?? [])];
+  stateFramesInput.value = '';
+  await onStateFramesFiles(files);
 });
 
 // Dropping a directory gives no files in dataTransfer.files on most browsers:

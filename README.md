@@ -406,7 +406,10 @@ reference frame, so warped/reference views are exact), Lasso
 fills a dragged freehand outline into a mask, and Paint/Erase brush-edit
 the subject mask directly (size = hard-edged brush diameter as % of
 frame width, shown as a circular cursor; a hardness slider applies
-only to robustness painting, below) — most-
+only to robustness painting, below). Ctrl+click paints/erases a straight
+line from the last paint point (a capsule outline previews it). Masks are
+kept at input-frame resolution (model-produced SlimSAM masks are lifted
+from the ~1024px embedding on adoption). Most-
 recent-wins in all directions, with *Clear subject* (Esc) turning it off. `test/tools/reference_bench.mjs --afroi`
 reproduces this on a real burst
 (global trial, AF trial, and full center/pick/extra inspections).

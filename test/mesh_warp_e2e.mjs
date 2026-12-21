@@ -973,7 +973,8 @@ try {
     && so.merge?.settings?.mergeAlgorithm === 'sr1' && !!so.merge?.plan
     && !!so.merge?.settings?.tileSize && !!so.merge?.settings?.searchDistance
     && w0?.mask?.kind === 'mask' && w0.mask.png?.startsWith('data:image/png;base64,')
-    && saved.pngW === w0.mask.width && saved.pngH === w0.mask.height && saved.pngW > 0
+    && saved.pngW === w0.mask.width && saved.pngH === w0.mask.height
+    && saved.pngW === W && saved.pngH === H // masks are input-frame resolution now
     && typeof p0?.perFrame?.[String(setup.compIdx)]?.dx === 'number'
     && (setup.otherIdx < 0 || typeof p0?.perFrame?.[String(setup.otherIdx)]?.dy === 'number')
     && !('subject' in so) && !('subjectMask' in so) && !('refinement' in so) && !('robustness' in so)
@@ -1026,6 +1027,51 @@ try {
     && Math.abs(optAfter.dx - optExpect.dx) < 0.5
     && Math.abs(optAfter.dy - optExpect.dy) < 0.5,
     JSON.stringify({ optExpect, optAfter }));
+
+  // Ctrl+click straight-line paint (shared selection-brush pipeline, mesh
+  // mask here): after a normal paint stroke ends at A, Ctrl+click at B
+  // paints a straight thick line from A to B — interior covered, the
+  // perpendicular neighborhood outside the brush radius untouched.
+  await page.evaluate(() => {
+    const insp = window.__inspector;
+    insp._addMeshWarp();
+    const seg = insp._blankMask();
+    insp._rasterizePolygon(seg.mask, seg.width, seg.height, [
+      { u: 0.12, v: 0.12 }, { u: 0.22, v: 0.12 }, { u: 0.22, v: 0.22 }, { u: 0.12, v: 0.22 },
+    ]);
+    insp._setMeshMask(insp._activeMeshWarp(), { kind: 'mask', seg });
+    insp.setMeshTool('paint');
+  });
+  await dragFrac(0.35, 0.4, 0.4, 0.4); // normal paint stroke ending at A
+  const ctrlPt = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const box = insp.el.overlay.getBoundingClientRect();
+    const rect = insp.fittedRect();
+    return { x: box.x + rect.x + 0.6 * rect.w, y: box.y + rect.y + 0.4 * rect.h };
+  });
+  await page.mouse.move(ctrlPt.x, ctrlPt.y);
+  await page.keyboard.down('Control');
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.keyboard.up('Control');
+  const lineRes = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const warp = insp._activeMeshWarp();
+    const seg = warp?.mask?.seg;
+    const data = seg?.mask ?? seg?.data;
+    if (!data) return null;
+    const at = (u, v) => data[Math.floor(v * seg.height) * seg.width + Math.floor(u * seg.width)] > 0;
+    return {
+      mid: at(0.5, 0.4), a: at(0.4, 0.4), b: at(0.6, 0.4),
+      off: at(0.5, 0.4 + 2 * insp.state.brush.size + 0.02),
+      lastPaint: insp._lastPaintPoint,
+    };
+  });
+  check('Ctrl+click paints a straight line from the last paint point (mesh mask)',
+    !!lineRes && lineRes.mid && lineRes.a && lineRes.b && !lineRes.off
+    && Math.abs(lineRes.lastPaint?.u - 0.6) < 0.01 && Math.abs(lineRes.lastPaint?.v - 0.4) < 0.01,
+    JSON.stringify(lineRes));
+  await page.evaluate(() => window.__inspector._deleteMeshWarp());
 
   // Load state: save (with one frame excluded), reload the app fresh,
   // then Load state → JSON → shuffled RAW files via the real file chooser.
@@ -1108,7 +1154,7 @@ try {
     && loaded.refName === stateForLoad.reference.name
     && loaded.algo === 'sr1'
     && loaded.warps === stateForLoad.meshWarps.length
-    && loaded.maskKind === 'mask' && loaded.segW > 0 && loaded.segLen > 0
+    && loaded.maskKind === 'mask' && loaded.segW === W && loaded.segLen === W * H
     && loaded.npins === loaded.expPins
     && Math.abs(loaded.pf0.dx - loaded.expPf0.dx) < 0.5
     && Math.abs(loaded.pf0.dy - loaded.expPf0.dy) < 0.5

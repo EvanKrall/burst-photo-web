@@ -162,6 +162,11 @@ export class InspectorUI {
     this.onRemerge = onRemerge;
     this.onMergeStateChange = onMergeStateChange;
     this.session = session;
+    // Auto-segmented subject masks (produced at the model's ~1024px encode
+    // size) are adopted at input-frame resolution like every other mask.
+    if (session.subjectMask) {
+      session.subjectMask = this._upscaleSegNearest(session.subjectMask, session.width, session.height);
+    }
 
     const $ = (id) => document.getElementById(id);
     this.el = {
@@ -482,6 +487,8 @@ export class InspectorUI {
     this._robustAlt = false; // Alt currently held: inverts the robustness include/exclude target (see _robustCtl)
     this._brushStroke = null; // in-progress paint/erase stroke {erase, alpha, mw, mh, seg, points, lastU, lastV}
     this._robustStroke = null; // in-progress robustness paint stroke {idx, target, ov (working copy), points, lastU, lastV}
+    this._lastPaintPoint = null; // last stroke END {u,v} (or last point painted to while a drag is in progress) — Ctrl+click paints a straight line from here
+    this._ctrlStroke = null; // Ctrl+click straight-line stroke in progress {u0,v0,u1,v1}
     this._lassoPoints = null; // in-progress lasso outline [{u,v}...]
     this._segAutoTimer = null; // debounce timer for automatic refinement re-runs
     this._segAutoPending = false; // a settings change arrived mid-run: re-run when it settles
@@ -1283,7 +1290,9 @@ export class InspectorUI {
         }
         this.drawOverlay();
       } else if (robust && robust.tool === 'paint') {
-        const started = this._beginRobustStroke(u, v);
+        const started = e.ctrlKey
+          ? this._beginStraightLineStroke('robust', u, v)
+          : this._beginRobustStroke(u, v);
         drag = { startX: pos.x, startY: pos.y, inside, robustBrush: started, modOp };
       } else if (robust && robust.tool === 'lasso') {
         drag = { startX: pos.x, startY: pos.y, inside: true, robustLasso: true, modOp };
@@ -1291,7 +1300,9 @@ export class InspectorUI {
       } else if (robust) {
         drag = { startX: pos.x, startY: pos.y, isRoi: false, liveRect: null, inside, modOp, robustBox: robust.tool === 'box' };
       } else if (select && (tool === 'paint' || tool === 'erase')) {
-        const started = this._beginBrushStroke(u, v, modOp === 'subtract', select.target, select.warpId ?? null);
+        const started = e.ctrlKey
+          ? this._beginStraightLineStroke('brush', u, v, modOp === 'subtract', select.target, select.warpId ?? null)
+          : this._beginBrushStroke(u, v, modOp === 'subtract', select.target, select.warpId ?? null);
         drag = { startX: pos.x, startY: pos.y, inside, brush: started, modOp };
       } else if (select && tool === 'lasso') {
         drag = { startX: pos.x, startY: pos.y, inside: true, lasso: true, target: select.target, warpId: select.warpId ?? null, modOp };
@@ -1329,6 +1340,7 @@ export class InspectorUI {
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
       this._cursor = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? { u, v } : null;
+      this._ctrlStroke = (e.ctrlKey && this._cursor) ? { ...this._ctrlStroke } : null; // live Ctrl line-preview flag (endpoints from the hover anchor)
       this._cursorMod = e.altKey ? 'subtract' : e.shiftKey ? 'add' : null;
       this._robustAlt = e.altKey; // Alt inverts the robustness target (see _robustCtl)
       const tool = this.state.subjectTool;
@@ -2463,10 +2475,14 @@ export class InspectorUI {
    */
   applySubjectMask(seg) {
     if (!seg || this.aborted) return false;
+    // Model-produced masks (SlimSAM ~1024px) are lifted to input-frame
+    // resolution on adoption: every later mask edit is full-res.
+    seg = this._upscaleSegNearest(seg, this.session.width, this.session.height);
     this.session.subjectMask = seg;
     this.state.subjectSource = 'mask';
     this.state.roiTouched = true; // user edit: block late AF-area results
     this._tintCache.delete(seg);  // rebuild the overlay tint lazily (seg may have been mutated in place)
+    this._tintSourceCache?.delete(seg);
     this._maskOutlineCache.delete(seg); // same for the dot-crawl boundary
     this._alphaCache = null;  // subject changed: rebuild the band α grid lazily
     // NOTE: no auto-refine on subject change — refinement runs manually
@@ -2636,6 +2652,10 @@ export class InspectorUI {
   /** Commit a new mask for a warp and re-apply (mask edits are final). */
   _setMeshMask(warp, mask) {
     if (!warp) return;
+    // same full-res adoption as the subject mask (see applySubjectMask)
+    if (mask?.kind === 'mask' && mask.seg) {
+      mask.seg = this._upscaleSegNearest(mask.seg, this.session.width, this.session.height);
+    }
     warp.mask = mask;
     warp.maskVersion++;
     // Paint/erase/lasso/combine edits mutate the seg's data IN PLACE (same
@@ -2644,6 +2664,7 @@ export class InspectorUI {
     // Invalidate it like applySubjectMask does for the subject seg.
     if (mask?.kind === 'mask') {
       this._tintCache.delete(mask.seg);
+      this._tintSourceCache?.delete(mask.seg);
       this._maskOutlineCache.delete(mask.seg);
     }
     this._meshAlphaCache.delete(warp.id);
@@ -3697,17 +3718,65 @@ export class InspectorUI {
     if (el.brushHardLabel) el.brushHardLabel.textContent = `${Math.round(b.hardness * 100)}%`;
   }
 
-  /** Blank manual mask at segmentation resolution (long side 1024). */
+  /** Blank manual mask at INPUT FRAME resolution (paint/lasso edits and
+   *  SlimSAM-adopted masks are kept at sensor res; the model's 1024px
+   *  embedding stays an internal encode size only). */
   _blankMask() {
     const W = this.session.width, H = this.session.height;
-    const wide = W >= H;
-    const mw = wide ? 1024 : Math.max(1, Math.round(1024 * W / H));
-    const mh = wide ? Math.max(1, Math.round(1024 * H / W)) : 1024;
     return {
-      mask: new Uint8Array(mw * mh), width: mw, height: mh,
+      mask: new Uint8Array(W * H), width: W, height: H,
       score: null, coverage: 0, bbox: { x0: 0, y0: 0, x1: 0, y1: 0 },
       device: 'manual', candidates: null, chosenIndex: 0,
     };
+  }
+
+  /** Nearest-neighbor upsample of a seg ({mask|data, width, height}) to
+   *  (W, H) — model-produced masks (1024px) are lifted to input-frame
+   *  resolution once on adoption; subsequent paint/lasso edits are full-res. */
+  _upscaleSegNearest(seg, W, H) {
+    if (!seg || (seg.width === W && seg.height === H)) return seg;
+    const src = seg.mask ?? seg.data;
+    const data = new Uint8ClampedArray(W * H);
+    for (let y = 0; y < H; y++) {
+      const sy = Math.min(seg.height - 1, Math.floor((y * seg.height) / H));
+      for (let x = 0; x < W; x++) {
+        const sx = Math.min(seg.width - 1, Math.floor((x * seg.width) / W));
+        data[y * W + x] = src[sy * seg.width + sx] || 0;
+      }
+    }
+    return {
+      data, width: W, height: H,
+      score: null, coverage: seg.coverage, bbox: seg.bbox,
+      device: seg.device, candidates: null, chosenIndex: 0,
+    };
+  }
+
+  /** Canvas a seg tint would draw from: full-frame-resolution masks are
+   *  pre-downsampled to pane resolution once (nearest) so the per-frame
+   *  overlay drawImage costs ~1M px instead of ~24M+. */
+  _tintSourceCanvas(seg) {
+    if (!seg) return null;
+    if (seg.width <= 2048 && seg.height <= 2048) return null; // native res is already cheap
+    const cached = this._tintSourceCache?.get(seg);
+    if (cached) return cached;
+    const target = Math.max(1, Math.round(this.el.overlay.clientWidth || 1440));
+    const ds = Math.max(1, Math.ceil(Math.max(seg.width, seg.height) / target));
+    const ow = Math.max(1, Math.round(seg.width / ds)), oh = Math.max(1, Math.round(seg.height / ds));
+    const cv = document.createElement('canvas');
+    cv.width = ow; cv.height = oh;
+    const ctx = cv.getContext('2d');
+    const img = ctx.createImageData(ow, oh);
+    const data = seg.mask ?? seg.data;
+    for (let y = 0; y < oh; y++) {
+      for (let x = 0; x < ow; x++) {
+        const v = data[Math.min(seg.height - 1, Math.floor(y * seg.height / oh)) * seg.width
+          + Math.min(seg.width - 1, Math.floor(x * seg.width / ow))];
+        if (v) { const o = 4 * (y * ow + x); img.data[o] = img.data[o + 1] = img.data[o + 2] = img.data[o + 3] = 255; }
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    (this._tintSourceCache ??= new WeakMap()).set(seg, cv);
+    return cv;
   }
 
   /** Recompute coverage/bbox of a mask object in place; returns covered count. */
@@ -3906,6 +3975,43 @@ export class InspectorUI {
     }
   }
 
+  /** Ctrl+click straight-line stroke: a dab at (u,v) plus a thick stroke
+   *  from the last paint point (or the previous stroke's end). Returns
+   *  true when a stroke applied (including the zero-length single dab);
+   *  false with no in-progress paint yet — the caller runs the normal
+   *  stroke-begin then, seeding _lastPaintPoint for the next Ctrl+click. */
+  _beginStraightLineStroke(kind, u, v, erase = false, target = 'subject', warpId = null) {
+    if (!this._lastPaintPoint) return false;
+    const { u: u0, v: v0 } = this._lastPaintPoint;
+    const du = u - u0, dv = v - v0;
+    // Self-contained: begin at the last paint point (covers the no-in-
+    // progress-stroke case after a completed stroke AND mid-drag), sweep
+    // the straight segment to the clicked point, then apply. The end
+    // handlers re-stamp at the same position (harmless overlap) and
+    // _lastPaintPoint updates to the clicked point.
+    if (kind === 'robust') {
+      if (!this._robustStroke) this._beginRobustStroke(u0, v0);
+      const w = this._robustStroke?.ov.width ?? this.session.width;
+      const h = this._robustStroke?.ov.height ?? this.session.height;
+      const dist = Math.hypot(du * w, dv * h);
+      const rOut = Math.max(0.5, (this.state.brush.size * w) / 2);
+      const steps = Math.max(1, Math.ceil(dist / Math.max(1, rOut * 0.25)));
+      for (let i = 1; i <= steps; i++) this._moveRobustStroke(u0 + du * (i / steps), v0 + dv * (i / steps));
+      this._endRobustStroke(true);
+    } else {
+      if (!this._brushStroke) this._beginBrushStroke(u0, v0, erase, target, warpId);
+      const w = this._brushStroke?.mw ?? this.session.width;
+      const h = this._brushStroke?.mh ?? this.session.height;
+      const dist = Math.hypot(du * w, dv * h);
+      const rOut = Math.max(0.5, (this.state.brush.size * w) / 2);
+      const steps = Math.max(1, Math.ceil(dist / Math.max(1, rOut * 0.25)));
+      for (let i = 1; i <= steps; i++) this._moveBrushStroke(u0 + du * (i / steps), v0 + dv * (i / steps));
+      this._endBrushStroke(true);
+    }
+    this._lastPaintPoint = { u, v };
+    return true;
+  }
+
   /** Begin a paint/erase stroke at frame fraction (u,v); false when not
    *  applicable. `target` selects whose mask is edited ('subject' |
    *  'refine' | 'mesh', with warpId for the mesh target); the stroke
@@ -3938,6 +4044,7 @@ export class InspectorUI {
     for (let i = 0; i < alpha.length; i++) alpha[i] = src[i] ? 1 : 0;
     this._brushStroke = { erase, alpha, mw, mh, seg, target, warpId, points: [{ u, v }], lastU: u, lastV: v };
     this._stampBrush(alpha, mw, mh, u, v, erase);
+    this._lastPaintPoint = { u, v }; // Ctrl+click straight lines anchor here
     return true;
   }
 
@@ -3963,6 +4070,7 @@ export class InspectorUI {
     this._brushStroke = null;
     if (!apply) return;
     const seg = st.seg;
+    this._lastPaintPoint = { u: st.lastU, v: st.lastV };
     const data = seg.mask ?? seg.data;
     for (let i = 0; i < data.length; i++) data[i] = st.alpha[i] >= 0.5 ? 1 : 0;
     seg.score = null; // hand-edited: any model score no longer describes it
@@ -4247,6 +4355,7 @@ export class InspectorUI {
       idx: ctl.idx, target: ctl.target, ov, points: [{ u, v }], lastU: u, lastV: v, bbox: null,
       baseStrength: existing.strength, baseValue: existing.value, // pre-stroke planes (scope gate restores from these)
     };
+    this._lastPaintPoint = { u, v };
     this._robustStrokeExpand(u, v);
     stampRobustnessDab(ov, u, v, this.state.brush.size, this.state.brush.hardness, ctl.target);
     return true;
@@ -4284,6 +4393,7 @@ export class InspectorUI {
     const st = this._robustStroke;
     if (!st) return;
     this._robustStroke = null;
+    if (apply) this._lastPaintPoint = { u: st.lastU, v: st.lastV };
     if (!apply || !st.ov.painted) return;
     const rec = this.session.framesIn?.[st.idx];
     if (!rec) return;
@@ -5333,15 +5443,30 @@ export class InspectorUI {
     const hit = this._tintCache.get(seg);
     if (hit && hit.color === color) return hit.canvas;
     const [tr, tg, tb] = MASK_TINTS[color] ?? MASK_TINTS.red;
+    // Big masks (input-frame resolution): tint at ~pane resolution from the
+    // cached downsampled source instead of allocating a 24MP canvas per
+    // mask edit (the overlay's drawImage scales it back up).
+    const src = this._tintSourceCanvas(seg);
+    const w = src ? src.width : seg.width, h = src ? src.height : seg.height;
     const cv = document.createElement('canvas');
-    cv.width = seg.width;
-    cv.height = seg.height;
+    cv.width = w;
+    cv.height = h;
     const cctx = cv.getContext('2d');
-    const img = cctx.createImageData(seg.width, seg.height);
-    for (let i = 0; i < seg.width * seg.height; i++) {
-      if (data[i]) {
-        const o = i * 4;
-        img.data[o] = tr; img.data[o + 1] = tg; img.data[o + 2] = tb; img.data[o + 3] = 255;
+    const img = cctx.createImageData(w, h);
+    if (src) {
+      const pix = src.getContext('2d').getImageData(0, 0, w, h).data;
+      for (let i = 0; i < w * h; i++) {
+        if (pix[4 * i + 3]) {
+          const o = i * 4;
+          img.data[o] = tr; img.data[o + 1] = tg; img.data[o + 2] = tb; img.data[o + 3] = 255;
+        }
+      }
+    } else {
+      for (let i = 0; i < w * h; i++) {
+        if (data[i]) {
+          const o = i * 4;
+          img.data[o] = tr; img.data[o + 1] = tg; img.data[o + 2] = tb; img.data[o + 3] = 255;
+        }
       }
     }
     cctx.putImageData(img, 0, 0);
@@ -5726,9 +5851,47 @@ export class InspectorUI {
       ctx.stroke();
     }
 
+    // Ctrl straight-line preview: the outline of the stroke the next
+    // Ctrl+click would paint — a capsule from the last paint point to the
+    // cursor, plus the brush circle at the cursor end. Shared by the
+    // selection-brush and robustness-paint tools.
+    const selCtlDraw = this._selectionEditCtl();
+    const brushCtl = !this._robustCtl() && (selCtlDraw?.tool === 'paint' || selCtlDraw?.tool === 'erase');
+    const robustCtl2 = this.state.robustTool === 'paint' && this._robustCtl();
+    if (this._ctrlStroke && this._cursor && this._lastPaintPoint && (brushCtl || robustCtl2) && !liveRect) {
+      const rOutCss = (this.state.brush.size * rect.w) / 2;
+      const ax = rect.x + this._lastPaintPoint.u * rect.w, ay = rect.y + this._lastPaintPoint.v * rect.h;
+      const bx = rect.x + this._cursor.u * rect.w, by = rect.y + this._cursor.v * rect.h;
+      ctx.save();
+      ctx.lineWidth = Math.max(1, rOutCss * 2);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      const [tr, tg, tb] = MASK_TINTS[this.state.maskColor] ?? MASK_TINTS.red;
+      ctx.strokeStyle = robustCtl2 ? 'rgba(255,255,255,0.22)' : `rgba(${tr}, ${tg}, ${tb}, 0.22)`;
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+      const circle = (r) => { ctx.beginPath(); ctx.arc(bx, by, Math.max(0.5, r), 0, 2 * Math.PI); ctx.stroke(); };
+      ctx.setLineDash([]);
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+      circle(rOutCss);
+      ctx.lineWidth = 1.25;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+      circle(rOutCss);
+      if (robustCtl2) {
+        const rIn = rOutCss * this.state.brush.hardness;
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
+        if (rIn > 0.5) circle(rIn);
+      }
+      ctx.restore();
+    }
+
     // brush stroke preview + circular brush cursor (radius = brush size) —
     // shared by the subject / refine-area / mesh-mask brush tools
-    const selCtlDraw = this._selectionEditCtl();
     if (!this._robustCtl() && selCtlDraw && (selCtlDraw.tool === 'paint' || selCtlDraw.tool === 'erase')) {
       const rOutCss = (this.state.brush.size * rect.w) / 2;
       const st = this._brushStroke;

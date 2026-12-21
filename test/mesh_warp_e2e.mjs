@@ -9,7 +9,8 @@
 // Run: node test/mesh_warp_e2e.mjs   (standalone, like test/lkr.gpu.mjs)
 
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile, mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launchTestBrowser } from './browser.mjs';
@@ -1025,6 +1026,82 @@ try {
     && Math.abs(optAfter.dx - optExpect.dx) < 0.5
     && Math.abs(optAfter.dy - optExpect.dy) < 0.5,
     JSON.stringify({ optExpect, optAfter }));
+
+  // Load state: save (with one frame excluded), reload the app fresh,
+  // then Load state → JSON → shuffled RAW files via the real file chooser.
+  // Reference, exclusions, merge settings and the warps (mask + pins) must
+  // be restored.
+  const stateForLoad = await page.evaluate((oidx) => {
+    const insp = window.__inspector;
+    if (oidx >= 0) insp.state.excluded.add(oidx);
+    const obj = insp.saveStateJson();
+    if (oidx >= 0) insp.state.excluded.delete(oidx);
+    return obj;
+  }, setup.otherIdx);
+  const tmpDir = await mkdtemp(join(tmpdir(), 'bpw-state-'));
+  const tmpFiles = {};
+  for (const [name, b64] of Object.entries(files)) {
+    const p = join(tmpDir, name);
+    await writeFile(p, Buffer.from(b64, 'base64'));
+    tmpFiles[name] = p;
+  }
+  await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
+  await page.evaluate(() => {
+    localStorage.setItem('burst-photo-web-settings-v1', JSON.stringify({ inspectFirst: true }));
+  });
+  await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
+  const chooserP = page.waitForFileChooser({ timeout: 30000 }).catch(() => null);
+  await page.evaluate((obj) => {
+    const inp = document.getElementById('stateFileInput');
+    const dt = new DataTransfer();
+    dt.items.add(new File([JSON.stringify(obj)], 'state.json', { type: 'application/json' }));
+    inp.files = dt.files;
+    inp.dispatchEvent(new Event('change', { bubbles: true }));
+  }, stateForLoad);
+  const jsonOk = await page.waitForFunction(
+    () => (document.getElementById('log')?.textContent ?? '').includes('State file loaded'),
+    { timeout: 15000 }).then(() => true).catch(() => false);
+  const chooser = await chooserP;
+  const shuffled = [tmpFiles['z_plain.dng'], tmpFiles['a_ref.dng'], tmpFiles['d_subject.dng']];
+  if (chooser) await chooser.accept(shuffled);
+  else {
+    const el = await page.$('#stateFramesInput');
+    await el.uploadFile(...shuffled);
+  }
+  await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 120000 });
+  await page.waitForFunction(() => window.__inspector?.session?.calibrated === true, { timeout: 120000 });
+  await page.waitForFunction(() => {
+    const log = document.getElementById('log')?.textContent ?? '';
+    return log.includes('Load state: restored') || log.includes('Load state: could not fully restore');
+  }, { timeout: 30000 }).catch(() => null);
+  const loaded = await page.evaluate((exp) => {
+    const insp = window.__inspector;
+    const w = insp.meshWarps?.[0];
+    const p0 = w?.points?.[0];
+    return {
+      logTail: (document.getElementById('log')?.textContent ?? '').slice(-600),
+      refIdx: insp.session.refIdx,
+      refName: insp.session.frameList.find((f) => f.isRef)?.name,
+      excluded: [...insp.state.excluded],
+      algo: document.getElementById('mergeAlgorithm').value,
+      warps: insp.meshWarps.length,
+      maskKind: w?.mask?.kind, segW: w?.mask?.seg?.width, segLen: w?.mask?.seg?.data?.length,
+      pf0: p0?.perFrame?.['0'], expPf0: exp.points[0].perFrame['0'],
+      npins: w?.points?.length, expPins: exp.points.length,
+    };
+  }, stateForLoad.meshWarps[0]);
+  check('load state: reference/exclusions/merge settings/warps restored',
+    jsonOk && !!chooser
+    && loaded.refIdx === stateForLoad.reference.index
+    && loaded.refName === stateForLoad.reference.name
+    && loaded.algo === 'sr1'
+    && loaded.warps === stateForLoad.meshWarps.length
+    && loaded.maskKind === 'mask' && loaded.segW > 0 && loaded.segLen > 0
+    && loaded.npins === loaded.expPins
+    && Math.abs(loaded.pf0.dx - loaded.expPf0.dx) < 0.5
+    && Math.abs(loaded.pf0.dy - loaded.expPf0.dy) < 0.5
+    && (setup.otherIdx < 0 || loaded.excluded.includes(setup.otherIdx)),
+    JSON.stringify({ loaded, expRef: stateForLoad.reference }));
 
   check('no page errors during mesh warp e2e', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | '));
 } catch (err) {

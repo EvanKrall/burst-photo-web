@@ -101,6 +101,9 @@ const panelToggle = document.getElementById('panelToggle');
 const panelHead = document.getElementById('panelHead');
 const inspToolbar = document.getElementById('inspToolbar');
 const actionBtn = document.getElementById('actionBtn'); // the single bottom-right Merge/Re-process/Download button
+const loadStateBtn = document.getElementById('inspLoadState');
+const stateFileInput = document.getElementById('stateFileInput');
+const stateFramesInput = document.getElementById('stateFramesInput');
 const actionMenuBtn = document.getElementById('actionMenuBtn'); // the ▾ half of the split button
 const actionMenu = document.getElementById('actionMenu');
 const actionDownloadCropped = document.getElementById('actionDownloadCropped');
@@ -508,6 +511,55 @@ stage.addEventListener('drop', (e) => {
 });
 fileInput.addEventListener('change', () => loadFiles(fileInput.files));
 
+// ---- load saved state (Save state JSON) ----
+// Two-step picker: the .json first (validated + held), then the RAW files
+// matched by filename. Merge settings are written into the selects (no
+// change events — inspection reads them live, and dispatching could
+// re-inspect the burst currently on screen), then the normal load path
+// runs with the saved reference forced and the warps restored into the
+// fresh inspector (runInspection's state hook).
+let pendingStateObj = null;
+function applyStateMergeSettings(settings) {
+  for (const [id, v] of Object.entries(settings ?? {})) {
+    const el = document.getElementById(id);
+    if (el && el.value !== String(v)) el.value = String(v);
+  }
+}
+loadStateBtn?.addEventListener('click', () => stateFileInput?.click());
+stateFileInput?.addEventListener('change', async () => {
+  const f = stateFileInput.files?.[0];
+  stateFileInput.value = '';
+  if (!f) return;
+  try {
+    const obj = JSON.parse(await f.text());
+    if (obj?.format !== 'burst-photo-web/state' || !Array.isArray(obj.inputs) || !obj.inputs.length) {
+      throw new Error('not a burst-photo-web state file');
+    }
+    pendingStateObj = obj;
+    log(`State file loaded (${obj.inputs.length} frames, reference ${obj.reference?.name ?? '?'}). Now choose the matching RAW files…`);
+    stateFramesInput?.click();
+  } catch (err) {
+    log(`Could not load the state file: ${err.message}`);
+  }
+});
+stateFramesInput?.addEventListener('change', async () => {
+  const files = [...(stateFramesInput.files ?? [])];
+  stateFramesInput.value = '';
+  const obj = pendingStateObj;
+  pendingStateObj = null;
+  if (!obj || !files.length) return;
+  const byName = new Map(files.map((f) => [f.name, f]));
+  const missing = obj.inputs.filter((i) => !byName.has(i.name));
+  if (missing.length) {
+    log(`Load state: missing input file(s): ${missing.map((i) => i.name).join(', ')} — choose all ${obj.inputs.length} RAW files named in the state file.`);
+    return;
+  }
+  const ordered = [...obj.inputs].sort((a, b) => a.index - b.index).map((i) => byName.get(i.name));
+  applyStateMergeSettings(obj.merge?.settings);
+  log(`Load state: loading ${ordered.length} frames (reference ${obj.reference?.name ?? '?'}) with the saved merge settings and ${obj.meshWarps?.length ?? 0} mesh warp(s)…`);
+  await loadFiles(ordered, { state: obj });
+});
+
 // Dropping a directory gives no files in dataTransfer.files on most browsers:
 // walk the entries instead (webkitGetAsEntry must be captured synchronously,
 // before any await invalidates the DataTransferItemList).
@@ -571,7 +623,7 @@ const RAW_EXTENSIONS = new Set([
   'kdc', 'dcr', 'dcs', 'erf', 'mef', 'x3f', 'ari',
 ]);
 
-async function loadFiles(fileList, { folder = false, carried = null, keepFolder = false, toInspector = false, folderName = null } = {}) {
+async function loadFiles(fileList, { folder = false, carried = null, keepFolder = false, toInspector = false, folderName = null, state = null } = {}) {
   let files = [...fileList].filter((f) => RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
   const rejected = [...fileList].filter((f) => !RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
   if (rejected.length) log(`Skipped ${rejected.length} unsupported file(s): ${rejected.map((f) => f.name).join(', ')}`);
@@ -772,6 +824,7 @@ async function loadFiles(fileList, { folder = false, carried = null, keepFolder 
   // means dropping the burst again with new settings.
   if (isConstrainedDevice()) {
     log('Memory-constrained device: skipping the alignment inspector (too much retained GPU memory on iOS) — merging directly.');
+    if (state) log('Load state: mesh warps need the inspector — they were not restored on this device.');
     await processBurst(null, { reuse: null, returnToInspector: false });
     return;
   }
@@ -781,7 +834,8 @@ async function loadFiles(fileList, { folder = false, carried = null, keepFolder 
   // autoMerge), so the user only ever sees the merged result (plus the inspector views
   // behind it). Either way the "Process burst" button stays enabled afterwards for
   // reprocessing with different settings.
-  await runInspection(null, carried, toInspector ? false : !inspectFirst.checked);
+  const stateRef = Number.isInteger(state?.reference?.index) ? state.reference.index : null;
+  await runInspection(stateRef, carried, toInspector ? false : !inspectFirst.checked, state);
 }
 
 // ---- folder burst detection -----------------------------------------------
@@ -1313,7 +1367,7 @@ let remergePending = null;
 // in the rebuilt view. autoMerge: start merging all frames as soon as alignment
 // finishes ("Inspect alignment first" unchecked) — the view still comes up; the
 // merged result is added to it.
-async function runInspection(refIdxOverride = null, carried = null, autoMerge = false) {
+async function runInspection(refIdxOverride = null, carried = null, autoMerge = false, state = null) {
   if (decoding || processing || loadedFrames.length < 2) return;
   const prepT0 = performance.now();
   // Restart the bar at the inspection-prep slice (a no-op jump for the
@@ -1620,6 +1674,18 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     window.__inspector = inspector; // exposed for tests
     inspector.restoreState(carried);
     updateActionButton();
+    // Saved-state load: restore exclusions + mesh warps into the fresh
+    // inspector BEFORE the auto-merge below (it must merge the checked
+    // frames with the warped alignment).
+    if (state) {
+      try {
+        await inspector.applyStateJson(state);
+        log(`Load state: restored ${state.meshWarps?.length ?? 0} mesh warp(s) and the checked-frame selection.`);
+      } catch (err) {
+        console.warn('applying saved state failed', err);
+        log(`Load state: could not fully restore the saved state (${err.message}).`);
+      }
+    }
     // apply the AF area (if any) as the subject area — by now it has usually finished
     // downloading/running alongside the alignment. On a "Make reference" re-inspection
     // the subject area was carried over, so there is nothing to apply or report.

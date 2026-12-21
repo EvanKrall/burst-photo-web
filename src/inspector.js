@@ -2938,6 +2938,84 @@ export class InspectorUI {
     return obj;
   }
 
+  /** Decode a saved warp mask ({kind:'box',roi} | {kind:'mask',png}) back
+   *  to the runtime mask shape (seg from the embedded PNG's luma). */
+  async _stateMaskFromJson(mask) {
+    if (!mask) return null;
+    if (mask.kind === 'box') return { kind: 'box', roi: { ...mask.roi } };
+    if (mask.kind === 'mask' && mask.png) {
+      const img = await new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = () => reject(new Error('warp mask PNG decode failed'));
+        im.src = mask.png;
+      });
+      const w = img.naturalWidth, h = img.naturalHeight;
+      const cv = document.createElement('canvas');
+      cv.width = w; cv.height = h;
+      const ctx = cv.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const rgba = ctx.getImageData(0, 0, w, h).data;
+      const data = new Uint8ClampedArray(w * h);
+      let x0 = w, y0 = h, x1 = -1, y1 = -1;
+      for (let i = 0; i < w * h; i++) {
+        const v = rgba[i * 4];
+        data[i] = v;
+        if (v > 0) {
+          const x = i % w, y = (i / w) | 0;
+          if (x < x0) x0 = x; if (x > x1) x1 = x;
+          if (y < y0) y0 = y; if (y > y1) y1 = y;
+        }
+      }
+      const bbox = x1 >= 0
+        ? { x0: x0 / w, y0: y0 / h, x1: (x1 + 1) / w, y1: (y1 + 1) / h }
+        : { x0: 0, y0: 0, x1: 0, y1: 0 };
+      return { kind: 'mask', seg: { data, width: w, height: h, bbox } };
+    }
+    return null;
+  }
+
+  /**
+   * Restore a saved state (see buildStateJson) into this fresh inspection:
+   * checked frames (exclusions), display aligner, and all mesh warps
+   * (masks decoded, pins with their per-frame shifts), then re-apply.
+   * Merge settings + reference are applied by main.js before/during the
+   * inspection itself. Refinement/robustness/subject were never saved.
+   */
+  async applyStateJson(obj) {
+    if (!obj || this.aborted) return;
+    if (Array.isArray(obj.inputs)) {
+      this.state.excluded = new Set(obj.inputs.filter((i) => !i.included).map((i) => i.index));
+      this.buildFrameList();
+      this.onMergeStateChange?.();
+    }
+    if (obj.displayAlign && obj.displayAlign !== this.session.displayPlan?.align) {
+      this.session.setDisplayPlan({ align: obj.displayAlign });
+      try { await this.session.recalibrateAllForDisplayPlan(); } catch { /* scheduleRender still shows seeds */ }
+    }
+    if (Array.isArray(obj.meshWarps)) {
+      this.meshWarps = [];
+      for (const w of obj.meshWarps) {
+        const warp = this._newMeshWarpObject();
+        warp.name = w.name ?? warp.name;
+        warp.featherTiles = w.featherTiles ?? warp.featherTiles;
+        warp.smoothness = w.smoothness ?? warp.smoothness;
+        warp.mask = await this._stateMaskFromJson(w.mask);
+        warp.points = (w.points ?? []).map((p) => ({
+          u: p.u, v: p.v,
+          perFrame: Object.fromEntries(Object.entries(p.perFrame ?? {})
+            .map(([k, t]) => [k, { dx: t.dx, dy: t.dy }])),
+        }));
+        this.meshWarps.push(warp);
+      }
+      this.state.meshActiveId = this.meshWarps[0]?.id ?? null;
+      this._meshSelPin = { idx: -1, index: -1 };
+      this._syncMeshControls();
+      if (this.meshWarps.length) this._meshApplyScope({ final: true });
+    }
+    this.scheduleRender();
+  }
+
   /** Rec.709 luma of a developed frame {rgba, width, height} (or null). */
   _devLuma(dev) {
     if (!dev?.rgba || !dev.width || !dev.height) return null;

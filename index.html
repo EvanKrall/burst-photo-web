@@ -668,6 +668,11 @@
           <input id="fileInput" type="file" accept=".dng,.nef,.nrw,.arw,.srf,.sr2,.arq,.cr2,.cr3,.crw,.raf,.rwl,.rw2,.orf,.ori,.pef,.srw,.mrw,.iiq,.mos,.3fr,.fff,.kdc,.dcr,.dcs,.erf,.mef,.x3f,.ari" multiple hidden>
           <input id="folderInput" type="file" webkitdirectory multiple hidden>
         </div>
+        <!-- state-load inputs live OUTSIDE #drop on purpose: their clicks
+             must not bubble to the dropzone handler (it would also open
+             the plain RAW picker and race the state pickers) -->
+        <input id="stateFileInput" type="file" accept=".json,application/json" hidden>
+        <input id="stateFramesInput" type="file" accept=".dng,.nef,.nrw,.arw,.srf,.sr2,.arq,.cr2,.cr3,.crw,.raf,.rwl,.rw2,.orf,.ori,.pef,.srw,.mrw,.iiq,.mos,.3fr,.fff,.kdc,.dcr,.dcs,.erf,.mef,.x3f,.ari" multiple hidden>
 
         <h2>Instructions</h2>
         <ol>
@@ -1002,6 +1007,7 @@
         </div>
         <div id="inspMergeBar">
           <button id="inspMeshSaveState" title="Download a JSON state file sufficient to recalculate this burst later: input filenames with which frames are checked, the reference frame, merge algorithm + settings, and every mesh warp (mask as an embedded PNG, feather/smoothness, pins with per-frame shifts). No pixel data. Refinement/robustness edits and the subject selection mask are NOT saved">Save state</button>
+          <button id="inspLoadState" title="Load a state file saved with Save state: first pick the .json, then pick the matching RAW files (matched by filename); merge settings, checked frames, reference and mesh warps are restored and the burst re-aligned">Load state</button>
           <span id="inspMergeText"></span>
           <button id="inspMakeRef" title="Designate the selected frame as the reference frame and re-align the burst against it (r)">Make reference</button>
           <span id="actionSplit">

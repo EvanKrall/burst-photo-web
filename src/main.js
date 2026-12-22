@@ -275,8 +275,12 @@ function resetProgress(fraction = 0) {
   progressFill.style.width = `${Math.round(progressHighWater * 100)}%`;
 }
 
-/** Failure: keep the bar where it died (never rewind to 0), just label it. */
+/** Failure: keep the bar where it died (never rewind to 0), just label it.
+ *  Always surface the progress pane — a failure thrown after the success
+ *  path already switched panes (e.g. an allocation failure while handing
+ *  the result to the inspector) would otherwise label a hidden bar. */
 function failProgress(text) {
+  try { showPane('progress'); } catch { /* pane routing unavailable */ }
   progressText.textContent = text;
 }
 

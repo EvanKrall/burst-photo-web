@@ -4565,6 +4565,45 @@ try {
       autoFolderInfo.seen && autoFolderInfo.rows === 5
       && autoFolderInfo.actionLabel === 'Download DNG' && autoFolderInfo.mergedActive,
       JSON.stringify(autoFolderInfo));
+    // A merge allocation failure must land on the visible "failed" progress
+    // state (the ERROR pair alone in the log is not enough). Arm a one-shot
+    // allocation failure on the session device (any label — the selected
+    // algorithm by now is LK-Reloaded, whose buffers carry no common label),
+    // after toggling a setting so the action button offers Re-process.
+    await page.evaluate(() => {
+      const sel = document.getElementById('noiseReduction');
+      sel.value = sel.value === '8' ? '4' : '8';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle();
+    await page.evaluate(async () => {
+      await window.__inspector?.session?.whenCalibrationIdle?.();
+      const dev = window.__inspector.session.gpu.device;
+      const orig = dev.createBuffer.bind(dev);
+      let armed = true;
+      dev.createBuffer = (...args) => {
+        if (armed) {
+          armed = false;
+          const e = new Error('Array buffer allocation failed');
+          e.name = 'InternalError';
+          throw e;
+        }
+        return orig(...args);
+      };
+    });
+    await page.click('#actionBtn'); // Re-process into the armed allocation failure
+    await page.waitForFunction(() => !document.getElementById('progressPane').hidden
+      && document.getElementById('progressText').textContent === 'failed'
+      && document.getElementById('log').textContent.includes('ERROR: Array buffer allocation failed')
+      && document.getElementById('log').textContent.includes('[console.error] InternalError: Array buffer allocation failed'),
+    { timeout: 120000 });
+    const allocFailInfo = await page.evaluate(() => ({
+      progressVisible: !document.getElementById('progressPane').hidden,
+      progressText: document.getElementById('progressText').textContent,
+    }));
+    check('merge allocation failure goes to the failed progress state',
+      allocFailInfo.progressVisible && allocFailInfo.progressText === 'failed',
+      JSON.stringify(allocFailInfo));
   }
 
   check('no page errors during e2e run', pageErrors.length === 0,

@@ -229,6 +229,8 @@ export class InspectorUI {
       meshClear: $('inspMeshClear'),
       meshFineTune: $('inspMeshFineTune'),
       meshSaveState: $('inspMeshSaveState'),
+      histUndo: $('inspUndo'),
+      histRedo: $('inspRedo'),
       meshOptimize: $('inspMeshOptimize'),
       meshInfo: $('inspMeshInfo'),
       robustPanel: $('inspRobustPanel'),
@@ -460,6 +462,27 @@ export class InspectorUI {
     this._refineUndo = []; // stack of {frames: before-snapshots, after: after-snapshots, rect, auto} for Undo / Before-After
     this._refineBefore = false; // true while the preview shows the top entry's BEFORE grids
     this._beforeBusy = false; // a before/after swap is in flight
+    // Comprehensive undo/redo history (see _captureDocumentState): entries
+    // {label, before, after, beforeSig, afterSig} over the same document
+    // model as the saved state (exclusions, subject/refine selections,
+    // mesh warps, robustness paint, refinement tile overrides). Snapshots
+    // share unchanged mask/plane clones via version-keyed caches.
+    this._history = [];
+    this._historyPos = 0; // entries[0..pos) are applied; [pos..] is the redo tail
+    this._historySuspend = 0; // >0: checkpoints suppressed (state applies, previews)
+    this._historyBusy = false; // an undo/redo restore is in flight
+    this._lastHistorySnap = null;
+    this._historySig = null;
+    this._segCloneCache = new WeakMap(); // live seg -> {ver, clone} snapshot sharing
+    this._robustCloneCache = new WeakMap(); // override -> {version, snap}
+    this._segPngCache = new WeakMap(); // live seg -> {ver, png} (saved-state encodes)
+    this._robustPngCache = new WeakMap(); // override -> {version, strengthPng, valuePng}
+    // Original (pre-refinement, pre-mesh) alignment grids at construction:
+    // refinement history/saved-state deltas are sparse overrides vs these.
+    this._baselineGrids = new Map();
+    for (const f of session.comparisonFrames()) {
+      if (f.texels) this._baselineGrids.set(f.idx, f.texels instanceof Float32Array ? Float32Array.from(f.texels) : Int32Array.from(f.texels));
+    }
     this._segHandle = null; // cached SlimSAM encode of the reference frame (click-to-segment)
     this._segHandleKey = null;
     this._segHandlePromise = null; // in-flight encode (dedupe concurrent prepare calls)
@@ -557,6 +580,7 @@ export class InspectorUI {
     }
     this.buildFrameList();
     this.bindEvents();
+    this._rebaselineHistory(); // initial document state = history baseline (not undoable)
     this.refreshToolbar();
     this.refreshScores();
     this.updateMergeBar();
@@ -1040,6 +1064,8 @@ export class InspectorUI {
     }, { signal });
     el.meshClear?.addEventListener('click', () => this.clearMeshWarp(), { signal });
     el.meshSaveState?.addEventListener('click', () => this.saveStateJson(), { signal });
+    el.histUndo?.addEventListener('click', () => { void this.undo(); }, { signal });
+    el.histRedo?.addEventListener('click', () => { void this.redo(); }, { signal });
     el.meshOptimize?.addEventListener('click', () => { void this._optimizeMeshPins(); }, { signal });
     el.meshFineTune?.addEventListener('change', () => {
       this.state.meshFineTune = !!el.meshFineTune.checked;
@@ -1267,7 +1293,7 @@ export class InspectorUI {
           pins.splice(hit, 1);
           this._meshSelPin = { idx: mesh.idx, index: -1 };
           drag = { meshHandled: true };
-          this._meshApplyScope({ final: true });
+          this._meshApplyScope({ final: true, historyLabel: 'delete pin' });
         } else {
           let pinIdx = hit, compX, compY;
           // dragMed is the starting frame's original-alignment medoid
@@ -1340,7 +1366,7 @@ export class InspectorUI {
                 drag = { meshPin: true, idx: mesh.idx, pinIdx, kind: mesh.kind, compX, compY, medX: dragMed[0], medY: dragMed[1], startU: clamp(u, 0, 1), startV: clamp(v, 0, 1), fine: !!this.state.meshFineTune };
               } else {
                 this.session.clearFrozenMedoid(mesh.idx); // drag already ended (quick click)
-                this._meshApplyScope({ final: true }); // click already ended: stationary pin
+                this._meshApplyScope({ final: true, historyLabel: 'add pin' }); // click already ended: stationary pin
               }
             }
           }
@@ -1542,7 +1568,7 @@ export class InspectorUI {
         drag = null;
         this._meshDraggingPin = { idx: -1, index: -1 };
         this._meshDragMedoid = null;
-        this._meshApplyScope({ final: true });
+        this._meshApplyScope({ final: true, historyLabel: 'move pin' });
         this.drawOverlay();
         return;
       }
@@ -1672,7 +1698,7 @@ export class InspectorUI {
       drag = null;
       this._meshDraggingPin = { idx: -1, index: -1 };
       this._meshDragMedoid = null;
-      if (wasMeshPin) this._meshApplyScope({ final: true });
+      if (wasMeshPin) this._meshApplyScope({ final: true, historyLabel: 'move pin' });
       this._endRobustStroke(false); // discard in-progress robustness stroke
       this._endBrushStroke(false); // discard the in-progress stroke
       this._lassoPoints = null;
@@ -2152,8 +2178,26 @@ export class InspectorUI {
     // keyboard navigation (only while the inspector is visible and no text input has focus)
     this.keyHandler = (e) => {
       if (this.el.pane.hidden) return;
+      const activeEl = document.activeElement;
+      const tag = activeEl?.tagName;
+      const textEntry = tag === 'TEXTAREA'
+        || (tag === 'INPUT' && !['range', 'checkbox', 'radio', 'button', 'submit', 'file'].includes((activeEl.type || '').toLowerCase()));
+      // Comprehensive undo/redo (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl+Y) — before
+      // the modifier early-return below; text fields keep their own undo.
+      if (!textEntry && !e.altKey && (e.metaKey || e.ctrlKey)) {
+        const k = e.key.toLowerCase();
+        if (k === 'z') {
+          e.preventDefault();
+          void (e.shiftKey ? this.redo() : this.undo());
+          return;
+        }
+        if (k === 'y' && e.ctrlKey) {
+          e.preventDefault();
+          void this.redo();
+          return;
+        }
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return; // browser/OS shortcuts: Cmd-R reload, Cmd-W, …
-      const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       if (e.key === 'Escape') {
         if (this.state.roi) { this.setRoi(null); e.preventDefault(); }
@@ -2197,7 +2241,7 @@ export class InspectorUI {
           e.preventDefault();
           pins.splice(sel.index, 1);
           this._meshSelPin = { idx: sel.idx, index: -1 };
-          this._meshApplyScope({ final: true });
+          this._meshApplyScope({ final: true, historyLabel: 'delete pin' });
           this.drawOverlay();
         }
       } else if (e.key === ' ') {
@@ -2254,6 +2298,14 @@ export class InspectorUI {
    */
   restoreState(carried) {
     if (!carried) return;
+    this._historySuspend++;
+    try { this._restoreStateInner(carried); } finally {
+      this._historySuspend--;
+      this._rebaselineHistory(); // carried-over state is the new baseline, not an edit
+    }
+  }
+
+  _restoreStateInner(carried) {
     const s = this.state;
     if (carried.excluded) s.excluded = new Set(carried.excluded);
     if (carried.roi !== undefined) {
@@ -2510,6 +2562,14 @@ export class InspectorUI {
    * "Set subject from autofocus point" button can (re-)apply it later.
    */
   applyAfAreaRoi(roi) {
+    this._historySuspend++;
+    try { return this._applyAfAreaRoiInner(roi); } finally {
+      this._historySuspend--;
+      this._rebaselineHistory(); // auto-applied area: baseline, not a user edit
+    }
+  }
+
+  _applyAfAreaRoiInner(roi) {
     this.afRoi = roi;
     this.el.setAfRoi.hidden = !roi;
     if (!roi || this.aborted) return false;
@@ -2548,6 +2608,7 @@ export class InspectorUI {
     // Model-produced masks (SlimSAM ~1024px) are lifted to input-frame
     // resolution on adoption: every later mask edit is full-res.
     seg = this._upscaleSegNearest(seg, this.session.width, this.session.height);
+    this._bumpSegStateVer(seg); // adopted/edited mask: new committed content
     this.session.subjectMask = seg;
     this.state.subjectSource = 'mask';
     this.state.roiTouched = true; // user edit: block late AF-area results
@@ -2565,6 +2626,8 @@ export class InspectorUI {
     this.scheduleRender();
     this.updateMergeBar();
     this.refreshStatsText();
+    this._historyCheckpoint('subject mask');
+    this._scheduleStateAutosave();
     return true;
   }
 
@@ -2705,7 +2768,7 @@ export class InspectorUI {
     this._meshSelPin = { idx: -1, index: -1 };
     this._syncMeshControls();
     // region falls back to earlier warps/base on EVERY frame
-    this._meshApplyScope({ final: true });
+    this._meshApplyScope({ final: true, historyLabel: 'delete mesh warp' });
     this.drawOverlay();
   }
 
@@ -2728,6 +2791,7 @@ export class InspectorUI {
     }
     warp.mask = mask;
     warp.maskVersion++;
+    if (mask?.kind === 'mask') this._bumpSegStateVer(mask.seg); // committed mask content
     // Paint/erase/lasso/combine edits mutate the seg's data IN PLACE (same
     // object): the cached overlay tint (keyed by seg identity) would keep
     // showing the pre-stroke mask — the stroke appears to vanish on release.
@@ -2741,7 +2805,7 @@ export class InspectorUI {
     this._syncMeshInfo();
     this.drawOverlay();
     // a mask change affects every frame's grid, whichever frame is showing
-    this._meshApplyScope({ final: true, idxs: this.session.comparisonFrames().map((f) => f.idx) });
+    this._meshApplyScope({ final: true, historyLabel: 'mesh mask edit', idxs: this.session.comparisonFrames().map((f) => f.idx) });
   }
 
   _syncMeshControls() {
@@ -2864,7 +2928,7 @@ export class InspectorUI {
    * Pins share one anchor but carry per-frame absolute targets, picked
    * per frame here (see _meshPointsForFrame). Returns the union rect.
    */
-  _meshApplyScope({ final = false, idxs: idxsOverride = null } = {}) {
+  _meshApplyScope({ final = false, idxs: idxsOverride = null, historyLabel = 'mesh warp edit' } = {}) {
     const idxs = idxsOverride ?? this._meshAllIdxs();
     if (!idxs.length || this.aborted) return null;
     const warps = this.meshWarps.map((w) => ({
@@ -2896,6 +2960,7 @@ export class InspectorUI {
         if (this.state.mode === 'merged') this.onRemerge(rect);
         else this.pendingRemerge = unionSensorRect(this.pendingRemerge, rect);
       }
+      if (historyLabel) this._historyCheckpoint(historyLabel);
       this._scheduleStateAutosave();
     } else {
       this._meshScheduleRecalibrate(idxs);
@@ -2914,7 +2979,7 @@ export class InspectorUI {
     this._meshParamTimer = setTimeout(() => {
       this._meshParamTimer = null;
       if (!this.state.meshPanelOpen || this.aborted) return;
-      this._meshApplyScope({ final: true });
+      this._meshApplyScope({ final: true, historyLabel: 'mesh parameters' });
     }, 200);
   }
 
@@ -2925,7 +2990,7 @@ export class InspectorUI {
     if (!warp || !warp.points?.length || this.aborted) return;
     warp.points = [];
     this._meshSelPin = { idx: -1, index: -1 };
-    this._meshApplyScope({ final: true });
+    this._meshApplyScope({ final: true, historyLabel: 'clear pins' });
   }
 
   /** Grayscale PNG data URL of a seg mask ({mask|data, width, height};
@@ -2950,14 +3015,519 @@ export class InspectorUI {
     return cv.toDataURL('image/png');
   }
 
+  /** Bump a seg's state version (called at every commit point that mutates
+   *  or adopts it): history clone/PNG caches key on it, so unchanged masks
+   *  are shared/reused instead of re-cloned/re-encoded per checkpoint. */
+  _bumpSegStateVer(seg) {
+    if (seg) seg._stateVer = (seg._stateVer || 0) + 1;
+  }
+
+  _segPngDataUrlCached(seg) {
+    if (!seg) return null;
+    const ver = seg._stateVer || 0;
+    const hit = this._segPngCache.get(seg);
+    if (hit && hit.ver === ver) return hit.png;
+    const png = this._segPngDataUrl(seg);
+    this._segPngCache.set(seg, { ver, png });
+    return png;
+  }
+
+  /** Grayscale PNG data URL of a float [0,1] plane (robustness planes). */
+  _floatPlanePngDataUrl(data, w, h) {
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    const ctx = cv.getContext('2d');
+    const img = ctx.createImageData(w, h);
+    for (let i = 0; i < data.length; i++) {
+      const g = Math.round(Math.min(1, Math.max(0, data[i] || 0)) * 255);
+      const o = i * 4;
+      img.data[o] = img.data[o + 1] = img.data[o + 2] = g; img.data[o + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    return cv.toDataURL('image/png');
+  }
+
+  /** Cached {strengthPng, valuePng} for a robustness override (keyed by its
+   *  edit version, bumped at every commit). */
+  _robustPlanePngs(ov) {
+    const hit = this._robustPngCache.get(ov);
+    if (hit && hit.version === ov.version) return hit;
+    const out = {
+      version: ov.version,
+      strengthPng: this._floatPlanePngDataUrl(ov.strength, ov.width, ov.height),
+      valuePng: this._floatPlanePngDataUrl(ov.value, ov.width, ov.height),
+    };
+    this._robustPngCache.set(ov, out);
+    return out;
+  }
+
+  /** Fresh deep copy of a seg's raster + metadata (snapshot clones and
+   *  installs both go through here; the copy keeps whichever data property
+   *  the source used, `mask` or `data`). */
+  _cloneSegData(seg) {
+    if (!seg) return null;
+    const src = seg.mask ?? seg.data;
+    if (!src || !seg.width || !seg.height) return null;
+    const clone = {
+      width: seg.width, height: seg.height,
+      bbox: seg.bbox ? { ...seg.bbox } : null,
+      coverage: seg.coverage ?? null,
+      score: seg.score ?? null,
+      device: seg.device ?? null,
+      chosenIndex: seg.chosenIndex ?? 0,
+      candidates: null,
+      _stateVer: seg._stateVer || 0,
+    };
+    if (seg.mask != null && seg.mask === src) clone.mask = Uint8ClampedArray.from(src);
+    else clone.data = Uint8ClampedArray.from(src);
+    return clone;
+  }
+
+  /** Snapshot clone of a live seg, shared across history snapshots while
+   *  the seg's state version is unchanged (commits bump it). */
+  _cloneSegCached(seg) {
+    if (!seg) return null;
+    const ver = seg._stateVer || 0;
+    const hit = this._segCloneCache.get(seg);
+    if (hit && hit.ver === ver) return hit.clone;
+    const clone = this._cloneSegData(seg);
+    if (clone) this._segCloneCache.set(seg, { ver, clone });
+    return clone;
+  }
+
+  /** Fresh copy of a snapshot seg for installing live (primed in the clone
+   *  cache so an unmutated install is shared by later captures). */
+  _cloneSegLive(seg) {
+    const clone = this._cloneSegData(seg);
+    if (clone) this._segCloneCache.set(clone, { ver: clone._stateVer || 0, clone });
+    return clone;
+  }
+
+  /** Snapshot of a robustness override (shared while its version holds). */
+  _cloneRobustCached(ov) {
+    const hit = this._robustCloneCache.get(ov);
+    if (hit && hit.version === ov.version) return hit.snap;
+    const snap = {
+      strength: Float32Array.from(ov.strength), value: Float32Array.from(ov.value),
+      width: ov.width, height: ov.height, painted: ov.painted,
+      rect: ov.rect ? { ...ov.rect } : null, version: ov.version,
+    };
+    this._robustCloneCache.set(ov, { version: ov.version, snap });
+    return snap;
+  }
+
+  /**
+   * Sparse refinement overrides of one frame vs its construction-time
+   * baseline grid: {indices, values} typed arrays of the tiles whose
+   * PRE-MESH base grid (meshBaseTexels ?? texels) differs from the original
+   * alignment. This is both the undo-history and the saved-state (v2)
+   * representation of segment refinements — absolute texel values, so a
+   * fresh inspection + these overrides + the mesh warps reproduces the
+   * refined grids. (Refinements made while mesh warps were active modify
+   * the mesh-warped grid directly; their delta rides on the meshBase
+   * fallback — the common refine-then-warp order is exact.)
+   */
+  _refinedDelta(idx) {
+    const f = this.session.frame?.(idx);
+    const base0 = this._baselineGrids.get(idx);
+    if (!f || f.isRef || !base0) return null;
+    const cur = f.meshBaseTexels ?? f.texels;
+    if (!cur || cur.length !== base0.length) return null;
+    const indices = [], values = [];
+    for (let t = 0; t < base0.length / 2; t++) {
+      const dx = cur[2 * t], dy = cur[2 * t + 1];
+      if (dx !== base0[2 * t] || dy !== base0[2 * t + 1]) {
+        indices.push(t); values.push(dx, dy);
+      }
+    }
+    return { indices: Int32Array.from(indices), values: Float32Array.from(values) };
+  }
+
+  /**
+   * Capture the full inspector document (the same model buildStateJson
+   * serializes): frame inclusion, subject + refine-area selections, mesh
+   * warps, robustness paint planes, and refinement overrides. Snapshots
+   * are immutable (clones), so history entries can share them freely.
+   */
+  _captureDocumentState() {
+    const s = this.session;
+    const robustness = new Map();
+    const refinements = new Map();
+    for (const f of s.comparisonFrames()) {
+      const ov = s.framesIn?.[f.idx]?.robustnessOverride;
+      if (ov?.painted) robustness.set(f.idx, this._cloneRobustCached(ov));
+      const d = this._refinedDelta(f.idx);
+      if (d && d.indices.length) refinements.set(f.idx, d);
+    }
+    return {
+      excluded: [...this.state.excluded],
+      subjectSource: this.state.subjectSource,
+      roi: this.state.roi ? { ...this.state.roi } : null,
+      roiTouched: !!this.state.roiTouched,
+      subjectMask: this._cloneSegCached(s.subjectMask),
+      refineSel: !this.state.refineSel ? null
+        : this.state.refineSel.kind === 'box'
+          ? { kind: 'box', roi: { ...this.state.refineSel.roi } }
+          : { kind: 'mask', seg: this._cloneSegCached(this.state.refineSel.seg) },
+      meshActiveId: this.state.meshActiveId,
+      meshWarps: this.meshWarps.map((w) => ({
+        id: w.id, name: w.name, featherTiles: w.featherTiles, smoothness: w.smoothness,
+        maskVersion: w.maskVersion,
+        mask: !w.mask ? null
+          : w.mask.kind === 'box' ? { kind: 'box', roi: { ...w.mask.roi } }
+          : { kind: 'mask', seg: this._cloneSegCached(w.mask.seg) },
+        points: (w.points ?? []).map((p) => ({
+          u: p.u, v: p.v,
+          perFrame: Object.fromEntries(Object.entries(p.perFrame ?? {})
+            .map(([k, t]) => [k, { dx: t.dx, dy: t.dy }])),
+        })),
+      })),
+      robustness,
+      refinements,
+      // The refinement-specific Undo/Before-After stack rides along so
+      // undo/redo of other edits (and of refinements themselves) keeps it
+      // consistent with the restored grids.
+      refineUndo: [...this._refineUndo],
+      refineBefore: !!this._refineBefore,
+    };
+  }
+
+  /** Cheap content signature of a document snapshot (checkpoint no-op
+   *  detection): versions/dims/hashes only, never raster bytes. */
+  _documentSignature(snap) {
+    if (!snap) return null;
+    const segSig = (seg) => seg
+      ? `m${seg.width}x${seg.height}@${seg._stateVer || 0}#${seg.coverage ?? ''}:${seg.bbox ? `${seg.bbox.x0},${seg.bbox.y0},${seg.bbox.x1},${seg.bbox.y1}` : ''}:${seg.score ?? ''}`
+      : null;
+    const deltaSig = (d) => {
+      if (!d) return null;
+      let h = 5381;
+      for (let k = 0; k < d.indices.length; k++) {
+        h = (((h * 33) ^ d.indices[k]) >>> 0);
+        h = (((h * 33) ^ Math.round(d.values[2 * k] * 1000)) >>> 0);
+        h = (((h * 33) ^ Math.round(d.values[2 * k + 1] * 1000)) >>> 0);
+      }
+      return `${d.indices.length}:${h >>> 0}`;
+    };
+    return JSON.stringify([
+      [...snap.excluded].sort((a, b) => a - b),
+      snap.subjectSource, snap.roi, snap.roiTouched, segSig(snap.subjectMask),
+      snap.refineSel?.kind ?? null,
+      snap.refineSel?.kind === 'box' ? snap.refineSel.roi : segSig(snap.refineSel?.seg),
+      snap.meshActiveId,
+      snap.meshWarps.map((w) => [w.id, w.name, w.featherTiles, w.smoothness, w.maskVersion,
+        !w.mask ? null : w.mask.kind === 'box' ? w.mask.roi : segSig(w.mask.seg), w.points]),
+      [...snap.robustness.entries()].map(([idx, ov]) => [idx, ov.version, ov.width, ov.height, ov.painted]),
+      [...snap.refinements.entries()].map(([idx, d]) => [idx, deltaSig(d)]),
+      snap.refineBefore ? 1 : 0, snap.refineUndo?.length ?? 0,
+    ]);
+  }
+
+  _syncHistoryButtons() {
+    if (this.el.histUndo) this.el.histUndo.disabled = this.aborted || this._historyBusy || this._historyPos <= 0;
+    if (this.el.histRedo) this.el.histRedo.disabled = this.aborted || this._historyBusy || this._historyPos >= this._history.length;
+  }
+
+  /** Reset history with the current document as the (non-undoable) baseline. */
+  _rebaselineHistory() {
+    this._history = [];
+    this._historyPos = 0;
+    try {
+      this._lastHistorySnap = this._captureDocumentState();
+      this._historySig = this._documentSignature(this._lastHistorySnap);
+    } catch (err) {
+      console.warn('history baseline capture failed', err);
+      this._lastHistorySnap = null; this._historySig = null;
+    }
+    this._syncHistoryButtons();
+  }
+
+  /** Refresh the baseline snapshot after out-of-band grid swaps (the
+   *  refinement-specific Undo): future checkpoints diff against reality,
+   *  and the redo tail is dropped (the timeline forked). */
+  _refreshHistoryBaseline() {
+    try {
+      this._lastHistorySnap = this._captureDocumentState();
+      this._historySig = this._documentSignature(this._lastHistorySnap);
+    } catch (err) {
+      console.warn('history baseline refresh failed', err);
+    }
+    this._history.length = this._historyPos;
+    this._syncHistoryButtons();
+  }
+
+  /**
+   * Record a history entry at a discrete edit commit point: captures the
+   * current document and, when it differs from the last recorded state,
+   * pushes {label, before, after} (truncating any redo tail). Called at
+   * the tail of every document mutator (inclusion toggle, subject/refine
+   * edits, mesh final applies, robustness commits, refinement runs).
+   */
+  _historyCheckpoint(label) {
+    if (this.aborted || this._historySuspend > 0 || this._applyingState || this._historyBusy) return false;
+    let snap, sig;
+    try {
+      snap = this._captureDocumentState();
+      sig = this._documentSignature(snap);
+    } catch (err) {
+      console.warn('history capture failed', err);
+      return false;
+    }
+    if (!snap) return false;
+    if (sig === this._historySig) { this._lastHistorySnap = snap; return false; } // no-op commit
+    if (!this._lastHistorySnap) { this._lastHistorySnap = snap; this._historySig = sig; return false; }
+    this._history.length = this._historyPos; // a new edit forks: drop the redo tail
+    this._history.push({ label: label || 'edit', before: this._lastHistorySnap, after: snap, beforeSig: this._historySig, afterSig: sig });
+    while (this._history.length > 50) this._history.shift();
+    this._historyPos = this._history.length;
+    this._lastHistorySnap = snap;
+    this._historySig = sig;
+    this._syncHistoryButtons();
+    return true;
+  }
+
+  /**
+   * Install a document snapshot (undo/redo): refinements first (pre-mesh
+   * base grids), then robustness planes, selections, exclusions, and mesh
+   * warps (re-applied over the bases). Everything is cloned out of the
+   * snapshot so it stays immutable for the opposite direction.
+   */
+  async _restoreDocumentState(snap) {
+    if (!snap || this.aborted) return false;
+    this._applyingState = true; // suppress autosave/checkpoints from the applies below
+    this._historySuspend++;
+    this._clearSegPreview();
+    try {
+      const s = this.session;
+      // 1. refinement base grids (baseline + sparse overrides)
+      for (const f of s.comparisonFrames()) {
+        const base0 = this._baselineGrids.get(f.idx);
+        if (!base0) continue;
+        let grid = base0 instanceof Float32Array ? Float32Array.from(base0) : Int32Array.from(base0);
+        const d = snap.refinements.get(f.idx);
+        if (d) {
+          for (let k = 0; k < d.indices.length; k++) {
+            const t = d.indices[k];
+            if (t < 0 || 2 * t + 1 >= grid.length) continue;
+            grid[2 * t] = d.values[2 * k]; grid[2 * t + 1] = d.values[2 * k + 1];
+          }
+          if (!(grid instanceof Float32Array)) {
+            let allInt = true;
+            for (const v of grid) if (!Number.isInteger(v)) { allInt = false; break; }
+            if (!allInt) grid = Float32Array.from(grid);
+          }
+        }
+        const curBase = f.meshBaseTexels ?? f.texels;
+        let same = !!curBase && curBase.length === grid.length;
+        if (same) for (let i = 0; i < grid.length; i++) if (curBase[i] !== grid[i]) { same = false; break; }
+        if (!same) { f.texels = grid; s._afterRefinement(f.idx); }
+      }
+      // 2. robustness overrides
+      const robIdxs = new Set(snap.robustness.keys());
+      for (const f of s.comparisonFrames()) robIdxs.add(f.idx);
+      for (const idx of robIdxs) {
+        const rec = s.framesIn?.[idx];
+        if (!rec) continue;
+        const prev = rec.robustnessOverride;
+        const snapOv = snap.robustness.get(idx);
+        if (snapOv) {
+          rec.robustnessOverride = {
+            strength: Float32Array.from(snapOv.strength), value: Float32Array.from(snapOv.value),
+            width: snapOv.width, height: snapOv.height, painted: snapOv.painted,
+            rect: snapOv.rect ? { ...snapOv.rect } : null,
+            version: Math.max(snapOv.version || 0, prev?.version || 0) + 1,
+          };
+        } else rec.robustnessOverride = null;
+        if (prev || snapOv) s.invalidateRobustness?.(idx);
+      }
+      // 3. subject selection
+      s.subjectMask = this._cloneSegLive(snap.subjectMask);
+      this.state.subjectSource = snap.subjectSource;
+      this.state.roi = snap.roi ? { ...snap.roi } : null;
+      this.state.roiTouched = !!snap.roiTouched;
+      if (s.subjectMask) {
+        this._tintCache.delete(s.subjectMask);
+        this._tintSourceCache?.delete(s.subjectMask);
+        this._maskOutlineCache.delete(s.subjectMask);
+      }
+      this._alphaCache = null;
+      if (this.el.clearRoi) this.el.clearRoi.hidden = !this.state.roi;
+      this._subjectVersion++;
+      // 4. refine area (installed directly — no auto-refine run)
+      this.state.refineSel = !snap.refineSel ? null
+        : snap.refineSel.kind === 'box' ? { kind: 'box', roi: { ...snap.refineSel.roi } }
+        : { kind: 'mask', seg: this._cloneSegLive(snap.refineSel.seg) };
+      this._alphaCache = null;
+      this._syncRunButton();
+      // 5. frame inclusion
+      this.state.excluded = new Set(snap.excluded);
+      this.refreshIncluded();
+      // 6. mesh warps (fresh clones; re-applied over the restored bases)
+      this.meshWarps = snap.meshWarps.map((w) => {
+        this._meshWarpSeq = Math.max(this._meshWarpSeq, w.id);
+        return {
+          id: w.id, name: w.name, featherTiles: w.featherTiles, smoothness: w.smoothness,
+          maskVersion: w.maskVersion || 0,
+          mask: !w.mask ? null
+            : w.mask.kind === 'box' ? { kind: 'box', roi: { ...w.mask.roi } }
+            : { kind: 'mask', seg: this._cloneSegLive(w.mask.seg) },
+          points: (w.points ?? []).map((p) => ({
+            u: p.u, v: p.v,
+            perFrame: Object.fromEntries(Object.entries(p.perFrame ?? {})
+              .map(([k, t]) => [k, { dx: t.dx, dy: t.dy }])),
+          })),
+        };
+      });
+      this.state.meshActiveId = this.meshWarps.some((w) => w.id === snap.meshActiveId)
+        ? snap.meshActiveId : (this.meshWarps[0]?.id ?? null);
+      this._meshSelPin = { idx: -1, index: -1 };
+      this._meshHoverPin = { idx: -1, index: -1 };
+      this._meshAlphaCache.clear();
+      this._syncMeshControls();
+      this._meshApplyScope({ final: true, historyLabel: null });
+      this.lastThumbKey = null;
+      this.lastQueuedKey = null;
+      this.refreshScores();
+      this.refreshToolbar();
+      this.drawOverlay();
+      this.scheduleRender();
+      this.updateMergeBar();
+      this.onMergeStateChange?.();
+      // Restore the refinement Undo/Before-After stack that belongs to
+      // this document state (entries are immutable grid snapshots).
+      this._refineUndo = snap.refineUndo ? [...snap.refineUndo] : [];
+      this._refineBefore = !!snap.refineBefore;
+      this._refreshUndoButton();
+      // the restored grids/planes may differ anywhere: patch the whole
+      // Merged view (immediately when shown, deferred otherwise)
+      if (this.mergedResult) this.queueMergedRegionUpdate({ x0: 0, y0: 0, x1: s.width, y1: s.height });
+      return true;
+    } finally {
+      this._historySuspend--;
+      this._applyingState = false;
+    }
+  }
+
+  /** Undo the most recent document edit (any inspector mutator). */
+  async undo() {
+    if (this.aborted || this._historyBusy || this.refining || this._beforeBusy || this._applyingState) return false;
+    if (this._historyPos <= 0) return false;
+    const entry = this._history[this._historyPos - 1];
+    this._historyBusy = true;
+    this._syncHistoryButtons();
+    try {
+      if (!await this._restoreDocumentState(entry.before)) return false;
+      this._historyPos--;
+      this._lastHistorySnap = entry.before;
+      this._historySig = entry.beforeSig;
+      this.state.refineInfo = `undid ${entry.label}`;
+      this.refreshStatsText();
+      this.drawOverlay();
+      this._scheduleStateAutosave(); // the autosave follows the undone state
+      return true;
+    } catch (err) {
+      console.warn('undo failed', err);
+      return false;
+    } finally {
+      this._historyBusy = false;
+      this._syncHistoryButtons();
+    }
+  }
+
+  /** Redo the most recently undone document edit. */
+  async redo() {
+    if (this.aborted || this._historyBusy || this.refining || this._beforeBusy || this._applyingState) return false;
+    if (this._historyPos >= this._history.length) return false;
+    const entry = this._history[this._historyPos];
+    this._historyBusy = true;
+    this._syncHistoryButtons();
+    try {
+      if (!await this._restoreDocumentState(entry.after)) return false;
+      this._historyPos++;
+      this._lastHistorySnap = entry.after;
+      this._historySig = entry.afterSig;
+      this.state.refineInfo = `redid ${entry.label}`;
+      this.refreshStatsText();
+      this.drawOverlay();
+      this._scheduleStateAutosave();
+      return true;
+    } catch (err) {
+      console.warn('redo failed', err);
+      return false;
+    } finally {
+      this._historyBusy = false;
+      this._syncHistoryButtons();
+    }
+  }
+
+  /** Serialized seg for the saved state (PNG + scoring metadata). */
+  _serializeSeg(seg) {
+    if (!seg) return null;
+    return {
+      width: seg.width, height: seg.height,
+      png: this._segPngDataUrlCached(seg),
+      score: seg.score ?? null, device: seg.device ?? null, chosenIndex: seg.chosenIndex ?? 0,
+    };
+  }
+
+  /** Decode a PNG data URL to its red-channel bytes {data, width, height}. */
+  async _pngLumaBytes(png) {
+    const img = await new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error('PNG decode failed'));
+      im.src = png;
+    });
+    const w = img.naturalWidth, h = img.naturalHeight;
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    const ctx = cv.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const rgba = ctx.getImageData(0, 0, w, h).data;
+    const data = new Uint8ClampedArray(w * h);
+    for (let i = 0; i < w * h; i++) data[i] = rgba[i * 4];
+    return { data, width: w, height: h };
+  }
+
+  /** Rebuild a runtime seg from _serializeSeg output (stats recomputed). */
+  async _segFromSerialized(m) {
+    if (!m?.png) return null;
+    const { data, width, height } = await this._pngLumaBytes(m.png);
+    const seg = {
+      data, width, height,
+      score: m.score ?? null, device: m.device ?? null, chosenIndex: m.chosenIndex ?? 0,
+      candidates: null, bbox: null, coverage: null, _stateVer: 1,
+    };
+    this._recomputeMaskStats(seg);
+    return seg;
+  }
+
+  /** Float [0,1] plane from a _floatPlanePngDataUrl PNG (nearest if resized). */
+  async _floatPlaneFromPng(png, w, h) {
+    const { data, width: sw, height: sh } = await this._pngLumaBytes(png);
+    const out = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      const sy = Math.min(sh - 1, Math.floor(((y + 0.5) / h) * sh));
+      for (let x = 0; x < w; x++) {
+        const sx = Math.min(sw - 1, Math.floor(((x + 0.5) / w) * sw));
+        out[y * w + x] = data[sy * sw + sx] / 255;
+      }
+    }
+    return out;
+  }
+
   /**
    * Serializable burst state sufficient to recalculate the pixel data
    * later: input filenames + which frames are checked, the reference
    * frame, merge algorithm + settings (raw select values and the decoded
-   * plan), frame dims, and every mesh warp (mask as embedded PNG, box ROI,
+   * plan), frame dims, every mesh warp (mask as embedded PNG, box ROI,
    * feather/smoothness, pins with per-frame absolute shifts keyed by input
-   * index). NO pixel data, and deliberately NOT included: refinement and
-   * robustness edits, the subject selection/mask, and view state.
+   * index), segment-refinement tile overrides (sparse absolute texels vs
+   * the inspection's original alignment grids), per-frame robustness paint
+   * planes (8-bit PNGs), and the subject + refine-area selections. NO
+   * pixel data, and not included: view state (mode/zoom/panels). v2 adds
+   * refinements/robustness/subject/refineArea over v1 (which applyStateJson
+   * still reads).
    */
   buildStateJson() {
     const s = this.session;
@@ -2981,9 +3551,35 @@ export class InspectorUI {
       if (el) settings[id] = el.value;
     }
     const compIdxs = this._meshAllIdxs();
+    // Segment-refinement overrides (sparse absolute texels vs the original
+    // inspection grids) and robustness paint planes, per comparison frame.
+    const refinements = {};
+    const robustness = {};
+    for (const f of frames) {
+      if (f.isRef) continue;
+      const d = this._refinedDelta(f.idx);
+      if (d && d.indices.length) {
+        const tiles = [];
+        for (let k = 0; k < d.indices.length; k++) {
+          tiles.push(d.indices[k],
+            Math.round(d.values[2 * k] * 10000) / 10000,
+            Math.round(d.values[2 * k + 1] * 10000) / 10000);
+        }
+        refinements[String(f.idx)] = { w: s.tileInfo.w, h: s.tileInfo.h, tiles };
+      }
+      const ov = s.framesIn?.[f.idx]?.robustnessOverride;
+      if (ov?.painted) {
+        const p = this._robustPlanePngs(ov);
+        robustness[String(f.idx)] = {
+          width: ov.width, height: ov.height,
+          rect: ov.rect ? { ...ov.rect } : null,
+          strengthPng: p.strengthPng, valuePng: p.valuePng,
+        };
+      }
+    }
     return {
       format: 'burst-photo-web/state',
-      version: 1,
+      version: 2,
       savedAt: new Date().toISOString(),
       frame: { width: s.width, height: s.height },
       inputs,
@@ -2994,13 +3590,24 @@ export class InspectorUI {
         settings,
       },
       displayAlign: s.displayPlan?.align ?? null,
+      subject: {
+        source: this.state.subjectSource,
+        roi: this.state.roi ? { ...this.state.roi } : null,
+        roiTouched: !!this.state.roiTouched,
+        mask: s.subjectMask ? this._serializeSeg(s.subjectMask) : null,
+      },
+      refineArea: !this.state.refineSel ? null
+        : this.state.refineSel.kind === 'box' ? { kind: 'box', roi: { ...this.state.refineSel.roi } }
+        : { kind: 'mask', ...this._serializeSeg(this.state.refineSel.seg) },
+      refinements,
+      robustness,
       meshWarps: this.meshWarps.map((w) => ({
         name: w.name,
         featherTiles: w.featherTiles,
         smoothness: w.smoothness,
         mask: !w.mask ? null
           : w.mask.kind === 'box' ? { kind: 'box', roi: { ...w.mask.roi } }
-          : { kind: 'mask', width: w.mask.seg.width, height: w.mask.seg.height, png: this._segPngDataUrl(w.mask.seg) },
+          : { kind: 'mask', width: w.mask.seg.width, height: w.mask.seg.height, png: this._segPngDataUrlCached(w.mask.seg) },
         points: (w.points ?? []).map((p) => {
           const perFrame = {};
           for (const idx of compIdxs) {
@@ -3132,16 +3739,26 @@ export class InspectorUI {
 
   /**
    * Restore a saved state (see buildStateJson) into this fresh inspection:
-   * checked frames (exclusions), display aligner, and all mesh warps
-   * (masks decoded, pins with their per-frame shifts), then re-apply.
-   * Merge settings + reference are applied by main.js before/during the
-   * inspection itself. Refinement/robustness/subject were never saved.
+   * checked frames (exclusions), refinement tile overrides (on the original
+   * grids, before any mesh warp), robustness paint planes, subject +
+   * refine-area selections, display aligner, and all mesh warps (masks
+   * decoded, pins with their per-frame shifts), then re-apply. Merge
+   * settings + reference are applied by main.js before/during the
+   * inspection itself. v1 states (no refinements/robustness/subject keys)
+   * restore those components as absent. The restored document becomes the
+   * undo-history baseline (a state load is not itself undoable).
    */
   async applyStateJson(obj) {
     if (!obj || this.aborted) return;
     this._applyingState = true;
+    this._historySuspend++;
     try { await this._applyStateJsonInner(obj); } finally {
+      this._historySuspend--;
       this._applyingState = false;
+      this._refineUndo = [];
+      this._refineBefore = false;
+      this._refreshUndoButton();
+      this._rebaselineHistory();
       // The restored state is now the current state: persist it immediately
       // (saves requested during the apply are dropped by the _applyingState
       // guard, and the pagehide flush alone races unload).
@@ -3150,10 +3767,83 @@ export class InspectorUI {
   }
 
   async _applyStateJsonInner(obj) {
+    const s = this.session;
     if (Array.isArray(obj.inputs)) {
       this.state.excluded = new Set(obj.inputs.filter((i) => !i.included).map((i) => i.index));
       this.buildFrameList();
       this.onMergeStateChange?.();
+    }
+    // Segment-refinement overrides on the original grids (before mesh).
+    const refinedChanged = [];
+    if (obj.refinements && typeof obj.refinements === 'object') {
+      for (const [ks, entry] of Object.entries(obj.refinements)) {
+        const idx = Number(ks);
+        const f = s.frame(idx);
+        const base0 = this._baselineGrids.get(idx);
+        if (!f || f.isRef || !base0 || !Array.isArray(entry?.tiles)) continue;
+        if (entry.w !== s.tileInfo.w || entry.h !== s.tileInfo.h) continue;
+        let floatGrid = false;
+        for (let k = 0; k + 2 < entry.tiles.length; k += 3) {
+          if (!Number.isInteger(entry.tiles[k + 1]) || !Number.isInteger(entry.tiles[k + 2])) { floatGrid = true; break; }
+        }
+        const grid = (floatGrid || base0 instanceof Float32Array) ? Float32Array.from(base0) : Int32Array.from(base0);
+        for (let k = 0; k + 2 < entry.tiles.length; k += 3) {
+          const t = entry.tiles[k] | 0;
+          if (t < 0 || 2 * t + 1 >= grid.length) continue;
+          grid[2 * t] = entry.tiles[k + 1];
+          grid[2 * t + 1] = entry.tiles[k + 2];
+        }
+        f.texels = grid;
+        s._afterRefinement(idx);
+        refinedChanged.push(idx);
+      }
+    }
+    // Robustness paint planes.
+    if (obj.robustness && typeof obj.robustness === 'object') {
+      for (const [ks, entry] of Object.entries(obj.robustness)) {
+        const idx = Number(ks);
+        const rec = s.framesIn?.[idx];
+        if (!rec || !entry?.strengthPng || !entry?.valuePng) continue;
+        const w = entry.width | 0, h = entry.height | 0;
+        if (!w || !h) continue;
+        const strength = await this._floatPlaneFromPng(entry.strengthPng, w, h);
+        const value = await this._floatPlaneFromPng(entry.valuePng, w, h);
+        const prev = rec.robustnessOverride;
+        rec.robustnessOverride = {
+          strength, value, width: w, height: h, painted: true,
+          rect: entry.rect ? { ...entry.rect } : null,
+          version: (prev?.version || 0) + 1,
+        };
+        s.invalidateRobustness?.(idx);
+      }
+    }
+    // Subject selection (installed directly — no auto-refine, no AF override).
+    if (obj.subject && typeof obj.subject === 'object') {
+      const subj = obj.subject;
+      s.subjectMask = subj.mask ? await this._segFromSerialized(subj.mask) : null;
+      this.state.subjectSource = subj.source ?? (s.subjectMask ? 'mask' : subj.roi ? 'box' : 'none');
+      this.state.roi = subj.roi ? { ...subj.roi } : null;
+      this.state.roiTouched = subj.roiTouched !== undefined ? !!subj.roiTouched : true;
+      if (s.subjectMask) {
+        this._tintCache.delete(s.subjectMask);
+        this._tintSourceCache?.delete(s.subjectMask);
+        this._maskOutlineCache.delete(s.subjectMask);
+      }
+      this._alphaCache = null;
+      this._subjectVersion++;
+      if (this.el.clearRoi) this.el.clearRoi.hidden = !this.state.roi;
+    }
+    // Refine area (installed directly — restoring it must not auto-run).
+    if (obj.refineArea !== undefined) {
+      const ra = obj.refineArea;
+      if (!ra) this.state.refineSel = null;
+      else if (ra.kind === 'box' && ra.roi) this.state.refineSel = { kind: 'box', roi: { ...ra.roi } };
+      else if (ra.kind === 'mask') {
+        const seg = await this._segFromSerialized(ra);
+        this.state.refineSel = seg ? { kind: 'mask', seg } : null;
+      }
+      this._alphaCache = null;
+      this._syncRunButton();
     }
     if (obj.displayAlign && obj.displayAlign !== this.session.displayPlan?.align) {
       this.session.setDisplayPlan({ align: obj.displayAlign });
@@ -3179,6 +3869,21 @@ export class InspectorUI {
       this._syncMeshControls();
       if (this.meshWarps.length) this._meshApplyScope({ final: true });
     }
+    // Refinement overrides changed grids outside any mesh apply: their
+    // calibration data must catch up (selected frame awaited).
+    if (refinedChanged.length && !obj.meshWarps?.length) {
+      const background = [];
+      for (const idx of refinedChanged) {
+        if (idx === this.state.selectedIdx) await s.recalibrateFrame(idx);
+        else background.push(idx);
+      }
+      if (background.length) this._backgroundRecalibrate(background);
+      this.lastThumbKey = null;
+      this.lastQueuedKey = null;
+    }
+    this.refreshScores();
+    this.refreshToolbar();
+    this.drawOverlay();
     this.scheduleRender();
   }
 
@@ -3232,7 +3937,7 @@ export class InspectorUI {
         });
         await new Promise((r) => setTimeout(r, 0)); // yield between frames
       }
-      this._meshApplyScope({ final: true });
+      this._meshApplyScope({ final: true, historyLabel: 'optimize pins' });
     } catch (err) {
       console.warn('mesh pin optimization failed', err);
     } finally {
@@ -4108,15 +4813,20 @@ export class InspectorUI {
     this._syncRunButton();
     this.drawOverlay();
     this.refreshStatsText();
+    this._historyCheckpoint('refine area');
+    this._scheduleStateAutosave();
     if (roi) this._refineAreaFinished();
   }
 
   _setRefineMask(seg) {
+    this._bumpSegStateVer(seg);
     this.state.refineSel = { kind: 'mask', seg };
     this._alphaCache = null;
     this._syncRunButton();
     this.drawOverlay();
     this.refreshStatsText();
+    this._historyCheckpoint('refine area');
+    this._scheduleStateAutosave();
     this._refineAreaFinished();
   }
 
@@ -4158,6 +4868,8 @@ export class InspectorUI {
       this._syncRunButton();
       this.refreshStatsText();
       this.drawOverlay();
+      this._historyCheckpoint('refine area');
+      this._scheduleStateAutosave();
       return false;
     }
     this._setRefineMask(seg);
@@ -4483,6 +5195,8 @@ export class InspectorUI {
     this.scheduleRender();
     this.drawOverlay();
     this.onMergeStateChange?.(); // overrides changed: the last merge is stale (button -> Re-process)
+    this._historyCheckpoint(label);
+    this._scheduleStateAutosave();
   }
 
   /** Paint a coverage plane (alpha meaning) into frame idx's override at the include/exclude target. */
@@ -4865,6 +5579,8 @@ export class InspectorUI {
     this.scheduleRender();
     this.refreshStatsText();
     if (entry.rect) this.queueMergedRegionUpdate(entry.rect);
+    this._refreshHistoryBaseline(); // grids changed out-of-band: re-baseline the timeline
+    this._scheduleStateAutosave();
   }
 
   /**
@@ -4952,6 +5668,8 @@ export class InspectorUI {
     this.updateMergeBar();
     this._syncRunButton(); // Refine selection greys out without a selection
     // no auto-refine on subject change (manual Refine selection button)
+    this._historyCheckpoint('subject area');
+    this._scheduleStateAutosave();
   }
 
   rowClicked(idx, cmd, shift) {
@@ -4996,6 +5714,7 @@ export class InspectorUI {
       this.state.excluded.delete(idx);
     }
     this.refreshIncluded();
+    this._historyCheckpoint('frame inclusion');
     this._scheduleStateAutosave();
   }
 
@@ -5255,6 +5974,8 @@ export class InspectorUI {
           if (this._refineUndo.length > 8) this._refineUndo.shift();
         }
         this._refreshUndoButton();
+        this._historyCheckpoint('refinement');
+        this._scheduleStateAutosave();
       }
       this.lastThumbKey = null;
       this.refreshScores();

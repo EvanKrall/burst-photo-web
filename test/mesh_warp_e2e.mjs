@@ -937,8 +937,9 @@ try {
     JSON.stringify({ ftBefore, ftAfter }));
   await page.click('#inspMeshFineTune'); // restore off
 
-  // Save state: JSON with inputs/checked/reference/merge settings/warps
-  // (mask as embedded PNG), no pixel data, no refinement/robustness/subject.
+  // Save state (v2): JSON with inputs/checked/reference/merge settings/warps
+  // (mask as embedded PNG), refinement overrides, robustness planes and the
+  // subject selection — still no pixel data.
   const saved = await page.evaluate(async (otherIdx) => {
     const insp = window.__inspector;
     if (otherIdx >= 0) insp.state.excluded.add(otherIdx);
@@ -965,7 +966,9 @@ try {
   const p0 = w0?.points?.[0];
   check('save state JSON: inputs/reference/merge/warps, mask PNG, omissions',
     saved.inBarFirst
-    && so.format === 'burst-photo-web/state' && so.version === 1
+    && so.format === 'burst-photo-web/state' && so.version === 2
+    && !!so.subject && so.refinements && typeof so.refinements === 'object'
+    && so.robustness && typeof so.robustness === 'object'
     && !Number.isNaN(Date.parse(so.savedAt))
     && so.inputs?.length === 3 && so.inputs.every((i) => typeof i.name === 'string' && i.name.length > 0)
     && refIn?.isReference === true && refIn.name === so.reference.name
@@ -977,7 +980,7 @@ try {
     && saved.pngW === W && saved.pngH === H // masks are input-frame resolution now
     && typeof p0?.perFrame?.[String(setup.compIdx)]?.dx === 'number'
     && (setup.otherIdx < 0 || typeof p0?.perFrame?.[String(setup.otherIdx)]?.dy === 'number')
-    && !('subject' in so) && !('subjectMask' in so) && !('refinement' in so) && !('robustness' in so)
+    && !('subjectMask' in so)
     && !sjson.includes('"texels"') && !sjson.includes('"pixels"'),
     JSON.stringify({ inputs: so.inputs, reference: so.reference, mask: { kind: w0?.mask?.kind, w: w0?.mask?.width, h: w0?.mask?.height, pngLen: w0?.mask?.png?.length }, pngW: saved.pngW, settings: so.merge?.settings }));
 
@@ -1354,6 +1357,122 @@ try {
     () => !document.getElementById('inspectorPane')?.hidden && (location.hash || '').startsWith('#burst='),
     { timeout: 30000 });
   check('browser Back after the homepage title link returns to the burst', true);
+
+  // ---- comprehensive undo/redo (same document model as saved state) ----
+  // Exclusion toggle: recorded, Undo button undoes it, redo reapplies.
+  const hist0 = await page.evaluate(() => {
+    const insp = window.__inspector;
+    return { idx: insp.state.selectedIdx, roi: { ...insp.state.roi } };
+  });
+  await page.evaluate((idx) => window.__inspector.toggleIncluded(idx), hist0.idx);
+  const histExcl = await page.evaluate((idx) => {
+    const insp = window.__inspector;
+    return {
+      excluded: insp.state.excluded.has(idx),
+      undoDis: document.getElementById('inspUndo').disabled,
+      redoDis: document.getElementById('inspRedo').disabled,
+    };
+  }, hist0.idx);
+  check('undo history: exclusion toggle recorded (Undo enabled, Redo disabled)',
+    histExcl.excluded && histExcl.undoDis === false && histExcl.redoDis === true, JSON.stringify(histExcl));
+  await page.click('#inspUndo');
+  await page.waitForFunction((idx) => !window.__inspector.state.excluded.has(idx), { timeout: 30000 }, hist0.idx);
+  const histExclUndone = await page.evaluate(() => ({
+    redoDis: document.getElementById('inspRedo').disabled,
+  }));
+  check('undo button undoes the exclusion toggle (Redo now enabled)', histExclUndone.redoDis === false, JSON.stringify(histExclUndone));
+  await page.evaluate(async () => { await window.__inspector.redo(); });
+  await page.waitForFunction((idx) => window.__inspector.state.excluded.has(idx), { timeout: 30000 }, hist0.idx);
+  await page.evaluate(async () => { await window.__inspector.undo(); });
+  await page.waitForFunction((idx) => !window.__inspector.state.excluded.has(idx), { timeout: 30000 }, hist0.idx);
+  check('redo reapplies the exclusion toggle (then undone again for a clean slate)', true);
+
+  // Subject box: setRoi checkpointed; undo/redo round-trip.
+  await page.evaluate(() => window.__inspector.setRoi({ x0: 0.1, y0: 0.1, x1: 0.4, y1: 0.4 }));
+  const roiNew = await page.evaluate(() => window.__inspector.state.roi);
+  await page.evaluate(async () => { await window.__inspector.undo(); });
+  const roiUndone = await page.evaluate(() => window.__inspector.state.roi);
+  await page.evaluate(async () => { await window.__inspector.redo(); });
+  const roiRedone = await page.evaluate(() => window.__inspector.state.roi);
+  await page.evaluate(async () => { await window.__inspector.undo(); });
+  const roiBack = await page.evaluate(() => window.__inspector.state.roi);
+  const roiEq = (a, b) => a && b && Math.abs(a.x0 - b.x0) < 1e-9 && Math.abs(a.x1 - b.x1) < 1e-9;
+  check('undo/redo round-trips the subject box',
+    roiEq(roiNew, { x0: 0.1, x1: 0.4 }) && roiEq(roiUndone, hist0.roi)
+    && roiEq(roiRedone, { x0: 0.1, x1: 0.4 }) && roiEq(roiBack, hist0.roi),
+    JSON.stringify({ roiNew, roiUndone, roiRedone, roiBack, hist0Roi: hist0.roi }));
+
+  // Robustness paint (coverage commit path): undo clears, redo repaints.
+  await page.evaluate((idx) => {
+    const insp = window.__inspector;
+    const cov = new Uint8Array(256 * 256);
+    for (let y = 96; y < 160; y++) for (let x = 96; x < 160; x++) cov[y * 256 + x] = 1;
+    insp._applyRobustCoverage(idx, cov, 256, 256, 'robustness test paint', 1);
+  }, hist0.idx);
+  const robCenter = () => page.evaluate((idx) => {
+    const ov = window.__inspector.session.framesIn?.[idx]?.robustnessOverride;
+    if (!ov?.painted) return null;
+    const cx = (ov.width / 2) | 0, cy = (ov.height / 2) | 0;
+    return ov.strength[cy * ov.width + cx];
+  }, hist0.idx);
+  const robPainted = await robCenter();
+  await page.evaluate(async () => { await window.__inspector.undo(); });
+  const robUndone = await page.evaluate((idx) => window.__inspector.session.framesIn?.[idx]?.robustnessOverride ?? null, hist0.idx);
+  await page.evaluate(async () => { await window.__inspector.redo(); });
+  const robRedone = await robCenter();
+  check('undo/redo round-trips robustness paint (cleared, then repainted)',
+    robPainted > 0.9 && robUndone === null && robRedone > 0.9,
+    JSON.stringify({ robPainted, robUndone, robRedone }));
+
+  // Mesh pin (real mouse drag): undo removes pin+warp, redo restores them.
+  await page.evaluate(() => {
+    const insp = window.__inspector;
+    insp.setMode('warped');
+    insp.setMeshPanelOpen(true);
+  });
+  await dragFrac(0.4, 0.4, 0.46, 0.44);
+  await page.waitForFunction(
+    () => (window.__inspector._activeMeshWarp()?.points?.length ?? 0) === 1,
+    { timeout: 60000 });
+  await page.evaluate(async () => { await window.__inspector.undo(); });
+  const meshUndone = await page.evaluate(() => window.__inspector.meshWarps.length);
+  await page.evaluate(async () => { await window.__inspector.redo(); });
+  const meshRedone = await page.evaluate(() => ({
+    warps: window.__inspector.meshWarps.length,
+    pins: window.__inspector._activeMeshWarp()?.points?.length ?? 0,
+  }));
+  check('undo/redo round-trips a mesh pin drag (warp removed, then restored)',
+    meshUndone === 0 && meshRedone.warps === 1 && meshRedone.pins === 1,
+    JSON.stringify({ meshUndone, meshRedone }));
+
+  // Saved-state v2: robustness + subject + mesh serialize, and a round-trip
+  // through applyStateJson after mutating restores them all.
+  const roundTrip = await page.evaluate(async (idx, roi0) => {
+    const insp = window.__inspector;
+    const obj = insp.buildStateJson();
+    const robKeys = Object.keys(obj.robustness ?? {});
+    await insp.undo(); // drop the mesh pin again
+    const warpsAfterUndo = insp.meshWarps.length;
+    await insp.applyStateJson(obj);
+    const ov = insp.session.framesIn?.[idx]?.robustnessOverride;
+    return {
+      version: obj.version,
+      hasSubject: !!obj.subject,
+      robKeys,
+      warpsAfterUndo,
+      warps: insp.meshWarps.length,
+      pins: insp._activeMeshWarp()?.points?.length ?? 0,
+      robPainted: !!ov?.painted,
+      roi: insp.state.roi,
+      roi0,
+    };
+  }, hist0.idx, hist0.roi);
+  check('saved state v2 round-trips (mesh + robustness + subject restored)',
+    roundTrip.version === 2 && roundTrip.hasSubject && roundTrip.robKeys.length >= 1
+    && roundTrip.warpsAfterUndo === 0 && roundTrip.warps === 1 && roundTrip.pins === 1
+    && roundTrip.robPainted
+    && Math.abs(roundTrip.roi.x0 - roundTrip.roi0.x0) < 1e-9,
+    JSON.stringify(roundTrip));
 
   check('no page errors during mesh warp e2e', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | '));
 } catch (err) {

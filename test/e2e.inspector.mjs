@@ -2245,6 +2245,68 @@ try {
     && autoLassoState.overlayCenterAlpha === 0
     && autoLassoState.undoDepth > undoDepthBefore && autoLassoState.runDisabled === false,
     JSON.stringify({ subjBeforeLasso, undoDepthBefore, ...autoLassoState }));
+
+  // ---- comprehensive undo/redo over the refinement run (Ctrl+Z / Ctrl+Shift+Z) ----
+  const centerTileStr = () => page.evaluate(() => {
+    const insp = window.__inspector;
+    const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
+    const w = insp.session.tileInfo.w;
+    return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]].join(',');
+  });
+  await page.keyboard.down('Control');
+  await page.keyboard.press('z');
+  await page.keyboard.up('Control');
+  await page.waitForFunction(
+    () => {
+      const insp = window.__inspector;
+      const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
+      const w = insp.session.tileInfo.w;
+      return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]].join(',') !== '8,6';
+    },
+    { timeout: 60000 });
+  const ctrlUndoState = await page.evaluate(() => {
+    const insp = window.__inspector;
+    return {
+      source: insp.state.subjectSource,
+      roi: JSON.stringify(insp.state.roi),
+      redoDisabled: document.getElementById('inspRedo').disabled,
+    };
+  });
+  check('Ctrl+Z undoes the refinement run (grids restored, subject untouched, Redo enabled)',
+    ctrlUndoState.source === subjBeforeLasso.source && ctrlUndoState.roi === subjBeforeLasso.roi
+    && ctrlUndoState.redoDisabled === false,
+    JSON.stringify({ ctrlUndoState, center: await centerTileStr() }));
+  await page.keyboard.down('Control');
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('z');
+  await page.keyboard.up('Shift');
+  await page.keyboard.up('Control');
+  await page.waitForFunction(
+    () => {
+      const insp = window.__inspector;
+      const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
+      const w = insp.session.tileInfo.w;
+      return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]].join(',') === '8,6';
+    },
+    { timeout: 60000 });
+  check('Ctrl+Shift+Z redoes the refinement run (center tile back to 8,6)', true);
+
+  // Saved state v2 carries the refinement as sparse tile overrides.
+  const refStateV2 = await page.evaluate(() => {
+    const insp = window.__inspector;
+    const obj = insp.buildStateJson();
+    const idx = insp.session.frameList.find((f) => f.name === 'd_subject.dng').idx;
+    const w = insp.session.tileInfo.w;
+    const tiles = obj.refinements?.[String(idx)]?.tiles ?? [];
+    let centerOk = false;
+    for (let k = 0; k + 2 < tiles.length; k += 3) {
+      if (tiles[k] === 3 * w + 3 && tiles[k + 1] === 8 && tiles[k + 2] === 6) centerOk = true;
+    }
+    return { version: obj.version, centerOk, nTiles: (tiles.length / 3) | 0, subjectSource: obj.subject?.source };
+  });
+  check('saved state v2 records refinement tile overrides (center tile 8,6) + subject',
+    refStateV2.version === 2 && refStateV2.centerOk && refStateV2.nTiles > 0 && !!refStateV2.subjectSource,
+    JSON.stringify(refStateV2));
   await page.click('#inspSegRun');
   await page.waitForFunction(() =>
     !window.__inspector.refining && window.__inspector.infoText.includes('refine done (all'),
@@ -2481,6 +2543,7 @@ try {
   await page.mouse.click(refineHeadBox.x + 3, refineHeadBox.y + 3);
   const barClick1 = await panelStates();
   // re-capture: opening Refinement collapsed Robustness above it, shifting the head up
+  await settle();
   const refineHeadBox2 = await (await page.$('#inspRefinePanelHead')).boundingBox();
   await page.mouse.click(refineHeadBox2.x + refineHeadBox2.width - 3, refineHeadBox2.y + refineHeadBox2.height / 2);
   const barClick2 = await panelStates();
@@ -2656,7 +2719,7 @@ try {
   await page.click('#inspRobustIncludeSeg button[data-rinclude="0"]');
   const insideActive = await page.evaluate(() =>
     document.querySelector('[data-rscope="inside"]').classList.contains('active'));
-  await dragRobustBox(0.08, 0.185, 0.22, 0.3);
+  await dragRobustBox(0.05, 0.14, 0.22, 0.3);
   await settle();
   const lumInsideCorner = await maskLum();
   check('Inside-subject scope gates out a corner Exclude box (corner stays white)',
@@ -2664,7 +2727,7 @@ try {
     JSON.stringify({ insideActive, lumInsideCorner }));
   // Outside scope: the same corner drag now applies (corner black)
   await page.click('[data-rscope="outside"]');
-  await dragRobustBox(0.08, 0.185, 0.22, 0.3);
+  await dragRobustBox(0.05, 0.14, 0.22, 0.3);
   const lumOutsideCorner = await waitLum((v) => v.corner < 60 && v.cornerA === 255);
   const scopeDbg = await page.evaluate(() => {
     const i = window.__inspector;
@@ -2698,7 +2761,7 @@ try {
   await page.click('[data-rscope="everywhere"]');
   await page.click('#inspRobustIncludeSeg button[data-rinclude="1"]');
   await dragRobustBox(0.4, 0.4, 0.6, 0.6);
-  await dragRobustBox(0.08, 0.185, 0.22, 0.3);
+  await dragRobustBox(0.05, 0.14, 0.22, 0.3);
   const lumScopeRestored = await waitLum((v) => v.center > 170 && v.corner > 170 && v.centerA === 255);
   check('Everywhere scope + Include restores center and corner white',
     lumScopeRestored.center > 170 && lumScopeRestored.corner > 170,

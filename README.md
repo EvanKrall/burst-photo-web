@@ -695,17 +695,24 @@ where masks overlap). The *fine tune pins* checkbox scales pin-drag travel
 to 1/10 (in every tab) for sub-pixel adjustments. The bottom bar's *Save state*
 button downloads a JSON file sufficient to recalculate the burst later —
 input filenames with their checked/reference status, merge algorithm +
-settings, and every warp (mask embedded as a PNG, feather/smoothness, pins
-with per-frame shifts); it contains no pixel data, and deliberately omits
-refinement/robustness edits and the subject selection mask. *Load state*
+settings, every warp (mask embedded as a PNG, feather/smoothness, pins
+with per-frame shifts), segment-refinement tile overrides (sparse absolute
+texels vs the original alignment grids), per-frame robustness paint planes,
+and the subject/refine-area selections; it contains no pixel data. *Load state*
 (next to it, and linked from the intro drop box) reverses the process: pick
 the JSON, then the matching RAW files (matched by filename; in Chromium
 the RAW folder can be remembered across sessions so later loads find the
-files automatically); settings, checked frames, reference and warps are
-restored and the burst re-aligned. The same state is also autosaved per
-burst to IndexedDB (immediately on mesh/exclusion/merge-setting edits —
-the put itself is milliseconds; the cost is the PNG mask encode), so
-reopening from *Recently opened* restores it. The loaded folder and burst
+files automatically); settings, checked frames, reference, warps,
+refinements, robustness paint and selections are restored and the burst
+re-aligned (v1 state files without the newer sections still load). The
+same state is also autosaved per burst to IndexedDB (immediately on
+mesh/exclusion/subject/robustness/refinement/merge-setting edits — the put
+itself is milliseconds; the cost is the PNG mask encode), so reopening
+from *Recently opened* restores it. The bottom bar's **Undo**/**Redo**
+buttons (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z) step through the same document
+model — frame inclusion, subject/refine-area selections, mesh warps and
+pins, robustness paint and refinement runs — with the Refinement panel's
+own Undo/Before|After remaining refinement-specific. The loaded folder and burst
 are mirrored in the URL fragment (`#dir=…`, `#burst=<stateKey>`) via
 `History.pushState`: Back from a burst returns to its folder's burst
 list, and reloading with a burst open reopens it (silently via the

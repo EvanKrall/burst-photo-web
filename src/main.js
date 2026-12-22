@@ -2275,7 +2275,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     if (state) {
       try {
         await inspector.applyStateJson(state);
-        log(`Load state: restored ${state.meshWarps?.length ?? 0} mesh warp(s) and the checked-frame selection.`);
+        log(`Load state: restored the saved state (${state.meshWarps?.length ?? 0} mesh warp(s), checked frames, refinements, robustness paint and selections).`);
       } catch (err) {
         console.warn('applying saved state failed', err);
         log(`Load state: could not fully restore the saved state (${err.message}).`);

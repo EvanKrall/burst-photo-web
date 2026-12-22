@@ -163,6 +163,45 @@ check('downsampleRGBA: upsampling is nearest-neighbor',
     row0[3] === 0 && row0[4] === 255
     && rowS[2] === 0 && rowS[3] > 0 && rowS[3] < 255 && rowS[4] === 255,
     `still=[${row0}] shifted=[${rowS}]`);
+
+  // Discontinuous grid (motion tear): left nodes shift 0, right nodes
+  // −12 sensor px, so the interpolated mapping folds inside the transition
+  // strip. High-gradient output pixels supersample sub-positions at their
+  // own shifts and average — both sides of the source step contribute
+  // (intermediate values in the fold strip) instead of a center sample
+  // flipping/duplicating the edge into a hard bright/dark seam. A smooth
+  // grid keeps the single-sample path (no intermediates).
+  {
+    const DW = 48, DH = 16;
+    const dsrc = new Uint8ClampedArray(DW * DH * 4);
+    for (let y = 0; y < DH; y++) {
+      for (let x = 0; x < DW; x++) {
+        const o = 4 * (y * DW + x);
+        const v = x < 14 ? 0 : 255;
+        dsrc[o] = dsrc[o + 1] = dsrc[o + 2] = v; dsrc[o + 3] = 255;
+      }
+    }
+    const dgeom = { gridW: 6, gridH: 3, tileSize: 8, downscale: 2, padX: 0, padY: 0 };
+    const tearGrid = (right) => {
+      const g = new Float32Array(6 * 3 * 2);
+      for (let ty = 0; ty < 3; ty++) for (let tx = 0; tx < 6; tx++) {
+        const i = (ty * 6 + tx) * 2;
+        g[i] = tx < 2 ? 0 : right; g[i + 1] = 0;
+      }
+      return g;
+    };
+    const drow = (g) => {
+      const bmp = warpRgbaWindow(dsrc, DW, DH, g, dgeom, 24, 8);
+      return [...Array(24)].map((_, x) => bmp.rgba[4 * (4 * 24 + x)]);
+    };
+    const fold = drow(tearGrid(-6)); // −12 sensor px step: mapping folds
+    const smooth = drow(tearGrid(0.5)); // +1 sensor px step: gentle gradient
+    const intermediates = (row) => row.filter((v) => v > 0 && v < 255).length;
+    check('warpRgbaWindow: fold strip supersamples and blends both sides (no hard seam)',
+      intermediates(fold) >= 2 && fold[10] > 0 && fold[10] < 255 && fold[11] > 0 && fold[11] < 255
+      && intermediates(smooth) === 0,
+      `fold=[${fold}] smoothIntermediates=${intermediates(smooth)}`);
+  }
 }
 
 // medoidShift: exact on small sets (aggregation + first-wins ties), sampled

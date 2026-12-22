@@ -1760,7 +1760,18 @@ export class InspectionSession {
   setDisplayPlan(plan) {
     const align = plan?.align ?? null;
     const changed = (this.displayPlan?.align ?? null) !== align;
+    // A merge-operator switch with the same aligner (e.g. spatial ⇄ SR on
+    // the pyramid aligner) changes which renderer the Warped view uses
+    // (mosaic warp vs subpixel gather warp) under the same cache keys —
+    // drop the warped photo caches so no stale-path bitmap survives.
+    const mergeChanged = (this.displayPlan?.merge ?? null) !== (plan?.merge ?? null);
     this.displayPlan = plan ?? null;
+    if (mergeChanged) {
+      this._rgbCache?.clear();
+      for (const key of [...(this._developCache?.keys() ?? [])]) {
+        if (key === 'w' || key.startsWith('w:')) this._developCache.delete(key);
+      }
+    }
     if (changed) {
       this._invalidateDisplayGrids();
       this._meshOrigAlignVersion++;
@@ -2483,7 +2494,8 @@ export class InspectionSession {
   }
 
   /**
-   * Subpixel Warped view bitmap: warp the DEVELOPED (unwarped) frame by the
+   * Subpixel Warped view bitmap (gather merges — SR / LK-Reloaded):
+   * warp the DEVELOPED (unwarped) frame by the
    * float display grid directly at output resolution (warpRgbaWindow), so
    * fractional shifts render fractionally at every zoom — smooth at fit
    * zoom, block-accurate when magnified — instead of the integer mosaic
@@ -2524,9 +2536,20 @@ export class InspectionSession {
   async developedPhotoView(mode, idx, outW, outH, subject, crop = null) {
     try {
       if (mode === 'warped') {
-        const sub = await this._subpixelWarpedBitmap(idx, outW, outH, crop)
-          .catch((err) => { console.warn('subpixel warped view failed; using mosaic warp', err); return null; });
-        if (sub) return sub;
+        // The Warped view shows the selected merge operator's actual input:
+        // mosaic operators (spatial/frequency/weighted-average) consume the
+        // warp_bayer/warp_xtrans-warped CFA plane, so show exactly that
+        // (developed below via photoSource); gather operators (SR, LK-
+        // Reloaded) consume per-output-pixel projected samples of the raw
+        // frames, shown by the subpixel warp (supersampled where the flow
+        // gradient folds/tears, so contributing regions blend).
+        const mergeOp = this.displayPlan?.merge;
+        const gatherMerge = mergeOp === 'sr-gather' || mergeOp === 'lkr-hqs';
+        if (gatherMerge) {
+          const sub = await this._subpixelWarpedBitmap(idx, outW, outH, crop)
+            .catch((err) => { console.warn('subpixel warped view failed; using mosaic warp', err); return null; });
+          if (sub) return sub;
+        }
       }
       // develop source (cached, full resolution); the expensive part stays identical for
       // full-frame and crop renders

@@ -345,6 +345,13 @@ export function downsampleRGBAWindow(rgba, width, height, x0, y0, x1, y1, outW, 
  *    pixel blocks stay sharp but land at their true fractional position
  *    (quantized only to output px — e.g. at 8× zoom a 0.25px shift moves
  *    blocks by exactly 2 output px).
+ * Where the shift gradient is large (a motion discontinuity: the mapping
+ * folds or tears inside the output pixel), the pixel is supersampled —
+ * sub-positions each sample at their own shift and average, so multiple
+ * contributing input regions blend (as in the SR gather) instead of the
+ * center sample duplicating/skipping source edge pixels into bright/dark
+ * seams. Smooth areas (incl. mesh-warp gradients) keep the single-sample
+ * path bit-identical.
  * At integer shifts this reproduces downsampleRGBAWindow's exact cell
  * partition. `grid` is float (or int) l0 texels [dx,dy,...]; `geom` is
  * {gridW, gridH, tileSize, downscale, padX, padY}. Alpha is forced opaque.
@@ -356,7 +363,7 @@ export function warpRgbaWindow(rgba, width, height, grid, geom, outW, outH, x0 =
   const fw = ww / outW, fh = wh / outH;
   const half = tileSize / 2;
   const shiftAt = (cx, cy) => { // cx, cy: source pixel-center coords
-    if (!grid || !gw || !gh) return [0, 0];
+    if (!grid || !gw || !gh) return [0, 0, 0];
     const gx = Math.min(Math.max(((cx + padX) / downscale) / half - 1, 0), gw - 1);
     const gy = Math.min(Math.max(((cy + padY) / downscale) / half - 1, 0), gh - 1);
     const ix = Math.floor(gx), iy = Math.floor(gy);
@@ -365,9 +372,17 @@ export function warpRgbaWindow(rgba, width, height, grid, geom, outW, outH, x0 =
     const at = (tx, ty) => { const i = (ty * gw + tx) * 2; return [grid[i] || 0, grid[i + 1] || 0]; };
     const [ax, ay] = at(ix, iy), [bx, by] = at(jx, iy);
     const [cx2, cy2] = at(ix, jy), [dx2, dy2] = at(jx, jy);
+    // Shift gradient (sensor px per sensor px): node pitch is `half` l0 px
+    // per node and the returned shift is l0 × downscale, so dShift/dc
+    // = (l0 derivative per node) / half. Folds/tears live where this
+    // approaches/exceeds 1 in magnitude.
+    const dGx = (bx - ax) * (1 - fy) + (dx2 - cx2) * fy;
+    const dGy = (cx2 - ax) * (1 - fx) + (dx2 - bx) * fx;
+    const grad = Math.max(Math.abs(dGx.x), Math.abs(dGx.y), Math.abs(dGy.x), Math.abs(dGy.y)) / half;
     return [
       ((ax * (1 - fx) + bx * fx) * (1 - fy) + (cx2 * (1 - fx) + dx2 * fx) * fy) * downscale,
       ((ay * (1 - fx) + by * fx) * (1 - fy) + (cy2 * (1 - fx) + dy2 * fx) * fy) * downscale,
+      grad,
     ];
   };
   // Separable sample weights along one axis: footprint [c−f/2, c+f/2] in
@@ -386,27 +401,50 @@ export function warpRgbaWindow(rgba, width, height, grid, geom, outW, outH, x0 =
     }
     return [start, ws];
   };
+  // One area/nearest sample of the source at index-coord center (qx, qy)
+  // with the given footprint (source px). Returns [r, g, b] or null when
+  // the footprint falls entirely outside the frame.
+  const sampleAt = (qx, qy, sfx, sfy) => {
+    const [xStart, xw] = axisWeights(qx, sfx, width);
+    const [yStart, yw] = axisWeights(qy, sfy, height);
+    let r = 0, g = 0, b = 0, tot = 0;
+    for (let j = 0; j < yw.length; j++) {
+      const wy = yw[j];
+      if (!wy) continue;
+      let i = 4 * ((yStart + j) * width + xStart);
+      for (let k = 0; k < xw.length; k++, i += 4) {
+        const w = wy * xw[k];
+        if (!w) continue;
+        r += w * rgba[i]; g += w * rgba[i + 1]; b += w * rgba[i + 2]; tot += w;
+      }
+    }
+    return tot > 0 ? [r / tot, g / tot, b / tot] : null;
+  };
   for (let oy = 0; oy < outH; oy++) {
     const cyIdx = y0 + (oy + 0.5) * fh; // window-relative index coord; +y0 below via center
     for (let ox = 0; ox < outW; ox++) {
       const cxIdx = x0 + (ox + 0.5) * fw;
-      const [sdx, sdy] = shiftAt(cxIdx - 0.5, cyIdx - 0.5);
-      const qx = cxIdx + sdx, qy = cyIdx + sdy;
-      const [xStart, xw] = axisWeights(qx, fw, width);
-      const [yStart, yw] = axisWeights(qy, fh, height);
-      let r = 0, g = 0, b = 0, tot = 0;
-      for (let j = 0; j < yw.length; j++) {
-        const wy = yw[j];
-        if (!wy) continue;
-        let i = 4 * ((yStart + j) * width + xStart);
-        for (let k = 0; k < xw.length; k++, i += 4) {
-          const w = wy * xw[k];
-          if (!w) continue;
-          r += w * rgba[i]; g += w * rgba[i + 1]; b += w * rgba[i + 2]; tot += w;
+      const [sdx, sdy, grad] = shiftAt(cxIdx - 0.5, cyIdx - 0.5);
+      let rgb = sampleAt(cxIdx + sdx, cyIdx + sdy, fw, fh);
+      if (grad > 0.35) {
+        // High-gradient pixel: supersample sub-positions across the output
+        // footprint, each at its own shift (3×3, or 5×5 near folds), and
+        // average — the warped footprint's true contributors, blended.
+        const ns = grad > 1.25 ? 5 : 3;
+        let r = 0, g = 0, b = 0, n = 0;
+        for (let sy = 0; sy < ns; sy++) {
+          const subCy = cyIdx + ((sy + 0.5) / ns - 0.5) * fh;
+          for (let sx = 0; sx < ns; sx++) {
+            const subCx = cxIdx + ((sx + 0.5) / ns - 0.5) * fw;
+            const [ssdx, ssdy] = shiftAt(subCx - 0.5, subCy - 0.5);
+            const c = sampleAt(subCx + ssdx, subCy + ssdy, fw / ns, fh / ns);
+            if (c) { r += c[0]; g += c[1]; b += c[2]; n++; }
+          }
         }
+        if (n > 0) rgb = [r / n, g / n, b / n];
       }
       const o = 4 * (oy * outW + ox);
-      if (tot > 0) { out[o] = r / tot; out[o + 1] = g / tot; out[o + 2] = b / tot; }
+      if (rgb) { out[o] = rgb[0]; out[o + 1] = rgb[1]; out[o + 2] = rgb[2]; }
       out[o + 3] = 255;
     }
   }

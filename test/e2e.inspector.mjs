@@ -1609,6 +1609,54 @@ try {
   check('cursor badge: Alt shows a red − badge southeast of the cursor',
     badgeSub.mod === 'subtract' && badgeSub.r > badgeSub.g && badgeSub.a > 200, JSON.stringify(badgeSub));
   await page.keyboard.up('Alt');
+
+  // brush-size slider drag: the circular cursor stays visible (resizing
+  // live) at the last over-image position while the pointer is on the slider
+  await page.mouse.move(cx + 40, cy + 30);
+  await settle();
+  const sliderBox = await page.$eval('#inspBrushSize', (el) => {
+    const r = el.getBoundingClientRect();
+    return { x: r.x, y: r.y, w: r.width, h: r.height, value: el.value };
+  });
+  await page.mouse.move(sliderBox.x + sliderBox.w / 2, sliderBox.y + sliderBox.h / 2);
+  await page.mouse.down();
+  await page.mouse.move(sliderBox.x + sliderBox.w * 0.75, sliderBox.y + sliderBox.h / 2, { steps: 5 });
+  await settle();
+  const sampleCircle = () => page.evaluate(() => {
+    const insp = window.__inspector;
+    const ov = document.getElementById('inspOverlay');
+    const ctx = ov.getContext('2d');
+    const wrap = insp.el.imageWrap;
+    const full = insp.fittedRect();
+    const rect = { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
+    const pos = insp._lastCursor;
+    const rCss = (insp.state.brush.size * rect.w) / 2;
+    const cxp = rect.x + pos.u * rect.w, cyp = rect.y + pos.v * rect.h;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let whitePts = 0;
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2;
+      const px = Math.round((cxp + Math.cos(a) * rCss) * dpr);
+      const py = Math.round((cyp + Math.sin(a) * rCss) * dpr);
+      if (px < 0 || py < 0 || px >= ov.width || py >= ov.height) continue;
+      const d = ctx.getImageData(px, py, 1, 1).data;
+      if (d[3] > 150 && d[0] > 180 && d[1] > 180 && d[2] > 180) whitePts++;
+    }
+    return { sliding: insp._brushSliding, cursorNull: !insp._cursor, whitePts, size: insp.state.brush.size };
+  });
+  const duringSlide = await sampleCircle();
+  check('brush circle shows at last cursor position while the size slider is dragged',
+    duringSlide.sliding && duringSlide.cursorNull && duringSlide.whitePts >= 3, JSON.stringify(duringSlide));
+  await page.mouse.up();
+  await settle();
+  const afterSlide = await sampleCircle();
+  check('brush circle hides again when the size slider is released',
+    !afterSlide.sliding && afterSlide.whitePts < duringSlide.whitePts, JSON.stringify({ duringSlide, afterSlide }));
+  // restore the pre-drag brush size for the tests below
+  await page.evaluate((v) => {
+    const el = document.getElementById('inspBrushSize');
+    el.value = v; el.dispatchEvent(new Event('input', { bubbles: true }));
+  }, sliderBox.value);
   await page.click('#inspToolBox'); // restore the default tool for the drag tests below
 
   // gesture preview at CROPPED zoom: the crop canvas alone would reveal black

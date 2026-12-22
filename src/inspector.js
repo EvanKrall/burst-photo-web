@@ -484,6 +484,10 @@ export class InspectorUI {
     this._semanticEdgeCache = null; // {key, data|null} on-demand semantic edge map (session map preferred)
     this._semanticEdgeLoad = null; // {key, promise} in-flight semantic edge computation
     this._cursor = null; // last pointer position over the image {u,v} fractions (brush cursor)
+    this._lastCursor = null; // last over-image position, kept after pointerleave: the brush circle is drawn here while a brush slider is dragged
+    this._brushSliding = false; // brush-size/hardness slider being dragged (or keyboard-adjusted): show the circle at _lastCursor
+    this._brushPointerDown = false; // pointer currently down on a brush slider (suppresses the keyboard idle-hide timer)
+    this._brushSlideTimer = null;
     this._cursorMod = null; // selection modifier at the cursor: 'add' (Shift) | 'subtract' (Alt) | null
     this._robustAlt = false; // Alt currently held: inverts the robustness include/exclude target (see _robustCtl)
     this._brushStroke = null; // in-progress paint/erase stroke {erase, alpha, mw, mh, seg, points, lastU, lastV}
@@ -1080,11 +1084,44 @@ export class InspectorUI {
       b.addEventListener('click', () => this.setSubjectTool(b.dataset.tool), { signal });
     });
     // brush size sliders (one per panel, all linked to state.brush.size,
-    // persisted; cursor redraws live) + robustness hardness
-    const brushInput = (elm, apply) => elm?.addEventListener('input', () => {
-      apply(Number(elm.value));
-      this._brushChanged();
-    }, { signal });
+    // persisted; cursor redraws live) + robustness hardness. While a slider
+    // is being dragged the pointer is over the panel, not the image, so
+    // _cursor is null (pointerleave cleared it) — _brushSliding keeps the
+    // brush circle drawn at the last over-image position (_lastCursor) so
+    // the new size is visible live; released on pointerup, or after a short
+    // idle delay for keyboard/programmatic input.
+    const brushSlideEnd = () => {
+      this._brushPointerDown = false;
+      if (this._brushSlideTimer) { clearTimeout(this._brushSlideTimer); this._brushSlideTimer = null; }
+      if (!this._brushSliding) return;
+      this._brushSliding = false;
+      this.drawOverlay();
+    };
+    window.addEventListener('pointerup', brushSlideEnd, { signal });
+    window.addEventListener('pointercancel', brushSlideEnd, { signal });
+    window.addEventListener('blur', brushSlideEnd, { signal });
+    const brushInput = (elm, apply) => {
+      if (!elm) return;
+      elm.addEventListener('pointerdown', () => {
+        this._brushPointerDown = true;
+        this._brushSliding = true;
+        if (this._brushSlideTimer) { clearTimeout(this._brushSlideTimer); this._brushSlideTimer = null; }
+        this.drawOverlay();
+      }, { signal });
+      elm.addEventListener('input', () => {
+        apply(Number(elm.value));
+        this._brushSliding = true;
+        this._brushChanged();
+        if (!this._brushPointerDown) {
+          if (this._brushSlideTimer) clearTimeout(this._brushSlideTimer);
+          this._brushSlideTimer = setTimeout(() => {
+            this._brushSlideTimer = null;
+            this._brushSliding = false;
+            if (!this.aborted) this.drawOverlay();
+          }, 1200);
+        }
+      }, { signal });
+    };
     brushInput(el.brushSize, (v) => { this.state.brush.size = v / 100; });
     brushInput(el.refineBrushSize, (v) => { this.state.brush.size = v / 100; });
     brushInput(el.robustBrushSize, (v) => { this.state.brush.size = v / 100; });
@@ -1345,6 +1382,7 @@ export class InspectorUI {
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
       this._cursor = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? { u, v } : null;
+      if (this._cursor) this._lastCursor = { ...this._cursor }; // survives pointerleave (brush-slider preview)
       this._updateShiftBadge();
       this._ctrlStroke = (e.ctrlKey && this._cursor) ? { ...this._ctrlStroke } : null; // live Ctrl line-preview flag (endpoints from the hover anchor)
       this._cursorMod = e.altKey ? 'subtract' : e.shiftKey ? 'add' : null;
@@ -2172,6 +2210,7 @@ export class InspectorUI {
     if (this._maskCrawlRaf != null) { cancelAnimationFrame(this._maskCrawlRaf); this._maskCrawlRaf = null; }
     if (this._meshTimer) { clearTimeout(this._meshTimer); this._meshTimer = null; }
     if (this._meshParamTimer) { clearTimeout(this._meshParamTimer); this._meshParamTimer = null; }
+    if (this._brushSlideTimer) { clearTimeout(this._brushSlideTimer); this._brushSlideTimer = null; }
     this._relaxPool?.dispose(); this._relaxPool = null; // worker pool ends with the view
     this.aborted = true;
   }
@@ -6002,9 +6041,10 @@ export class InspectorUI {
         ctx.stroke();
         ctx.setLineDash([]);
       }
-      if (this._cursor && !liveRect) {
-        const cx = rect.x + this._cursor.u * rect.w;
-        const cy = rect.y + this._cursor.v * rect.h;
+      const brushPos = this._cursor ?? (this._brushSliding ? this._lastCursor : null);
+      if (brushPos && !liveRect) {
+        const cx = rect.x + brushPos.u * rect.w;
+        const cy = rect.y + brushPos.v * rect.h;
         const circle = (r) => { ctx.beginPath(); ctx.arc(cx, cy, Math.max(0.5, r), 0, 2 * Math.PI); ctx.stroke(); };
         ctx.lineWidth = 2.5;
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
@@ -6037,9 +6077,10 @@ export class InspectorUI {
         ctx.strokeStyle = st.target ? 'rgba(255, 255, 255, 0.45)' : 'rgba(0, 0, 0, 0.5)';
         ctx.stroke();
       }
-      if (this._cursor && !liveRect) {
-        const cx = rect.x + this._cursor.u * rect.w;
-        const cy = rect.y + this._cursor.v * rect.h;
+      const brushPos = this._cursor ?? (this._brushSliding ? this._lastCursor : null);
+      if (brushPos && !liveRect) {
+        const cx = rect.x + brushPos.u * rect.w;
+        const cy = rect.y + brushPos.v * rect.h;
         const circle = (r) => { ctx.beginPath(); ctx.arc(cx, cy, Math.max(0.5, r), 0, 2 * Math.PI); ctx.stroke(); };
         ctx.lineWidth = 2.5;
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';

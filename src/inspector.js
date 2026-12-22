@@ -204,6 +204,7 @@ export class InspectorUI {
       overlay: $('inspOverlay'),
       overlayClip: $('inspOverlayClip'),
       zoomBadge: $('inspZoomBadge'),
+      shiftBadge: $('inspShiftBadge'),
       spinner: $('inspSpinner'),
       mergeText: $('inspMergeText'),
       makeRef: $('inspMakeRef'),
@@ -1340,6 +1341,7 @@ export class InspectorUI {
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
       this._cursor = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? { u, v } : null;
+      this._updateShiftBadge();
       this._ctrlStroke = (e.ctrlKey && this._cursor) ? { ...this._ctrlStroke } : null; // live Ctrl line-preview flag (endpoints from the hover anchor)
       this._cursorMod = e.altKey ? 'subtract' : e.shiftKey ? 'add' : null;
       this._robustAlt = e.altKey; // Alt inverts the robustness target (see _robustCtl)
@@ -1462,6 +1464,7 @@ export class InspectorUI {
     }, { signal });
     overlay.addEventListener('pointerleave', () => {
       this._cursor = null;
+      this._updateShiftBadge();
       this._cursorMod = null;
       if (this._meshHoverPin.index >= 0) { this._meshHoverPin = { idx: -1, index: -1 }; this.drawOverlay(); }
       if (this._segPreviewActive() || this.state.subjectTool === 'slimsam' || this.state.meshTool === 'slimsam') { this._clearSegPreview(); this.drawOverlay(); }
@@ -1612,6 +1615,7 @@ export class InspectorUI {
       this._endBrushStroke(false); // discard the in-progress stroke
       this._lassoPoints = null;
       this._cursor = null;
+      this._updateShiftBadge();
       this.drawOverlay();
     }, { signal });
 
@@ -2257,6 +2261,7 @@ export class InspectorUI {
     if (!known.includes(mode) || mode === this.state.mode) return;
     this.state.mode = mode;
     this.refreshToolbar();
+    this._updateShiftBadge();
     this.scheduleRender();
     // keep the active tab in view when the tab strip scrolls (narrow screens)
     this.el.modes.querySelector('button.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -5429,6 +5434,11 @@ export class InspectorUI {
     if (this.el.zoomBadge.style.right !== badgeRight) this.el.zoomBadge.style.right = badgeRight;
     const badgeBottom = `${wrap.offsetHeight - wrap.clientHeight + 10}px`;
     if (this.el.zoomBadge.style.bottom !== badgeBottom) this.el.zoomBadge.style.bottom = badgeBottom;
+    if (this.el.shiftBadge) {
+      const badgeLeft = `${wrap.offsetLeft + 10}px`;
+      if (this.el.shiftBadge.style.left !== badgeLeft) this.el.shiftBadge.style.left = badgeLeft;
+      if (this.el.shiftBadge.style.bottom !== badgeBottom) this.el.shiftBadge.style.bottom = badgeBottom;
+    }
     // No checkerboard sync here: the pattern is the holder's
     // background-attachment:fixed background (see index.html) — the browser
     // keeps its phase window-locked and clips it to the holder/scroller,
@@ -5647,6 +5657,7 @@ export class InspectorUI {
   }
 
   drawOverlay(liveRect = null, rectOverride = null) {
+    this._updateShiftBadge(); // frame/mode/subject changes route through here
     const wrap = this.el.imageWrap;
     this.positionOverlay();
     const overlay = this.el.overlay;
@@ -6077,6 +6088,41 @@ export class InspectorUI {
   updateZoomBadge(suffix = '  (double-click to reset)') {
     this.el.zoomBadge.hidden = false;
     this.el.zoomBadge.textContent = `${this.formatZoomPercent()}${suffix}`;
+  }
+
+  /** Alignment-tab cursor readout (bottom-left badge twin of the zoom
+   *  badge): the shift at the cursor in sensor px to 0.1, as displayed in
+   *  the Alignment view (subject-medoid-relative when a subject is set).
+   *  Fixed-width signed numbers + tabular mono so digits never jitter. */
+  _updateShiftBadge() {
+    const el = this.el.shiftBadge;
+    if (!el) return;
+    const hide = () => { el.hidden = true; };
+    if (this.aborted || this.state.mode !== 'alignment' || !this._cursor) return hide();
+    const idx = this.state.selectedIdx;
+    const f = this.session.frame(idx);
+    if (!f || f.isRef) return hide();
+    const tex = this.session.displayFloatTexelsCached?.(idx) ?? f.texels;
+    if (!tex) return hide();
+    let [dx, dy] = this.session._shiftAtTexels(tex, this._cursor.u, this._cursor.v);
+    const subj = this.currentSubject();
+    if (subj) {
+      const medTex = this.session.medoidReferenceTexelsCached?.(idx) ?? tex;
+      const key = `${idx}|${this._subjectVersion ?? 0}`;
+      if (this._shiftMedoidCache?.key !== key || this._shiftMedoidCache?.tex !== medTex) {
+        const [mx, my] = this.session.subjectMedoidShift(idx, subj, medTex);
+        const ds = this.session.tileInfo.downscale;
+        this._shiftMedoidCache = { key, tex: medTex, mx: mx * ds, my: my * ds };
+      }
+      dx -= this._shiftMedoidCache.mx;
+      dy -= this._shiftMedoidCache.my;
+    }
+    const fmt = (v) => {
+      const a = Math.abs(v) < 0.05 ? 0 : v;
+      return `${a < 0 ? '-' : '+'}${Math.abs(a).toFixed(1).padStart(5, '0')}`;
+    };
+    el.textContent = `dx ${fmt(dx)} dy ${fmt(dy)}`;
+    el.hidden = false;
   }
 
   currentRenderParams() {

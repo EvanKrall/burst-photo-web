@@ -1872,6 +1872,14 @@ export class InspectionSession {
     }
   }
 
+  /** Synchronous peek at the FLOAT display texels (cursor-shift readout):
+   *  the unrounded refined map once computed, else the session grid. */
+  displayFloatTexelsCached(idx) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) return f?.texels ?? null;
+    return this._displayFloatTexelsByIdx?.get(idx) ?? f.texels;
+  }
+
   /** Synchronous peek for thumbnails: rounded texels once computed, else seed. */
   displayTexelsCached(idx) {
     const f = this.frame(idx);

@@ -410,6 +410,14 @@
       position: absolute; right: 10px; bottom: 10px; font-size: 0.68rem; color: #fff;
       background: rgba(0, 0, 0, 0.55); border-radius: 4px; padding: 3px 6px; pointer-events: none;
     }
+    /* alignment cursor-shift readout (bottom-left twin of the zoom badge):
+       pre/tabular so the numbers never jitter side-to-side as they change */
+    #inspShiftBadge {
+      position: absolute; left: 10px; bottom: 10px; font-size: 0.68rem; color: #fff;
+      background: rgba(0, 0, 0, 0.55); border-radius: 4px; padding: 3px 6px; pointer-events: none;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-variant-numeric: tabular-nums; white-space: pre;
+    }
     #inspSpinner {
       position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
       color: #8a929c; font-size: 0.8rem; background: rgba(0,0,0,0.6); padding: 4px 10px;
@@ -1014,6 +1022,7 @@
           </div>
           <div id="inspOverlayClip"><canvas id="inspOverlay"></canvas></div>
           <div id="inspZoomBadge" hidden></div>
+          <div id="inspShiftBadge" hidden></div>
         </div>
         <div id="inspMergeBar">
           <button id="inspMeshSaveState" title="Download a JSON state file sufficient to recalculate this burst later: input filenames with which frames are checked, the reference frame, merge algorithm + settings, and every mesh warp (mask as an embedded PNG, feather/smoothness, pins with per-frame shifts). No pixel data. Refinement/robustness edits and the subject selection mask are NOT saved">Save state</button>

@@ -2669,6 +2669,35 @@ try {
       holderBgSize: holderStyle.backgroundSize,
     };
   });
+  // Alignment cursor-shift badge (bottom-left): visible only in Alignment
+  // with the cursor over the image; fixed-width signed 0.1px numbers whose
+  // box width never changes between positions.
+  const shiftBadgeAt = async (fx, fy) => {
+    const pt = await page.evaluate(([a, b]) => {
+      const insp = window.__inspector;
+      const box = insp.el.overlay.getBoundingClientRect();
+      const rect = insp.fittedRect();
+      return { x: box.x + rect.x + a * rect.w, y: box.y + rect.y + b * rect.h };
+    }, [fx, fy]);
+    await page.mouse.move(pt.x, pt.y);
+    await page.waitForFunction(() => !document.getElementById('inspShiftBadge')?.hidden, { timeout: 30000 });
+    return page.evaluate(() => {
+      const el = document.getElementById('inspShiftBadge');
+      return { text: el.textContent, w: el.offsetWidth, h: el.offsetHeight, left: el.getBoundingClientRect().left };
+    });
+  };
+  const badge1 = await shiftBadgeAt(0.5, 0.5);
+  const badge2 = await shiftBadgeAt(0.25, 0.3);
+  check('alignment shift badge: fixed-width 0.1px readout, stable box width',
+    /^dx [+-]\d{2,3}\.\d dy [+-]\d{2,3}\.\d$/.test(badge1.text)
+    && /^dx [+-]\d{2,3}\.\d dy [+-]\d{2,3}\.\d$/.test(badge2.text)
+    && badge1.w === badge2.w && badge1.h === badge2.h,
+    JSON.stringify({ badge1, badge2 }));
+  await page.evaluate(() => window.__inspector.setMode('warped'));
+  await page.waitForFunction(() => document.getElementById('inspShiftBadge')?.hidden, { timeout: 30000 });
+  check('alignment shift badge hidden outside the Alignment tab', true);
+  await page.evaluate(() => window.__inspector.setMode('alignment'));
+  await page.waitForFunction(() => window.__inspector._renderedMode === 'alignment' && !window.__inspector.renderBusy, { timeout: 60000 });
   check('alignment view opacity = effective robustness (include-painted center opaque, computed corner opaque); checkerboard is the holder background (fixed attachment, no separate layer)',
     checkerState.boardOn === true && checkerState.centerA === 255 && checkerState.cornerA === 255
     && checkerState.robustPanelOpen === false && checkerState.separateLayer === false

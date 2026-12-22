@@ -1194,10 +1194,44 @@ try {
     await el.uploadFile(...shuffled);
   }
   await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 120000 }).catch(() => null);
-  const recAfter = await page.evaluate(() => ({
-    refName: window.__inspector?.session?.frameList?.find((f) => f.isRef)?.name,
-    names: window.__inspector?.session?.frameList?.map((f) => f.name),
-  }));
+  const recAfter = await page.evaluate(async () => {
+    const insp = window.__inspector;
+    const stateKeys = await new Promise((res) => {
+      const r = indexedDB.open('bpw-state-load', 1);
+      r.onsuccess = () => {
+        const tx = r.result.transaction('kv', 'readonly');
+        const keys = tx.objectStore('kv').getAllKeys();
+        keys.onsuccess = () => res(keys.result.filter((k) => String(k).startsWith('burstState:')).length);
+        keys.onerror = () => res(-1);
+      };
+      r.onerror = () => res(-1);
+    });
+    const savedMerge = await new Promise((res) => {
+      const r = indexedDB.open('bpw-state-load', 1);
+      r.onsuccess = () => {
+        const tx = r.result.transaction('kv', 'readonly');
+        const keys = tx.objectStore('kv').getAllKeys();
+        keys.onsuccess = () => {
+          const k = keys.result.find((x) => String(x).startsWith('burstState:'));
+          if (!k) return res(null);
+          const g = r.result.transaction('kv', 'readonly').objectStore('kv').get(k);
+          g.onsuccess = () => res(g.result?.merge?.settings ?? null);
+          g.onerror = () => res(null);
+        };
+        keys.onerror = () => res(null);
+      };
+      r.onerror = () => res(null);
+    }).catch(() => null);
+    return {
+      refName: insp?.session?.frameList?.find((f) => f.isRef)?.name,
+      names: insp?.session?.frameList?.map((f) => f.name),
+      warps: insp?.meshWarps?.length ?? 0,
+      pins: insp?.meshWarps?.[0]?.points?.length ?? 0,
+      algo: document.getElementById('mergeAlgorithm')?.value,
+      stateKeys,
+      savedMerge,
+    };
+  });
   check('recently opened: burst listed with thumbnail and reopens by filename',
     recentsBefore.n >= 1 && recentsBefore.stored >= 1 && recentsBefore.thumbOk
     && recentsBefore.title === 'a_ref.dng - z_plain.dng'
@@ -1205,6 +1239,9 @@ try {
     && recAfter.names?.length === 3
     && recAfter.names?.includes('d_subject.dng'),
     JSON.stringify({ recentsBefore, recAfter }));
+  check('recently opened: restores the most recent autosaved state (warps + merge settings)',
+    recAfter.stateKeys >= 1 && recAfter.warps === 1 && recAfter.pins >= 1 && recAfter.algo === 'sr1',
+    JSON.stringify(recAfter));
 
   // Dropped folder: the Recently-opened entry must carry the real folder
   // name (the entry walk now tracks names + synthesizes relative paths),

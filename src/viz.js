@@ -803,6 +803,15 @@ export function grayBitmapFromValues(values, width, height, whitePoint) {
  * fully transparent. Border pixels replicate-clamp their neighborhood.
  * Returns {rgba, width, height}.
  */
+/** Stable storage key for a burst's autosaved state, from its ordered
+ *  input filenames (inspector autosave ↔ main.js recent-burst restore). */
+export function burstStateKey(names) {
+  const s = (names ?? []).join('\n');
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+  return `burstState:${h.toString(36)}:${names?.length ?? 0}`;
+}
+
 export function lumaEdgeBitmap(rgba, width, height) {
   const out = new Uint8ClampedArray(width * height * 4);
   if (width < 3 || height < 3) return { rgba: out, width, height };

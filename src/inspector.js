@@ -29,7 +29,7 @@
 // - Arrow keys scrub through frames IN LOCKSTEP with the preview: while a render is in flight,
 //   repeated steps coalesce into one pending move that is applied when the render finishes.
 
-import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap, lumaEdgeBitmap, referenceHfBitmap } from './viz.js';
+import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldScale, grayBitmapFromValues, roiIsDegenerate, normalizeRoi, downsampleRGBA, srDiagRGBBitmap, srFlowBitmap, lumaEdgeBitmap, referenceHfBitmap, burstStateKey } from './viz.js';
 import { developBayer } from './raw.js';
 import { prepareSegmentation, decodeSegmentation } from './segment.js';
 import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions, edgeMapData, relaxRegion } from './segment_prior.js';
@@ -498,6 +498,10 @@ export class InspectorUI {
     this.pendingRemerge = null; // refined sensor-px rect awaiting a Merged-tab region update
     this._meshDirtyRect = null; // union of mesh-edit changed-tile rects since the last final apply (live drag moves apply texels immediately, so the final apply's own diff is usually empty — the accumulated union is what the Merged region update needs)
     this._meshOptimizing = false; // LK pin optimization running (button disabled)
+    this._applyingState = false; // applyStateJson in flight (autosave suppressed)
+    this._stateAutosaveTimer = null;
+    this._stateSaving = false;
+    this._stateAutosavePending = false;
     const first = this.state.selectedIdx;
     this.state.selection = new Set([first]);
     this.state.lastClicked = first;
@@ -2311,6 +2315,7 @@ export class InspectorUI {
     this.applyAlgorithmModes();
     this.lastThumbKey = null;
     this.scheduleRender();
+    this._scheduleStateAutosave();
   }
 
   /** View modes currently offered: the merged result adds the last tab, and
@@ -2831,6 +2836,7 @@ export class InspectorUI {
         if (this.state.mode === 'merged') this.onRemerge(rect);
         else this.pendingRemerge = unionSensorRect(this.pendingRemerge, rect);
       }
+      this._scheduleStateAutosave(true);
     } else {
       this._meshScheduleRecalibrate(idxs);
     }
@@ -2947,6 +2953,69 @@ export class InspectorUI {
     };
   }
 
+  /** Debounced per-burst state autosave (IndexedDB, so a Recently-opened
+   *  burst click can restore the most recent state — settings, exclusions,
+   *  warps — without the user exporting a state file). Triggered from the
+   *  mesh final-apply, exclusion toggles and merge-context changes;
+   *  flushed on visibilitychange/pagehide. */
+  _scheduleStateAutosave(immediate = false) {
+    if (this.aborted || this._applyingState) return;
+    if (!this._stateFlushBound) {
+      this._stateFlushBound = true;
+      const flush = () => { void this._saveBurstState(); };
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') flush();
+      });
+      window.addEventListener('pagehide', flush);
+    }
+    if (this._stateAutosaveTimer) { clearTimeout(this._stateAutosaveTimer); this._stateAutosaveTimer = null; }
+    // Discrete edits (mesh final apply, exclusion toggle) save NOW: a
+    // navigation within the debounce window would otherwise lose them
+    // (the pagehide flush is only best-effort for an async IDB put).
+    // Merge-context churn stays debounced.
+    if (immediate) { void this._saveBurstState(); return; }
+    this._stateAutosaveTimer = setTimeout(() => {
+      this._stateAutosaveTimer = null;
+      void this._saveBurstState();
+    }, 150);
+  }
+
+  _burstStateDb() {
+    this._burstStateDbP ??= new Promise((res, rej) => {
+      const r = indexedDB.open('bpw-state-load', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    return this._burstStateDbP;
+  }
+
+  async _saveBurstState() {
+    if (this.aborted || this._applyingState) return;
+    if (this._stateSaving) { this._stateAutosavePending = true; return; }
+    this._stateSaving = true;
+    try {
+      const names = [...this.session.frameList].sort((a, b) => a.idx - b.idx)
+        .map((f) => f.name).filter(Boolean);
+      if (names.length >= 2) {
+        const obj = this.buildStateJson();
+        const db = await this._burstStateDb();
+        await new Promise((res, rej) => {
+          const tx = db.transaction('kv', 'readwrite');
+          tx.objectStore('kv').put(obj, burstStateKey(names));
+          tx.oncomplete = () => res();
+          tx.onerror = () => rej(tx.error);
+        });
+      }
+    } catch { /* autosave is best-effort */ } finally {
+      this._stateSaving = false;
+      if (this._stateAutosavePending) {
+        this._stateAutosavePending = false;
+        this._scheduleStateAutosave();
+      }
+    }
+  }
+
   /** Download buildStateJson() as a .json file; returns the object. */
   saveStateJson() {
     const obj = this.buildStateJson();
@@ -3010,6 +3079,11 @@ export class InspectorUI {
    */
   async applyStateJson(obj) {
     if (!obj || this.aborted) return;
+    this._applyingState = true;
+    try { await this._applyStateJsonInner(obj); } finally { this._applyingState = false; }
+  }
+
+  async _applyStateJsonInner(obj) {
     if (Array.isArray(obj.inputs)) {
       this.state.excluded = new Set(obj.inputs.filter((i) => !i.included).map((i) => i.index));
       this.buildFrameList();
@@ -4791,6 +4865,7 @@ export class InspectorUI {
       this.state.excluded.delete(idx);
     }
     this.refreshIncluded();
+    this._scheduleStateAutosave(true);
   }
 
   requestSelectionMove(delta) {

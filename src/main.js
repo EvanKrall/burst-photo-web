@@ -14,7 +14,7 @@ import { detectBurstRuns, runAlignmentStats, detectionFrameFromRgba, detectionFr
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
 import { decodeRaw, disposeFlashrawWorkers, cropBayerFrame, developBayer, decodePreviewRgba } from './raw.js';
-import { downsampleRGBA } from './viz.js';
+import { downsampleRGBA, burstStateKey } from './viz.js';
 import { segmentSubject } from './segment.js';
 import { edgeMapForFrame } from './edge_prior.js';
 import { slimSamEmbeddingFieldForFrame } from './slimsam_align.js';
@@ -1418,7 +1418,7 @@ function recordRecentBurst(fileList, { folderName = null } = {}) {
   const id = existing?.id ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   upsertRecent({
     id, key, kind: 'burst', title: recentBurstTitle(names), names, folderName,
-    count: names.length, ts: Date.now(),
+    count: names.length, ts: Date.now(), stateKey: burstStateKey(names),
   });
   void storeRecentThumb(id, fileList[Math.floor(fileList.length / 2)]);
 }
@@ -1474,6 +1474,23 @@ async function reopenRecent(entry) {
     }
     const names = entry.names ?? [];
     if (!names.length) return;
+    // Most-recent autosaved state for this burst (inspector autosaves to
+    // IndexedDB on edits): restores merge settings, checked frames,
+    // reference and mesh warps via the normal state-apply hook. Files are
+    // ordered by the saved inputs so reference/per-frame indices line up.
+    const savedState = entry.stateKey
+      ? await idbGet(entry.stateKey).catch(() => null)
+      : null;
+    const orderNames = savedState?.inputs?.length
+      ? [...savedState.inputs].sort((a, b) => a.index - b.index).map((i) => i.name)
+      : names;
+    const loadReopened = async (files) => {
+      if (savedState) {
+        applyStateMergeSettings(savedState.merge?.settings);
+        log('Recently opened: restoring the most recent saved state for this burst.');
+      }
+      await loadFiles(files, { toInspector: true, state: savedState ?? undefined });
+    };
     // Remembered folders first (state-load frames dir + folder recents).
     const dirCandidates = [];
     const fd = await loadFramesDirHandle();
@@ -1484,8 +1501,8 @@ async function reopenRecent(entry) {
     }
     for (const dir of dirCandidates) {
       if (!(await ensureFramesDirPermission(dir))) continue;
-      const files = await scanDirForFiles(dir, names);
-      if (files) { await loadFiles(files, { toInspector: true }); return; }
+      const files = await scanDirForFiles(dir, orderNames);
+      if (files) { await loadReopened(files); return; }
     }
     // Directory picker (Chromium): scan, and remember for next time.
     if (window.showDirectoryPicker) {
@@ -1497,21 +1514,21 @@ async function reopenRecent(entry) {
       if (!dir) return;
       framesDirHandle = dir;
       try { await idbSet('framesDir', dir); } catch { /* memory-only */ }
-      const files = await scanDirForFiles(dir, names);
-      if (files) { await loadFiles(files, { toInspector: true }); return; }
+      const files = await scanDirForFiles(dir, orderNames);
+      if (files) { await loadReopened(files); return; }
       log('That folder is missing some of the burst’s files — pick the files directly.');
     }
     // File picker (FS Access where available, else the hidden input).
     const picked = await pickFilesFS({ multiple: true, startIn: fd ?? undefined });
     if (picked?.cancelled) return;
-    if (picked) { await loadFilesIfNamesMatch(picked.files, names); return; }
-    recentFramesResolve = (files) => { void loadFilesIfNamesMatch(files, names); };
+    if (picked) { await loadFilesIfNamesMatch(picked.files, orderNames, loadReopened); return; }
+    recentFramesResolve = (files) => { void loadFilesIfNamesMatch(files, orderNames, loadReopened); };
     document.getElementById('recentFramesInput')?.click();
   } catch (err) {
     console.warn('reopening recent failed', err);
   }
 }
-async function loadFilesIfNamesMatch(files, names) {
+async function loadFilesIfNamesMatch(files, names, loadReopened = null) {
   const byName = new Map(files.map((f) => [f.name, f]));
   const missing = names.filter((n) => !byName.has(n));
   if (missing.length) {
@@ -1520,7 +1537,9 @@ async function loadFilesIfNamesMatch(files, names) {
     setIntroStatus(msg);
     return;
   }
-  await loadFiles(names.map((n) => byName.get(n)), { toInspector: true });
+  const ordered = names.map((n) => byName.get(n));
+  if (loadReopened) await loadReopened(ordered);
+  else await loadFiles(ordered, { toInspector: true });
 }
 async function renderRecents() {
   const section = document.getElementById('recents');
@@ -1570,6 +1589,7 @@ document.getElementById('recentsClear')?.addEventListener('click', () => {
   for (const e of loadRecents()) {
     void idbSet(`thumb:${e.id}`, null).catch(() => {});
     void idbSet(`folderHandle:${e.id}`, null).catch(() => {});
+    if (e.stateKey) void idbSet(e.stateKey, null).catch(() => {});
   }
   saveRecents([]);
   void renderRecents();

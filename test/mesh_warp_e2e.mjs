@@ -1206,6 +1206,48 @@ try {
     && recAfter.names?.includes('d_subject.dng'),
     JSON.stringify({ recentsBefore, recAfter }));
 
+  // Dropped folder: the Recently-opened entry must carry the real folder
+  // name (the entry walk now tracks names + synthesizes relative paths),
+  // not the generic 'Folder' fallback.
+  await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
+  await page.evaluate((list) => {
+    const fileEntries = list.map(({ name, b64 }) => {
+      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      return {
+        isFile: true, isDirectory: false, name,
+        file: (cb) => cb(new File([bytes], name)),
+      };
+    });
+    let served = false;
+    const dirEntry = {
+      isDirectory: true, isFile: false, name: 'MyFolder',
+      createReader: () => ({
+        readEntries: (cb) => {
+          if (!served) { served = true; cb(fileEntries); } else cb([]);
+        },
+      }),
+    };
+    const dt = new DataTransfer();
+    dt.items.add(new File(['x'], 'dummy.dng'));
+    DataTransferItem.prototype.webkitGetAsEntry = () => dirEntry;
+    document.getElementById('stage').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  }, Object.entries(files).map(([name, b64]) => ({ name, b64 })));
+  await page.waitForFunction(
+    () => JSON.parse(localStorage.getItem('bpw.recents.v1') ?? '[]').some((e) => e.kind === 'folder' && e.title === 'MyFolder'),
+    { timeout: 30000 }).catch(() => null);
+  const folderRecent = await page.evaluate(() => {
+    const list = JSON.parse(localStorage.getItem('bpw.recents.v1') ?? '[]');
+    return {
+      entry: list.find((e) => e.kind === 'folder'),
+      all: list,
+      logTail: (document.getElementById('log')?.textContent ?? '').slice(-400),
+      runsHidden: document.getElementById('runsPane')?.hidden,
+    };
+  });
+  check('folder drop records its real name in Recently opened',
+    folderRecent.entry?.title === 'MyFolder' && folderRecent.entry?.count === 3,
+    JSON.stringify(folderRecent.entry));
+
   check('no page errors during mesh warp e2e', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | '));
 } catch (err) {
   console.log('FAIL  mesh warp e2e crashed —', String(err?.stack || err).slice(0, 1200));

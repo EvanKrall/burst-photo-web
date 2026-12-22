@@ -513,8 +513,8 @@ stage.addEventListener('dragleave', (e) => { if (!stage.contains(e.relatedTarget
 stage.addEventListener('drop', (e) => {
   e.preventDefault();
   stage.classList.remove('dropping');
-  collectDroppedFiles(e.dataTransfer).then(({ files, folder }) => {
-    if (files.length) loadFiles(files, { folder });
+  collectDroppedFiles(e.dataTransfer).then(({ files, folder, folderName }) => {
+    if (files.length) loadFiles(files, { folder, folderName: folderName ?? null });
   });
 });
 fileInput.addEventListener('change', () => loadFiles(fileInput.files));
@@ -748,21 +748,29 @@ async function collectDroppedFiles(dt) {
   if (!entries.length) return { files: [...(dt?.files ?? [])], folder: false };
   const files = [];
   let folder = false;
-  const walk = async (entry) => {
+  let folderName = null;
+  // Files from entry.file() carry no webkitRelativePath (only picker/drop
+  // FileLists synthesize it), so rebuild "TopDir/sub/file" paths from the
+  // entry names — the folder name + relative paths feed the log and the
+  // Recently-opened folder title.
+  const walk = async (entry, path) => {
     if (entry.isFile) {
-      files.push(await new Promise((resolve, reject) => entry.file(resolve, reject)));
+      const f = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      try { Object.defineProperty(f, 'webkitRelativePath', { value: `${path}/${f.name}` }); } catch { /* label only */ }
+      files.push(f);
     } else if (entry.isDirectory) {
       folder = true;
+      if (!folderName) folderName = entry.name;
       const reader = entry.createReader();
       for (;;) {
         const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
         if (!batch.length) break;
-        for (const child of batch) await walk(child);
+        for (const child of batch) await walk(child, `${path}/${entry.name}`);
       }
     }
   };
-  for (const entry of entries) await walk(entry);
-  return { files, folder };
+  for (const entry of entries) await walk(entry, '');
+  return { files, folder, folderName };
 }
 
 // The right pane shows exactly one of: intro / runs / progress / inspector / preview.
@@ -1387,7 +1395,7 @@ function recordRecentBurst(fileList, { folderName = null } = {}) {
   void storeRecentThumb(id, fileList[Math.floor(fileList.length / 2)]);
 }
 function recordRecentFolder(fileList, folderName, handle = null) {
-  const name = folderName || fileList?.[0]?.webkitRelativePath?.split('/')?.[0] || 'Folder';
+  const name = folderName || fileList?.[0]?.webkitRelativePath?.split('/')?.[0] || fileList?.[0]?.name || 'Folder';
   const key = `folder|${name}`;
   const existing = loadRecents().find((e) => e.key === key);
   const id = existing?.id ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;

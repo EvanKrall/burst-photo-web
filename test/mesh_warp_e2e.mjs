@@ -1342,6 +1342,19 @@ try {
     { timeout: 30000 });
   check('browser Forward reopens the burst from the directory list', true);
 
+  // Settings-pane title is the homepage link: plain click shows the intro
+  // pane and clears the fragment; Back then returns to the burst.
+  await page.evaluate(() => document.getElementById('homeLink').click());
+  await page.waitForFunction(
+    () => !document.getElementById('intro')?.hidden && location.hash === '',
+    { timeout: 30000 });
+  check('settings title links back to the homepage (intro pane, fragment cleared)', true);
+  await page.goBack();
+  await page.waitForFunction(
+    () => !document.getElementById('inspectorPane')?.hidden && (location.hash || '').startsWith('#burst='),
+    { timeout: 30000 });
+  check('browser Back after the homepage title link returns to the burst', true);
+
   check('no page errors during mesh warp e2e', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | '));
 } catch (err) {
   console.log('FAIL  mesh warp e2e crashed —', String(err?.stack || err).slice(0, 1200));

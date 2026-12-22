@@ -205,6 +205,8 @@
        the small-screen media query restores down/up, where the stacked
        panel collapses to the top instead. */
     #panelHead { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+    #panelHead h1 a { color: inherit; text-decoration: none; }
+    #panelHead h1 a:hover { text-decoration: underline; }
     #panelToggle { flex: none; width: 26px; height: 28px; padding: 0; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
     #panelToggle svg { display: block; transition: transform 0.15s; transform: rotate(-90deg); }
     #panelToggle[aria-expanded="true"] svg { transform: rotate(90deg); }
@@ -556,7 +558,7 @@
   <div id="app">
     <aside id="panel">
       <div id="panelHead">
-        <h1>Burst Photo Web</h1>
+        <h1><a id="homeLink" href="/" title="Back to the homepage">Burst Photo Web</a></h1>
         <button id="panelToggle" title="Collapse the settings panel" aria-label="Collapse the settings panel" aria-expanded="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
       </div>
 

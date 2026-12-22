@@ -414,6 +414,15 @@ function setPanelCollapsed(collapsed) {
 panelToggle.addEventListener('click', () => {
   setPanelCollapsed(!appEl.classList.contains('panel-collapsed'));
 });
+// Settings-pane title = homepage link: plain click returns to the intro
+// pane in-page (and clears the URL fragment, so Back returns here);
+// modifier/middle clicks keep the browser behavior (fresh tab at "/").
+document.getElementById('homeLink')?.addEventListener('click', (e) => {
+  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  showPane('intro');
+  pushHashFragment('');
+});
 
 /** Where the panel toggle lives: collapsed with the inspector up, it moves to
  *  the left edge of the inspector toolbar (the floating panel box is hidden —

@@ -1599,6 +1599,12 @@ function loadedBurstKey() {
   if (!loadedFrames?.length) return null;
   return burstStateKey(loadedFrames.map((f) => f.name).filter(Boolean));
 }
+/** Normalize a burst state key for comparison: pre-'-' keys (from stored
+ *  colon-format URLs, recents entries and autosaves) used ':' separators.
+ *  The hash/count are base36/digits, so ':' can only be a separator. */
+function burstKeyNorm(k) {
+  return typeof k === 'string' ? k.replaceAll(':', '-') : k;
+}
 async function restoreHashDir(id, allowPickers) {
   if (id && currentFolderRecentId === id && folderFiles.length) {
     folderActiveRun = -1;
@@ -1611,10 +1617,11 @@ async function restoreHashDir(id, allowPickers) {
   return reopenRecent(entry, { allowPickers });
 }
 async function restoreHashBurst(key, allowPickers) {
-  if (key && inspector && loadedBurstKey() === key) { showPane('inspector'); return true; }
-  const k = folderRuns.findIndex((run) => burstStateKey(run.files.map((f) => f.name)) === key);
+  const norm = burstKeyNorm(key);
+  if (key && inspector && burstKeyNorm(loadedBurstKey()) === norm) { showPane('inspector'); return true; }
+  const k = folderRuns.findIndex((run) => burstKeyNorm(burstStateKey(run.files.map((f) => f.name))) === norm);
   if (k >= 0) { await activateRun(k); return true; }
-  const entry = loadRecents().find((e) => e.kind === 'burst' && e.stateKey === key);
+  const entry = loadRecents().find((e) => e.kind === 'burst' && burstKeyNorm(e.stateKey) === norm);
   if (!entry) return false;
   return reopenRecent(entry, { allowPickers });
 }
@@ -1701,7 +1708,10 @@ document.getElementById('recentsClear')?.addEventListener('click', () => {
   for (const e of loadRecents()) {
     void idbSet(`thumb:${e.id}`, null).catch(() => {});
     void idbSet(`folderHandle:${e.id}`, null).catch(() => {});
-    if (e.stateKey) void idbSet(e.stateKey, null).catch(() => {});
+    if (e.stateKey) {
+      void idbSet(e.stateKey, null).catch(() => {});
+      void idbSet(burstKeyNorm(e.stateKey).replaceAll('-', ':'), null).catch(() => {}); // pre-'-' autosave key
+    }
   }
   saveRecents([]);
   void renderRecents();

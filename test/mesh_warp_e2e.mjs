@@ -1211,7 +1211,7 @@ try {
       r.onsuccess = () => {
         const tx = r.result.transaction('kv', 'readonly');
         const keys = tx.objectStore('kv').getAllKeys();
-        keys.onsuccess = () => res(keys.result.filter((k) => String(k).startsWith('burstState:')).length);
+        keys.onsuccess = () => res(keys.result.filter((k) => String(k).startsWith('burstState-')).length);
         keys.onerror = () => res(-1);
       };
       r.onerror = () => res(-1);
@@ -1222,7 +1222,7 @@ try {
         const tx = r.result.transaction('kv', 'readonly');
         const keys = tx.objectStore('kv').getAllKeys();
         keys.onsuccess = () => {
-          const k = keys.result.find((x) => String(x).startsWith('burstState:'));
+          const k = keys.result.find((x) => String(x).startsWith('burstState-'));
           if (!k) return res(null);
           const g = r.result.transaction('kv', 'readonly').objectStore('kv').get(k);
           g.onsuccess = () => res(g.result?.merge?.settings ?? null);
@@ -1259,7 +1259,7 @@ try {
   // click reopens via the file chooser like the recents flow above).
   const burstHash = await page.evaluate(() => location.hash);
   check('loaded burst is encoded in the URL fragment (#burst=stateKey)',
-    /^#burst=burstState%3A/.test(burstHash), burstHash);
+    /^#burst=burstState-/.test(burstHash), burstHash);
   await page.reload({ waitUntil: 'load' });
   await page.evaluate(() => { delete window.showOpenFilePicker; delete window.showDirectoryPicker; });
   await page.waitForFunction(
@@ -1330,7 +1330,7 @@ try {
   await page.waitForFunction(() => (location.hash || '').startsWith('#burst='), { timeout: 60000 });
   const afterFolderHash = await page.evaluate(() => location.hash);
   check('folder burst auto-load ends on a burst fragment (after the directory one)',
-    afterFolderHash.startsWith('#burst=burstState%3A'), afterFolderHash);
+    afterFolderHash.startsWith('#burst=burstState-'), afterFolderHash);
   await page.goBack();
   await page.waitForFunction(
     () => !document.getElementById('runsPane')?.hidden && (location.hash || '').startsWith('#dir='),

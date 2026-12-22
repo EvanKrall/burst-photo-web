@@ -708,9 +708,10 @@ the put itself is milliseconds; the cost is the PNG mask encode), so
 reopening from *Recently opened* restores it. The loaded folder and burst
 are mirrored in the URL fragment (`#dir=…`, `#burst=<stateKey>`) via
 `History.pushState`: Back from a burst returns to its folder's burst
-list, and reloading with a burst open reopens it (silently when a
-remembered folder handle is already granted, otherwise on the first
-click, which file/folder access requires).
+list, and reloading with a burst open reopens it (silently via the
+remembered folder handle — in Chrome those stay granted across reloads
+and restarts; where no granted handle exists, on the first click, which
+file/folder access requires).
 *Optimize pins*
 refines the pins' per-frame target shifts with Lucas–Kanade over the whole
 mask (per frame: gain/offset-fit, Huber-robust Gauss–Newton on the exact

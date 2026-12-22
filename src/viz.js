@@ -804,12 +804,15 @@ export function grayBitmapFromValues(values, width, height, whitePoint) {
  * Returns {rgba, width, height}.
  */
 /** Stable storage key for a burst's autosaved state, from its ordered
- *  input filenames (inspector autosave ↔ main.js recent-burst restore). */
+ *  input filenames (inspector autosave ↔ main.js recent-burst restore).
+ *  '-' separators (not ':') so the key stays readable when it appears in
+ *  the URL fragment (#burst=burstState-…); main.js normalizes the old
+ *  colon format when comparing keys from stored URLs/recents entries. */
 export function burstStateKey(names) {
   const s = (names ?? []).join('\n');
   let h = 5381;
   for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
-  return `burstState:${h.toString(36)}:${names?.length ?? 0}`;
+  return `burstState-${h.toString(36)}-${names?.length ?? 0}`;
 }
 
 export function lumaEdgeBitmap(rgba, width, height) {

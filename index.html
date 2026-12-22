@@ -265,7 +265,7 @@
     .insp-ctl { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: #8a929c; }
     .insp-ctl input[type="range"] { width: 110px; }
     .insp-ctl input[type="checkbox"] { accent-color: #4a9eff; }
-    #inspSetAfRoi, #inspClearRoi, #inspSegUndo, #inspColorSettings { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
+    #inspSetAfRoi, #inspClearRoi, #inspColorSettings { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; }
     #inspSetAfRoi svg, #inspClearRoi svg, #inspColorSettings svg { display: block; }
     #inspColorPopover {
       /* in-flow inside the Select panel (below the gear button) */
@@ -274,7 +274,6 @@
       padding: 8px 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
     }
     #inspColorPopover[hidden] { display: none; }
-    #inspSegUndo:disabled, #inspSegBeforeAfterSeg button:disabled { opacity: 0.4; cursor: default; }
     #inspRoiColor, #inspMaskColor { font-size: 0.75rem; }
     #inspBackdrop, #inspOverlayKind { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 6px; padding: 0.2rem 0.4rem; font-size: 0.78rem; }
     #inspMain { flex: 1; display: flex; min-height: 0; position: relative; }
@@ -969,7 +968,7 @@
               </div>
             </div>
             <div id="inspRefinePanel" class="collapsed">
-              <button id="inspRefinePanelHead" aria-expanded="false" title="Expand/collapse the refinement panel. While expanded, refinement is active: clicking inside the subject seeds a run and slider/subject changes re-run automatically">
+              <button id="inspRefinePanelHead" aria-expanded="false" title="Expand/collapse the refinement panel. While expanded, clicking inside the subject seeds a run and finishing a drawn refine area refines it — slider, scope or frame changes never re-run by themselves">
                 <span id="inspRefinePanelTitle">Refinement</span>
                 <span id="inspRefinePanelToggle" aria-hidden="true">▸</span>
               </button>
@@ -1001,10 +1000,6 @@
                 <input type="checkbox" id="inspRefineAll" checked>all frames</label>
               <div class="insp-refine-actions">
                 <button id="inspSegRun" title="Refine the whole area drawn with the tools above (auto-seeded multi-hypothesis solve; selected frame first, then the rest when “all frames” is checked) — greyed out when no refine area is drawn. The subject selection is never modified by refining">Refine selection</button>
-                <button id="inspSegUndo" disabled title="Undo the last refinement (restores the previous alignment grids)">Undo</button>
-                <span class="seg small" id="inspSegBeforeAfterSeg" title="Preview the alignment before or after the most recent refinement (the highlighted side is the one currently shown; the Merged view patches in the changed region to match — the refined grids are kept)">
-                  <button id="inspSegBefore" disabled title="Show the alignment before the most recent refinement">Before</button><button id="inspSegAfter" class="active" disabled title="Show the alignment after the most recent refinement">After</button>
-                </span>
               </div>
               </div>
             </div>

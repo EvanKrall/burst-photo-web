@@ -2088,34 +2088,28 @@ try {
     && subjAfterRefine.refineKind === 'box',
     JSON.stringify({ autoCenter, subjBeforeRefine, subjAfterRefine }));
 
-  // Before/After toggle: preview the pre-refinement grids, then back
-  const centerOf = () => page.evaluate(() => {
-    const insp = window.__inspector;
-    const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
-    const w = insp.session.tileInfo.w;
-    return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]];
+  // Slider changes never re-run refinement by themselves (display-only):
+  // move the prior slider, wait past the old auto-rerun debounce, and
+  // confirm no run started and no history entry was checkpointed.
+  const histPosBeforeSlider = await page.evaluate(() => window.__inspector._historyPos);
+  await page.evaluate(() => {
+    const el = document.getElementById('inspSegStrength');
+    el.value = '2.5';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
   });
-  await page.waitForFunction(() =>
-    !document.getElementById('inspSegBefore').disabled
-    && !document.getElementById('inspSegAfter').disabled, { timeout: 30000 });
-  await page.click('#inspSegBefore');
-  await page.waitForFunction(() =>
-    window.__inspector._refineBefore === true, { timeout: 30000 });
-  const beforeCenter = await centerOf();
-  const baSegState = await page.evaluate(() => ({
-    before: document.getElementById('inspSegBefore').classList.contains('active'),
-    after: document.getElementById('inspSegAfter').classList.contains('active'),
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  const sliderNoRun = await page.evaluate(() => ({
+    pos: window.__inspector._historyPos,
+    refining: window.__inspector.refining,
   }));
-  check('before/after segmented control highlights the shown state (Before)',
-    baSegState.before && !baSegState.after, JSON.stringify(baSegState));
-  check('before/after toggle shows the pre-refinement grids',
-    beforeCenter.join(',') === '6,6', JSON.stringify(beforeCenter));
-  await page.click('#inspSegAfter');
-  await page.waitForFunction(() =>
-    window.__inspector._refineBefore === false, { timeout: 30000 });
-  const afterCenter = await centerOf();
-  check('before/after toggle restores the refined grids',
-    afterCenter.join(',') === '8,6', JSON.stringify(afterCenter));
+  check('changing refinement sliders does not re-run refinement (no run, no history entry)',
+    sliderNoRun.pos === histPosBeforeSlider && !sliderNoRun.refining,
+    JSON.stringify({ histPosBeforeSlider, ...sliderNoRun }));
+  await page.evaluate(() => {
+    const el = document.getElementById('inspSegStrength');
+    el.value = '1';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
 
   await page.mouse.move(cx, cy); // overlay center = subject-block center = tile (3, 3)
   await page.mouse.down();
@@ -2240,14 +2234,20 @@ try {
   // NOT be displayed as a selection afterwards)
   await page.evaluate(async () => {
     const insp = window.__inspector;
-    while (insp._refineUndo.length) await insp.undoRefine();
+    const center = () => {
+      const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
+      const w = insp.session.tileInfo.w;
+      return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]].join(',');
+    };
+    let guard = 0;
+    while (center() === '8,6' && guard++ < 12) { if (!await insp.undo()) break; }
   });
   const subjBeforeLasso = await page.evaluate(() => ({
     source: window.__inspector.state.subjectSource,
     roi: JSON.stringify(window.__inspector.state.roi),
     hasMask: window.__inspector.session.subjectMask !== null,
   }));
-  const undoDepthBefore = await page.evaluate(() => window.__inspector._refineUndo.length);
+  const undoDepthBefore = await page.evaluate(() => window.__inspector._historyPos);
   await page.evaluate(() => {
     window.__inspector._finishLasso(
       [{ u: 0.3, v: 0.3 }, { u: 0.7, v: 0.3 }, { u: 0.7, v: 0.7 }, { u: 0.3, v: 0.7 }], 'replace', 'refine');
@@ -2271,7 +2271,7 @@ try {
       roi: JSON.stringify(insp.state.roi),
       hasMask: insp.session.subjectMask !== null,
       refineKind: insp.state.refineSel?.kind ?? null,
-      undoDepth: insp._refineUndo.length,
+      undoDepth: insp._historyPos,
       runDisabled: document.getElementById('inspSegRun').disabled,
       center: [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]],
       overlayCenterAlpha: ctx.getImageData(cxPx, cyPx, 1, 1).data[3],
@@ -2355,11 +2355,13 @@ try {
     source: window.__inspector.state.subjectSource,
     roi: JSON.stringify(window.__inspector.state.roi),
     hasMask: window.__inspector.session.subjectMask !== null,
-    undoDisabled: document.getElementById('inspSegUndo').disabled,
+    segUndoGone: document.getElementById('inspSegUndo') === null,
+    segBeforeAfterGone: document.getElementById('inspSegBefore') === null && document.getElementById('inspSegAfter') === null,
   }));
-  check('Refine selection button re-runs the whole refine area; subject selection unmodified',
+  check('Refine selection button re-runs the whole refine area; subject selection unmodified (no refinement-specific undo controls)',
     afterManualRun.source === subjBeforeLasso.source && afterManualRun.roi === subjBeforeLasso.roi
-    && afterManualRun.hasMask === subjBeforeLasso.hasMask && afterManualRun.undoDisabled === false,
+    && afterManualRun.hasMask === subjBeforeLasso.hasMask
+    && afterManualRun.segUndoGone && afterManualRun.segBeforeAfterGone,
     JSON.stringify(afterManualRun));
 
   // ---- grey-out follows the refine area, not the subject ----
@@ -2487,39 +2489,67 @@ try {
   });
 
   // ---- refinement Apply-to scope (inside/outside subject) ----
-  // undo everything so the block is misaligned again; the refine box drawn
-  // in segment B lies fully inside the subject box (.25-.75)
+  // Undo (global history) until the block is misaligned again; the refine
+  // box drawn above lies fully inside the subject box (.25-.75). Scope
+  // switches never run refinement by themselves — only the explicit
+  // Refine selection button (or a finished area edit) does.
+  const dCenter = () => page.evaluate(() => {
+    const insp = window.__inspector;
+    const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
+    const w = insp.session.tileInfo.w;
+    return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]].join(',');
+  });
   await page.evaluate(async () => {
     const insp = window.__inspector;
-    while (insp._refineUndo.length) await insp.undoRefine();
+    const center = () => {
+      const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
+      const w = insp.session.tileInfo.w;
+      return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]].join(',');
+    };
+    let guard = 0;
+    while (center() === '8,6' && guard++ < 12) { if (!await insp.undo()) break; }
   });
-  const undoLenAfterUndo = await page.evaluate(() => window.__inspector._refineUndo.length);
+  const histPosAfterUndo = await page.evaluate(() => window.__inspector._historyPos);
   await page.click('[data-fscope="outside"]');
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  const outsideNoRun = await page.evaluate(() => ({
+    refining: window.__inspector.refining,
+    pos: window.__inspector._historyPos,
+  }));
+  check('Outside-subject scope switch alone does not refine (explicit run required)',
+    !outsideNoRun.refining && outsideNoRun.pos === histPosAfterUndo
+    && (await dCenter()) !== '8,6',
+    JSON.stringify({ histPosAfterUndo, ...outsideNoRun }));
+  await page.click('#inspSegRun');
   await page.waitForFunction(() =>
     window.__inspector.infoText.includes('does not overlap'), { timeout: 30000 });
   const outsideScopeState = await page.evaluate(() => ({
     active: document.querySelector('[data-fscope="outside"]').classList.contains('active'),
-    undoLen: window.__inspector._refineUndo.length,
   }));
-  check('Outside-subject scope: refine box fully inside subject leaves nothing to refine (hint, no run)',
-    outsideScopeState.active && outsideScopeState.undoLen === undoLenAfterUndo,
-    JSON.stringify({ undoLenAfterUndo, ...outsideScopeState }));
+  check('Outside-subject scope: refine box fully inside subject leaves nothing to refine (hint on explicit run, grids unchanged)',
+    outsideScopeState.active && (await dCenter()) !== '8,6',
+    JSON.stringify(outsideScopeState));
   await page.click('[data-fscope="inside"]');
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  const insideNoRun = await page.evaluate(() => ({
+    refining: window.__inspector.refining,
+    pos: window.__inspector._historyPos,
+  }));
+  check('Inside-subject scope switch alone does not refine',
+    !insideNoRun.refining && insideNoRun.pos === histPosAfterUndo
+    && (await dCenter()) !== '8,6',
+    JSON.stringify({ histPosAfterUndo, ...insideNoRun }));
+  await page.click('#inspSegRun');
   await page.waitForFunction(() =>
-    !window.__inspector.refining && window.__inspector._refineUndo.length > 0,
+    !window.__inspector.refining && window.__inspector._historyPos > 0
+    && window.__inspector.infoText.includes('refine done (all'),
     { timeout: 120000 });
-  const insideScopeState = await page.evaluate(() => {
-    const insp = window.__inspector;
-    const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
-    const w = insp.session.tileInfo.w;
-    return {
-      center: [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]].join(','),
-      undoLen: insp._refineUndo.length,
-    };
-  });
-  check('Inside-subject scope re-runs refinement on the intersected area (block fixed again)',
-    insideScopeState.center === '8,6' && insideScopeState.undoLen > undoLenAfterUndo,
-    JSON.stringify({ undoLenAfterUndo, ...insideScopeState }));
+  const insideScopeState = await page.evaluate(() => ({
+    pos: window.__inspector._historyPos,
+  }));
+  check('Inside-subject scope + Refine selection refines the intersected area (block fixed again)',
+    (await dCenter()) === '8,6' && insideScopeState.pos > histPosAfterUndo,
+    JSON.stringify({ histPosAfterUndo, ...insideScopeState }));
   await page.click('[data-fscope="everywhere"]'); // restore default scope
 
   // ---- robustness editing (Robustness tab): paint include/exclude weights ----
@@ -4061,7 +4091,13 @@ try {
   const mergedBeforeRobust = await mergedRegionSum();
   await page.evaluate(async () => {
     const insp = window.__inspector;
-    while (insp._refineUndo.length) await insp.undoRefine();
+    const center = () => {
+      const f = insp.session.frameList.find((fr) => fr.name === 'd_subject.dng');
+      const w = insp.session.tileInfo.w;
+      return [f.texels[(3 * w + 3) * 2], f.texels[(3 * w + 3) * 2 + 1]].join(',');
+    };
+    let guard = 0;
+    while (center() === '8,6' && guard++ < 12) { if (!await insp.undo()) break; }
   });
   await page.evaluate(() => {
     window.__inspector.setRobustPanelOpen(true);

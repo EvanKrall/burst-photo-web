@@ -251,9 +251,6 @@ export class InspectorUI {
       segSigma: $('inspSegSigma'),
       segSigmaLabel: $('inspSegSigmaLabel'),
       segShowBand: $('inspSegShowBand'),
-      segUndo: $('inspSegUndo'),
-      segBefore: $('inspSegBefore'),
-      segAfter: $('inspSegAfter'),
       segRun: $('inspSegRun'),
       subjectTools: $('inspSubjectTools'),
       refineTools: $('inspRefineTools'),
@@ -331,9 +328,10 @@ export class InspectorUI {
       renderedInfo: '',
       refineInfo: null, // manual refinement progress/result (survives re-renders)
       // Refinement panel expanded (persisted, default closed): panel-open IS
-      // refinement mode — slider changes auto-rerun, a Box click inside the
-      // refine area seeds a run, and the panel's own tools edit the REFINE
-      // AREA (see refineSel below), never the subject selection.
+      // refinement mode — a Box click inside the refine area seeds a run,
+      // finishing a drawn refine area runs refinement, and the panel's own
+      // tools edit the REFINE AREA (see refineSel below), never the subject
+      // selection. Slider/scope/frame changes never run refinement.
       refineSel: null, // the Refinement panel's own refine area: {kind:'box', roi} | {kind:'mask', seg} | null — deliberately separate from the subject selection (session.subjectMask/state.roi), which refine tools must not modify
       refinePanelOpen: (() => {
         try { return localStorage.getItem('bpw.refinePanelOpen') === '1'; } catch { return false; }
@@ -459,9 +457,6 @@ export class InspectorUI {
     this._meshAlphaCache = new Map(); // warpId -> {key, alpha} feathered mask grids
     this._meshTimer = null; // debounce for drag-recalibration
     this._meshParamTimer = null; // debounce for slider re-applies
-    this._refineUndo = []; // stack of {frames: before-snapshots, after: after-snapshots, rect, auto} for Undo / Before-After
-    this._refineBefore = false; // true while the preview shows the top entry's BEFORE grids
-    this._beforeBusy = false; // a before/after swap is in flight
     // Comprehensive undo/redo history (see _captureDocumentState): entries
     // {label, before, after, beforeSig, afterSig} over the same document
     // model as the saved state (exclusions, subject/refine selections,
@@ -519,8 +514,7 @@ export class InspectorUI {
     this._lastPaintPoint = null; // last stroke END {u,v} (or last point painted to while a drag is in progress) — Ctrl+click paints a straight line from here
     this._ctrlStroke = null; // Ctrl+click straight-line stroke in progress {u0,v0,u1,v1}
     this._lassoPoints = null; // in-progress lasso outline [{u,v}...]
-    this._segAutoTimer = null; // debounce timer for automatic refinement re-runs
-    this._segAutoPending = false; // a settings change arrived mid-run: re-run when it settles
+    this._refineFollowUp = false; // a refine-area edit finished mid-run: run once more when it settles
     this._refineRun = 0;   // run token: in-flight refinements see themselves superseded
     this._relaxPool = undefined; // lazy RelaxPool for parallel all-frames refinement (null = unavailable)
     this.pendingRemerge = null; // refined sensor-px rect awaiting a Merged-tab region update
@@ -1029,8 +1023,8 @@ export class InspectorUI {
     }, { signal });
 
     // refinement panel expand/collapse (persisted): expanded = refinement
-    // mode on (auto-reruns + Box-tool click-to-seed); collapsed disables all
-    // refinement automation
+    // mode on (Box-tool click-to-seed + finished-area runs); collapsed
+    // disables click-to-seed
     el.refinePanelHead?.addEventListener('click', () => {
       this.setRefinePanelOpen(!this.state.refinePanelOpen);
     }, { signal });
@@ -1089,16 +1083,13 @@ export class InspectorUI {
     segInput(el.segSigma, (v) => { this.state.segRefine.sigma = v; });
     el.segShowBand?.addEventListener('change', () => {
       this.state.segRefine.showBand = el.segShowBand.checked;
-      this._segRefineChanged(false); // display only — no re-solve
+      this._segRefineChanged();
       this.drawOverlay();
     }, { signal });
-    el.segUndo?.addEventListener('click', () => { this.undoRefine(); }, { signal });
-    el.segBefore?.addEventListener('click', () => { this.setRefineBeforeView(true); }, { signal });
-    el.segAfter?.addEventListener('click', () => { this.setRefineBeforeView(false); }, { signal });
-    // panel Run button: discrete (never coalesced) auto-seeded run on the
-    // current subject (only reachable while the panel is expanded)
+    // panel Run button: discrete auto-seeded run on the current refine
+    // area (only reachable while the panel is expanded)
     el.segRun?.addEventListener('click', () => {
-      if (!this.refining) this._runRefinement(null, { coalesceAuto: false });
+      if (!this.refining) this._runRefinement(null);
     }, { signal });
     // subject selection tools (Select panel AND Refinement panel clones —
     // shared subjectTool state, synced by refreshToolbar): Box / Lasso /
@@ -2664,12 +2655,12 @@ export class InspectorUI {
 
   /**
    * Expand/collapse the refinement panel (persisted). Expanded = refinement
-   * mode: the panel's tools draw the refine area and runs are manual
-   * (Refine selection button / Box click-seed; slider changes still
-   * auto-rerun on the current refine area). Opening alone does not run.
-   * Collapsing disables click-to-seed and queued auto-runs, and leaves a
-   * Before preview back to the refined grids. Neither the subject
-   * selection nor the refine area is touched by panel switches.
+   * mode: the panel's tools draw the refine area; runs happen only on the
+   * Refine selection button, a Box click-seed, or when a refine-area edit
+   * finishes — opening the panel, moving sliders, switching scope or
+   * selecting a frame never runs refinement by itself. Collapsing disables
+   * click-to-seed. Neither the subject selection nor the refine area is
+   * touched by panel switches.
    */
   setRefinePanelOpen(open) {
     open = !!open;
@@ -2680,11 +2671,7 @@ export class InspectorUI {
     if (open && this.state.robustPanelOpen) this.setRobustPanelOpen(false); // mutually exclusive tool panels
     if (open && this.state.selectPanelOpen) this.setSelectPanelOpen(false);
     if (open && this.state.meshPanelOpen) this.setMeshPanelOpen(false);
-    if (!open) {
-      if (this._segAutoTimer) { clearTimeout(this._segAutoTimer); this._segAutoTimer = null; }
-      this._segAutoPending = false;
-      if (this._refineBefore) this._restoreRefinedState(true); // back to the refined grids (+ Merged patch)
-    }
+    if (!open) this._refineFollowUp = false;
     this.refreshStatsText();
   }
 
@@ -3184,11 +3171,6 @@ export class InspectorUI {
       })),
       robustness,
       refinements,
-      // The refinement-specific Undo/Before-After stack rides along so
-      // undo/redo of other edits (and of refinements themselves) keeps it
-      // consistent with the restored grids.
-      refineUndo: [...this._refineUndo],
-      refineBefore: !!this._refineBefore,
     };
   }
 
@@ -3219,7 +3201,6 @@ export class InspectorUI {
         !w.mask ? null : w.mask.kind === 'box' ? w.mask.roi : segSig(w.mask.seg), w.points]),
       [...snap.robustness.entries()].map(([idx, ov]) => [idx, ov.version, ov.width, ov.height, ov.painted]),
       [...snap.refinements.entries()].map(([idx, d]) => [idx, deltaSig(d)]),
-      snap.refineBefore ? 1 : 0, snap.refineUndo?.length ?? 0,
     ]);
   }
 
@@ -3239,20 +3220,6 @@ export class InspectorUI {
       console.warn('history baseline capture failed', err);
       this._lastHistorySnap = null; this._historySig = null;
     }
-    this._syncHistoryButtons();
-  }
-
-  /** Refresh the baseline snapshot after out-of-band grid swaps (the
-   *  refinement-specific Undo): future checkpoints diff against reality,
-   *  and the redo tail is dropped (the timeline forked). */
-  _refreshHistoryBaseline() {
-    try {
-      this._lastHistorySnap = this._captureDocumentState();
-      this._historySig = this._documentSignature(this._lastHistorySnap);
-    } catch (err) {
-      console.warn('history baseline refresh failed', err);
-    }
-    this._history.length = this._historyPos;
     this._syncHistoryButtons();
   }
 
@@ -3393,11 +3360,6 @@ export class InspectorUI {
       this.scheduleRender();
       this.updateMergeBar();
       this.onMergeStateChange?.();
-      // Restore the refinement Undo/Before-After stack that belongs to
-      // this document state (entries are immutable grid snapshots).
-      this._refineUndo = snap.refineUndo ? [...snap.refineUndo] : [];
-      this._refineBefore = !!snap.refineBefore;
-      this._refreshUndoButton();
       // the restored grids/planes may differ anywhere: patch the whole
       // Merged view (immediately when shown, deferred otherwise)
       if (this.mergedResult) this.queueMergedRegionUpdate({ x0: 0, y0: 0, x1: s.width, y1: s.height });
@@ -3410,7 +3372,7 @@ export class InspectorUI {
 
   /** Undo the most recent document edit (any inspector mutator). */
   async undo() {
-    if (this.aborted || this._historyBusy || this.refining || this._beforeBusy || this._applyingState) return false;
+    if (this.aborted || this._historyBusy || this.refining || this._applyingState) return false;
     if (this._historyPos <= 0) return false;
     const entry = this._history[this._historyPos - 1];
     this._historyBusy = true;
@@ -3436,7 +3398,7 @@ export class InspectorUI {
 
   /** Redo the most recently undone document edit. */
   async redo() {
-    if (this.aborted || this._historyBusy || this.refining || this._beforeBusy || this._applyingState) return false;
+    if (this.aborted || this._historyBusy || this.refining || this._applyingState) return false;
     if (this._historyPos >= this._history.length) return false;
     const entry = this._history[this._historyPos];
     this._historyBusy = true;
@@ -3755,9 +3717,6 @@ export class InspectorUI {
     try { await this._applyStateJsonInner(obj); } finally {
       this._historySuspend--;
       this._applyingState = false;
-      this._refineUndo = [];
-      this._refineBefore = false;
-      this._refreshUndoButton();
       this._rebaselineHistory();
       // The restored state is now the current state: persist it immediately
       // (saves requested during the apply are dropped by the _applyingState
@@ -4180,33 +4139,15 @@ export class InspectorUI {
 
   /**
    * Persist seg-refine params + refresh labels/cache after a slider change.
-   * Settings changes re-run the refinement automatically (debounced) while
-   * the panel is open; pass rerun=false for display-only changes (the band
-   * highlight toggle).
+   * Display-only: parameter changes never re-run refinement — a run happens
+   * only on the Refine selection button, a Box click-seed, or when a
+   * refine-area edit finishes (the new params apply to that next run).
    */
-  _segRefineChanged(rerun = true) {
+  _segRefineChanged() {
     try { localStorage.setItem('bpw.segRefine', JSON.stringify(this.state.segRefine)); } catch { /* ignore */ }
     this._syncSegRefineControls();
     this._alphaCache = null; // band/α depends on these params
     this.drawOverlay();
-    if (rerun) this.scheduleAutoRefine();
-  }
-
-  /**
-   * Schedule an automatic (click-free, multi-hypothesis-seeded) refinement
-   * run, debounced so slider drags settle first. Only runs while the panel
-   * is expanded. If a run is in flight, the request is remembered and
-   * re-scheduled when it finishes.
-   */
-  scheduleAutoRefine(delay = 350) {
-    if (!this.state.refinePanelOpen) return;
-    if (this._segAutoTimer) clearTimeout(this._segAutoTimer);
-    this._segAutoTimer = setTimeout(() => {
-      this._segAutoTimer = null;
-      if (!this.state.refinePanelOpen || this.aborted) return;
-      if (this.refining) { this._segAutoPending = true; return; }
-      this._runRefinement(null);
-    }, delay);
   }
 
   /** Push state.segRefine into the slider elements + value labels. */
@@ -4223,64 +4164,6 @@ export class InspectorUI {
     if (el.segSigmaLabel) el.segSigmaLabel.textContent = `σ${s.sigma}`;
   }
 
-  _refreshUndoButton() {
-    const has = this._refineUndo.length > 0;
-    if (this.el.segUndo) this.el.segUndo.disabled = !has;
-    // segmented Before|After: the highlighted side is the state currently shown
-    if (this.el.segBefore) {
-      this.el.segBefore.disabled = !has;
-      this.el.segBefore.classList.toggle('active', has && this._refineBefore);
-    }
-    if (this.el.segAfter) {
-      this.el.segAfter.disabled = !has;
-      this.el.segAfter.classList.toggle('active', !this._refineBefore);
-    }
-  }
-
-  /** Deep-copy a frameData entry (small downsamples; treated as immutable afterwards). */
-  _cloneFrameData(fd) {
-    if (!fd) return null;
-    const c = (d) => (d ? { values: Float32Array.from(d.values), width: d.width, height: d.height } : d);
-    return { warped48: c(fd.warped48), diff48: c(fd.diff48), diff192: c(fd.diff192), diffMean: fd.diffMean, warpedMax: fd.warpedMax };
-  }
-
-  /** Derived-data snapshot of one frame (calibration outputs + shared median). */
-  _snapshotMeas(idx) {
-    return {
-      frameData: this._cloneFrameData(this.session.frameData.get(idx) ?? null),
-      match: this.session.matchCache.has(idx) ? { ...this.session.matchCache.get(idx) } : null,
-      median: this.session.medianDiffMean,
-    };
-  }
-
-  /** Full per-frame snapshot for Undo/Before-After entries: texels + derived data. */
-  _captureFrameSnap(idx) {
-    const tex = this.session.frame(idx).texels;
-    // preserve the array type: mesh-warped (float) grids must not quantize
-    // through an undo snapshot
-    return {
-      texels: tex instanceof Float32Array ? Float32Array.from(tex) : Int32Array.from(tex),
-      meas: this._snapshotMeas(idx),
-    };
-  }
-
-  /** The selected frame's developed-photo cache entries (w:/p: keys) for preservation. */
-  _captureFrameCaches(idx) {
-    const match = (k) => k === `w:${idx}` || k.startsWith(`w:${idx}:`) || k === `p:${idx}` || k.startsWith(`p:${idx}:`);
-    const dev = new Map(), rgb = new Map();
-    for (const [k, v] of this.session._developCache) if (match(k)) dev.set(k, v);
-    for (const [k, v] of this.session._rgbCache) if (match(k)) rgb.set(k, v);
-    return { dev, rgb };
-  }
-
-  _installFrameCaches(cap) {
-    if (!cap) return;
-    const devCache = this.session._developCache;
-    for (const [k, v] of cap.dev ?? []) { devCache.delete(k); devCache.set(k, v); }
-    while (devCache.size > 3) devCache.delete(devCache.keys().next().value); // LRU cap, as in developSourceCached
-    for (const [k, v] of cap.rgb ?? []) this.session._rgbCache.set(k, v);
-  }
-
   /** Recalibrate frames in the background (their thumbnails/scores catch up off the critical path). */
   _backgroundRecalibrate(list) {
     (async () => {
@@ -4290,108 +4173,6 @@ export class InspectorUI {
       }
       this.refreshScores();
       this.scheduleRender();
-    })();
-  }
-
-  /**
-   * Swap the entry's frame grids to its before (or after) snapshots. Fast
-   * path: when the snapshot carries derived data (frameData/match/median),
-   * restore it directly instead of re-running the GPU recalibration per
-   * frame; frames missing a snapshot recalibrate (selected awaited, the
-   * rest in the background). The selected frame's developed-photo caches
-   * are preserved across the swap (both states), so repeated toggling
-   * reuses the expensive warped develops instead of redoing them.
-   */
-  async _applyEntryState(entry, useAfter) {
-    const src = useAfter ? entry.after : entry.frames;
-    if (!src) return;
-    const sel = this.state.selectedIdx;
-    const hasSel = src.has(sel);
-    let selCap = null;
-    if (hasSel) {
-      selCap = this._captureFrameCaches(sel); // belongs to the state we are leaving
-      if (useAfter) { entry.devBefore = selCap.dev; entry.rgbBefore = selCap.rgb; }
-      else { entry.devAfter = selCap.dev; entry.rgbAfter = selCap.rgb; }
-    }
-    const missing = [];
-    let median = null;
-    for (const [idx, snap] of src) {
-      const f = this.session.frame(idx);
-      if (!f || f.isRef || !snap) continue;
-      // replace (not set): the snapshot's array type (int vs mesh-float) wins
-      f.texels = snap.texels instanceof Float32Array
-        ? Float32Array.from(snap.texels) : Int32Array.from(snap.texels);
-      this.session._afterRefinement(idx); // stats + cache invalidation (cheap CPU)
-      if (snap.meas?.frameData) this.session.frameData.set(idx, this._cloneFrameData(snap.meas.frameData));
-      else missing.push(idx);
-      if (snap.meas?.match) this.session.matchCache.set(idx, { ...snap.meas.match });
-      if (median == null && snap.meas && Number.isFinite(snap.meas.median)) median = snap.meas.median;
-    }
-    if (median != null) this.session.medianDiffMean = median;
-    if (hasSel) {
-      this._installFrameCaches(useAfter
-        ? { dev: entry.devAfter, rgb: entry.rgbAfter }
-        : { dev: entry.devBefore, rgb: entry.rgbBefore });
-    }
-    const background = [];
-    for (const idx of missing) {
-      if (idx === sel) await this.session.recalibrateFrame(idx);
-      else background.push(idx);
-    }
-    if (background.length) this._backgroundRecalibrate(background);
-  }
-
-  /**
-   * Exit the before-preview: put the most recent refinement's grids back.
-   * updateMerged queues a Merged-view region patch for the restored state
-   * (tool-exit path); the run-start path passes false because the ensuing
-   * refinement queues its own update when it completes.
-   */
-  async _restoreRefinedState(updateMerged = false) {
-    if (!this._refineBefore || this._beforeBusy) return;
-    const entry = this._refineUndo[this._refineUndo.length - 1];
-    if (!entry?.after) { this._refineBefore = false; return; }
-    this._beforeBusy = true;
-    try {
-      await this._applyEntryState(entry, true);
-      this._refineBefore = false;
-      if (updateMerged) this.queueMergedRegionUpdate(entry.rect);
-    } finally {
-      this._beforeBusy = false;
-      this._refreshUndoButton();
-    }
-  }
-
-  /**
-   * Before/After toggle for the most recent refinement: swaps the session
-   * grids between the entry's before/after snapshots (display + scores
-   * follow; the refined state is retained). Starting a new refinement or
-   * leaving the tool restores the after state first.
-   */
-  setRefineBeforeView(toBefore) {
-    if (this.refining || this._beforeBusy || !this._refineUndo.length) return;
-    if (toBefore === this._refineBefore) return; // already showing that state
-    const entry = this._refineUndo[this._refineUndo.length - 1];
-    if (!entry.after) return;
-    this._beforeBusy = true;
-    (async () => {
-      try {
-        await this._applyEntryState(entry, !toBefore);
-        this._refineBefore = toBefore;
-        this.state.refineInfo = toBefore
-          ? 'showing BEFORE the last refinement (Undo discards it for good)'
-          : 'showing AFTER the last refinement';
-        this.lastThumbKey = null;
-        this.refreshScores();
-        this.lastQueuedKey = null;
-        this.scheduleRender();
-        this.refreshStatsText();
-        // the Merged view follows the swap too, patched in the changed region only
-        this.queueMergedRegionUpdate(entry.rect);
-      } finally {
-        this._beforeBusy = false;
-        this._refreshUndoButton();
-      }
     })();
   }
 
@@ -4416,14 +4197,12 @@ export class InspectorUI {
   /**
    * Select a subject tool ('box'|'lasso'|'slimsam'|'paint'|'erase'). Non-box
    * tools own the pointer (click-to-seed needs Box) but leave the refinement
-   * panel as-is; editing the subject starts from the refined (after) grids
-   * if a before-preview was showing.
+   * panel as-is.
    */
   setSubjectTool(tool) {
     if (!['box', 'lasso', 'slimsam', 'paint', 'erase'].includes(tool)) return;
     this.state.subjectTool = tool;
     if (tool !== 'slimsam') this._clearSegPreview(); // hover preview belongs to the SlimSAM tool
-    if (tool !== 'box' && this._refineBefore) this._restoreRefinedState(true);
     this.refreshToolbar();
     this.refreshStatsText();
     this.drawOverlay();
@@ -4833,10 +4612,10 @@ export class InspectorUI {
   /** A refine-area edit just finished (box drag released, lasso closed,
    *  paint stroke ended, SlimSAM applied): run refinement on the whole
    *  refine area automatically. Mid-run finishes queue one follow-up run
-   *  via _segAutoPending (handled by scheduleAutoRefine at run end). */
+   *  via _refineFollowUp (settled at run end). */
   _refineAreaFinished() {
     if (!this.state.refinePanelOpen || this.aborted || !this._refineAreaSubject()) return;
-    if (this.refining) { this._segAutoPending = true; return; }
+    if (this.refining) { this._refineFollowUp = true; return; }
     void this._runRefinement(null);
   }
 
@@ -5042,7 +4821,7 @@ export class InspectorUI {
     try { localStorage.setItem('bpw.refineScope', scope); } catch { /* ignore */ }
     this.refreshToolbar();
     this.refreshStatsText();
-    this.scheduleAutoRefine(); // re-run on the newly gated area (panel-open automation)
+    // scope only gates the next explicit run — never re-runs by itself
   }
 
   /** 0/1 plane (w×h) of the current subject selection: mask resampled
@@ -5561,28 +5340,6 @@ export class InspectorUI {
     }
   }
 
-  /** Undo the most recent refinement: restore the snapshotted grids. */
-  async undoRefine() {
-    if (this.refining || this._beforeBusy) return;
-    const entry = this._refineUndo.pop();
-    if (!entry) return;
-    // undoing while previewing BEFORE: the grids already show entry.frames,
-    // so popping the entry is the whole undo (the after state is discarded)
-    const wasBefore = this._refineBefore;
-    this._refineBefore = false;
-    this._refreshUndoButton();
-    if (!wasBefore) await this._applyEntryState(entry, false); // fast snapshot swap (recalibrates only what lacks derived data)
-    this.state.refineInfo = 'refinement undone — previous alignment restored';
-    this.lastThumbKey = null;
-    this.refreshScores();
-    this.lastQueuedKey = null;
-    this.scheduleRender();
-    this.refreshStatsText();
-    if (entry.rect) this.queueMergedRegionUpdate(entry.rect);
-    this._refreshHistoryBaseline(); // grids changed out-of-band: re-baseline the timeline
-    this._scheduleStateAutosave();
-  }
-
   /**
    * Click-to-segment (SlimSAM tool): segment the object at (u, v) on the
    * reference frame. op 'replace' (default) makes it the subject; 'add'
@@ -5696,8 +5453,6 @@ export class InspectorUI {
     this.state.lastClicked = idx;
     this.refreshSelection();
     this.scheduleRender();
-    // single-frame scope: a newly selected frame gets its automatic refinement
-    if (!this.el.refineAll.checked) this.scheduleAutoRefine();
   }
 
   toggleIncluded(idx) {
@@ -5739,7 +5494,6 @@ export class InspectorUI {
     this.state.lastClicked = next;
     this.refreshSelection();
     this.scheduleRender();
-    if (!this.el.refineAll.checked) this.scheduleAutoRefine();
     return true;
   }
 
@@ -5780,12 +5534,13 @@ export class InspectorUI {
 
   /**
    * Shared refinement run. clickTile = {tileX,tileY} for a manual click (its
-   * seed becomes a preferred hypothesis) or null for an automatic run
-   * (multi-hypothesis auto-seed; the Refine selection button / slider
-   * changes on the current refine area). The selected frame is refined first so the
-   * preview updates before the remaining frames follow.
+   * seed becomes a preferred hypothesis) or null for an auto-seeded run
+   * (multi-hypothesis seed; the Refine selection button, or a finished
+   * refine-area edit). The selected frame is refined first so the
+   * preview updates before the remaining frames follow. Completed runs
+   * checkpoint into the global undo history (no refinement-specific stack).
    */
-  async _runRefinement(clickTile, { coalesceAuto = true } = {}) {
+  async _runRefinement(clickTile) {
     if (this.refining) return; // one refinement at a time
     const idx = this.state.selectedIdx;
     const allFrames = this.el.refineAll.checked;
@@ -5822,12 +5577,6 @@ export class InspectorUI {
       : selectedIsComparison
         ? [idx, ...comparisonIdx.filter((i) => i !== idx)]
         : comparisonIdx;
-    // a new run always starts from the refined (after) grids, never from a
-    // before-preview: exit the compare state first
-    if (this._refineBefore) await this._restoreRefinedState();
-    // snapshot the target grids for Undo (only frames that actually change are kept)
-    const snapshots = new Map();
-    for (const t of targets) snapshots.set(t, this._captureFrameSnap(t));
     this.refining = true;
     if (this.el.segRun) this.el.segRun.disabled = true;
     const run = ++this._refineRun;
@@ -5843,7 +5592,7 @@ export class InspectorUI {
       let totProcessed = 0, totUpdated = 0, totFailed = 0, frameErrors = 0;
       let union = null;
       let sawOutside = false, sawRejected = false;
-      const updatedFrames = new Map();
+      const updatedFrames = new Set();
       const relaxPool = targets.length > 1 ? this._getRelaxPool() : null;
       if (relaxPool) {
         // Parallel all-frames path: prepare every frame on the main thread
@@ -5888,7 +5637,7 @@ export class InspectorUI {
           totProcessed += r.processed;
           totUpdated += r.updated;
           totFailed += r.failed;
-          if (r.updated > 0) updatedFrames.set(prep.idx, snapshots.get(prep.idx));
+          if (r.updated > 0) updatedFrames.add(prep.idx);
           if (r.rect) union = unionSensorRect(union, r.rect);
           if (r.updated > 0 || prep.idx === targets[0]) {
             this.lastThumbKey = null;
@@ -5925,7 +5674,7 @@ export class InspectorUI {
           totProcessed += r.processed;
           totUpdated += r.updated;
           totFailed += r.failed;
-          if (r.updated > 0) updatedFrames.set(t, snapshots.get(t));
+          if (r.updated > 0) updatedFrames.add(t);
           if (r.rect) union = unionSensorRect(union, r.rect);
           // selected frame first: refresh the preview as soon as it lands,
           // before the remaining frames finish
@@ -5947,33 +5696,9 @@ export class InspectorUI {
         setInfo(`refinement cancelled — ${totUpdated} tiles realigned before the cancel (kept).`);
       } else {
         setInfo(`refine done (${scope} · ${subject.label})${clickTile ? ` from tile (${scene.tileX}, ${scene.tileY})` : ' (auto-seed)'}: ${totProcessed} tiles visited, ${totUpdated} realigned, ${totFailed} rejected${sawRejected ? ', solve rejected by the data-cost guard' : ''}${frameErrors ? `, ${frameErrors} frame(s) failed` : ''}`
-          + (union ? ' — re-merge to apply the fixes (Undo restores)' : ''));
+          + (union ? ' — re-merge to apply the fixes' : ''));
       }
       if (updatedFrames.size) {
-        // Automatic re-runs (slider drags etc.) coalesce into the previous
-        // auto entry, keeping its pre-sequence snapshot: one Undo steps all
-        // the way back to before the drag started. Manual clicks push their own.
-        // Entries also capture the AFTER grids (the refined state) so the
-        // Before/After toggle can swap the preview without losing them.
-        const top = this._refineUndo[this._refineUndo.length - 1];
-        const captureAfter = (framesMap) => {
-          const m = new Map();
-          for (const idx of framesMap.keys()) m.set(idx, this._captureFrameSnap(idx));
-          return m;
-        };
-        if (!clickTile && coalesceAuto && top?.auto) {
-          for (const [idx, snap] of updatedFrames) {
-            if (!top.frames.has(idx)) top.frames.set(idx, snap);
-          }
-          top.after = captureAfter(top.frames);
-          top.rect = unionSensorRect(top.rect, union); // cumulative: toggle-before diffs against the pre-sequence baseline
-        } else {
-          // only the top entry's preserved photo caches are retained (bounded memory)
-          if (top) { top.devBefore = top.devAfter = top.rgbBefore = top.rgbAfter = null; }
-          this._refineUndo.push({ frames: updatedFrames, after: captureAfter(updatedFrames), rect: union, auto: !clickTile && coalesceAuto });
-          if (this._refineUndo.length > 8) this._refineUndo.shift();
-        }
-        this._refreshUndoButton();
         this._historyCheckpoint('refinement');
         this._scheduleStateAutosave();
       }
@@ -5989,9 +5714,10 @@ export class InspectorUI {
     } finally {
       this.refining = false;
       this._syncRunButton();
-      if (this._segAutoPending) {
-        this._segAutoPending = false;
-        this.scheduleAutoRefine(100); // settings changed mid-run: settle with a fresh run (no-op when collapsed)
+      if (this._refineFollowUp) {
+        this._refineFollowUp = false;
+        // a refine-area edit finished mid-run: settle with one fresh run
+        if (this.state.refinePanelOpen && !this.aborted && this._refineAreaSubject()) void this._runRefinement(null);
       }
     }
   }
@@ -6062,11 +5788,10 @@ export class InspectorUI {
     el.alignScaleLabel.hidden = this.state.alignShared;
     el.alignScale.hidden = this.state.alignShared;
     el.alignScaleLabel.textContent = `±${Math.round(this.state.alignManualScale)} px`;
-    // the refinement panel (sliders, all-frames scope, Run/Undo/Before-After)
+    // the refinement panel (sliders, all-frames scope, Run button)
     // lives collapsibly under the frame list; expanded = refinement mode on
     this._syncRefinePanel();
     this._syncSegRefineControls();
-    this._refreshUndoButton();
     // Clear-subject is visible whenever a subject exists — including the
     // auto-selected ones (the load-time SlimSAM mask is installed on the
     // session before construction, the AF box is applied programmatically),

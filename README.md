@@ -629,9 +629,10 @@ and **finishing a selection runs refinement on it automatically**; the
 **Refine selection** button re-runs the whole area on demand (greyed out
 when no refine area is drawn; a Box click inside the area instead seeds
 a biased run, and with no refine area a Box click inside the subject seeds
-a run on the subject read-only). Slider changes also re-run automatically
-(debounced) on the current refine area, with the selected frame solved
-first so the preview updates immediately, and *all frames* on by default.
+a run on the subject read-only). Slider, Apply-to scope and frame-selection
+changes never re-run refinement by themselves — they apply to the next run;
+the selected frame is solved first so the preview updates immediately, and
+*all frames* on by default.
 The subject's motion mode is chosen by
 multi-hypothesis scoring (the core-median fit, texture-confident
 seed-search votes from strong core tiles, and — if you click inside the
@@ -650,11 +651,10 @@ noise/blur; a tile whose data clearly demands a discontinuous flow keeps
 it, and a data-cost guard rejects the whole solve if the summed data cost
 rises too far. Sliders (shown in refine mode, persisted): prior strength,
 search radius, edge band (tiles), gradient allowance σ, and a *band*
-highlight showing the bimodal tiles; **Undo** restores the pre-refine
-grids, and the **Before|After** toggle flips the preview (and scores)
-between the grids before and after the most recent refinement without
-discarding either — the Merged view patches in just the changed region
-to follow the toggle. A click outside the subject (beyond the band) is a no-op with a
+highlight showing the bimodal tiles. Refinement runs checkpoint into the
+global Undo/Redo history like every other edit (bottom bar / Ctrl+Z) —
+there is no refinement-specific undo stack. A click outside the subject
+(beyond the band) is a no-op with a
 hint. Changes feed straight into the session's grids (the next merge
 reuses them) and refresh all scores. The
 reference frame needs no refinement (its alignment is zero by
@@ -713,8 +713,7 @@ itself is milliseconds; the cost is the PNG mask encode), so reopening
 from *Recently opened* restores it. The bottom bar's **Undo**/**Redo**
 buttons (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z) step through the same document
 model — frame inclusion, subject/refine-area selections, mesh warps and
-pins, robustness paint and refinement runs — with the Refinement panel's
-own Undo/Before|After remaining refinement-specific. The loaded folder and burst
+pins, robustness paint and refinement runs. The loaded folder and burst
 are mirrored in the URL fragment (`#dir=…`, `#burst=<stateKey>`) via
 `History.pushState`: Back from a burst returns to its folder's burst
 list, and reloading with a burst open reopens it (silently via the

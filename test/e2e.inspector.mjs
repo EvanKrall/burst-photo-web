@@ -318,6 +318,46 @@ try {
     && Math.abs(chevClosed.c - 1) < 0.1 && Math.abs(chevClosed.d) < 0.1,
     JSON.stringify({ chevOpen, chevClosed }));
   await page.click('#panelToggle'); // restore expanded for the flow below
+  // Error-shaped log lines reopen a collapsed settings panel at the log;
+  // routine progress reported through console.warn must not.
+  await page.click('#panelToggle');
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('panel-collapsed'), { timeout: 30000 });
+  await page.evaluate(() => console.warn('[spatial] strip: frame 1 warped'));
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const progressStayedCollapsed = await page.evaluate(() => ({
+    collapsed: document.getElementById('app').classList.contains('panel-collapsed'),
+    logged: document.getElementById('log').textContent.includes('[spatial] strip: frame 1 warped'),
+  }));
+  check('progress-style console.warn does not reopen the collapsed settings panel',
+    progressStayedCollapsed.collapsed && progressStayedCollapsed.logged,
+    JSON.stringify(progressStayedCollapsed));
+  await page.evaluate(() => {
+    const err = new Error('A requested file or directory could not be found at the time an operation was processed.');
+    err.name = 'NotFoundError';
+    console.warn('reopening recent failed', err);
+  });
+  await page.waitForFunction(() => {
+    const panel = document.getElementById('panel');
+    const logEl = document.getElementById('log');
+    const pr = panel.getBoundingClientRect();
+    const lr = logEl.getBoundingClientRect();
+    return !document.getElementById('app').classList.contains('panel-collapsed')
+      && lr.bottom <= pr.bottom + 2 && lr.top >= pr.top - 2;
+  }, { timeout: 30000 });
+  const errorRevealState = await page.evaluate(() => {
+    const panel = document.getElementById('panel');
+    const logEl = document.getElementById('log');
+    return {
+      collapsed: document.getElementById('app').classList.contains('panel-collapsed'),
+      panelScrollTop: panel.scrollTop,
+      logInnerRemaining: logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight,
+      logged: logEl.textContent.includes('reopening recent failed'),
+    };
+  });
+  check('error log reopens the settings panel and scrolls to the newest log line',
+    !errorRevealState.collapsed && errorRevealState.panelScrollTop > 0
+    && errorRevealState.logInnerRemaining < 4 && errorRevealState.logged,
+    JSON.stringify(errorRevealState));
   // Custom (advanced)… inherits Alignment/Trust/Merge/Zoom from the preset
   // it was just switched from (sr1.5 → SR plan at 1.5×, then hq → freq plan).
   const planSel = () => page.evaluate(() => ({

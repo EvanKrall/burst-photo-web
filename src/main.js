@@ -144,10 +144,38 @@ function persistLogLine(msg) {
   persistedLogText = (persistedLogText + msg + '\n').slice(-60000);
   try { localStorage.setItem(PERSISTED_LOG_KEY, persistedLogText); } catch { /* private mode / quota */ }
 }
-function log(msg) {
-  logEl.textContent += msg + '\n';
+// Error-shaped log lines reopen the settings panel at the log; ordinary
+// progress lines (loaded/aligned/ready/done, streaming strip chatter) do not.
+const ERROR_LOG_RE = /\b(?:ERROR|failed|failure|Could not|NotFoundError|mismatch|incomplete decode|not supported|Invalid plan combination|Please provide at least|At least \d+ (?:frames|images) must|Still working|contains no RAW|no longer contains all|missing (?:some|input file|file)|no subject area)\b/i;
+let errorLogRevealQueued = false;
+function isErrorLogMessage(msg, severity = null) {
+  if (severity === 'error') return true;
+  const text = String(msg);
+  if (/^\[(?:window\.error|unhandledrejection)\]/.test(text)) return true;
+  // The streaming pipelines report routine progress through console.warn;
+  // only failure-shaped lines from them count as errors.
+  if (/^\[console\.warn\] \[(?:spatial|spatial-stream|freq-stream|sr-stream)\]/.test(text)
+      && !/\b(?:failed|failure|ERROR|mismatch)\b/i.test(text)) return false;
+  return ERROR_LOG_RE.test(text);
+}
+function revealLogForError() {
+  try {
+    if (appEl.classList.contains('panel-collapsed')) setPanelCollapsed(false);
+    if (errorLogRevealQueued) return;
+    errorLogRevealQueued = true;
+    requestAnimationFrame(() => {
+      errorLogRevealQueued = false;
+      logEl.scrollTop = logEl.scrollHeight;
+      scrollPanelToLog();
+    });
+  } catch { /* diagnostics must never break the caller */ }
+}
+function log(msg, { severity = null } = {}) {
+  const text = String(msg);
+  logEl.textContent += text + '\n';
   logEl.scrollTop = logEl.scrollHeight;
-  persistLogLine(msg);
+  persistLogLine(text);
+  if (isErrorLogMessage(text, severity)) revealLogForError();
 }
 
 function initDiagnostics() {
@@ -167,14 +195,14 @@ function initDiagnostics() {
     const orig = console[level].bind(console);
     console[level] = (...args) => {
       orig(...args);
-      try { log(`[console.${level}] ${args.map(fmt).join(' ').slice(0, 500)}`); } catch { /* ignore */ }
+      try { log(`[console.${level}] ${args.map(fmt).join(' ').slice(0, 500)}`, { severity: level }); } catch { /* ignore */ }
     };
   }
   window.addEventListener('error', (e) => {
-    log(`[window.error] ${e.message}${e.filename ? ` @ ${e.filename}:${e.lineno}:${e.colno}` : ''}`);
+    log(`[window.error] ${e.message}${e.filename ? ` @ ${e.filename}:${e.lineno}:${e.colno}` : ''}`, { severity: 'error' });
   });
   window.addEventListener('unhandledrejection', (e) => {
-    log(`[unhandledrejection] ${fmt(e.reason)}`);
+    log(`[unhandledrejection] ${fmt(e.reason)}`, { severity: 'error' });
   });
   log(`session: ${navigator.userAgent} | secure=${window.isSecureContext} gpu=${!!navigator.gpu} ${location.protocol}//${location.host} viewport=${window.innerWidth}x${window.innerHeight}@${window.devicePixelRatio}`);
 }

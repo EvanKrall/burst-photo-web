@@ -296,7 +296,9 @@ tracks the merge state: *Re-process burst* when settings have changed since
 the merge, *Merge M of N images* when the checked frames (or crop) differ
 from what was merged, and *Download DNG* when everything still matches. The
 settings panel on the left collapses by itself once a stack finishes
-processing (reopen it with the «/» toggle at its edge).
+processing (reopen it with the «/» toggle at its edge); error log lines
+reopen it automatically at the newest log entry, while ordinary progress
+messages leave the collapsed panel alone.
 
 The inspector's controls mirror the Swift app: click sets an **anchor point**
 (alignment/flow views show the field relative to it, difference fits

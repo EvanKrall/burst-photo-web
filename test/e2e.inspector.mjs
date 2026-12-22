@@ -1610,8 +1610,8 @@ try {
     badgeSub.mod === 'subtract' && badgeSub.r > badgeSub.g && badgeSub.a > 200, JSON.stringify(badgeSub));
   await page.keyboard.up('Alt');
 
-  // brush-size slider drag: the circular cursor stays visible (resizing
-  // live) at the last over-image position while the pointer is on the slider
+  // brush-size slider drag: a screen-space circle centered on the actual
+  // mouse (over the slider) shows the current brush size while dragging
   await page.mouse.move(cx + 40, cy + 30);
   await settle();
   const sliderBox = await page.$eval('#inspBrushSize', (el) => {
@@ -1620,38 +1620,47 @@ try {
   });
   await page.mouse.move(sliderBox.x + sliderBox.w / 2, sliderBox.y + sliderBox.h / 2);
   await page.mouse.down();
-  await page.mouse.move(sliderBox.x + sliderBox.w * 0.75, sliderBox.y + sliderBox.h / 2, { steps: 5 });
+  const mouseAt = { x: sliderBox.x + sliderBox.w * 0.75, y: sliderBox.y + sliderBox.h / 2 };
+  await page.mouse.move(mouseAt.x, mouseAt.y, { steps: 5 });
   await settle();
-  const sampleCircle = () => page.evaluate(() => {
+  const sampleCircle = (expected) => page.evaluate((exp) => {
     const insp = window.__inspector;
-    const ov = document.getElementById('inspOverlay');
-    const ctx = ov.getContext('2d');
-    const wrap = insp.el.imageWrap;
-    const full = insp.fittedRect();
-    const rect = { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
-    const pos = insp._lastCursor;
-    const rCss = (insp.state.brush.size * rect.w) / 2;
-    const cxp = rect.x + pos.u * rect.w, cyp = rect.y + pos.v * rect.h;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const el = document.getElementById('inspBrushCursor');
+    const shown = !!el && el.style.display !== 'none' && el.isConnected;
+    const r = el?.getBoundingClientRect();
+    const center = r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+    const expectedR = (insp.state.brush.size * insp.fittedRect().w) / 2;
+    const drawnR = r ? (r.width - 8) / 2 : null; // element includes 4px padding per side
     let whitePts = 0;
-    for (let i = 0; i < 24; i++) {
-      const a = (i / 24) * Math.PI * 2;
-      const px = Math.round((cxp + Math.cos(a) * rCss) * dpr);
-      const py = Math.round((cyp + Math.sin(a) * rCss) * dpr);
-      if (px < 0 || py < 0 || px >= ov.width || py >= ov.height) continue;
-      const d = ctx.getImageData(px, py, 1, 1).data;
-      if (d[3] > 150 && d[0] > 180 && d[1] > 180 && d[2] > 180) whitePts++;
+    if (shown && drawnR > 2) {
+      const ctx = el.getContext('2d');
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const c = el.width / 2 / dpr * dpr; // canvas backing center px
+      for (let i = 0; i < 24; i++) {
+        const a = (i / 24) * Math.PI * 2;
+        const px = Math.round(c + Math.cos(a) * drawnR * dpr);
+        const py = Math.round(c + Math.sin(a) * drawnR * dpr);
+        if (px < 0 || py < 0 || px >= el.width || py >= el.height) continue;
+        const d = ctx.getImageData(px, py, 1, 1).data;
+        if (d[3] > 150 && d[0] > 180 && d[1] > 180 && d[2] > 180) whitePts++;
+      }
     }
-    return { sliding: insp._brushSliding, cursorNull: !insp._cursor, whitePts, size: insp.state.brush.size };
-  });
-  const duringSlide = await sampleCircle();
-  check('brush circle shows at last cursor position while the size slider is dragged',
-    duringSlide.sliding && duringSlide.cursorNull && duringSlide.whitePts >= 3, JSON.stringify(duringSlide));
+    return {
+      sliding: insp._brushSliding, cursorNull: !insp._cursor, shown, center,
+      centerErr: center && exp ? Math.hypot(center.x - exp.x, center.y - exp.y) : null,
+      drawnR, expectedR, whitePts, size: insp.state.brush.size,
+    };
+  }, expected ?? null);
+  const duringSlide = await sampleCircle(mouseAt);
+  check('brush circle is centered on the mouse while the size slider is dragged',
+    duringSlide.sliding && duringSlide.cursorNull && duringSlide.shown
+    && duringSlide.centerErr < 3 && Math.abs(duringSlide.drawnR - duringSlide.expectedR) < 2
+    && duringSlide.whitePts >= 3, JSON.stringify(duringSlide));
   await page.mouse.up();
   await settle();
-  const afterSlide = await sampleCircle();
+  const afterSlide = await sampleCircle(null);
   check('brush circle hides again when the size slider is released',
-    !afterSlide.sliding && afterSlide.whitePts < duringSlide.whitePts, JSON.stringify({ duringSlide, afterSlide }));
+    !afterSlide.sliding && !afterSlide.shown, JSON.stringify({ duringSlide, afterSlide }));
   // restore the pre-drag brush size for the tests below
   await page.evaluate((v) => {
     const el = document.getElementById('inspBrushSize');

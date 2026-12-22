@@ -484,8 +484,9 @@ export class InspectorUI {
     this._semanticEdgeCache = null; // {key, data|null} on-demand semantic edge map (session map preferred)
     this._semanticEdgeLoad = null; // {key, promise} in-flight semantic edge computation
     this._cursor = null; // last pointer position over the image {u,v} fractions (brush cursor)
-    this._lastCursor = null; // last over-image position, kept after pointerleave: the brush circle is drawn here while a brush slider is dragged
-    this._brushSliding = false; // brush-size/hardness slider being dragged (or keyboard-adjusted): show the circle at _lastCursor
+    this._mouseClient = null; // last known pointer position in client px (brush-preview circle follows it while sliding)
+    this._brushCursorEl = null; // fixed screen-space canvas showing the brush circle at the mouse while a brush slider is adjusted
+    this._brushSliding = false; // brush-size/hardness slider being dragged (or keyboard-adjusted): show the mouse-centered circle
     this._brushPointerDown = false; // pointer currently down on a brush slider (suppresses the keyboard idle-hide timer)
     this._brushSlideTimer = null;
     this._cursorMod = null; // selection modifier at the cursor: 'add' (Shift) | 'subtract' (Alt) | null
@@ -1086,37 +1087,46 @@ export class InspectorUI {
     // brush size sliders (one per panel, all linked to state.brush.size,
     // persisted; cursor redraws live) + robustness hardness. While a slider
     // is being dragged the pointer is over the panel, not the image, so
-    // _cursor is null (pointerleave cleared it) — _brushSliding keeps the
-    // brush circle drawn at the last over-image position (_lastCursor) so
-    // the new size is visible live; released on pointerup, or after a short
-    // idle delay for keyboard/programmatic input.
+    // _cursor is null (pointerleave cleared it) and the image canvas cannot
+    // draw at the mouse (it is outside that canvas's box) — _brushSliding
+    // instead shows a screen-space circle centered on the actual mouse
+    // (_showBrushCursorPreview), resized live; released on pointerup, or
+    // after a short idle delay for keyboard/programmatic input.
     const brushSlideEnd = () => {
       this._brushPointerDown = false;
       if (this._brushSlideTimer) { clearTimeout(this._brushSlideTimer); this._brushSlideTimer = null; }
       if (!this._brushSliding) return;
       this._brushSliding = false;
+      this._hideBrushCursorPreview();
       this.drawOverlay();
     };
     window.addEventListener('pointerup', brushSlideEnd, { signal });
     window.addEventListener('pointercancel', brushSlideEnd, { signal });
     window.addEventListener('blur', brushSlideEnd, { signal });
+    window.addEventListener('pointermove', (e) => {
+      this._mouseClient = { x: e.clientX, y: e.clientY };
+      if (this._brushSliding) this._showBrushCursorPreview();
+    }, { signal });
     const brushInput = (elm, apply) => {
       if (!elm) return;
-      elm.addEventListener('pointerdown', () => {
+      elm.addEventListener('pointerdown', (e) => {
         this._brushPointerDown = true;
         this._brushSliding = true;
+        if (e.clientX || e.clientY) this._mouseClient = { x: e.clientX, y: e.clientY };
         if (this._brushSlideTimer) { clearTimeout(this._brushSlideTimer); this._brushSlideTimer = null; }
-        this.drawOverlay();
+        this._showBrushCursorPreview();
       }, { signal });
       elm.addEventListener('input', () => {
         apply(Number(elm.value));
         this._brushSliding = true;
         this._brushChanged();
+        this._showBrushCursorPreview();
         if (!this._brushPointerDown) {
           if (this._brushSlideTimer) clearTimeout(this._brushSlideTimer);
           this._brushSlideTimer = setTimeout(() => {
             this._brushSlideTimer = null;
             this._brushSliding = false;
+            this._hideBrushCursorPreview();
             if (!this.aborted) this.drawOverlay();
           }, 1200);
         }
@@ -1382,7 +1392,6 @@ export class InspectorUI {
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
       this._cursor = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? { u, v } : null;
-      if (this._cursor) this._lastCursor = { ...this._cursor }; // survives pointerleave (brush-slider preview)
       this._updateShiftBadge();
       this._ctrlStroke = (e.ctrlKey && this._cursor) ? { ...this._ctrlStroke } : null; // live Ctrl line-preview flag (endpoints from the hover anchor)
       this._cursorMod = e.altKey ? 'subtract' : e.shiftKey ? 'add' : null;
@@ -2211,6 +2220,7 @@ export class InspectorUI {
     if (this._meshTimer) { clearTimeout(this._meshTimer); this._meshTimer = null; }
     if (this._meshParamTimer) { clearTimeout(this._meshParamTimer); this._meshParamTimer = null; }
     if (this._brushSlideTimer) { clearTimeout(this._brushSlideTimer); this._brushSlideTimer = null; }
+    if (this._brushCursorEl) { this._brushCursorEl.remove(); this._brushCursorEl = null; }
     this._relaxPool?.dispose(); this._relaxPool = null; // worker pool ends with the view
     this.aborted = true;
   }
@@ -3050,7 +3060,9 @@ export class InspectorUI {
       this._stateSaving = false;
       if (this._stateAutosavePending) {
         this._stateAutosavePending = false;
-        this._scheduleStateAutosave();
+        // A save was requested while this put was in flight: run it now —
+        // re-debouncing loses it to a fast navigation (stale state in IDB).
+        void this._saveBurstState();
       }
     }
   }
@@ -3119,7 +3131,13 @@ export class InspectorUI {
   async applyStateJson(obj) {
     if (!obj || this.aborted) return;
     this._applyingState = true;
-    try { await this._applyStateJsonInner(obj); } finally { this._applyingState = false; }
+    try { await this._applyStateJsonInner(obj); } finally {
+      this._applyingState = false;
+      // The restored state is now the current state: persist it immediately
+      // (a debounced save scheduled during the apply is dropped by the
+      // _applyingState guard, and the pagehide flush alone races unload).
+      this._scheduleStateAutosave(true);
+    }
   }
 
   async _applyStateJsonInner(obj) {
@@ -3817,6 +3835,71 @@ export class InspectorUI {
     try { localStorage.setItem('bpw.brush', JSON.stringify(this.state.brush)); } catch { /* ignore */ }
     this._syncBrushControls();
     this.drawOverlay();
+  }
+
+  /** Hide the screen-space brush-preview circle (see _showBrushCursorPreview). */
+  _hideBrushCursorPreview() {
+    if (this._brushCursorEl) this._brushCursorEl.style.display = 'none';
+  }
+
+  /** While a brush-size/hardness slider is being adjusted, show the brush
+   *  circle centered on the actual mouse pointer. The inspector overlay
+   *  canvas only covers the image area, so a circle at the mouse (over the
+   *  sidebar slider) cannot be drawn there — it would be clipped to that
+   *  canvas's box. Instead a fixed, pointer-transparent canvas follows the
+   *  mouse, with the radius in screen px computed exactly as the on-image
+   *  cursor's (brush size % of the displayed frame width). */
+  _showBrushCursorPreview() {
+    const robustPaint = this.state.robustTool === 'paint' && !!this._robustCtl();
+    const sel = this._selectionEditCtl();
+    const selPaint = !robustPaint && !this._robustCtl()
+      && (sel?.tool === 'paint' || sel?.tool === 'erase');
+    if (!robustPaint && !selPaint) { this._hideBrushCursorPreview(); return; }
+    const rect = this.fittedRect();
+    const mouse = this._mouseClient;
+    if (!rect.w || !mouse) { this._hideBrushCursorPreview(); return; }
+    const r = Math.max(0.5, (this.state.brush.size * rect.w) / 2);
+    const pad = 4;
+    const css = Math.ceil(2 * r + 2 * pad);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let el = this._brushCursorEl;
+    if (!el || !el.isConnected) {
+      el = document.createElement('canvas');
+      el.id = 'inspBrushCursor';
+      el.style.cssText = 'position:fixed;z-index:10000;pointer-events:none;transform:translate(-50%,-50%);display:none';
+      document.body.append(el);
+      this._brushCursorEl = el;
+    }
+    if (el.width !== Math.round(css * dpr) || el.height !== Math.round(css * dpr)) {
+      el.width = Math.round(css * dpr);
+      el.height = Math.round(css * dpr);
+    }
+    el.style.width = `${css}px`;
+    el.style.height = `${css}px`;
+    el.style.left = `${mouse.x}px`;
+    el.style.top = `${mouse.y}px`;
+    const ctx = el.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, css, css);
+    const c = css / 2;
+    const circle = (rr) => { ctx.beginPath(); ctx.arc(c, c, Math.max(0.5, rr), 0, 2 * Math.PI); ctx.stroke(); };
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+    circle(r);
+    ctx.lineWidth = 1.25;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+    circle(r);
+    if (robustPaint) {
+      const rIn = r * this.state.brush.hardness;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
+      if (rIn > 0.5) circle(rIn);
+    } else {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+      ctx.beginPath();
+      ctx.arc(c, c, 1.2, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+    el.style.display = 'block';
   }
 
   _syncBrushControls() {
@@ -6041,10 +6124,9 @@ export class InspectorUI {
         ctx.stroke();
         ctx.setLineDash([]);
       }
-      const brushPos = this._cursor ?? (this._brushSliding ? this._lastCursor : null);
-      if (brushPos && !liveRect) {
-        const cx = rect.x + brushPos.u * rect.w;
-        const cy = rect.y + brushPos.v * rect.h;
+      if (this._cursor && !liveRect) {
+        const cx = rect.x + this._cursor.u * rect.w;
+        const cy = rect.y + this._cursor.v * rect.h;
         const circle = (r) => { ctx.beginPath(); ctx.arc(cx, cy, Math.max(0.5, r), 0, 2 * Math.PI); ctx.stroke(); };
         ctx.lineWidth = 2.5;
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
@@ -6077,10 +6159,9 @@ export class InspectorUI {
         ctx.strokeStyle = st.target ? 'rgba(255, 255, 255, 0.45)' : 'rgba(0, 0, 0, 0.5)';
         ctx.stroke();
       }
-      const brushPos = this._cursor ?? (this._brushSliding ? this._lastCursor : null);
-      if (brushPos && !liveRect) {
-        const cx = rect.x + brushPos.u * rect.w;
-        const cy = rect.y + brushPos.v * rect.h;
+      if (this._cursor && !liveRect) {
+        const cx = rect.x + this._cursor.u * rect.w;
+        const cy = rect.y + this._cursor.v * rect.h;
         const circle = (r) => { ctx.beginPath(); ctx.arc(cx, cy, Math.max(0.5, r), 0, 2 * Math.PI); ctx.stroke(); };
         ctx.lineWidth = 2.5;
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';

@@ -405,9 +405,9 @@ B/L/S/P/E) picks the editing tool: SlimSAM previews its mask as you hover
 reference frame, so warped/reference views are exact), Lasso
 fills a dragged freehand outline into a mask, and Paint/Erase brush-edit
 the subject mask directly (size = hard-edged brush diameter as % of
-frame width, shown as a circular cursor — the circle stays at its last
-over-image position, resized live, while the brush-size slider is being
-dragged; a hardness slider applies
+frame width, shown as a circular cursor — while the brush-size slider
+is being dragged, a circle of the current size follows your mouse so
+you can judge it live; a hardness slider applies
 only to robustness painting, below). Ctrl+click paints/erases a straight
 line from the last paint point (a capsule outline previews it). Masks are
 kept at input-frame resolution (model-produced SlimSAM masks are lifted

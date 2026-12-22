@@ -513,8 +513,8 @@ stage.addEventListener('dragleave', (e) => { if (!stage.contains(e.relatedTarget
 stage.addEventListener('drop', (e) => {
   e.preventDefault();
   stage.classList.remove('dropping');
-  collectDroppedFiles(e.dataTransfer).then(({ files, folder, folderName }) => {
-    if (files.length) loadFiles(files, { folder, folderName: folderName ?? null });
+  collectDroppedFiles(e.dataTransfer).then(({ files, folder, folderName, folderHandle }) => {
+    if (files.length) loadFiles(files, { folder, folderName: folderName ?? null, folderHandle: folderHandle ?? null });
   });
 });
 fileInput.addEventListener('change', () => loadFiles(fileInput.files));
@@ -744,6 +744,34 @@ stateFramesInput?.addEventListener('change', async () => {
 // before any await invalidates the DataTransferItemList).
 async function collectDroppedFiles(dt) {
   const items = dt?.items ? [...dt.items] : [];
+  // FS Access first (Chromium OS drops): DataTransferItem handles are the
+  // real, persistable FileSystemHandles — a dropped DIRECTORY handle can
+  // be remembered (IndexedDB) exactly like a picked one, so its Recent
+  // entry reopens without a picker. Synthetic/page-internal drags yield
+  // null here and fall through to the legacy entry walk below. Must be
+  // called promptly in the drop handler (synchronous until the first
+  // await) while the drag is still active.
+  if (items.length && typeof items[0].getAsFileSystemHandle === 'function') {
+    try {
+      const handles = await Promise.all(items.map((it) => it.getAsFileSystemHandle().catch(() => null)));
+      if (handles.some((h) => h?.kind === 'directory') || handles.every((h) => h?.kind === 'file')) {
+        const files = [];
+        let folder = false, folderName = null, folderHandle = null;
+        for (const h of handles) {
+          if (!h) continue;
+          if (h.kind === 'directory') {
+            folder = true;
+            folderName ??= h.name;
+            folderHandle ??= h;
+            files.push(...await walkDirHandle(h));
+          } else {
+            files.push(await h.getFile());
+          }
+        }
+        if (files.length) return { files, folder, folderName, folderHandle };
+      }
+    } catch { /* fall through to the entry walk */ }
+  }
   const entries = items.map((it) => it.webkitGetAsEntry?.()).filter(Boolean);
   if (!entries.length) return { files: [...(dt?.files ?? [])], folder: false };
   const files = [];

@@ -376,6 +376,7 @@ let loadedRefAnalysis = null; // analyzeReferenceSharpness(loadedFrames) for the
 let folderFiles = []; // RAW files of the last dropped folder (burst detection source)
 let folderRuns = []; // detected candidate runs, each with its files/pairs attached
 let folderActiveRun = -1; // run currently loaded in the inspector
+let currentFolderRecentId = null; // recents id of the folder behind folderFiles (for the #dir= URL fragment)
 let detectionInProgress = false; // a folder scan is running: folderRuns fills in as bursts seal
 let detectionScanned = 0; // frames read so far by the running scan (runs summary counts)
 let runThumbToken = 0; // bumped per renderRuns: stale async thumbnail fills check it
@@ -580,6 +581,12 @@ async function ensureFramesDirPermission(handle) {
     if (!handle?.queryPermission) return false;
     if (await handle.queryPermission({ mode: 'read' }) === 'granted') return true;
     return await handle.requestPermission({ mode: 'read' }) === 'granted';
+  } catch { return false; }
+}
+/** Permission-state-only check (no prompt): for silent URL-fragment restores. */
+async function handleGranted(handle) {
+  try {
+    return !!handle?.queryPermission && await handle.queryPermission({ mode: 'read' }) === 'granted';
   } catch { return false; }
 }
 /** All named files from a directory handle, or null when any is absent. */
@@ -867,6 +874,7 @@ async function loadFiles(fileList, { folder = false, carried = null, keepFolder 
     folderFiles = [];
     folderRuns = [];
     folderActiveRun = -1;
+    currentFolderRecentId = null;
     backToRuns.hidden = true;
   }
   decoding = true;
@@ -1416,11 +1424,15 @@ function recordRecentBurst(fileList, { folderName = null } = {}) {
   const key = `burst|${folderName ?? ''}|${names[0]}|${names[names.length - 1]}|${names.length}`;
   const existing = loadRecents().find((e) => e.key === key);
   const id = existing?.id ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const stateKey = burstStateKey(names);
   upsertRecent({
     id, key, kind: 'burst', title: recentBurstTitle(names), names, folderName,
-    count: names.length, ts: Date.now(), stateKey: burstStateKey(names),
+    count: names.length, ts: Date.now(), stateKey,
   });
+  pendingHashTarget = null; // a fresh load supersedes any deferred URL restore
+  pushHashFragment(`burst=${encodeURIComponent(stateKey)}`);
   void storeRecentThumb(id, fileList[Math.floor(fileList.length / 2)]);
+  return { id, stateKey };
 }
 function recordRecentFolder(fileList, folderName, handle = null) {
   const name = folderName || fileList?.[0]?.webkitRelativePath?.split('/')?.[0] || fileList?.[0]?.name || 'Folder';
@@ -1431,6 +1443,9 @@ function recordRecentFolder(fileList, folderName, handle = null) {
     id, key, kind: 'folder', title: name, names: null, folderName: name,
     count: fileList?.length ?? 0, ts: Date.now(),
   });
+  currentFolderRecentId = id;
+  pendingHashTarget = null; // a fresh load supersedes any deferred URL restore
+  pushHashFragment(`dir=${encodeURIComponent(id)}`);
   if (handle) void idbSet(`folderHandle:${id}`, handle).catch(() => {});
   if (fileList?.length) void storeRecentThumb(id, fileList[Math.floor(fileList.length / 2)]);
 }
@@ -1448,32 +1463,43 @@ async function walkDirHandle(dir, path = dir.name) {
   return files;
 }
 let recentFramesResolve = null;
-async function reopenRecent(entry) {
-  if (decoding || processing || !entry) return;
+let reopenInFlight = false;
+/** Reopen a recents entry; resolves true when a burst/folder was loaded.
+ *  allowPickers=false restricts to already-granted directory handles (the
+ *  silent path used when restoring from the URL fragment at page load,
+ *  where permission prompts and pickers have no user activation). */
+async function reopenRecent(entry, { allowPickers = true } = {}) {
+  if (decoding || processing || !entry || reopenInFlight) return false;
+  reopenInFlight = true;
+  try { return await reopenRecentInner(entry, { allowPickers }); }
+  finally { reopenInFlight = false; }
+}
+async function reopenRecentInner(entry, { allowPickers = true } = {}) {
   try {
     if (entry.kind === 'folder') {
       let handle = null;
       try { handle = await idbGet(`folderHandle:${entry.id}`); } catch { handle = null; }
-      if (handle && await ensureFramesDirPermission(handle)) {
+      if (handle && (allowPickers ? await ensureFramesDirPermission(handle) : await handleGranted(handle))) {
         const files = (await walkDirHandle(handle)).filter((f) => RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
-        if (files.length) { await loadFiles(files, { folder: true, folderName: entry.folderName ?? handle.name, folderHandle: handle }); return; }
+        if (files.length) { await loadFiles(files, { folder: true, folderName: entry.folderName ?? handle.name, folderHandle: handle }); return true; }
       }
+      if (!allowPickers) return false;
       if (window.showDirectoryPicker) {
         const dir = await window.showDirectoryPicker({ id: 'bpw-recent-folder' }).catch((e) => {
           if (e?.name !== 'AbortError') log(`Could not open the folder: ${e?.message || e}`);
           return null;
         });
-        if (!dir) return;
+        if (!dir) return false;
         const files = (await walkDirHandle(dir)).filter((f) => RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
-        if (files.length) await loadFiles(files, { folder: true, folderName: dir.name, folderHandle: dir });
-        else log('That folder contains no RAW files.');
-        return;
+        if (files.length) { await loadFiles(files, { folder: true, folderName: dir.name, folderHandle: dir }); return true; }
+        log('That folder contains no RAW files.');
+        return false;
       }
       folderInput?.click();
-      return;
+      return false;
     }
     const names = entry.names ?? [];
-    if (!names.length) return;
+    if (!names.length) return false;
     // Most-recent autosaved state for this burst (inspector autosaves to
     // IndexedDB on edits): restores merge settings, checked frames,
     // reference and mesh warps via the normal state-apply hook. Files are
@@ -1500,10 +1526,11 @@ async function reopenRecent(entry) {
       try { const h = await idbGet(`folderHandle:${e.id}`); if (h) dirCandidates.push(h); } catch { /* skip */ }
     }
     for (const dir of dirCandidates) {
-      if (!(await ensureFramesDirPermission(dir))) continue;
+      if (!(allowPickers ? await ensureFramesDirPermission(dir) : await handleGranted(dir))) continue;
       const files = await scanDirForFiles(dir, orderNames);
-      if (files) { await loadReopened(files); return; }
+      if (files) { await loadReopened(files); return true; }
     }
+    if (!allowPickers) return false;
     // Directory picker (Chromium): scan, and remember for next time.
     if (window.showDirectoryPicker) {
       const dir = await window.showDirectoryPicker({ id: 'bpw-recent-burst', startIn: fd ?? undefined })
@@ -1511,19 +1538,20 @@ async function reopenRecent(entry) {
           if (e?.name !== 'AbortError') log(`Could not open the folder: ${e?.message || e}`);
           return null;
         });
-      if (!dir) return;
+      if (!dir) return false;
       framesDirHandle = dir;
       try { await idbSet('framesDir', dir); } catch { /* memory-only */ }
       const files = await scanDirForFiles(dir, orderNames);
-      if (files) { await loadReopened(files); return; }
+      if (files) { await loadReopened(files); return true; }
       log('That folder is missing some of the burst’s files — pick the files directly.');
     }
     // File picker (FS Access where available, else the hidden input).
     const picked = await pickFilesFS({ multiple: true, startIn: fd ?? undefined });
-    if (picked?.cancelled) return;
-    if (picked) { await loadFilesIfNamesMatch(picked.files, orderNames, loadReopened); return; }
+    if (picked?.cancelled) return false;
+    if (picked) { await loadFilesIfNamesMatch(picked.files, orderNames, loadReopened); return true; }
     recentFramesResolve = (files) => { void loadFilesIfNamesMatch(files, orderNames, loadReopened); };
     document.getElementById('recentFramesInput')?.click();
+    return false;
   } catch (err) {
     console.warn('reopening recent failed', err);
   }
@@ -1535,12 +1563,96 @@ async function loadFilesIfNamesMatch(files, names, loadReopened = null) {
     const msg = `Recently opened: missing file(s): ${missing.join(', ')} — pick all ${names.length} files.`;
     log(msg);
     setIntroStatus(msg);
-    return;
+    return false;
   }
   const ordered = names.map((n) => byName.get(n));
   if (loadReopened) await loadReopened(ordered);
   else await loadFiles(ordered, { toInspector: true });
+  return true;
 }
+// ---- URL fragment history ---------------------------------------------------
+// The currently loaded folder (#dir=<folder recents id>) and burst
+// (#burst=<burstStateKey>) are encoded in the fragment via pushState, so
+// Back from a burst returns to its folder's burst list, and reloading with
+// a burst open reopens it. Boot/Back restores are best-effort: silently
+// when a remembered folder handle is already granted, otherwise deferred
+// to the first click (permission prompts/pickers need user activation) —
+// see reopenRecent's allowPickers.
+let suppressHistoryPush = false;
+let pendingHashTarget = null;
+let pendingHashRetryBound = false;
+function parseHashFragment() {
+  const raw = location.hash.replace(/^#/, '');
+  if (!raw) return null;
+  const params = new URLSearchParams(raw);
+  const burst = params.get('burst');
+  const dir = params.get('dir');
+  return (burst || dir) ? { burst, dir } : null;
+}
+function pushHashFragment(frag) {
+  if (suppressHistoryPush) return;
+  const target = frag ? `#${frag}` : '';
+  if (location.hash === target) return;
+  try { history.pushState(null, '', frag ? target : `${location.pathname}${location.search}`); } catch { /* sandboxed context */ }
+}
+function loadedBurstKey() {
+  if (!loadedFrames?.length) return null;
+  return burstStateKey(loadedFrames.map((f) => f.name).filter(Boolean));
+}
+async function restoreHashDir(id, allowPickers) {
+  if (id && currentFolderRecentId === id && folderFiles.length) {
+    folderActiveRun = -1;
+    renderRuns();
+    showPane('runs');
+    return true;
+  }
+  const entry = loadRecents().find((e) => e.kind === 'folder' && e.id === id);
+  if (!entry) return false;
+  return reopenRecent(entry, { allowPickers });
+}
+async function restoreHashBurst(key, allowPickers) {
+  if (key && inspector && loadedBurstKey() === key) { showPane('inspector'); return true; }
+  const k = folderRuns.findIndex((run) => burstStateKey(run.files.map((f) => f.name)) === key);
+  if (k >= 0) { await activateRun(k); return true; }
+  const entry = loadRecents().find((e) => e.kind === 'burst' && e.stateKey === key);
+  if (!entry) return false;
+  return reopenRecent(entry, { allowPickers });
+}
+function deferHashRestore(target, msg) {
+  pendingHashTarget = target;
+  if (msg) { setIntroStatus(msg); log(msg); }
+  if (pendingHashRetryBound) return;
+  pendingHashRetryBound = true;
+  window.addEventListener('pointerdown', () => {
+    pendingHashRetryBound = false;
+    const t = pendingHashTarget;
+    pendingHashTarget = null;
+    if (t) void navigateFromHash({ target: t, interactive: true, deferOnFail: false });
+  }, { once: true });
+}
+async function navigateFromHash({ initial = false, interactive = null, target = null, deferOnFail = true } = {}) {
+  const t = target ?? parseHashFragment();
+  if (!t) { showPane('intro'); return; }
+  const allowPickers = interactive ?? !initial;
+  suppressHistoryPush = true;
+  try {
+    let ok = false;
+    if (t.dir) ok = await restoreHashDir(t.dir, allowPickers);
+    else if (t.burst) ok = await restoreHashBurst(t.burst, allowPickers);
+    if (!ok) {
+      showPane('intro');
+      if (deferOnFail) {
+        deferHashRestore(t, t.dir
+          ? 'This page was opened with a folder in its URL — click anywhere to pick that folder again.'
+          : 'This page was opened with a burst in its URL — click anywhere to pick its files again (or use Recently opened).');
+      } else {
+        log('Could not reopen from the URL fragment — use Recently opened, or drop/pick the files again.');
+      }
+    }
+  } finally { suppressHistoryPush = false; }
+}
+window.addEventListener('popstate', () => { void navigateFromHash(); });
+
 async function renderRecents() {
   const section = document.getElementById('recents');
   const listEl = document.getElementById('recentsList');
@@ -1759,7 +1871,11 @@ burstMinFramesInput?.addEventListener('change', () => {
   saveSettings();
   if (folderRuns.length || detectionInProgress) renderRuns();
 });
-backToRuns.addEventListener('click', () => { renderRuns(); showPane('runs'); });
+backToRuns.addEventListener('click', () => {
+  renderRuns();
+  showPane('runs');
+  if (currentFolderRecentId) pushHashFragment(`dir=${encodeURIComponent(currentFolderRecentId)}`);
+});
 
 // Snapshot of an inspection view's user decisions, for carrying them across a
 // re-inspection triggered by "Make reference".
@@ -2850,7 +2966,7 @@ mergedDownloadBtn.addEventListener('click', () => { if (lastDngBlob) downloadBlo
 document.getElementById('mergedReprocess').addEventListener('click', () => {
   processBurst(null, { reuse: null, returnToInspector: false });
 });
-document.getElementById('mergedNewBurst').addEventListener('click', () => showPane('intro'));
+document.getElementById('mergedNewBurst').addEventListener('click', () => { showPane('intro'); pushHashFragment(''); });
 new ResizeObserver(() => layoutMergedCanvas()).observe(mergedWrap);
 // mouse drag-to-scroll (touch uses native overflow scrolling)
 let mergedPan = null;
@@ -3119,6 +3235,10 @@ function updateLkrPriorVisibility() {
 
 loadSettings();
 void renderRecents();
+// Reloading (or arriving) with a #burst=/#dir= fragment reopens that
+// burst/folder best-effort (granted handles silently; otherwise deferred
+// to the first click — see deferHashRestore).
+if (parseHashFragment()) void navigateFromHash({ initial: true });
 // The last non-custom preset selected (seeded from the restored select, or
 // 'fast' when the restored state is Custom): switching to Custom seeds the
 // advanced selects from this preset's plan (see the mergeAlgorithm change

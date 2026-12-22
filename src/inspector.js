@@ -504,7 +504,6 @@ export class InspectorUI {
     this._meshDirtyRect = null; // union of mesh-edit changed-tile rects since the last final apply (live drag moves apply texels immediately, so the final apply's own diff is usually empty — the accumulated union is what the Merged region update needs)
     this._meshOptimizing = false; // LK pin optimization running (button disabled)
     this._applyingState = false; // applyStateJson in flight (autosave suppressed)
-    this._stateAutosaveTimer = null;
     this._stateSaving = false;
     this._stateAutosavePending = false;
     const first = this.state.selectedIdx;
@@ -1195,8 +1194,20 @@ export class InspectorUI {
     // cancel so a late seed knows whether its pointer is still down.
     let meshPinGen = 0;
     const overlay = el.overlay;
+    // Browser context menu: macOS delivers Ctrl+click as a right click, so
+    // without this the menu opens over the Ctrl+click straight-line stroke.
+    // Suppress it while a brush tool owns the pointer (right-click has no
+    // canvas function there); elsewhere the menu stays available.
+    overlay.addEventListener('contextmenu', (e) => {
+      const robustPaint = this.state.robustTool === 'paint' && !!this._robustCtl();
+      const sel = this._selectionEditCtl();
+      const selPaint = !this._robustCtl() && (sel?.tool === 'paint' || sel?.tool === 'erase');
+      if (robustPaint || selPaint) e.preventDefault();
+    }, { signal });
     overlay.addEventListener('pointerdown', async (e) => {
-      if (e.button !== 0) return;
+      // macOS Ctrl+click arrives as button=2; treat Ctrl+right-button as the
+      // primary button so the straight-line gesture works there too.
+      if (e.button !== 0 && !(e.button === 2 && e.ctrlKey)) return;
       try { overlay.setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer */ }
       const rect = this.fittedRect();
       const pos = this.overlayPos(e);
@@ -2885,7 +2896,7 @@ export class InspectorUI {
         if (this.state.mode === 'merged') this.onRemerge(rect);
         else this.pendingRemerge = unionSensorRect(this.pendingRemerge, rect);
       }
-      this._scheduleStateAutosave(true);
+      this._scheduleStateAutosave();
     } else {
       this._meshScheduleRecalibrate(idxs);
     }
@@ -3002,12 +3013,19 @@ export class InspectorUI {
     };
   }
 
-  /** Debounced per-burst state autosave (IndexedDB, so a Recently-opened
-   *  burst click can restore the most recent state — settings, exclusions,
-   *  warps — without the user exporting a state file). Triggered from the
-   *  mesh final-apply, exclusion toggles and merge-context changes;
-   *  flushed on visibilitychange/pagehide. */
-  _scheduleStateAutosave(immediate = false) {
+  /** Per-burst state autosave (IndexedDB, so a Recently-opened burst click
+   *  can restore the most recent state — settings, exclusions, warps —
+   *  without the user exporting a state file). Triggered from the mesh
+   *  final-apply, exclusion toggles and merge-context changes; flushed on
+   *  visibilitychange/pagehide. Saves run immediately: measured cost is
+   *  dominated by buildStateJson's PNG encode (~2 ms per 0.1 MP mask,
+   *  ~200 ms at 24 MP) while the IDB put itself is single-digit ms, and
+   *  merge-context triggers are discrete select `change` events, so a
+   *  debounce coalesced almost nothing — it only postponed the same encode
+   *  into the user's next interaction (and could lose the edit to a fast
+   *  navigation). Rapid successive requests still coalesce via the
+   *  in-flight guard in _saveBurstState. */
+  _scheduleStateAutosave() {
     if (this.aborted || this._applyingState) return;
     if (!this._stateFlushBound) {
       this._stateFlushBound = true;
@@ -3017,16 +3035,7 @@ export class InspectorUI {
       });
       window.addEventListener('pagehide', flush);
     }
-    if (this._stateAutosaveTimer) { clearTimeout(this._stateAutosaveTimer); this._stateAutosaveTimer = null; }
-    // Discrete edits (mesh final apply, exclusion toggle) save NOW: a
-    // navigation within the debounce window would otherwise lose them
-    // (the pagehide flush is only best-effort for an async IDB put).
-    // Merge-context churn stays debounced.
-    if (immediate) { void this._saveBurstState(); return; }
-    this._stateAutosaveTimer = setTimeout(() => {
-      this._stateAutosaveTimer = null;
-      void this._saveBurstState();
-    }, 150);
+    void this._saveBurstState();
   }
 
   _burstStateDb() {
@@ -3134,9 +3143,9 @@ export class InspectorUI {
     try { await this._applyStateJsonInner(obj); } finally {
       this._applyingState = false;
       // The restored state is now the current state: persist it immediately
-      // (a debounced save scheduled during the apply is dropped by the
-      // _applyingState guard, and the pagehide flush alone races unload).
-      this._scheduleStateAutosave(true);
+      // (saves requested during the apply are dropped by the _applyingState
+      // guard, and the pagehide flush alone races unload).
+      this._scheduleStateAutosave();
     }
   }
 
@@ -4987,7 +4996,7 @@ export class InspectorUI {
       this.state.excluded.delete(idx);
     }
     this.refreshIncluded();
-    this._scheduleStateAutosave(true);
+    this._scheduleStateAutosave();
   }
 
   requestSelectionMove(delta) {

@@ -702,7 +702,15 @@ refinement/robustness edits and the subject selection mask. *Load state*
 the JSON, then the matching RAW files (matched by filename; in Chromium
 the RAW folder can be remembered across sessions so later loads find the
 files automatically); settings, checked frames, reference and warps are
-restored and the burst re-aligned.
+restored and the burst re-aligned. The same state is also autosaved per
+burst to IndexedDB (immediately on mesh/exclusion/merge-setting edits —
+the put itself is milliseconds; the cost is the PNG mask encode), so
+reopening from *Recently opened* restores it. The loaded folder and burst
+are mirrored in the URL fragment (`#dir=…`, `#burst=<stateKey>`) via
+`History.pushState`: Back from a burst returns to its folder's burst
+list, and reloading with a burst open reopens it (silently when a
+remembered folder handle is already granted, otherwise on the first
+click, which file/folder access requires).
 *Optimize pins*
 refines the pins' per-frame target shifts with Lucas–Kanade over the whole
 mask (per frame: gain/offset-fit, Huber-robust Gauss–Newton on the exact

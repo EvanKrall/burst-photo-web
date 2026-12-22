@@ -1071,6 +1071,16 @@ try {
     !!lineRes && lineRes.mid && lineRes.a && lineRes.b && !lineRes.off
     && Math.abs(lineRes.lastPaint?.u - 0.6) < 0.01 && Math.abs(lineRes.lastPaint?.v - 0.4) < 0.01,
     JSON.stringify(lineRes));
+  // macOS delivers Ctrl+click as a right click: the browser context menu
+  // must be suppressed while a brush tool owns the overlay pointer.
+  const menuSuppressed = await page.evaluate(() => {
+    const ov = window.__inspector.el.overlay;
+    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, ctrlKey: true, clientX: 10, clientY: 10 });
+    const notPrevented = ov.dispatchEvent(ev);
+    return { prevented: ev.defaultPrevented, dispatchReturned: notPrevented };
+  });
+  check('context menu suppressed on the overlay while a brush tool is active',
+    menuSuppressed.prevented && menuSuppressed.dispatchReturned === false, JSON.stringify(menuSuppressed));
   await page.evaluate(() => window.__inspector._deleteMeshWarp());
 
   // Load state: save (with one frame excluded), reload the app fresh,
@@ -1243,6 +1253,34 @@ try {
     recAfter.stateKeys >= 1 && recAfter.warps === 1 && recAfter.pins >= 1 && recAfter.algo === 'sr1',
     JSON.stringify(recAfter));
 
+  // URL fragment: the loaded burst is encoded as #burst=<stateKey>; a
+  // reload restores it — silently with a granted folder handle, otherwise
+  // deferred to the first click (no handles exist in this seam, so that
+  // click reopens via the file chooser like the recents flow above).
+  const burstHash = await page.evaluate(() => location.hash);
+  check('loaded burst is encoded in the URL fragment (#burst=stateKey)',
+    /^#burst=burstState%3A/.test(burstHash), burstHash);
+  await page.reload({ waitUntil: 'load' });
+  await page.evaluate(() => { delete window.showOpenFilePicker; delete window.showDirectoryPicker; });
+  await page.waitForFunction(
+    () => (document.getElementById('introStatus')?.textContent ?? '').includes('in its URL'),
+    { timeout: 30000 });
+  const retryChooserP = page.waitForFileChooser({ timeout: 60000 }).catch(() => null);
+  await page.evaluate(() => window.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })));
+  const retryChooser = await retryChooserP;
+  if (retryChooser) await retryChooser.accept(shuffled);
+  else { const el = await page.$('#recentFramesInput'); await el.uploadFile(...shuffled); }
+  await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 120000 });
+  await page.waitForFunction(() => window.__inspector?.session?.calibrated === true, { timeout: 120000 });
+  const hashReloaded = await page.evaluate(() => ({
+    hash: location.hash,
+    warps: window.__inspector?.meshWarps?.length ?? 0,
+    algo: document.getElementById('mergeAlgorithm')?.value,
+  }));
+  check('reload with burst fragment reopens the burst (autosaved state restored)',
+    !!retryChooser && hashReloaded.hash === burstHash && hashReloaded.warps === 1 && hashReloaded.algo === 'sr1',
+    JSON.stringify(hashReloaded));
+
   // Dropped folder: the Recently-opened entry must carry the real folder
   // name (the entry walk now tracks names + synthesizes relative paths),
   // not the generic 'Folder' fallback.
@@ -1284,6 +1322,25 @@ try {
   check('folder drop records its real name in Recently opened',
     folderRecent.entry?.title === 'MyFolder' && folderRecent.entry?.count === 3,
     JSON.stringify(folderRecent.entry));
+
+  // URL history: the folder load pushes #dir=, the auto-activated burst
+  // pushes #burst=; browser Back returns to the directory's burst list,
+  // Forward reopens the burst (already-open shortcut, no re-decode).
+  await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 120000 });
+  await page.waitForFunction(() => (location.hash || '').startsWith('#burst='), { timeout: 60000 });
+  const afterFolderHash = await page.evaluate(() => location.hash);
+  check('folder burst auto-load ends on a burst fragment (after the directory one)',
+    afterFolderHash.startsWith('#burst=burstState%3A'), afterFolderHash);
+  await page.goBack();
+  await page.waitForFunction(
+    () => !document.getElementById('runsPane')?.hidden && (location.hash || '').startsWith('#dir='),
+    { timeout: 30000 });
+  check('browser Back from the burst returns to the directory burst list', true);
+  await page.goForward();
+  await page.waitForFunction(
+    () => !document.getElementById('inspectorPane')?.hidden && (location.hash || '').startsWith('#burst='),
+    { timeout: 30000 });
+  check('browser Forward reopens the burst from the directory list', true);
 
   check('no page errors during mesh warp e2e', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | '));
 } catch (err) {

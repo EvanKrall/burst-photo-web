@@ -1657,7 +1657,7 @@ async function restoreHashBurst(key, allowPickers) {
   const norm = burstKeyNorm(key);
   if (key && inspector && burstKeyNorm(loadedBurstKey()) === norm) { showPane('inspector'); return true; }
   const k = folderRuns.findIndex((run) => burstKeyNorm(burstStateKey(run.files.map((f) => f.name))) === norm);
-  if (k >= 0) { await activateRun(k); return true; }
+  if (k >= 0) { await activateRun(k, { forceInspector: true }); return true; }
   const entry = loadRecents().find((e) => e.kind === 'burst' && burstKeyNorm(e.stateKey) === norm);
   if (!entry) return false;
   return reopenRecent(entry, { allowPickers });
@@ -1883,8 +1883,11 @@ runPreviewNext?.addEventListener('click', () => { if (runPreviewState) advanceRu
 stage.addEventListener('scroll', () => { previewHoverThumb = false; previewHoverPop = false; closeRunPreview(); }, { passive: true });
 window.addEventListener('resize', () => closeRunPreview());
 
-/** Load one detected run into the inspector (re-decoding only its files). */
-async function activateRun(k) {
+/** Load one detected run (re-decoding only its files). Like any burst load
+ *  it honors "Inspect alignment first" — unchecked merges automatically
+ *  after alignment — unless forceInspector (URL-fragment restore) asks for
+ *  the manual inspection stop. */
+async function activateRun(k, { forceInspector = false } = {}) {
   const run = folderRuns[k];
   if (!run || decoding || processing) return;
   folderActiveRun = k;
@@ -1892,7 +1895,7 @@ async function activateRun(k) {
   // Bridged frames arrive unchecked: the inspector keeps them visible (and
   // re-includable) but out of the merge.
   const carried = run.excluded.length ? { excluded: new Set(run.excluded) } : null;
-  await loadFiles(run.files, { carried, keepFolder: true, toInspector: true });
+  await loadFiles(run.files, { carried, keepFolder: true, toInspector: forceInspector });
   renderRuns();
 }
 

@@ -859,7 +859,9 @@ included, labelled as such); moving the pointer onto the larger preview
 freezes the current frame, and ‹/› step through frames manually from there;
 **Load in
 inspector** decodes just that run and opens
-the normal inspection view. The **Bursts** button in the inspector toolbar
+the normal inspection view (merging automatically afterward when
+*Inspect alignment first* is unchecked, as with any burst load — including
+the single-burst folder auto-load). The **Bursts** button in the inspector toolbar
 returns to the list, and the whole folder can still be loaded as one burst.
 
 Images are handled as **storage buffers** (`array<f32>` planes), not textures:

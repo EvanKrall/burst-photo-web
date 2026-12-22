@@ -4538,6 +4538,33 @@ try {
     }));
     check('folder: showDirectoryPicker pick walks the directory and auto-loads its one burst',
       pickedInfo.seen && pickedInfo.rows === 5, JSON.stringify(pickedInfo));
+    // Same auto-loaded single burst with "Inspect alignment first" unchecked:
+    // detection loads it and the merge runs automatically after alignment
+    // (previously activateRun forced the manual inspector stop for folder
+    // bursts regardless of the checkbox).
+    await page.click('#backToRuns');
+    await page.waitForSelector('#runsPane:not([hidden])', { timeout: 10000 });
+    await page.evaluate(() => {
+      document.getElementById('inspectFirst').checked = false;
+      window.__pickedFolderSeen = false;
+    });
+    await page.click('#runsChooseFolder');
+    await page.waitForFunction(() => {
+      const logText = document.getElementById('log').textContent;
+      return document.getElementById('actionBtn')?.dataset.action === 'download'
+        && logText.includes('Auto-merge: running')
+        && logText.includes('Merged result added to the inspector');
+    }, { timeout: 120000 });
+    const autoFolderInfo = await page.evaluate(() => ({
+      seen: window.__pickedFolderSeen,
+      rows: document.querySelectorAll('.insp-row').length,
+      actionLabel: document.getElementById('actionBtn').textContent,
+      mergedActive: document.querySelector('#inspModes button[data-mode="merged"]')?.classList.contains('active'),
+    }));
+    check('folder: auto-loaded single burst honors unchecked Inspect alignment first (auto-merges)',
+      autoFolderInfo.seen && autoFolderInfo.rows === 5
+      && autoFolderInfo.actionLabel === 'Download DNG' && autoFolderInfo.mergedActive,
+      JSON.stringify(autoFolderInfo));
   }
 
   check('no page errors during e2e run', pageErrors.length === 0,

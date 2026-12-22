@@ -174,6 +174,21 @@
          otherwise shrink toward one line in short windows */
       flex: none; min-height: calc(5 * 1.4 * 0.75rem + 1.5rem);
     }
+    /* recently-opened bursts/folders on the intro page */
+    .recents-head { display: flex; align-items: baseline; justify-content: space-between; }
+    .recents-head h2 { margin: 1.2rem 0 0.5rem; }
+    .recents-clear { background: none; border: 0; color: #8a929c; cursor: pointer; font-size: 0.75rem; padding: 0.2rem; }
+    .recents-clear:hover { color: #d8dde4; text-decoration: underline; }
+    #recentsList { display: flex; flex-direction: column; gap: 0.4rem; }
+    .recent-row {
+      display: flex; gap: 0.75rem; align-items: center; width: 100%; text-align: left;
+      background: #111418; border: 1px solid #2b333d; border-radius: 10px;
+      padding: 0.45rem 0.6rem; cursor: pointer; color: inherit; font: inherit;
+    }
+    .recent-row:hover { border-color: #3d4b5c; }
+    .recent-thumb { width: 96px; height: 64px; object-fit: cover; border-radius: 6px; background: #1a2027; flex: none; }
+    .recent-title { font-weight: 600; color: #d8dde4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .recent-meta { color: #8a929c; font-size: 0.78rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     /* transient status on the intro page (the settings panel — and its
        log — may be collapsed when a state load needs the user's attention) */
     #introStatus {
@@ -691,6 +706,15 @@
         <input id="stateFileInput" type="file" accept=".json,application/json" hidden>
         <input id="stateFramesInput" type="file" accept=".dng,.nef,.nrw,.arw,.srf,.sr2,.arq,.cr2,.cr3,.crw,.raf,.rwl,.rw2,.orf,.ori,.pef,.srw,.mrw,.iiq,.mos,.3fr,.fff,.kdc,.dcr,.dcs,.erf,.mef,.x3f,.ari" multiple hidden>
         <p id="introStatus" hidden></p>
+        <input id="recentFramesInput" type="file" accept=".dng,.nef,.nrw,.arw,.srf,.sr2,.arq,.cr2,.cr3,.crw,.raf,.rwl,.rw2,.orf,.ori,.pef,.srw,.mrw,.iiq,.mos,.3fr,.fff,.kdc,.dcr,.dcs,.erf,.mef,.x3f,.ari" multiple hidden>
+
+        <section id="recents" hidden>
+          <div class="recents-head">
+            <h2>Recently opened</h2>
+            <button id="recentsClear" class="recents-clear" title="Forget all recently-opened bursts and folders">Clear</button>
+          </div>
+          <div id="recentsList"></div>
+        </section>
 
         <h2>Instructions</h2>
         <ol>

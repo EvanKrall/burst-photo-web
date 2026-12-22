@@ -1161,6 +1161,51 @@ try {
     && (setup.otherIdx < 0 || loaded.excluded.includes(setup.otherIdx)),
     JSON.stringify({ loaded, expRef: stateForLoad.reference }));
 
+  // Recently opened: the loaded burst is listed on the intro (range title,
+  // persisted thumbnail), and clicking it reopens the burst (files matched
+  // by name via the picker — FS APIs are seam-deleted in this section).
+  // Fresh page load: the intro pane (and its recents) is the landing view.
+  await page.goto(`http://localhost:${port}/`, { waitUntil: 'load' });
+  await page.evaluate(() => { delete window.showOpenFilePicker; delete window.showDirectoryPicker; });
+  await page.waitForSelector('#recents .recent-row', { timeout: 30000 });
+  const recentsBefore = await page.evaluate(async () => {
+    const rows = [...document.querySelectorAll('.recent-row')];
+    const first = rows[0];
+    const imgOk = await new Promise((res) => {
+      const img = first?.querySelector('img');
+      if (!img) return res(false);
+      if (img.complete && img.naturalWidth > 0) return res(true);
+      img.addEventListener('load', () => res(true), { once: true });
+      setTimeout(() => res(img.naturalWidth > 0), 5000);
+    });
+    return {
+      n: rows.length,
+      title: first?.querySelector('.recent-title')?.textContent,
+      thumbOk: imgOk,
+      stored: JSON.parse(localStorage.getItem('bpw.recents.v1') ?? '[]').length,
+    };
+  });
+  const recChooserP = page.waitForFileChooser({ timeout: 30000 }).catch(() => null);
+  await page.click('.recent-row');
+  const recChooser = await recChooserP;
+  if (recChooser) await recChooser.accept(shuffled);
+  else {
+    const el = await page.$('#recentFramesInput');
+    await el.uploadFile(...shuffled);
+  }
+  await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 120000 }).catch(() => null);
+  const recAfter = await page.evaluate(() => ({
+    refName: window.__inspector?.session?.frameList?.find((f) => f.isRef)?.name,
+    names: window.__inspector?.session?.frameList?.map((f) => f.name),
+  }));
+  check('recently opened: burst listed with thumbnail and reopens by filename',
+    recentsBefore.n >= 1 && recentsBefore.stored >= 1 && recentsBefore.thumbOk
+    && recentsBefore.title === 'a_ref.dng - z_plain.dng'
+    && !!recChooser
+    && recAfter.names?.length === 3
+    && recAfter.names?.includes('d_subject.dng'),
+    JSON.stringify({ recentsBefore, recAfter }));
+
   check('no page errors during mesh warp e2e', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | '));
 } catch (err) {
   console.log('FAIL  mesh warp e2e crashed —', String(err?.stack || err).slice(0, 1200));

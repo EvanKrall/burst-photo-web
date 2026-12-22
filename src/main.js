@@ -497,7 +497,7 @@ async function pickFolder() {
         }
       };
       await walk(dir, dir.name);
-      if (files.length) await loadFiles(files, { folder: true, folderName: dir.name });
+      if (files.length) await loadFiles(files, { folder: true, folderName: dir.name, folderHandle: dir });
     } catch (err) {
       if (err?.name !== 'AbortError') log(`Could not read the picked folder: ${err?.message || err}`);
     }
@@ -802,7 +802,7 @@ const RAW_EXTENSIONS = new Set([
   'kdc', 'dcr', 'dcs', 'erf', 'mef', 'x3f', 'ari',
 ]);
 
-async function loadFiles(fileList, { folder = false, carried = null, keepFolder = false, toInspector = false, folderName = null, state = null } = {}) {
+async function loadFiles(fileList, { folder = false, carried = null, keepFolder = false, toInspector = false, folderName = null, state = null, folderHandle = null } = {}) {
   let files = [...fileList].filter((f) => RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
   const rejected = [...fileList].filter((f) => !RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
   if (rejected.length) log(`Skipped ${rejected.length} unsupported file(s): ${rejected.map((f) => f.name).join(', ')}`);
@@ -818,6 +818,7 @@ async function loadFiles(fileList, { folder = false, carried = null, keepFolder 
   // picker nor a directory drop guarantees it: sort naturally for detection.
   if (folder) files = files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
   if (folder) {
+    recordRecentFolder(files, folderName, folderHandle);
     await loadFolder(files, folderName);
     return;
   }
@@ -935,6 +936,9 @@ async function loadFiles(fileList, { folder = false, carried = null, keepFolder 
     const wallMs = Math.max(1, performance.now() - decodeT0);
     const parallelism = (decodeMsTotal / wallMs).toFixed(1);
     log(`Loaded ${loadedFrames.length} frames in ${(wallMs / 1000).toFixed(2)} s (${(decodeMsTotal / files.length).toFixed(0)} ms/frame average, ${parallelism}× parallel).`);
+    recordRecentBurst(files, {
+      folderName: folderName || files[0]?.webkitRelativePath?.split('/')?.[0] || null,
+    });
     // Reference-frame sharpness ranking (structure-tensor λmin on sampled
     // patches, paired across frames — src/reference_frame.js). With the
     // "Sharpest frame" reference mode on, the sharpest frame (argmax score,
@@ -1320,6 +1324,227 @@ function loadLargeFrameImage(file) {
   largeFrameCache.set(file, pending);
   return pending;
 }
+
+// ---- recently opened (intro page) ----
+// Metadata (titles, filenames, counts) in localStorage; thumbnails (small
+// JPEG blobs) and folder directory handles in IndexedDB (the state-load
+// kv store). Bursts reopen by matching filenames in a remembered folder
+// or a fresh pick; folders reopen via their remembered handle or a fresh
+// directory pick. Capped at 8 entries, most-recent first.
+const RECENTS_KEY = 'bpw.recents.v1';
+const RECENTS_MAX = 8;
+let recentThumbUrls = [];
+function loadRecents() {
+  try {
+    const v = JSON.parse(localStorage.getItem(RECENTS_KEY) ?? '[]');
+    return Array.isArray(v) ? v.filter((e) => e && typeof e.id === 'string') : [];
+  } catch { return []; }
+}
+function saveRecents(list) {
+  try { localStorage.setItem(RECENTS_KEY, JSON.stringify(list.slice(0, RECENTS_MAX))); } catch { /* quota/unavailable */ }
+}
+function recentBurstTitle(names) {
+  if (!names?.length) return 'Burst';
+  return names.length === 1 ? names[0] : `${names[0]} - ${names[names.length - 1]}`;
+}
+function upsertRecent(entry) {
+  const list = loadRecents().filter((e) => e.id !== entry.id && e.key !== entry.key);
+  list.unshift(entry);
+  const evicted = list.slice(RECENTS_MAX);
+  saveRecents(list);
+  for (const e of evicted) {
+    void idbSet(`thumb:${e.id}`, null).catch(() => {});
+    void idbSet(`folderHandle:${e.id}`, null).catch(() => {});
+  }
+  void renderRecents();
+}
+async function storeRecentThumb(id, file) {
+  try {
+    const url = await loadLargeFrameImage(file);
+    if (!url) return;
+    const img = new Image();
+    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
+    if (!img.naturalWidth) return;
+    const tw = 192, th = Math.max(1, Math.round((tw * img.naturalHeight) / img.naturalWidth));
+    const cv = document.createElement('canvas');
+    cv.width = tw; cv.height = th;
+    cv.getContext('2d').drawImage(img, 0, 0, tw, th);
+    const blob = await new Promise((res) => cv.toBlob(res, 'image/jpeg', 0.7));
+    if (blob) await idbSet(`thumb:${id}`, blob);
+    void renderRecents();
+  } catch { /* thumbnail is best-effort */ }
+}
+function recordRecentBurst(fileList, { folderName = null } = {}) {
+  const names = [...fileList].map((f) => f.name).filter(Boolean);
+  if (!names.length) return;
+  const key = `burst|${folderName ?? ''}|${names[0]}|${names[names.length - 1]}|${names.length}`;
+  const existing = loadRecents().find((e) => e.key === key);
+  const id = existing?.id ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  upsertRecent({
+    id, key, kind: 'burst', title: recentBurstTitle(names), names, folderName,
+    count: names.length, ts: Date.now(),
+  });
+  void storeRecentThumb(id, fileList[Math.floor(fileList.length / 2)]);
+}
+function recordRecentFolder(fileList, folderName, handle = null) {
+  const name = folderName || fileList?.[0]?.webkitRelativePath?.split('/')?.[0] || 'Folder';
+  const key = `folder|${name}`;
+  const existing = loadRecents().find((e) => e.key === key);
+  const id = existing?.id ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  upsertRecent({
+    id, key, kind: 'folder', title: name, names: null, folderName: name,
+    count: fileList?.length ?? 0, ts: Date.now(),
+  });
+  if (handle) void idbSet(`folderHandle:${id}`, handle).catch(() => {});
+  if (fileList?.length) void storeRecentThumb(id, fileList[Math.floor(fileList.length / 2)]);
+}
+async function walkDirHandle(dir, path = dir.name) {
+  const files = [];
+  for await (const entry of dir.values()) {
+    if (entry.kind === 'file') {
+      const f = await entry.getFile();
+      try { Object.defineProperty(f, 'webkitRelativePath', { value: `${path}/${f.name}` }); } catch { /* label only */ }
+      files.push(f);
+    } else if (entry.kind === 'directory') {
+      files.push(...await walkDirHandle(entry, `${path}/${entry.name}`));
+    }
+  }
+  return files;
+}
+let recentFramesResolve = null;
+async function reopenRecent(entry) {
+  if (decoding || processing || !entry) return;
+  try {
+    if (entry.kind === 'folder') {
+      let handle = null;
+      try { handle = await idbGet(`folderHandle:${entry.id}`); } catch { handle = null; }
+      if (handle && await ensureFramesDirPermission(handle)) {
+        const files = (await walkDirHandle(handle)).filter((f) => RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
+        if (files.length) { await loadFiles(files, { folder: true, folderName: entry.folderName ?? handle.name, folderHandle: handle }); return; }
+      }
+      if (window.showDirectoryPicker) {
+        const dir = await window.showDirectoryPicker({ id: 'bpw-recent-folder' }).catch((e) => {
+          if (e?.name !== 'AbortError') log(`Could not open the folder: ${e?.message || e}`);
+          return null;
+        });
+        if (!dir) return;
+        const files = (await walkDirHandle(dir)).filter((f) => RAW_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()));
+        if (files.length) await loadFiles(files, { folder: true, folderName: dir.name, folderHandle: dir });
+        else log('That folder contains no RAW files.');
+        return;
+      }
+      folderInput?.click();
+      return;
+    }
+    const names = entry.names ?? [];
+    if (!names.length) return;
+    // Remembered folders first (state-load frames dir + folder recents).
+    const dirCandidates = [];
+    const fd = await loadFramesDirHandle();
+    if (fd) dirCandidates.push(fd);
+    for (const e of loadRecents()) {
+      if (e.kind !== 'folder') continue;
+      try { const h = await idbGet(`folderHandle:${e.id}`); if (h) dirCandidates.push(h); } catch { /* skip */ }
+    }
+    for (const dir of dirCandidates) {
+      if (!(await ensureFramesDirPermission(dir))) continue;
+      const files = await scanDirForFiles(dir, names);
+      if (files) { await loadFiles(files, { toInspector: true }); return; }
+    }
+    // Directory picker (Chromium): scan, and remember for next time.
+    if (window.showDirectoryPicker) {
+      const dir = await window.showDirectoryPicker({ id: 'bpw-recent-burst', startIn: fd ?? undefined })
+        .catch((e) => {
+          if (e?.name !== 'AbortError') log(`Could not open the folder: ${e?.message || e}`);
+          return null;
+        });
+      if (!dir) return;
+      framesDirHandle = dir;
+      try { await idbSet('framesDir', dir); } catch { /* memory-only */ }
+      const files = await scanDirForFiles(dir, names);
+      if (files) { await loadFiles(files, { toInspector: true }); return; }
+      log('That folder is missing some of the burst’s files — pick the files directly.');
+    }
+    // File picker (FS Access where available, else the hidden input).
+    const picked = await pickFilesFS({ multiple: true, startIn: fd ?? undefined });
+    if (picked?.cancelled) return;
+    if (picked) { await loadFilesIfNamesMatch(picked.files, names); return; }
+    recentFramesResolve = (files) => { void loadFilesIfNamesMatch(files, names); };
+    document.getElementById('recentFramesInput')?.click();
+  } catch (err) {
+    console.warn('reopening recent failed', err);
+  }
+}
+async function loadFilesIfNamesMatch(files, names) {
+  const byName = new Map(files.map((f) => [f.name, f]));
+  const missing = names.filter((n) => !byName.has(n));
+  if (missing.length) {
+    const msg = `Recently opened: missing file(s): ${missing.join(', ')} — pick all ${names.length} files.`;
+    log(msg);
+    setIntroStatus(msg);
+    return;
+  }
+  await loadFiles(names.map((n) => byName.get(n)), { toInspector: true });
+}
+async function renderRecents() {
+  const section = document.getElementById('recents');
+  const listEl = document.getElementById('recentsList');
+  const clearBtn = document.getElementById('recentsClear');
+  if (!section || !listEl) return;
+  for (const u of recentThumbUrls) URL.revokeObjectURL(u);
+  recentThumbUrls = [];
+  const entries = loadRecents();
+  section.hidden = !entries.length;
+  if (clearBtn) clearBtn.hidden = !entries.length;
+  listEl.textContent = '';
+  for (const entry of entries) {
+    const btn = document.createElement('button');
+    btn.className = 'recent-row';
+    btn.dataset.recentId = entry.id;
+    const img = document.createElement('img');
+    img.className = 'recent-thumb';
+    img.alt = '';
+    const texts = document.createElement('div');
+    texts.style.minWidth = '0';
+    const title = document.createElement('div');
+    title.className = 'recent-title';
+    title.textContent = entry.title;
+    const meta = document.createElement('div');
+    meta.className = 'recent-meta';
+    meta.textContent = entry.kind === 'folder'
+      ? `${entry.count} files · folder${entry.folderName ? ` · ${entry.folderName}` : ''}`
+      : `${entry.count} frames${entry.folderName ? ` · ${entry.folderName}` : ''}`;
+    texts.append(title, meta);
+    btn.append(img, texts);
+    btn.addEventListener('click', () => { void reopenRecent(entry); });
+    listEl.append(btn);
+    void (async () => {
+      try {
+        const blob = await idbGet(`thumb:${entry.id}`);
+        if (blob && img.isConnected) {
+          const url = URL.createObjectURL(blob);
+          recentThumbUrls.push(url);
+          img.src = url;
+        }
+      } catch { /* placeholder stays */ }
+    })();
+  }
+}
+document.getElementById('recentsClear')?.addEventListener('click', () => {
+  for (const e of loadRecents()) {
+    void idbSet(`thumb:${e.id}`, null).catch(() => {});
+    void idbSet(`folderHandle:${e.id}`, null).catch(() => {});
+  }
+  saveRecents([]);
+  void renderRecents();
+});
+document.getElementById('recentFramesInput')?.addEventListener('change', (e) => {
+  const files = [...(e.target.files ?? [])];
+  e.target.value = '';
+  const resolve = recentFramesResolve;
+  recentFramesResolve = null;
+  resolve?.(files);
+});
 
 function positionRunPreview(anchor) {
   if (!runPreviewPop || !anchor) return;
@@ -2837,6 +3062,7 @@ function updateLkrPriorVisibility() {
 }
 
 loadSettings();
+void renderRecents();
 // The last non-custom preset selected (seeded from the restored select, or
 // 'fast' when the restored state is Custom): switching to Custom seeds the
 // advanced selects from this preset's plan (see the mergeAlgorithm change

@@ -24,7 +24,7 @@ import {
 } from './setup.js';
 import {
   buildPyramid, alignTextureEx, warpWithGrid, buildLKGradHess,
-  intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlowLK, sampleAffineLocalGrids,
+  intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlowLK, sampleAffineLocalGrids, sampleGlobalAffineGrids,
   blendFlowPlaneTowardSeed,
 } from './align.js';
 import {
@@ -53,8 +53,8 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
   const mosaic = frames[0].mosaic ?? 2;
   const align = options.plan?.align ?? options.align ?? 'pyramid';
   const trustKind = options.plan?.trust ?? options.trust ?? 'spatial';
-  if (align !== 'pyramid' && align !== 'pyramid+srLK' && align !== 'pyramid+affineLocal') {
-    throw new Error(`weighted-average merge: aligner '${align}' is not supported (use 'pyramid', 'pyramid+srLK' or 'pyramid+affineLocal')`);
+  if (align !== 'pyramid' && align !== 'pyramid+srLK' && align !== 'pyramid+affineLocal' && align !== 'pyramid+globalAffine') {
+    throw new Error(`weighted-average merge: aligner '${align}' is not supported (use 'pyramid', 'pyramid+srLK', 'pyramid+affineLocal' or 'pyramid+globalAffine')`);
   }
   if (!['spatial', 'freqMismatch', 'srRhat', 'none'].includes(trustKind)) {
     throw new Error(`weighted-average merge: trust '${trustKind}' is not supported (use spatial | freqMismatch | srRhat | none)`);
@@ -121,7 +121,13 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
     ? await sampleAffineLocalGrids(gpu, frames, {
         tileSize: options.tileSize, searchDistance: options.searchDistance,
         prealigned, localSeedMax: options.localSeedMax ?? null,
-      }) : null;
+      })
+    : align === 'pyramid+globalAffine'
+      ? await sampleGlobalAffineGrids(gpu, frames, {
+          tileSize: options.tileSize, searchDistance: options.searchDistance,
+          prealigned,
+        })
+      : null;
   const frameTimings = [];
   for (let f = 1; f < nImages; f++) {
     const tf0 = performance.now();
@@ -143,7 +149,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
       return refined;
     };
 
-    if (floatAlign || align === 'pyramid+affineLocal') {
+    if (floatAlign || align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine') {
       let gridFloat;
       if (pre) {
         if (pre.w !== nTilesX || pre.h !== nTilesY) {

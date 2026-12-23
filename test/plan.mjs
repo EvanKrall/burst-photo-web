@@ -101,6 +101,12 @@ check('valid (sampled): affineLocal -> spatial-pairwise / freq-wiener / sr-gathe
   && makePlan({ align: 'pyramid+affineLocal', trust: 'freqMismatch', merge: 'freq-wiener' }).merge === 'freq-wiener'
   && makePlan({ align: 'pyramid+affineLocal', trust: 'srRhat', merge: 'sr-gather' }).merge === 'sr-gather'
   && makePlan({ align: 'pyramid+affineLocal', trust: 'spatial', merge: 'weighted-average' }).merge === 'weighted-average');
+check('valid (sampled): globalAffine -> spatial-pairwise / freq-wiener / sr-gather / weighted-average / lkr-hqs',
+  makePlan({ align: 'pyramid+globalAffine', trust: 'spatial', merge: 'spatial-pairwise' }).merge === 'spatial-pairwise'
+  && makePlan({ align: 'pyramid+globalAffine', trust: 'freqMismatch', merge: 'freq-wiener' }).merge === 'freq-wiener'
+  && makePlan({ align: 'pyramid+globalAffine', trust: 'srRhat', merge: 'sr-gather' }).merge === 'sr-gather'
+  && makePlan({ align: 'pyramid+globalAffine', trust: 'spatial', merge: 'weighted-average' }).merge === 'weighted-average'
+  && makePlan({ align: 'pyramid+globalAffine', trust: 'lkrIterative', merge: 'lkr-hqs' }).merge === 'lkr-hqs');
 check('reject: foreign trust into sr-gather (no injection port yet)',
   throws(() => makePlan({ align: 'pyramid+srLK', trust: 'spatial', merge: 'sr-gather' })));
 check('reject: foreign trust into freq-wiener (multi-role mismatch)',

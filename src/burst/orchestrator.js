@@ -16,7 +16,7 @@ import { alignMergeWeightedAverage } from './mergeWeightedAverage.js';
 import { computeRoundedRefinedGrids, computeEdgePriorGrids } from './align.js';
 import { computeSlimSamEmbGrids } from '../slimsam_align.js';
 
-export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal', 'pyramid+edgePrior', 'pyramid+slimsamEmb'];
+export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal', 'pyramid+globalAffine', 'pyramid+edgePrior', 'pyramid+slimsamEmb'];
 export const TRUSTS = ['spatial', 'freqMismatch', 'srRhat', 'lkrIterative', 'none'];
 export const MERGES = ['spatial-pairwise', 'freq-wiener', 'sr-gather', 'lkr-hqs', 'weighted-average'];
 export const OUTPUTS = ['mosaic', 'linearRGB'];
@@ -120,8 +120,8 @@ export function validatePlan(plan) {
   if (trust !== nativeTrust && trust !== 'none') {
     throw new Error(`merge '${merge}' consumes its intrinsic trust '${nativeTrust}', not '${trust}' (foreign trust injection is not implemented for this operator yet)`);
   }
-  // 'pyramid+affineLocal' is sampled back onto the alignment grid
-  // (sampleAffineLocalGrids) for every merge: rounded integer grids for
+  // 'pyramid+affineLocal' / 'pyramid+globalAffine' are sampled back onto
+  // the alignment grid for every merge: rounded integer grids for
   // spatial/freq/SR-seed, packed float warp for weighted-average, and the
   // solver's own seed for lkr-hqs.
   return plan;
@@ -178,7 +178,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
       // Float aligner -> round to integer level-0 grids and feed the
       // operator's prealigned path (bit-identical warp/trust/merge).
       let opOpts = opts;
-      if (FLOAT_ALIGNERS.includes(plan.align) || plan.align === 'pyramid+affineLocal') {
+      if (FLOAT_ALIGNERS.includes(plan.align) || plan.align === 'pyramid+affineLocal' || plan.align === 'pyramid+globalAffine') {
         opOpts = {
           ...opts,
           prealigned: await computeRoundedRefinedGrids(gpu, frames, {
@@ -198,11 +198,11 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
       break;
     }
     case 'sr-gather': {
-      // affineLocal seeds SR via rounded sampled grids (then its usual
-      // int->float conversion + LK polish); other aligner labels alias to
-      // the operator's native pyramid+srLK pipeline.
+      // affineLocal/globalAffine seed SR via rounded sampled grids (then
+      // its usual int->float conversion + LK polish); other aligner labels
+      // alias to the operator's native pyramid+srLK pipeline.
       let opOpts = opts;
-      if (plan.align === 'pyramid+affineLocal') {
+      if (plan.align === 'pyramid+affineLocal' || plan.align === 'pyramid+globalAffine') {
         opOpts = {
           ...opts,
           prealigned: await computeRoundedRefinedGrids(gpu, frames, {
@@ -217,9 +217,26 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
       result = await alignMergeSuperres(gpu, frames, opOpts, onProgress);
       break;
     }
-    case 'lkr-hqs':
-      result = await alignMergeLkr(gpu, frames, opts, onProgress);
+    case 'lkr-hqs': {
+      // globalAffine seeds the solver through its prealigned path: the
+      // rounded sampled grid's affine decomposition is the one global
+      // transform, with only rounding-scale local residuals.
+      let opOpts = opts;
+      if (plan.align === 'pyramid+globalAffine') {
+        opOpts = {
+          ...opts,
+          prealigned: await computeRoundedRefinedGrids(gpu, frames, {
+            align: plan.align,
+            tileSize: options.tileSize ?? 32,
+            searchDistance: options.searchDistance ?? 64,
+            prealigned: options.prealigned ?? null,
+            meshAlphaGrid: options.meshAlphaGrid ?? null,
+          }),
+        };
+      }
+      result = await alignMergeLkr(gpu, frames, opOpts, onProgress);
       break;
+    }
     case 'weighted-average':
       result = await alignMergeWeightedAverage(gpu, frames, opts, onProgress);
       break;

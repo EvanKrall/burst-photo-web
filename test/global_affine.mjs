@@ -8,7 +8,7 @@ function check(name, cond, detail = '') {
   if (!cond) failures++;
 }
 
-const { estimateGlobalAffine, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE } =
+const { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE } =
   await import('../src/burst/globalAffine.js');
 
 // Deterministic textured guide: sum of sinusoids at several scales and
@@ -155,6 +155,26 @@ const ref = makeTexture(W, H);
   const [x, y] = applyAffine(inv, ...applyAffine(A, 123, 456));
   check('invertAffine: round-trips', Math.hypot(x - 123, y - 456) < 1e-9);
   check('invertAffine: singular -> null', invertAffine([1, 2, 0, 2, 4, 0]) === null);
+}
+
+// estimateCoarseTranslation: large-shift seed beyond the estimator's
+// identity basin, then coarse-seeded affine recovery end to end.
+{
+  const truth = [0.999, 0.006, 180, -0.006, 1.001, -120];
+  const comp = warpByAffine(ref, truth);
+  const coarse = estimateCoarseTranslation(ref, comp, {});
+  check('coarse translation: large shift found within a guide texel block',
+    coarse && Math.abs(coarse.dx - 180) <= 16 && Math.abs(coarse.dy - (-120)) <= 16,
+    `got (${coarse?.dx}, ${coarse?.dy})`);
+  const est = estimateGlobalAffine(ref, comp, {
+    initial: [1, 0, coarse.dx, 0, 1, coarse.dy],
+  });
+  check('coarse-seeded affine: large shift recovered within 0.5px',
+    affineError(est.affine, truth, W, H) < 0.5,
+    `err=${affineError(est.affine, truth, W, H).toFixed(4)}px`);
+  const zero = estimateCoarseTranslation(ref, ref, {});
+  check('coarse translation: identical frames -> (0,0)',
+    zero && zero.dx === 0 && zero.dy === 0, `got (${zero?.dx}, ${zero?.dy})`);
 }
 
 console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');

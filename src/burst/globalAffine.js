@@ -312,3 +312,53 @@ export function estimateGlobalAffine(ref, comp, {
     samples: stats?.samples ?? 0,
   };
 }
+
+/**
+ * Coarse translation seed by exhaustive search on a heavily downsampled
+ * guide: the shift (dx, dy) in INPUT px minimizing mean squared difference
+ * over the overlap, searching +-maxShiftFrac of the frame per axis. This
+ * is the large-motion seed estimateGlobalAffine needs when no pyramid
+ * grid is available (its Gauss-Newton basin from identity is only ~tens
+ * of guide px): at a ~96px-wide guide the search covers +-40% of the
+ * frame at a few million operations. Rotation/scale are ignored here —
+ * the affine refinement that follows absorbs them, and at guide scale a
+ * degree or two of rotation is a subpixel-to-few-px effect. Returns
+ * {dx, dy, score, overlapFrac} or null when no shift has enough overlap.
+ */
+export function estimateCoarseTranslation(ref, comp, {
+  targetWidth = 96, maxShiftFrac = 0.4, minOverlapFrac = 0.35,
+} = {}) {
+  if (!ref?.data || !comp?.data || ref.width !== comp.width || ref.height !== comp.height) {
+    throw new Error('estimateCoarseTranslation: ref and comp must be same-size guide planes');
+  }
+  let r = ref, c = comp, scale = 1;
+  while (r.width > targetWidth && Math.min(r.width, r.height) > 16) {
+    r = downsample2(r); c = downsample2(c); scale *= 2;
+  }
+  const { width: w, height: h } = r;
+  const maxDx = Math.floor(w * maxShiftFrac), maxDy = Math.floor(h * maxShiftFrac);
+  let best = null;
+  for (let dy = -maxDy; dy <= maxDy; dy++) {
+    const y0 = Math.max(0, -dy), y1 = Math.min(h, h - dy);
+    if (y1 - y0 < 8) continue;
+    for (let dx = -maxDx; dx <= maxDx; dx++) {
+      const x0 = Math.max(0, -dx), x1 = Math.min(w, w - dx);
+      if (x1 - x0 < 8) continue;
+      const overlapFrac = ((x1 - x0) * (y1 - y0)) / (w * h);
+      if (overlapFrac < minOverlapFrac) continue;
+      let sum = 0, n = 0;
+      for (let y = y0; y < y1; y++) {
+        const rRow = y * w, cRow = (y + dy) * w + dx;
+        for (let x = x0; x < x1; x++) {
+          const d = c.data[cRow + x] - r.data[rRow + x];
+          sum += d * d; n++;
+        }
+      }
+      // Mean over the overlap, with a mild penalty for shrinking overlap
+      // so a tiny well-matching corner cannot beat the true shift.
+      const score = (sum / n) / Math.sqrt(overlapFrac);
+      if (!best || score < best.score) best = { dx: dx * scale, dy: dy * scale, score, overlapFrac };
+    }
+  }
+  return best;
+}

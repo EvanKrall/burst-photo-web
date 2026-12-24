@@ -36,6 +36,42 @@ export function deriveAlignmentSetup(width, height, tileSize, searchDistance, mo
 }
 
 /**
+ * Seed level for affine-seeded pyramid alignment ('pyramid+affineSeed'):
+ * the pyramid level at which the global affine's per-tile displacement
+ * seeds the search, so only levels at or finer than it run. The existing
+ * searchDistance setting is reinterpreted as RESIDUAL search distance —
+ * how much local motion (parallax, subject movement) the pyramid may
+ * still explain on top of the affine — preserving the UI labels' meaning
+ * (Large 32 = most residual capture, Small 128 = least, i.e. most trust
+ * in the affine). Target cumulative downscale at the seed level is
+ * 1024/searchDistance sensor px (Large 32, Medium 16, Small 8 on Bayer),
+ * giving residual capture of roughly +-124 / +-60 / +-28 sensor px
+ * (sum of +-2 level-px over the remaining levels) instead of the plain
+ * pyramid's +-508 / +-252 / +-124. Seeding shallower is the point: the
+ * deep coarse levels (1024px tile footprint, candidates 128px apart on
+ * Large) are where the plain search gets fooled into silly alignments
+ * that finer levels cannot undo, and the affine makes that capture
+ * range unnecessary for rigid camera motion.
+ * Returns { level, cumDownscale, residualCapture } (sensor px).
+ */
+export function affineSeedLevel(setup, searchDistance) {
+  const targetCum = 1024 / Math.max(1, searchDistance);
+  let cum = 1, level = 0, cumAtLevel = setup.downscaleFactorArray[0];
+  for (let i = 0; i < setup.downscaleFactorArray.length; i++) {
+    cum *= setup.downscaleFactorArray[i];
+    if (cum <= targetCum) { level = i; cumAtLevel = cum; }
+  }
+  // residual capture: +-2 level-px at every level from the seed level down
+  // to level 0, in sensor px (geometric sum over cumulative downscales)
+  let residualCapture = 0, c = 1;
+  for (let i = 0; i <= level; i++) {
+    c *= setup.downscaleFactorArray[i];
+    residualCapture += 2 * c;
+  }
+  return { level, cumDownscale: cumAtLevel, residualCapture };
+}
+
+/**
  * Tile geometry of the level-0 alignment grid for a padded frame: tiles of `tileSize`
  * level-0 px with 50% overlap (grid pitch = tileSize/2), tile (ix, iy) centered at
  * level-0 (ix+1, iy+1)*tileSize/2 (Bayer). `halfTile` is what the warp kernel receives —

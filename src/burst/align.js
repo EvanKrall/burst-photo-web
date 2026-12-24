@@ -8,9 +8,9 @@
 import { packUniforms } from '../gpu.js';
 import { Plane, groups, prepareFrame, avgPool, blurPlane } from './planes.js';
 import { fitAffine, noiseSigma } from '../lkr_host.js';
-import { alignmentGridGeometry, deriveAlignmentSetup, srGuideBlock, frameCfa, black3 } from './setup.js';
+import { alignmentGridGeometry, deriveAlignmentSetup, affineSeedLevel, srGuideBlock, frameCfa, black3 } from './setup.js';
 import { tileEdgeWeights, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
-import { estimateGlobalAffine, invertAffine, sampleAffineFlow, IDENTITY_AFFINE } from './globalAffine.js';
+import { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE } from './globalAffine.js';
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
 // level i is avg_pool(blur(level i-1, kernel 2, mosaic 1), scale = downscale_list[i]).
@@ -92,14 +92,35 @@ function upsampleNearest(gpu, align, outW, outH) {
 // The returned tile geometry describes the level-0 grid: tiles of `tileSize` level-0 px with
 // 50% overlap, grid pitch = tileSize/2, tile (ix, iy) centered at level-0 (ix+1, iy+1)*tileSize/2
 // (see the warp kernel).
-export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null }) {
+export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null, seed = null }) {
   // prebuiltComp: a caller-owned comparison pyramid (the reference trial aligns
   // one comparison frame against many candidates, so its pyramid is built once
   // and shared) — no rebuild here and no internal destruction of its levels.
   const compPyramid = prebuiltComp ?? buildPyramid(gpu, compPadded, downscaleFactorArray, compBlackMean);
 
-  // 1x1 initial alignment (all zeros)
-  let prevAlign = new Plane(gpu.zeros('align-0', 16), 1, 1);
+  // Initial alignment: 1x1 zeros (plain pyramid), or a caller-supplied
+  // seed grid at `seed.level` (affine-seeded pyramid: per-tile integer
+  // displacements in that level's px, e.g. the global affine sampled at
+  // tile centers). With a seed, levels coarser than seed.level never run
+  // — that shallowness is the point (see affineSeedLevel) — and the seed
+  // level's search is centered on the seed grid itself, which the
+  // kernels express as downscale factor 1 (prev already in level px)
+  // instead of the usual parent-level factor (0 at the coarsest level,
+  // which would zero the seed).
+  let prevAlign;
+  let startLevel = nLevels - 1;
+  if (seed) {
+    const tile = tileSizeArray[seed.level];
+    const expectX = Math.floor(refPyramid[seed.level].w / (tile / 2)) - 1;
+    const expectY = Math.floor(refPyramid[seed.level].h / (tile / 2)) - 1;
+    if (seed.w !== expectX || seed.h !== expectY || seed.texels.length !== expectX * expectY * 2) {
+      throw new Error(`alignTextureEx: seed grid ${seed.w}x${seed.h} does not match level ${seed.level} tile grid ${expectX}x${expectY}`);
+    }
+    prevAlign = new Plane(gpu.storageFromData('align-seed', Int32Array.from(seed.texels)), seed.w, seed.h);
+    startLevel = seed.level;
+  } else {
+    prevAlign = new Plane(gpu.zeros('align-0', 16), 1, 1);
+  }
 
   // SlimSAM-embedding levels ('pyramid+slimsamEmb'): the coarsest `levels`
   // pyramid levels (never the finest) score candidates by mean cosine distance
@@ -119,7 +140,7 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
   const isEmbLevel = (i) => embLevels > 0 && i > 0 && (nLevels - 1 - i) < embLevels;
 
   let tileDiff = null;
-  for (let i = nLevels - 1; i >= 0; i--) {
+  for (let i = startLevel; i >= 0; i--) {
     const tile = tileSizeArray[i];
     const scale = downscaleFactorArray[i];
     const refLayer = refPyramid[i];
@@ -128,7 +149,7 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     const nTilesY = Math.floor(refLayer.h / (tile / 2)) - 1;
     const nPos1d = 2 * 2 + 1; // search_dist is always 2 per level in the spatial pipeline
     const nPos2d = nPos1d * nPos1d;
-    const downscale = i < nLevels - 1 ? downscaleFactorArray[i + 1] : 0;
+    const downscale = seed && i === seed.level ? 1 : (i < nLevels - 1 ? downscaleFactorArray[i + 1] : 0);
     const useSsd = i !== 0 ? 1 : 0; // L2 on coarse levels, L1 on the finest level
 
     const prevUpRaw = upsampleNearest(gpu, prevAlign, nTilesX, nTilesY);
@@ -217,7 +238,7 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     }
 
     let curAlign = new Plane(gpu.zeros('align-cur', nTilesX * nTilesY * 8), nTilesX, nTilesY);
-    if (useEdgePrior && i < nLevels - 1) {
+    if (useEdgePrior && (i < nLevels - 1 || seed)) {
       // one-pass prior pick: candidates scored against the corrected parent
       // field (prevUp bound as both the candidate center and the neighbor
       // reference). Skipped at the coarsest level, where the parent field
@@ -669,10 +690,17 @@ function gridRefineHuber(frame) {
 }
 
 export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false }) {
-  if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine') {
+  if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed') {
+    // affineSeed grids come back integer already; the sampled shape below
+    // (mesh blend + optional float) treats them the same. Its prealigned
+    // input is NOT an affine seed (that would defeat the aligner) — it
+    // only feeds the mesh blend.
     const sampled = align === 'pyramid+affineLocal'
       ? await sampleAffineLocalGrids(gpu, frames, { tileSize, searchDistance, prealigned })
-      : await sampleGlobalAffineGrids(gpu, frames, { tileSize, searchDistance, prealigned });
+      : align === 'pyramid+globalAffine'
+        ? await sampleGlobalAffineGrids(gpu, frames, { tileSize, searchDistance, prealigned })
+        : (await computeAffineSeededPyramidGrids(gpu, frames, { tileSize, searchDistance }))
+          .map((g) => (g ? Float32Array.from(g.texels) : null));
     const mosaic0 = frames[0].mosaic ?? 2;
     const st = deriveAlignmentSetup(frames[0].width, frames[0].height, tileSize, searchDistance, mosaic0);
     const gg = alignmentGridGeometry(
@@ -968,7 +996,15 @@ export async function sampleAffineLocalGrids(gpu, frames, { tileSize, searchDist
  */
 export async function computeGlobalAffineTransforms(gpu, frames, {
   tileSize, searchDistance, prealigned = null, maxGuideDim = 1600, onProgress = null,
+  seedMode = 'pyramid',
 } = {}) {
+  // seedMode 'pyramid' (default): the pyramid grid search (or prealigned
+  // grid) seeds the affine fit. 'coarse': no pyramid search at all — an
+  // exhaustive translation search on a tiny guide seeds the estimator,
+  // which is what affine-seeded pyramid alignment needs (seeding the
+  // affine from the deep pyramid would reintroduce exactly the coarse
+  // levels it exists to avoid, and cannot handle shifts beyond the
+  // pyramid's capture in the first place).
   const mosaic = frames[0].mosaic ?? 2;
   const W = frames[0].width, H = frames[0].height;
   const setup = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
@@ -1034,19 +1070,31 @@ export async function computeGlobalAffineTransforms(gpu, frames, {
     }
     const compPadded = await prepareFrame(gpu, comp, padX, padY);
     const compPyramid = buildPyramid(gpu, compPadded, downscaleFactorArray, meanBlack(comp));
-    let texInt = pre?.texels ?? null;
-    if (!texInt) {
-      const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
-        nLevels, downscaleFactorArray, tileSizeArray,
-        compBlackMean: meanBlack(comp), skipWarp: true, compPyramid,
-      });
-      texInt = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
-      alignment.buf.destroy();
-    }
-    // gridAffineSeed is comp->ref; the estimator works ref->comp.
-    const seed = invertAffine(gridAffineSeed(texInt, geomForSeeds, padX, padY))
-      ?? [...IDENTITY_AFFINE];
     const compGuide = await readGuide(compPyramid[guideLevel]);
+    let seed;
+    if (seedMode === 'coarse' && !pre) {
+      // Exhaustive translation on the guide (guide px -> sensor px),
+      // then the robust affine refinement below absorbs rotation/scale.
+      const coarse = estimateCoarseTranslation(refGuide, compGuide, {
+        maxShiftFrac: 0.4,
+      });
+      seed = coarse
+        ? [1, 0, coarse.dx * cum, 0, 1, coarse.dy * cum]
+        : [...IDENTITY_AFFINE];
+    } else {
+      let texInt = pre?.texels ?? null;
+      if (!texInt) {
+        const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
+          nLevels, downscaleFactorArray, tileSizeArray,
+          compBlackMean: meanBlack(comp), skipWarp: true, compPyramid,
+        });
+        texInt = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
+        alignment.buf.destroy();
+      }
+      // gridAffineSeed is comp->ref; the estimator works ref->comp.
+      seed = invertAffine(gridAffineSeed(texInt, geomForSeeds, padX, padY))
+        ?? [...IDENTITY_AFFINE];
+    }
     for (const p of compPyramid) p.buf.destroy();
     compPadded.buf.destroy();
 
@@ -1071,7 +1119,8 @@ export async function computeGlobalAffineTransforms(gpu, frames, {
         const sy = seed[3] * x + seed[4] * y + seed[5];
         return Math.hypot(ax - sx, ay - sy);
       }));
-      if (!(cornerDrift <= Math.max(64, searchDistance)) || est.inlierFraction < 0.05) {
+      const driftOk = seedMode === 'coarse' || cornerDrift <= Math.max(64, searchDistance);
+      if (!driftOk || est.inlierFraction < 0.05) {
         console.warn(`global affine fit rejected for frame ${f} (drift ${cornerDrift.toFixed(1)}px, inliers ${est.inlierFraction.toFixed(3)}); using pyramid seed`);
         result = { affine: seed, bias: 0, rms: est.rms, inlierFraction: est.inlierFraction, samples: est.samples, seedFallback: true };
       }
@@ -1108,4 +1157,95 @@ export async function sampleGlobalAffineGrids(gpu, frames, options) {
   return transforms.map((t) => (t
     ? sampleAffineFlow(t.affine, centersX, centersY, geom.downscale)
     : null));
+}
+
+// ---- affine-seeded pyramid alignment --------------------------------------
+//
+// The 'pyramid+affineSeed' aligner: find the single global affine first
+// (coarse exhaustive translation seed + robust Gauss-Newton refine, no
+// pyramid search), then run the pyramid tile search SEEDED with the
+// affine's displacement at each tile center, starting at a shallow level
+// (affineSeedLevel) so searchDistance becomes residual capture on top of
+// the affine. For rigid camera motion with minimal subject movement the
+// residual is small, so a shallow search is both sufficient and more
+// accurate: the deep coarse levels of the plain pyramid (huge tile
+// footprints, candidates >100px apart, ~11x7 tiles per frame) are where
+// it gets fooled into silly alignments finer levels cannot undo, and
+// the affine prior makes that capture range unnecessary. Tiles still
+// translate only (no per-tile rotation/shear) and comparisons stay
+// pixel-to-pixel integer taps — within-tile affine mismatch is
+// |(A-I)r| over the tile, subpixel for plausible handheld rotation at
+// these tile sizes, and the merge warp's bilinear grid interpolation
+// approximates the affine between nodes either way. Frames whose affine
+// fit fails its gate fall back to the plain full-depth pyramid search.
+
+/**
+ * Integer level-0 alignment grids from affine-seeded pyramid search,
+ * parallel to `frames` (entry 0 = null): [{texels, w, h} | null], the
+ * same shape computeEdgePriorGrids returns, so every merge operator
+ * consumes them through its prealigned path.
+ */
+export async function computeAffineSeededPyramidGrids(gpu, frames, {
+  tileSize, searchDistance, onProgress = null,
+} = {}) {
+  const mosaic = frames[0].mosaic ?? 2;
+  const W = frames[0].width, H = frames[0].height;
+  const setup = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
+  const { downscaleFactorArray, tileSizeArray, nLevels, padX, padY } = setup;
+  const geom = alignmentGridGeometry(
+    Math.floor((W + 2 * padX) / mosaic), Math.floor((H + 2 * padY) / mosaic),
+    downscaleFactorArray, tileSizeArray);
+  const { nTilesX, nTilesY } = geom;
+  const { level: seedLevel, cumDownscale: seedCum } = affineSeedLevel(setup, searchDistance);
+  const seedTile = tileSizeArray[seedLevel];
+  const meanBlack = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
+
+  const transforms = await computeGlobalAffineTransforms(gpu, frames, {
+    tileSize, searchDistance, seedMode: 'coarse', onProgress,
+  });
+
+  const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
+  const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, meanBlack(frames[0]));
+  refPadded.buf.destroy();
+  const seedTilesX = Math.floor(refPyramid[seedLevel].w / (seedTile / 2)) - 1;
+  const seedTilesY = Math.floor(refPyramid[seedLevel].h / (seedTile / 2)) - 1;
+
+  const grids = new Array(frames.length).fill(null);
+  for (let f = 1; f < frames.length; f++) {
+    const compPadded = await prepareFrame(gpu, frames[f], padX, padY);
+    const t = transforms[f];
+    let seed = null;
+    if (t && !t.seedFallback) {
+      // Per-tile affine displacement at the seed level's tile centers,
+      // rounded to seed-level px. Tile (tx,ty) center in level px is
+      // ((tx+1)*tile/2, (ty+1)*tile/2); in unpadded sensor px that is
+      // cum*center + cum/2 - 0.5 - pad (level texel i averages the padded
+      // block [i*cum, (i+1)*cum)).
+      const texels = new Int32Array(seedTilesX * seedTilesY * 2);
+      for (let ty = 0; ty < seedTilesY; ty++) {
+        const cy = seedCum * ((ty + 1) * seedTile / 2) + seedCum / 2 - 0.5 - padY;
+        for (let tx = 0; tx < seedTilesX; tx++) {
+          const cx = seedCum * ((tx + 1) * seedTile / 2) + seedCum / 2 - 0.5 - padX;
+          const [qx, qy] = applyAffine(t.affine, cx, cy);
+          const o = (ty * seedTilesX + tx) * 2;
+          texels[o] = Math.round((qx - cx) / seedCum);
+          texels[o + 1] = Math.round((qy - cy) / seedCum);
+        }
+      }
+      seed = { texels, w: seedTilesX, h: seedTilesY, level: seedLevel };
+    } else if (t) {
+      console.warn(`affine-seeded pyramid: affine fit rejected for frame ${f}; falling back to plain pyramid search`);
+    }
+    const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
+      nLevels, downscaleFactorArray, tileSizeArray,
+      compBlackMean: meanBlack(frames[f]), skipWarp: true, seed,
+    });
+    const texels = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
+    alignment.buf.destroy();
+    compPadded.buf.destroy();
+    grids[f] = { texels, w: nTilesX, h: nTilesY };
+    onProgress?.({ stage: 'affine-seeded-align', frame: f, total: frames.length - 1 });
+  }
+  for (const p of refPyramid) p.buf.destroy();
+  return grids;
 }

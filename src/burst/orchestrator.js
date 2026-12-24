@@ -16,7 +16,7 @@ import { alignMergeWeightedAverage } from './mergeWeightedAverage.js';
 import { computeRoundedRefinedGrids, computeEdgePriorGrids } from './align.js';
 import { computeSlimSamEmbGrids } from '../slimsam_align.js';
 
-export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal', 'pyramid+globalAffine', 'pyramid+edgePrior', 'pyramid+slimsamEmb'];
+export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal', 'pyramid+globalAffine', 'pyramid+affineSeed', 'pyramid+edgePrior', 'pyramid+slimsamEmb'];
 export const TRUSTS = ['spatial', 'freqMismatch', 'srRhat', 'lkrIterative', 'none'];
 export const MERGES = ['spatial-pairwise', 'freq-wiener', 'sr-gather', 'lkr-hqs', 'weighted-average'];
 export const OUTPUTS = ['mosaic', 'linearRGB'];
@@ -170,6 +170,19 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
       console.warn('SlimSAM embedding alignment failed (falling back to the plain pyramid):', err?.stack ?? err);
       opts.prealigned = null;
     }
+  }
+  // 'pyramid+affineSeed': global affine first (coarse-seeded), then a
+  // shallow pyramid search seeded per-tile from it — searchDistance is
+  // residual capture on top of the affine. Integer level-0 grids, fed to
+  // every operator via its prealigned path exactly like the edge prior.
+  if (plan.align === 'pyramid+affineSeed') {
+    opts.prealigned = await computeRoundedRefinedGrids(gpu, frames, {
+      align: plan.align,
+      tileSize: options.tileSize ?? 32,
+      searchDistance: options.searchDistance ?? 64,
+      prealigned: options.prealigned ?? null,
+      meshAlphaGrid: options.meshAlphaGrid ?? null,
+    });
   }
   let result;
   switch (plan.merge) {

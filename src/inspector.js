@@ -38,6 +38,7 @@ import { RelaxPool } from './relax-pool.js';
 import { edgeMapForFrame } from './edge_prior.js';
 import { fixedAfBox } from './af_area.js';
 import { createRobustnessOverride, robustnessPlaneDims, stampRobustnessDab, applyRobustnessCoverage, sampleFloatPlane } from './robustness.js';
+import { computeAffineSeededPyramidGrids } from './burst/align.js';
 import { analyzeReferenceSharpness, MIN_INFORMATIVE_PATCHES } from './reference_frame.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
@@ -934,7 +935,16 @@ export class InspectorUI {
       const size = `${Math.round(r.width)}x${Math.round(r.height)}`;
       if (size === this._lastPaneSize) return;
       this._lastPaneSize = size;
-      if (r.width > 0 && r.height > 0) this.scheduleRender();
+      if (!(r.width > 0 && r.height > 0) || this._paneResizeQueued) return;
+      // Defer out of the observer callback: re-rendering (and resizing the
+      // canvas/holder) synchronously inside it re-triggers this observer in the
+      // same frame, which Chrome reports as a "ResizeObserver loop completed
+      // with undelivered notifications" error. rAF moves the work past delivery.
+      this._paneResizeQueued = true;
+      requestAnimationFrame(() => {
+        this._paneResizeQueued = false;
+        if (!this.aborted) this.scheduleRender();
+      });
     });
     this.paneObserver.observe(el.imageWrap);
 
@@ -3507,10 +3517,10 @@ export class InspectorUI {
     });
     const ref = frames.find((f) => f.isRef);
     const settings = {};
-    for (const id of ['mergeAlgorithm', 'planAlign', 'planTrust', 'planMerge', 'planZoom',
+    for (const id of ['mergeAlgorithm', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom',
                       'noiseReduction', 'tileSize', 'searchDistance', 'refMode']) {
       const el = document.getElementById(id);
-      if (el) settings[id] = el.value;
+      if (el) settings[id] = el.type === 'checkbox' ? el.checked : el.value;
     }
     const compIdxs = this._meshAllIdxs();
     // Segment-refinement overrides (sparse absolute texels vs the original
@@ -3562,6 +3572,11 @@ export class InspectorUI {
         : this.state.refineSel.kind === 'box' ? { kind: 'box', roi: { ...this.state.refineSel.roi } }
         : { kind: 'mask', ...this._serializeSeg(this.state.refineSel.seg) },
       refinements,
+      // Baseline kind the refinement absolutes are recorded against
+      // ('pyramid' for legacy saves without the marker): a seeded session's
+      // baseline grids differ from pyramid grids, so cross-kind restores
+      // translate by the per-tile delta (see _applyStateJsonInner).
+      refinementBaseline: s.seededSessionAlign ?? 'pyramid',
       robustness,
       meshWarps: this.meshWarps.map((w) => ({
         name: w.name,
@@ -3733,7 +3748,29 @@ export class InspectorUI {
       this.onMergeStateChange?.();
     }
     // Segment-refinement overrides on the original grids (before mesh).
+    // Overrides are ABSOLUTE texel values against the saving session's
+    // baseline kind ('pyramid', or the seeded grids for affineSeed sessions;
+    // legacy saves have no marker = pyramid). When the kinds mismatch,
+    // translate by the per-tile delta against the saved baseline (recomputed
+    // lazily) so the refinement intent lands on this session's baseline
+    // instead of mixing two alignments tile-by-tile.
     const refinedChanged = [];
+    const savedKind = obj.refinementBaseline ?? 'pyramid';
+    const currentKind = s.seededSessionAlign ?? 'pyramid';
+    let savedBaseMap = null;
+    if (savedKind !== currentKind && obj.refinements && Object.keys(obj.refinements).length) {
+      if (savedKind === 'pyramid') {
+        savedBaseMap = await s._pyramidSessionTexelsMap();
+      } else {
+        const orderedIdx = [s.refIdx, ...s.framesIn.map((_, i) => i).filter((i) => i !== s.refIdx)];
+        const grids = await computeAffineSeededPyramidGrids(s.gpu, orderedIdx.map((i) => s.framesIn[i]), {
+          tileSize: s.tileInfo.tileSize, searchDistance: s.searchDistance,
+          gpuAffine: savedKind === 'pyramid+affineSeedGPU',
+        });
+        savedBaseMap = new Map();
+        orderedIdx.forEach((idx, k) => { if (grids[k]) savedBaseMap.set(idx, grids[k].texels); });
+      }
+    }
     if (obj.refinements && typeof obj.refinements === 'object') {
       for (const [ks, entry] of Object.entries(obj.refinements)) {
         const idx = Number(ks);
@@ -3746,11 +3783,17 @@ export class InspectorUI {
           if (!Number.isInteger(entry.tiles[k + 1]) || !Number.isInteger(entry.tiles[k + 2])) { floatGrid = true; break; }
         }
         const grid = (floatGrid || base0 instanceof Float32Array) ? Float32Array.from(base0) : Int32Array.from(base0);
+        const savedBase = savedBaseMap?.get(idx) ?? null;
         for (let k = 0; k + 2 < entry.tiles.length; k += 3) {
           const t = entry.tiles[k] | 0;
           if (t < 0 || 2 * t + 1 >= grid.length) continue;
-          grid[2 * t] = entry.tiles[k + 1];
-          grid[2 * t + 1] = entry.tiles[k + 2];
+          if (savedBase) {
+            grid[2 * t] = base0[2 * t] + (entry.tiles[k + 1] - savedBase[2 * t]);
+            grid[2 * t + 1] = base0[2 * t + 1] + (entry.tiles[k + 2] - savedBase[2 * t + 1]);
+          } else {
+            grid[2 * t] = entry.tiles[k + 1];
+            grid[2 * t + 1] = entry.tiles[k + 2];
+          }
         }
         f.texels = grid;
         s._afterRefinement(idx);

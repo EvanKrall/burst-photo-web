@@ -272,6 +272,29 @@ check('X-Trans extractBlackLevels rotation (origin 2,4)',
   xtBlackRot.every((v, i) => v === XT_BLACK[((4 + Math.floor(i / 6)) % 6) * 6 + ((2 + (i % 6)) % 6)]),
   JSON.stringify(xtBlackRot.slice(0, 8)));
 
+// 1×1 black pattern (Nikon NEF): one level broadcast to every mosaic position,
+// no warning — a burst must not emit one line per frame. Also: a 2×2 pattern
+// tiles a 6×6 mosaic; genuinely unsupported shapes fall back to the mean and
+// warn once per pattern shape, however many frames share it.
+const bl1 = extractBlackLevels({ rows: 1, cols: 1, samples: 1, values: [1008], mean: 1008 }, { x: 3, y: 5 }, 'test');
+check('1x1 black level broadcasts to mosaic²', JSON.stringify(bl1) === '[1008,1008,1008,1008]', JSON.stringify(bl1));
+const blTiled = extractBlackLevels({ rows: 2, cols: 2, samples: 1, values: [10, 20, 30, 40], mean: 25 }, { x: 1, y: 1 }, 'test', 6);
+check('2x2 black pattern tiles a 6x6 mosaic',
+  blTiled[0] === 40 && blTiled[1] === 30 && blTiled[6] === 20 && blTiled[7] === 10 && blTiled[35] === 10,
+  JSON.stringify(blTiled.slice(0, 8)));
+{
+  const origWarn = console.warn;
+  let warns = 0;
+  console.warn = () => { warns++; };
+  const bad = { rows: 2, cols: 2, samples: 7, values: [], mean: 5 };
+  const a = extractBlackLevels(bad, { x: 0, y: 0 }, 'frame-a');
+  const b = extractBlackLevels(bad, { x: 0, y: 0 }, 'frame-b');
+  console.warn = origWarn;
+  check('unsupported black pattern warns once per shape',
+    warns === 1 && a.every((v) => v === 5) && b.every((v) => v === 5),
+    `warns=${warns} a=${JSON.stringify(a)}`);
+}
+
 // the in-app views develop the merged X-Trans DNG through flashraw — check the demosaic
 // modes the app uses are accepted for X-Trans ('auto' thumbnails / 'bilinear' views)
 for (const demosaic of ['half-size', 'bilinear', 'auto']) {

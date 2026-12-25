@@ -2813,6 +2813,173 @@ fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
     lk_flow_out[tile_idx] = flow + vec2<f32>(ddx, ddy);
 }
 
+// -------------------------------------------------------------- ga_eval / ga_normal
+// GPU twin of the CPU global-affine estimator's per-iteration evaluate():
+// batched over a chunk of comparison frames (gid.y = frame in chunk), all
+// sharing one sample table (u, v, refVal per sample; the reference is common).
+// Comparison guide planes are packed side-by-side into one wide buffer
+// (packedW = w * nChunk; frame f starts at x = f*w in each row), so one
+// dispatch covers the chunk. Params per frame: 7 floats + pad (stride 8).
+// ga_eval writes residuals (NaN = invalid: out of bounds / saturated comp /
+// inactive frame) and a 512-bin sqrt-scaled |r| histogram per frame (the
+// host derives the robust median/MAD from it — bin b covers
+// sqrt(|r|) in [b/511, (b+1)/511), fine resolution near the median).
+// ga_normal reduces per-workgroup partials: full 7x7 H (49) + g (7) + cost
+// sums (huber cost sum, sum sq, inliers, valid) = 60 floats; mode 0 computes
+// only the cost sums (trial evaluation), mode 1 also H/g (collect).
+struct GaEvalParams { packed_w: i32, w: i32, h: i32, n_samples: u32, saturation: f32, };
+@group(0) @binding(0) var<storage, read>       gae_comp:     array<f32>;
+@group(0) @binding(1) var<storage, read>       gae_samples:  array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       gae_params:   array<f32>;
+@group(0) @binding(3) var<storage, read>       gae_flags:    array<f32>;
+@group(0) @binding(4) var<storage, read_write> gae_res:      array<f32>;
+@group(0) @binding(5) var<storage, read_write> gae_hist:     array<atomic<u32>>;
+@group(0) @binding(6) var<uniform>             gae_p:        GaEvalParams;
+
+fn ga_px(img: ptr<storage, array<f32>, read>, packed_w: i32, base: i32, x: i32, y: i32) -> f32 {
+    return (*img)[y * packed_w + base + x];
+}
+
+@compute @workgroup_size(256)
+fn ga_eval(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let s = gid3.x;
+    let f = gid3.y;
+    if (s >= gae_p.n_samples) { return; }
+    let idx = f * gae_p.n_samples + s;
+    // Invalid-sample sentinel: a large finite value (Tint rejects NaN bitcasts).
+    let nan = 1e30;
+    if (gae_flags[f] < 0.5) { gae_res[idx] = nan; return; }
+    let po = f * 8u;
+    let smp = gae_samples[s];
+    let qx = gae_params[po + 0u] * smp.x + gae_params[po + 1u] * smp.y + gae_params[po + 2u];
+    let qy = gae_params[po + 3u] * smp.x + gae_params[po + 4u] * smp.y + gae_params[po + 5u];
+    let w = gae_p.w;
+    let h = gae_p.h;
+    if (qx < 1.0 || qy < 1.0 || qx > f32(w - 2) || qy > f32(h - 2)) { gae_res[idx] = nan; return; }
+    let x0 = i32(floor(qx));
+    let y0 = i32(floor(qy));
+    let fx = qx - f32(x0);
+    let fy = qy - f32(y0);
+    let base = i32(f) * w;
+    let pw = gae_p.packed_w;
+    let a = ga_px(&gae_comp, pw, base, x0, y0);
+    let b = ga_px(&gae_comp, pw, base, x0 + 1, y0);
+    let c = ga_px(&gae_comp, pw, base, x0, y0 + 1);
+    let d = ga_px(&gae_comp, pw, base, x0 + 1, y0 + 1);
+    let comp = mix(mix(a, b, fx), mix(c, d, fx), fy);
+    if (comp >= gae_p.saturation) { gae_res[idx] = nan; return; }
+    let r = comp + gae_params[po + 6u] - smp.z;
+    gae_res[idx] = r;
+    let bin = min(511u, u32(sqrt(abs(r)) * 511.0));
+    atomicAdd(&gae_hist[f * 512u + bin], 1u);
+}
+
+struct GaNormParams { packed_w: i32, w: i32, h: i32, n_samples: u32, samples_per_wg: u32, mode: u32, n_wg: u32, };
+@group(0) @binding(0) var<storage, read>       gan_comp:     array<f32>;
+@group(0) @binding(1) var<storage, read>       gan_samples:  array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       gan_res:      array<f32>;
+@group(0) @binding(3) var<storage, read>       gan_params:   array<f32>;
+@group(0) @binding(4) var<storage, read>       gan_sigmas:   array<f32>;
+@group(0) @binding(5) var<storage, read>       gan_flags:    array<f32>;
+@group(0) @binding(6) var<storage, read_write> gan_partials: array<f32>;
+@group(0) @binding(7) var<uniform>             gan_p:        GaNormParams;
+
+var<workgroup> ga_red: array<f32, 256>;
+
+// Bilinear sample of the comp plane's central-difference gradients at (x, y),
+// matching the CPU estimator's gradients() planes (clamped neighbours,
+// divided by the actual index span).
+fn ga_grad(img: ptr<storage, array<f32>, read>, packed_w: i32, base: i32,
+           w: i32, h: i32, x: f32, y: f32) -> vec2<f32> {
+    let x0 = clampi(i32(floor(x)), 0, w - 1);
+    let y0 = clampi(i32(floor(y)), 0, h - 1);
+    let x1 = clampi(x0 + 1, 0, w - 1);
+    let y1 = clampi(y0 + 1, 0, h - 1);
+    let fx = clamp(x - f32(x0), 0.0, 1.0);
+    let fy = clamp(y - f32(y0), 0.0, 1.0);
+    var g00 = vec2<f32>(0.0);
+    var g10 = vec2<f32>(0.0);
+    var g01 = vec2<f32>(0.0);
+    var g11 = vec2<f32>(0.0);
+    for (var corner = 0u; corner < 4u; corner++) {
+        let ix = select(x1, x0, corner == 0u || corner == 2u);
+        let iy = select(y1, y0, corner < 2u);
+        let xm = max(ix - 1, 0);
+        let xp = min(ix + 1, w - 1);
+        let ym = max(iy - 1, 0);
+        let yp = min(iy + 1, h - 1);
+        let g = vec2<f32>(
+            (ga_px(img, packed_w, base, xp, iy) - ga_px(img, packed_w, base, xm, iy)) / f32(xp - xm),
+            (ga_px(img, packed_w, base, ix, yp) - ga_px(img, packed_w, base, ix, ym)) / f32(yp - ym));
+        if (corner == 0u) { g00 = g; }
+        if (corner == 1u) { g10 = g; }
+        if (corner == 2u) { g01 = g; }
+        if (corner == 3u) { g11 = g; }
+    }
+    return mix(mix(g00, g10, fx), mix(g01, g11, fx), fy);
+}
+
+@compute @workgroup_size(256)
+fn ga_normal(@builtin(global_invocation_id) gid3: vec3<u32>,
+             @builtin(local_invocation_id)  lid:  vec3<u32>,
+             @builtin(workgroup_id)         wid:  vec3<u32>) {
+    let f = wid.y;
+    let wg = wid.x;
+    var acc: array<f32, 60>;
+    for (var c = 0u; c < 60u; c++) { acc[c] = 0.0; }
+    if (gan_flags[f] >= 0.5) {
+        let k = gan_sigmas[f * 2u + 1u];
+        let po = f * 8u;
+        let base = i32(f) * gan_p.w;
+        let start = wg * gan_p.samples_per_wg;
+        let end = min(start + gan_p.samples_per_wg, gan_p.n_samples);
+        var s = start + lid.x;
+        loop {
+            if (s >= end) { break; }
+            let r = gan_res[f * gan_p.n_samples + s];
+            if (abs(r) < 1e29) {  // valid (1e30 sentinel = inactive/out-of-bounds/saturated)
+                let ar = abs(r);
+                acc[56] += select(k * (ar - 0.5 * k), 0.5 * r * r, ar <= k);
+                acc[57] += r * r;
+                acc[58] += select(0.0, 1.0, ar <= k);
+                acc[59] += 1.0;
+                if (gan_p.mode == 1u) {
+                    let smp = gan_samples[s];
+                    let u = smp.x;
+                    let v = smp.y;
+                    let qx = gan_params[po + 0u] * u + gan_params[po + 1u] * v + gan_params[po + 2u];
+                    let qy = gan_params[po + 3u] * u + gan_params[po + 4u] * v + gan_params[po + 5u];
+                    let g = ga_grad(&gan_comp, gan_p.packed_w, base, gan_p.w, gan_p.h, qx, qy);
+                    let wgt = select(k / ar, 1.0, ar <= k);
+                    var J: array<f32, 7>;
+                    J[0] = g.x * u; J[1] = g.x * v; J[2] = g.x;
+                    J[3] = g.y * u; J[4] = g.y * v; J[5] = g.y;
+                    J[6] = 1.0;
+                    for (var i = 0u; i < 7u; i++) {
+                        acc[49u + i] += wgt * J[i] * r;
+                        for (var j = 0u; j < 7u; j++) {
+                            acc[i * 7u + j] += wgt * J[i] * J[j];
+                        }
+                    }
+                }
+            }
+            s += 256u;
+        }
+    }
+    // Per-component workgroup reduction into the partials row for (frame, wg).
+    let out_base = (f * gan_p.n_wg + wg) * 60u;
+    for (var c = 0u; c < 60u; c++) {
+        ga_red[lid.x] = acc[c];
+        workgroupBarrier();
+        for (var stride = 128u; stride >= 1u; stride = stride >> 1u) {
+            if (lid.x < stride) { ga_red[lid.x] += ga_red[lid.x + stride]; }
+            workgroupBarrier();
+        }
+        if (lid.x == 0u) { gan_partials[out_base + c] = ga_red[0]; }
+        workgroupBarrier();
+    }
+}
+
 // -------------------------------------------------------------- sr_motion_s
 // Motion prior (paper eq. 7-8): per tile, M = span of the flow over the 3×3
 // tile neighborhood; s = s_motion if M > M_th else s_static. Stored as vec2

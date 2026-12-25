@@ -150,7 +150,9 @@ export async function prepareSegmentation(image, { onProgress = null } = {}) {
  * Returns the chosen candidate (see the module header for the shape, including
  * every candidate) or null on failure / degenerate output.
  * @param {object} handle from prepareSegmentation()
- * @param {{cx: number, cy: number, box?: {x0,y0,x1,y1}}} prompt (frame fractions)
+ * @param {{cx: number, cy: number, box?: {x0,y0,x1,y1}}} prompt (frame fractions;
+ *   box is sent only if the decoder graph declares an input_boxes input — the
+ *   current SlimSAM export does not, so prompts run point-only)
  */
 export async function decodeSegmentation(handle, prompt) {
   const { cx, cy, box = null } = prompt ?? {};
@@ -167,7 +169,15 @@ export async function decodeSegmentation(handle, prompt) {
       input_points: new Tensor('float32', new Float32Array([px, py]), [1, 1, 1, 2]),
       input_labels: new Tensor('int64', [1n], [1, 1, 1]),
     };
-    if (box) {
+    // The exported SlimSAM decoder graph declares no input_boxes input at all
+    // (its 4 inputs are image_embeddings, image_positional_embeddings,
+    // input_points, input_labels): transformers.js would forward a box anyway
+    // and ORT drops it with a "Too many inputs were provided (5 > 4) ...
+    // input_boxes" warning on EVERY decode. Only send the box when the graph
+    // actually declares the input — with the current export every prompt is
+    // point-only (which is all that has ever run; boxes were silently ignored).
+    const decoderInputs = model.sessions?.prompt_encoder_mask_decoder?.inputNames;
+    if (box && (!decoderInputs || decoderInputs.includes('input_boxes'))) {
       const [bx0, by0] = toResized(box.x0, box.y0);
       const [bx1, by1] = toResized(box.x1, box.y1);
       inputs.input_boxes = new Tensor('float32', new Float32Array([bx0, by0, bx1, by1]), [1, 1, 4]);

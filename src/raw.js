@@ -72,17 +72,21 @@ let workerPoolPromise = null;
 async function loadFlashraw() {
   if (!modulePromise) {
     modulePromise = (async () => {
-      let lastErr = null;
+      // The sources are probes for mutually exclusive hosting layouts: the bare
+      // specifier only resolves under Node/a bundler (never in a plain browser),
+      // the vendored copy only exists in the built dist/, and /node_modules only
+      // in the dev server — so early failures are expected, not worth a warning
+      // each. Only a total failure is reported (in the thrown error).
+      const failures = [];
       for (const url of FLASHRAW_SOURCES) {
         try {
           return await import(/* @vite-ignore */ url);
         } catch (err) {
-          lastErr = err;
-          console.warn(`[raw.js] could not load flashraw from ${url}: ${err.message}`);
+          failures.push(`${url}: ${err.message}`);
         }
       }
       throw new Error(
-        `Failed to load flashraw (${lastErr?.message}). Run \`npm install flashraw\` in burst-photo-web/ — the WASM binaries are import.meta.url assets and are served reliably from a local install.`
+        `Failed to load flashraw (${failures.join('; ')}). Run \`npm install flashraw\` in burst-photo-web/ — the WASM binaries are import.meta.url assets and are served reliably from a local install.`
       );
     })();
   }
@@ -90,16 +94,15 @@ async function loadFlashraw() {
 }
 
 async function loadFlashrawWorker() {
-  let lastErr = null;
+  const failures = [];
   for (const url of FLASHRAW_WORKER_SOURCES) {
     try {
       return { module: await import(/* @vite-ignore */ url), url };
     } catch (err) {
-      lastErr = err;
-      console.warn(`[raw.js] could not load flashraw/worker from ${url}: ${err.message}`);
+      failures.push(`${url}: ${err.message}`);
     }
   }
-  throw new Error(`Failed to load flashraw/worker (${lastErr?.message})`);
+  throw new Error(`Failed to load flashraw/worker (${failures.join('; ')})`);
 }
 
 // URL of the pool's worker entry script. The browser build's default resolves
@@ -634,12 +637,20 @@ export function cropBayerFrame(frame, rect, { minSize = 96 } = {}) {
 // BlackLevel { rows, cols, samples, values[], mean } is anchored at sensor-buffer (0,0);
 // the GPU kernels expect a plane-anchored mosaic² array indexed
 // [(y % mosaic) * mosaic + (x % mosaic)]. Rotate the pattern by the frame origin so both
-// agree. `mosaic` is 2 for Bayer, 6 for X-Trans.
+// agree. `mosaic` is 2 for Bayer, 6 for X-Trans. The sensor pattern repeats every
+// rows×cols, so any single-sample pattern whose period divides the mosaic tiles
+// into the plane array — including the common 1×1 case (Nikon NEF: one level for
+// the whole sensor) and 2×2 on an X-Trans mosaic. Anything else (e.g. multi-sample
+// patterns, which have no per-position scalar) falls back to the mean, warned once
+// per pattern shape — a burst of 100 frames must not spam 100 identical lines.
+const warnedBlackPatterns = new Set();
 export function extractBlackLevels(blackLevel, origin, name, mosaic = 2) {
   const oy = origin?.y ?? 0;
   const ox = origin?.x ?? 0;
   const { rows = mosaic, cols = mosaic, samples = 1, values = [], mean } = blackLevel ?? {};
-  if (rows === mosaic && cols === mosaic && samples === 1 && values.length === mosaic * mosaic) {
+  if (samples === 1 && Number.isInteger(rows) && Number.isInteger(cols)
+    && rows >= 1 && cols >= 1 && mosaic % rows === 0 && mosaic % cols === 0
+    && values.length === rows * cols) {
     const out = new Array(mosaic * mosaic);
     for (let y = 0; y < mosaic; y++) {
       for (let x = 0; x < mosaic; x++) {
@@ -648,7 +659,11 @@ export function extractBlackLevels(blackLevel, origin, name, mosaic = 2) {
     }
     return out;
   }
-  console.warn(`[raw.js] ${name}: black level pattern ${rows}x${cols}x${samples} not supported, using mean (${mean})`);
+  const pattern = `${rows}x${cols}x${samples}`;
+  if (!warnedBlackPatterns.has(pattern)) {
+    warnedBlackPatterns.add(pattern);
+    console.warn(`[raw.js] ${name}: black level pattern ${pattern} not supported, using mean (${mean})`);
+  }
   const m = Number.isFinite(mean) ? mean : 0;
   return new Array(mosaic * mosaic).fill(m);
 }

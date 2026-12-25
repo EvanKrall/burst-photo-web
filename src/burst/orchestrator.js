@@ -14,9 +14,10 @@ import { alignMergeSuperres } from '../merge_superres.js';
 import { alignMergeLkr } from '../merge_lkreloaded.js';
 import { alignMergeWeightedAverage } from './mergeWeightedAverage.js';
 import { computeRoundedRefinedGrids, computeEdgePriorGrids } from './align.js';
-import { computeSlimSamEmbGrids } from '../slimsam_align.js';
+import { computeSlimSamEmbGrids, slimSamEmbeddingFieldForFrame } from '../slimsam_align.js';
+import { deriveAlignmentSetup } from './setup.js';
 
-export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal', 'pyramid+globalAffine', 'pyramid+affineSeed', 'pyramid+edgePrior', 'pyramid+slimsamEmb'];
+export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal', 'pyramid+globalAffine', 'pyramid+affineSeed', 'pyramid+affineSeedGPU', 'pyramid+edgePrior', 'pyramid+slimsamEmb'];
 export const TRUSTS = ['spatial', 'freqMismatch', 'srRhat', 'lkrIterative', 'none'];
 export const MERGES = ['spatial-pairwise', 'freq-wiener', 'sr-gather', 'lkr-hqs', 'weighted-average'];
 export const OUTPUTS = ['mosaic', 'linearRGB'];
@@ -90,6 +91,12 @@ export function validatePlan(plan) {
   if (!plan || typeof plan !== 'object') throw new Error('validatePlan: plan must be an object');
   const { align, trust, merge, output, zoom = 1 } = plan;
   if (!ALIGNERS.includes(align)) throw new Error(`unknown aligner '${align}' (known: ${ALIGNERS.join(', ')})`);
+  // affineFirst ("global affine first" checkbox): the pyramid stage of ANY
+  // aligner runs as an affine-seeded residual search (GPU fit). The legacy
+  // affineSeed aligners already begin with the affine — combining is redundant.
+  if (plan.affineFirst && (align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU')) {
+    throw new Error(`aligner '${align}' already runs the global affine first — drop affineFirst (or use 'pyramid' with affineFirst)`);
+  }
   if (!TRUSTS.includes(trust)) throw new Error(`unknown trust provider '${trust}' (known: ${TRUSTS.join(', ')})`);
   if (!MERGES.includes(merge)) throw new Error(`unknown merge operator '${merge}' (known: ${MERGES.join(', ')})`);
   if (!OUTPUTS.includes(output)) throw new Error(`unknown output domain '${output}' (known: ${OUTPUTS.join(', ')})`);
@@ -136,6 +143,64 @@ export function validatePlan(plan) {
 export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
   validatePlan(plan);
   const opts = { ...options, zoom: plan.zoom ?? options.zoom ?? 1, plan };
+  // Global-affine-first (plan.affineFirst, or the legacy affineSeed aligners):
+  // one coarse-seeded global affine fit per frame (GPU kernels for
+  // affineFirst/affineSeedGPU, CPU estimator for legacy affineSeed), then a
+  // shallow pyramid search seeded per-tile from it — searchDistance is
+  // residual capture on top of the affine. The resulting integer grids become
+  // opts.prealigned for every downstream path (plain pyramid operators consume
+  // them directly; srLK/gnRefine/affineLocal/globalAffine refine from them;
+  // edge-prior/SlimSAM-embedding scoring applies at the searched levels).
+  // Caller-supplied SEEDED grids (opts.seededPrealigned, e.g. a seeded
+  // inspection session) are reused as-is; other supplied prealigned grids
+  // only feed the mesh blend inside the seeded compute.
+  const wantSeeded = plan.affineFirst
+    || plan.align === 'pyramid+affineSeed' || plan.align === 'pyramid+affineSeedGPU';
+  if (wantSeeded && !(opts.prealigned && opts.seededPrealigned)) {
+    let edgePriorArg = null;
+    let slimArg = null;
+    if (plan.align === 'pyramid+edgePrior') {
+      if (options.edgeMap) {
+        const st = deriveAlignmentSetup(frames[0].width, frames[0].height,
+          options.tileSize ?? 32, options.searchDistance ?? 64, frames[0].mosaic ?? 2);
+        edgePriorArg = {
+          edgeMap: options.edgeMap, strength: options.edgePriorStrength ?? 3,
+          frame: { frameW: frames[0].width, frameH: frames[0].height, padX: st.padX, padY: st.padY, downscale: st.downscaleFactorArray[0] },
+        };
+      } else {
+        console.warn('global-affine-first + edge prior: no edge map supplied — seeded search without the prior');
+      }
+    }
+    if (plan.align === 'pyramid+slimsamEmb') {
+      try {
+        let fields = options.slimSamEmbFields ?? null;
+        if (!fields) {
+          fields = [];
+          for (let i = 0; i < frames.length; i++) {
+            fields.push(await slimSamEmbeddingFieldForFrame(frames[i], {
+              onProgress: (p) => onProgress?.({ stage: 'slimsam-emb-encode', frame: i, total: frames.length, ...p }),
+            }));
+            onProgress?.({ stage: 'slimsam-emb-encode', frame: i + 1, total: frames.length });
+          }
+        }
+        if (!fields.every((f) => f?.channels === fields[0]?.channels)) throw new Error('SlimSAM embedding fields missing/mismatched');
+        slimArg = { fields, levels: options.slimSamEmbLevels ?? 3 };
+      } catch (err) {
+        console.warn('global-affine-first + SlimSAM embedding: field encoding failed — seeded search without embedding scoring:', err?.stack ?? err);
+        slimArg = null;
+      }
+    }
+    opts.prealigned = await computeRoundedRefinedGrids(gpu, frames, {
+      align: plan.align === 'pyramid+affineSeed' ? 'pyramid+affineSeed' : 'pyramid+affineSeedGPU',
+      tileSize: options.tileSize ?? 32,
+      searchDistance: options.searchDistance ?? 64,
+      prealigned: options.prealigned ?? null,
+      meshAlphaGrid: options.meshAlphaGrid ?? null,
+      edgePrior: edgePriorArg,
+      slimSamEmb: slimArg,
+      onProgress,
+    });
+  }
   // 'pyramid+edgePrior': fresh pyramid searches with the dense edge prior
   // active at every level, computed once here and fed to every operator via
   // its prealigned path (integer level-0 grids, CFA-phase safe — behaves
@@ -170,19 +235,6 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
       console.warn('SlimSAM embedding alignment failed (falling back to the plain pyramid):', err?.stack ?? err);
       opts.prealigned = null;
     }
-  }
-  // 'pyramid+affineSeed': global affine first (coarse-seeded), then a
-  // shallow pyramid search seeded per-tile from it — searchDistance is
-  // residual capture on top of the affine. Integer level-0 grids, fed to
-  // every operator via its prealigned path exactly like the edge prior.
-  if (plan.align === 'pyramid+affineSeed') {
-    opts.prealigned = await computeRoundedRefinedGrids(gpu, frames, {
-      align: plan.align,
-      tileSize: options.tileSize ?? 32,
-      searchDistance: options.searchDistance ?? 64,
-      prealigned: options.prealigned ?? null,
-      meshAlphaGrid: options.meshAlphaGrid ?? null,
-    });
   }
   let result;
   switch (plan.merge) {
@@ -264,6 +316,6 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
  * follows the merge operator. Throws the validatePlan reason on invalid
  * combinations — callers surface it verbatim.
  */
-export function makePlan({ align, trust, merge, zoom = 1, algorithm = 'custom' } = {}) {
-  return validatePlan({ algorithm, align, trust, merge, output: MERGE_OUTPUT[merge], zoom });
+export function makePlan({ align, trust, merge, zoom = 1, algorithm = 'custom', affineFirst = false } = {}) {
+  return validatePlan({ algorithm, align, trust, merge, output: MERGE_OUTPUT[merge], zoom, affineFirst: !!affineFirst });
 }

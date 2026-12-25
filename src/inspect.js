@@ -23,7 +23,7 @@ import {
   placeF32, convertToRGBA,
 } from './merge_frequency.js';
 import { ROBUSTNESS as SR_ROBUSTNESS, buildSrReferenceDiagnostics, srMergeDispatch, srGuideBlock } from './merge_superres.js';
-import { buildLKGradHess, intGridPlaneToFloatFlow, refineFlowLK, computeRoundedRefinedGrids } from './burst/align.js';
+import { buildLKGradHess, intGridPlaneToFloatFlow, refineFlowLK, computeRoundedRefinedGrids, computeAffineSeededPyramidGrids } from './burst/align.js';
 import {
   buildSpatialRefState, computeSpatialWeight, buildFrequencyMaskState,
   computeFrequencyMismatch, frequencyMismatchWeight, buildSrMaskRefState, computeSrTrust,
@@ -224,6 +224,15 @@ export async function performInspection(gpu, frames, options, onProgress) {
     ? [...new Set(options.refCandidates)].filter((i) => Number.isInteger(i) && i >= 0 && i < frames.length)
     : null;
   let refIdx = explicitRef ?? candidates?.[0] ?? Math.floor(frames.length / 2);
+  // affineSeedSession ({gpu}): the session grids ARE the affine-seeded
+  // alignment (global affine fit + seeded residual search), computed once
+  // burst-wide below instead of the plain-pyramid main pass — the seeded
+  // result is what display and merge consume for this aligner, so the plain
+  // pyramid pass would be pure duplication. The plain pyramid grids remain
+  // available lazily (session._pyramidSessionTexelsMap) if the user switches
+  // to a pyramid-family aligner mid-session. Reference-trial scoring above
+  // still uses pyramid alignments on crops (unchanged selection behavior).
+  const seededSession = options.affineSeedSession ?? null;
   const mosaic = frames[0].mosaic ?? 2; // 2 Bayer / 6 X-Trans — the pyramid base
   const { downscaleFactorArray, tileSizeArray, padX, padY } = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
   const nLevels = downscaleFactorArray.length;
@@ -438,7 +447,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
   // ---- reference frame: prepared + cropped plane (retained for on-demand rendering) + pyramid
   const refPadded = await prepareFrame(gpu, frames[refIdx], padX, padY);
   const refCropped = crop(gpu, refPadded, padX, padY);
-  const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, blackMean(frames[refIdx]));
+  const refPyramid = seededSession ? null : buildPyramid(gpu, refPadded, downscaleFactorArray, blackMean(frames[refIdx]));
   refPadded.buf.destroy(); // the pyramid holds its own pooled copies
 
   const session = new InspectionSession(gpu, frames, refIdx, {
@@ -499,9 +508,39 @@ export async function performInspection(gpu, frames, options, onProgress) {
   const alignStart = performance.now();
   const perFrameMs = []; // prepare + pyramid + coarse-to-fine search + grid readback, per frame
   let alignedCount = 0; // comparison frames aligned so far (the ref frame is skipped)
+  // Affine-seeded session grids: one burst-wide seeded compute (fit + residual
+  // search) whose grids become the session texels; the plain-pyramid main
+  // pass below is skipped entirely (trial-probe grids are plain pyramid and
+  // are likewise never reused here).
+  let seededGrids = null;
+  let seededMs = 0;
+  if (seededSession) {
+    const tSeed = performance.now();
+    const orderedIdx = [refIdx, ...frames.map((_, i) => i).filter((i) => i !== refIdx)];
+    const grids = await computeAffineSeededPyramidGrids(gpu, orderedIdx.map((i) => frames[i]), {
+      tileSize, searchDistance, gpuAffine: !!seededSession.gpu, onProgress,
+      // Edge-prior / SlimSAM-embedding scoring at the searched levels when
+      // those providers resolved (affine-first + those aligners).
+      ...(edgePrior ? { edgePrior } : {}),
+      ...(slimFields ? { slimSamEmb: { fields: orderedIdx.map((i) => slimFields[i]), levels: slimLevels } } : {}),
+    });
+    seededMs = performance.now() - tSeed;
+    seededGrids = new Map();
+    orderedIdx.forEach((idx, k) => { if (grids[k]) seededGrids.set(idx, grids[k]); });
+    session.seededSessionAlign = seededSession.gpu ? 'pyramid+affineSeedGPU' : 'pyramid+affineSeed';
+  }
   for (let i = 0; i < frames.length; i++) {
     if (i === refIdx) {
       session.addFrame({ idx: i, name: frames[i].name, isRef: true, texels: null, stats: null });
+      continue;
+    }
+    if (seededGrids) {
+      const g = seededGrids.get(i);
+      session.tileInfo.w = g.w;
+      session.tileInfo.h = g.h;
+      session.addFrame({ idx: i, name: frames[i].name, isRef: false, texels: g.texels, stats: alignmentStats(g.texels) });
+      perFrameMs.push(seededMs / Math.max(1, frames.length - 1));
+      alignedCount += 1;
       continue;
     }
     const pre = (edgePrior || slimFields) ? null : precomputedGrids.get(i); // trial grids are plain-pyramid; never reuse under a prior
@@ -549,7 +588,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
     frames: frames.length - 1,
     trialMs,
   };
-  for (const p of refPyramid) p.buf.destroy();
+  if (refPyramid) for (const p of refPyramid) p.buf.destroy();
   session.timings = alignTimings; // exposed for the UI log
   session.refSelection = refSelection; // trial outcome (null for an explicit/center reference)
   return session;
@@ -580,6 +619,11 @@ export class InspectionSession {
     this.displayPlan = null;
     this._displayGridVersion = 0;
     this._displayGridPromise = null; // {key, promise<Map<idx, Int32Array>>}
+    this._sampledCache = new Map(); // idx -> {align, gen, texels|failed} unrounded refined grids shared by the rounded + float display maps and mesh-pin seeding; per-frame entries survive display invalidations (mesh applies) and only refit when that frame's seed gen bumps (external refinement) or the aligner changes
+    this._sampledInflight = null; // in-flight stale-set recompute (serializes concurrent _refinedSampledTexelsMap calls)
+    this.seededSessionAlign = null; // 'pyramid+affineSeed(+GPU)' when the session texels ARE the affine-seeded grids (set by performInspection); plain-pyramid display then recomputes lazily via _pyramidSessionTexelsMap
+    this._pyramidCache = null; // Promise<Map<idx, Int32Array>> plain-pyramid session grids (lazy, only for seeded sessions switched to a pyramid-family aligner)
+    this._pyramidGridBuffers = new Map(); // idx -> GPUBuffer of pyramid display texels (seeded sessions only)
     this._displayTexelsByIdx = null;
     this._displayGridBuffers = new Map(); // idx -> GPUBuffer (rounded grids)
     // Mesh-warp pin seeds: the ORIGINAL alignment of the selected aligner
@@ -1398,7 +1442,7 @@ export class InspectionSession {
     // External grid writes (segment refinement, undo swaps) invalidate the
     // mesh-warp base snapshot; mesh warp itself sets _meshApplying around
     // its own call so re-applying points always starts from the same base.
-    if (!this._meshApplying) { f.meshBaseTexels = null; this._meshOrigAlignVersion++; }
+    if (!this._meshApplying) { f.meshBaseTexels = null; this._meshOrigAlignVersion++; f.seedGen = (f.seedGen ?? 0) + 1; }
     f.stats = alignmentStats(f.texels);
     this.refreshAlignmentScale();
     const old = this.gridBuffers.get(idx);
@@ -1528,22 +1572,28 @@ export class InspectionSession {
     const f = this.frame(idx);
     if (!f || f.isRef) return null;
     for (const cf of this.comparisonFrames()) this.ensureMeshBase(cf.idx);
-    if (this._meshOrigIsIntegerAlign()) return this.ensureMeshBase(idx);
+    if (this._meshOrigIsIntegerAlign()) {
+      if (this.seededSessionAlign) {
+        try {
+          const pyr = await this._pyramidSessionTexelsMap();
+          return pyr.get(idx) ?? f.texels;
+        } catch {
+          return f.texels;
+        }
+      }
+      return this.ensureMeshBase(idx);
+    }
     const align = this.displayPlan?.align;
     const key = `${align}|v${this._meshOrigAlignVersion}`;
     if (this._meshOrigAlignCache?.key !== key) {
       const promise = (async () => {
-        const orderedIdx = [this.refIdx, ...this.framesIn.map((_, i) => i).filter((i) => i !== this.refIdx)];
-        const orderedFrames = orderedIdx.map((i) => this.framesIn[i]);
-        const orderedPre = orderedIdx.map((i) => i === this.refIdx ? null : {
-          texels: this.frame(i).meshBaseTexels ?? this.frame(i).texels, w: this.tileInfo.w, h: this.tileInfo.h,
-        });
-        const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
-          align, tileSize: this.tileInfo.tileSize,
-          searchDistance: this.searchDistance, prealigned: orderedPre,
-        });
+        // Same refined-original grids as the display maps (shared per-frame
+        // sampled cache — no second full compute for pin seeding, e.g. when
+        // a saved state with mesh warps is restored right after load).
+        // Rounding matches the former floatGrids:false pass exactly.
+        const sampled = await this._refinedSampledTexelsMap();
         const map = new Map();
-        orderedIdx.forEach((i, k) => { if (grids[k]) map.set(i, grids[k].texels); });
+        for (const [i, tex] of sampled) map.set(i, roundTexels(tex));
         if (this._meshOrigAlignCache?.key === key) this._meshOrigAlignMap = map;
         return map;
       })();
@@ -1785,34 +1835,192 @@ export class InspectionSession {
   _invalidateDisplayGrids() {
     this._displayGridVersion++;
     this._displayGridPromise = null;
+    // NOTE: the per-frame sampled cache (_sampledCache) deliberately survives
+    // display invalidation (e.g. mesh applies): its entries are governed by
+    // per-frame seed gens + aligner, so rebuilding the display maps after a
+    // mesh apply only re-applies specs over cached refined grids — no refit.
     this._displayTexelsByIdx = null;
     this._floatDisplayGridPromise = null;
     this._displayFloatTexelsByIdx = null;
     for (const b of this._displayGridBuffers.values()) b.destroy();
     this._displayGridBuffers.clear();
+    for (const b of this._pyramidGridBuffers.values()) b.destroy();
+    this._pyramidGridBuffers.clear();
   }
 
-  async _roundedDisplayTexelsMap() {
+  /**
+   * Plain-pyramid session grids, computed lazily (burst-wide, promise-cached).
+   * Only needed when a seeded session (session texels = affine-seeded grids,
+   * see seededSessionAlign) is switched mid-session to a pyramid-family
+   * aligner, whose display grids are defined as the plain pyramid alignment.
+   * Raw grids are independent of refinements/mesh specs (specs apply per
+   * display call in _pyramidDisplayTexels).
+   */
+  async _pyramidSessionTexelsMap() {
+    if (this._pyramidCache) return this._pyramidCache;
+    if (!this.alignmentSetup) throw new Error('pyramid session grids: no alignment setup on session');
+    const promise = (async () => {
+      const { downscaleFactorArray, tileSizeArray, nLevels } = this.alignmentSetup;
+      const refPadded = await prepareFrame(this.gpu, this.framesIn[this.refIdx], this.padX, this.padY);
+      const refPyramid = buildPyramid(this.gpu, refPadded, downscaleFactorArray, blackLevelMean(this.framesIn[this.refIdx]));
+      refPadded.buf.destroy();
+      const map = new Map();
+      try {
+        for (const f of this.comparisonFrames()) {
+          const compPadded = await prepareFrame(this.gpu, this.framesIn[f.idx], this.padX, this.padY);
+          const { alignment } = alignTextureEx(this.gpu, refPyramid, compPadded, {
+            nLevels, downscaleFactorArray, tileSizeArray,
+            compBlackMean: blackLevelMean(this.framesIn[f.idx]), skipWarp: true,
+          });
+          const texels = new Int32Array(await this.gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
+          alignment.buf.destroy();
+          compPadded.buf.destroy();
+          map.set(f.idx, texels);
+        }
+      } finally {
+        for (const p of refPyramid) p.buf.destroy();
+      }
+      return map;
+    })();
+    this._pyramidCache = promise;
+    promise.catch(() => { if (this._pyramidCache === promise) this._pyramidCache = null; });
+    return promise;
+  }
+
+  /** Pyramid-family display texels for a seeded session: raw pyramid grids
+   *  with mesh specs applied (what the session texels would have carried in
+   *  a non-seeded session). */
+  async _pyramidDisplayTexels(idx, { round = false } = {}) {
+    const map = await this._pyramidSessionTexelsMap();
+    const raw = map.get(idx);
+    if (!raw) return null;
+    return this._applyMeshWarpSpecs(raw, idx, { round });
+  }
+
+  /**
+   * The display aligner's refined grids at full float precision, BEFORE mesh
+   * specs (the rounded and float display maps and mesh-pin seeding all
+   * derive from this via _applyMeshWarpSpecs / rounding). Seeded from the
+   * mesh-BASE (pre-mesh) texels, exactly like the display maps before.
+   *
+   * Cached PER FRAME ({align, gen, texels} by idx, gen = frame seedGen):
+   * an external refinement bumps only that frame's gen, so the next call
+   * refits just the stale frames (plus the reference as the fit anchor)
+   * instead of the whole burst — this is what keeps a saved-state restore
+   * (refinements re-applied right after the inspector shows) from re-running
+   * the full refined compute behind the visible UI. Mesh applies bump no
+   * gen, so they never refit. `onProgress` fires only on a computing call.
+   * Concurrent calls serialize on _sampledInflight (one stale-set recompute).
+   */
+  async _refinedSampledTexelsMap(onProgress = null) {
+    while (this._sampledInflight) {
+      try { await this._sampledInflight; } catch { /* recompute below if still stale */ }
+    }
+    const align = this.displayPlan?.align;
+    const genOf = (idx) => this.frame(idx)?.seedGen ?? 0;
+    const compIdx = this.framesIn.map((_, i) => i).filter((i) => i !== this.refIdx);
+    // Seeded sessions: the session texels already ARE this aligner's refined
+    // grids — materialize them as cache hits instead of recomputing. Gated on
+    // gen 0: once a frame is externally refined (segment refinement, saved-
+    // state restore) its texels are no longer the seeded grids and the frame
+    // must go through the normal refit below.
+    const seededHit = (idx) => {
+      if (this.seededSessionAlign !== align || genOf(idx) !== 0) return null;
+      const f = this.frame(idx);
+      return f?.meshBaseTexels ?? f?.texels ?? null;
+    };
+    const assemble = () => {
+      const map = new Map();
+      for (const idx of compIdx) {
+        const hit = this._sampledCache.get(idx);
+        if (hit && !hit.failed && hit.align === align && hit.gen === genOf(idx)) {
+          map.set(idx, hit.texels);
+          continue;
+        }
+        const seeded = seededHit(idx);
+        if (seeded) {
+          const texels = Float32Array.from(seeded);
+          this._sampledCache.set(idx, { align, gen: genOf(idx), texels });
+          map.set(idx, texels);
+        }
+      }
+      return map;
+    };
+    const stale = compIdx.filter((idx) => {
+      const hit = this._sampledCache.get(idx);
+      const validHit = hit && !hit.failed && hit.align === align && hit.gen === genOf(idx);
+      return !validHit && !seededHit(idx);
+    });
+    if (!stale.length) return assemble();
+    const gens = new Map(stale.map((idx) => [idx, genOf(idx)]));
+    const promise = (async () => {
+      const orderedIdx = [this.refIdx, ...stale];
+      const orderedFrames = orderedIdx.map((i) => this.framesIn[i]);
+      const orderedPre = orderedIdx.map((i) => i === this.refIdx ? null : {
+        texels: this.frame(i).meshBaseTexels ?? this.frame(i).texels, w: this.tileInfo.w, h: this.tileInfo.h,
+      });
+      const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
+        align, tileSize: this.tileInfo.tileSize,
+        searchDistance: this.searchDistance, prealigned: orderedPre, floatGrids: true, onProgress,
+      });
+      orderedIdx.forEach((idx, k) => {
+        if (idx === this.refIdx) return;
+        if (grids[k]) {
+          this._sampledCache.set(idx, { align, gen: gens.get(idx), texels: Float32Array.from(grids[k].texels) });
+        } else {
+          this._sampledCache.set(idx, { align, gen: gens.get(idx), failed: true });
+        }
+      });
+    })();
+    this._sampledInflight = promise;
+    try {
+      await promise;
+    } catch (err) {
+      // Negative-cache the stale set so renders fall back to seed grids
+      // instead of retrying a failing compute on every frame.
+      for (const idx of stale) this._sampledCache.set(idx, { align, gen: gens.get(idx), failed: true });
+      throw err;
+    } finally {
+      if (this._sampledInflight === promise) this._sampledInflight = null;
+    }
+    return assemble();
+  }
+
+  /**
+   * Set the display plan and compute its refined grids (integer aligners are
+   * already the session grids — nothing to do). Called by main.js during the
+   * inspection load, while the progress bar is still up: the refined compute
+   * (per-frame CPU solves for the affine aligners) must not block the first
+   * inspector render. Returns whether a refined compute was needed. Throws
+   * propagate; the display maps keep their own seed-grid fallbacks.
+   */
+  async prewarmDisplayGrids(plan, { onProgress = null } = {}) {
+    this.setDisplayPlan(plan);
+    const align = plan?.align;
+    if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') return false;
+    await this._roundedDisplayTexelsMap(onProgress);
+    await this._floatDisplayTexelsMap(onProgress);
+    return true;
+  }
+
+  async _roundedDisplayTexelsMap(onProgress = null) {
     const align = this.displayPlan?.align;
     const key = `${align}|v${this._displayGridVersion}`;
     if (!this._displayGridPromise || this._displayGridPromise.key !== key) {
       const promise = (async () => {
-        const orderedIdx = [this.refIdx, ...this.framesIn.map((_, i) => i).filter((i) => i !== this.refIdx)];
-        const orderedFrames = orderedIdx.map((i) => this.framesIn[i]);
-        // Seed from the mesh-BASE (pre-mesh) texels, then re-apply the mesh
-        // specs over the refined-original result: the displayed grid is the
-        // selected aligner's alignment with the mesh warp overriding it —
-        // not a re-refinement of the mesh-warped seed (which per-tile LK
-        // updates would make patchy inside the mask again).
-        const orderedPre = orderedIdx.map((i) => i === this.refIdx ? null : {
-          texels: this.frame(i).meshBaseTexels ?? this.frame(i).texels, w: this.tileInfo.w, h: this.tileInfo.h,
-        });
-        const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
-          align, tileSize: this.tileInfo.tileSize,
-          searchDistance: this.searchDistance, prealigned: orderedPre,
-        });
+        // Shared float refined grids (see _refinedSampledTexelsMap), seeded
+        // from the mesh-BASE texels; re-apply the mesh specs over the
+        // refined-original result (the displayed grid is the selected
+        // aligner's alignment with the mesh warp overriding it — not a
+        // re-refinement of the mesh-warped seed). Rounding matches the
+        // former floatGrids:false pass exactly: round the refined texels,
+        // apply specs, round the result (roundTexels is a no-op copy-back
+        // on the already-integer no-spec path).
+        const sampled = await this._refinedSampledTexelsMap(onProgress);
         const map = new Map();
-        orderedIdx.forEach((idx, k) => { if (grids[k]) map.set(idx, this._applyMeshWarpSpecs(grids[k].texels, idx, { round: true })); });
+        for (const [idx, tex] of sampled) {
+          map.set(idx, roundTexels(this._applyMeshWarpSpecs(roundTexels(tex), idx, { round: true })));
+        }
         this._displayTexelsByIdx = map;
         return map;
       })();
@@ -1828,7 +2036,20 @@ export class InspectionSession {
     if (!f || f.isRef) return f?.texels ?? null;
     const align = this.displayPlan?.align;
     // Integer-grid aligners ARE their display grids — no rounding pass.
-    if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') return f.texels;
+    // (Seeded sessions: session texels are the affine-seeded grids, so a
+    // pyramid-family display recomputes the plain pyramid grids lazily.)
+    if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') {
+      if (this.seededSessionAlign) {
+        try {
+          const tex = await this._pyramidDisplayTexels(idx, { round: true });
+          return tex ?? f.texels;
+        } catch (err) {
+          console.warn('pyramid display alignment failed (seeded session); showing session grid', err);
+          return f.texels;
+        }
+      }
+      return f.texels;
+    }
     try {
       const map = await this._roundedDisplayTexelsMap();
       return map.get(idx) ?? f.texels;
@@ -1840,24 +2061,20 @@ export class InspectionSession {
 
   /** Float twin of _roundedDisplayTexelsMap: the same refined grids WITHOUT
    *  the integer rounding, for the subpixel Warped view (warpRgbaWindow).
-   *  Computed lazily on first use per plan version (the rounded map stays
-   *  the integer-kernel source; both are invalidated together). */
-  async _floatDisplayTexelsMap() {
+   *  Derived from the shared sampled cache (one refined compute per plan
+   *  version; the rounded map stays the integer-kernel source — both are
+   *  invalidated together). */
+  async _floatDisplayTexelsMap(onProgress = null) {
     const align = this.displayPlan?.align;
     const key = `${align}|v${this._displayGridVersion}`;
     if (!this._floatDisplayGridPromise || this._floatDisplayGridPromise.key !== key) {
       const promise = (async () => {
-        const orderedIdx = [this.refIdx, ...this.framesIn.map((_, i) => i).filter((i) => i !== this.refIdx)];
-        const orderedFrames = orderedIdx.map((i) => this.framesIn[i]);
-        const orderedPre = orderedIdx.map((i) => i === this.refIdx ? null : {
-          texels: this.frame(i).meshBaseTexels ?? this.frame(i).texels, w: this.tileInfo.w, h: this.tileInfo.h,
-        });
-        const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
-          align, tileSize: this.tileInfo.tileSize,
-          searchDistance: this.searchDistance, prealigned: orderedPre, floatGrids: true,
-        });
+        const sampled = await this._refinedSampledTexelsMap(onProgress);
         const map = new Map();
-        orderedIdx.forEach((idx, k) => { if (grids[k]) map.set(idx, this._applyMeshWarpSpecs(grids[k].texels, idx)); });
+        // Copy before the spec pass so the shared sampled arrays are never
+        // aliased/mutated through this map (specs copy anyway; the no-spec
+        // path returns its input as-is).
+        for (const [idx, tex] of sampled) map.set(idx, this._applyMeshWarpSpecs(Float32Array.from(tex), idx));
         this._displayFloatTexelsByIdx = map;
         return map;
       })();
@@ -1873,7 +2090,18 @@ export class InspectionSession {
     const f = this.frame(idx);
     if (!f || f.isRef) return f?.texels ?? null;
     const align = this.displayPlan?.align;
-    if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') return f.texels;
+    if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') {
+      if (this.seededSessionAlign) {
+        try {
+          const tex = await this._pyramidDisplayTexels(idx, { round: false });
+          return tex ?? f.texels;
+        } catch (err) {
+          console.warn('pyramid float display alignment failed (seeded session); showing session grid warp', err);
+          return f.texels;
+        }
+      }
+      return f.texels;
+    }
     try {
       const map = await this._floatDisplayTexelsMap();
       return map.get(idx) ?? f.texels;
@@ -1902,7 +2130,19 @@ export class InspectionSession {
     const f = this.frame(idx);
     if (!f || f.isRef) return this.gridBufferFor(idx);
     const align = this.displayPlan?.align;
-    if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') return this.gridBufferFor(idx);
+    if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') {
+      if (this.seededSessionAlign) {
+        let buf = this._pyramidGridBuffers.get(idx);
+        if (buf) return buf;
+        const texels = await this.displayTexels(idx);
+        buf = this.gpu.storageFromData(`align-pyramid-${idx}`, roundTexels(texels));
+        const existing = this._pyramidGridBuffers.get(idx);
+        if (existing) { buf.destroy(); return existing; }
+        this._pyramidGridBuffers.set(idx, buf);
+        return buf;
+      }
+      return this.gridBufferFor(idx);
+    }
     let buf = this._displayGridBuffers.get(idx);
     if (buf) return buf;
     const texels = await this.displayTexels(idx);

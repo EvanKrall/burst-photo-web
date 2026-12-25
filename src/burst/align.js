@@ -10,7 +10,7 @@ import { Plane, groups, prepareFrame, avgPool, blurPlane } from './planes.js';
 import { fitAffine, noiseSigma } from '../lkr_host.js';
 import { alignmentGridGeometry, deriveAlignmentSetup, affineSeedLevel, srGuideBlock, frameCfa, black3 } from './setup.js';
 import { tileEdgeWeights, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
-import { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE } from './globalAffine.js';
+import { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE, solveLinear } from './globalAffine.js';
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
 // level i is avg_pool(blur(level i-1, kernel 2, mosaic 1), scale = downscale_list[i]).
@@ -689,17 +689,20 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false }) {
-  if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed') {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null }) {
+  if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
     // input is NOT an affine seed (that would defeat the aligner) — it
     // only feeds the mesh blend.
     const sampled = align === 'pyramid+affineLocal'
-      ? await sampleAffineLocalGrids(gpu, frames, { tileSize, searchDistance, prealigned })
+      ? await sampleAffineLocalGrids(gpu, frames, { tileSize, searchDistance, prealigned, onProgress })
       : align === 'pyramid+globalAffine'
-        ? await sampleGlobalAffineGrids(gpu, frames, { tileSize, searchDistance, prealigned })
-        : (await computeAffineSeededPyramidGrids(gpu, frames, { tileSize, searchDistance }))
+        ? await sampleGlobalAffineGrids(gpu, frames, { tileSize, searchDistance, prealigned, onProgress })
+        : (await computeAffineSeededPyramidGrids(gpu, frames, {
+            tileSize, searchDistance, onProgress, gpuAffine: align === 'pyramid+affineSeedGPU',
+            edgePrior, slimSamEmb,
+          }))
           .map((g) => (g ? Float32Array.from(g.texels) : null));
     const mosaic0 = frames[0].mosaic ?? 2;
     const st = deriveAlignmentSetup(frames[0].width, frames[0].height, tileSize, searchDistance, mosaic0);
@@ -749,6 +752,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
 
   const grids = new Array(frames.length).fill(null);
   for (let f = 1; f < frames.length; f++) {
+    onProgress?.({ stage: 'refined-align', frame: f, total: frames.length - 1 });
     const comp = frames[f];
     const pre = prealigned ? prealigned[f] : null;
     if (pre && (pre.w !== nTilesX || pre.h !== nTilesY)) {
@@ -857,7 +861,7 @@ export async function computeEdgePriorGrids(gpu, frames, { tileSize, searchDista
 // affine-local seed as an ordinary grid field; at the nodes themselves it
 // differs from the raw grid only where the local residual was clamped
 // (±localSeedMax around the affine prediction).
-export async function sampleAffineLocalGrids(gpu, frames, { tileSize, searchDistance, prealigned = null, localSeedMax: localSeedMaxOpt = null }) {
+export async function sampleAffineLocalGrids(gpu, frames, { tileSize, searchDistance, prealigned = null, localSeedMax: localSeedMaxOpt = null, onProgress = null }) {
   const mosaic = frames[0].mosaic ?? 2;
   const W = frames[0].width, H = frames[0].height;
   const setup = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
@@ -967,6 +971,7 @@ export async function sampleAffineLocalGrids(gpu, frames, { tileSize, searchDist
       }
     }
     grids[f] = out;
+    onProgress?.({ stage: 'affine-local', frame: f, total: frames.length - 1 });
   }
   for (const p of refPyramid) p.buf.destroy();
   return grids;
@@ -1159,6 +1164,455 @@ export async function sampleGlobalAffineGrids(gpu, frames, options) {
     : null));
 }
 
+// ---- global affine alignment, batched GPU kernels ('pyramid+affineSeedGPU') --
+//
+// Same model and seeding as computeGlobalAffineTransforms (pyramid seed ->
+// robust coarse-to-fine LM refine), but the per-iteration evaluate() runs in
+// the ga_eval/ga_normal WGSL kernels over a CHUNK of frames at once: one
+// lockstep LM round per chunk instead of a sequential CPU solve per frame.
+// The 7x7 damped solve, LM accept/reject and level conversions stay on the
+// host (identical formulas to estimateGlobalAffine); the robust scale comes
+// from the kernels' sqrt-binned |r| histograms (approximate median) instead
+// of a sort. Guide planes stay GPU-resident (packed side-by-side per chunk);
+// per round the host reads back only two small buffers (histograms, normal-
+// equation partials). Numerics differ slightly from the CPU estimator
+// (f32 accumulation, binned median) — this is a separate aligner so the two
+// can be A/B'd on real images; any GPU failure falls back to the CPU estimator.
+const GA_GPU_CHUNK = 16;         // frames per batched lockstep fit
+const GA_GPU_MAX_SAMPLES = 50000;
+const GA_HIST_BINS = 512;
+const GA_SAMPLES_PER_WG = 8192;
+const GA_PARTIAL_FLOATS = 60;    // 49 H + 7 g + costSum/sumsq/inliers/valid
+
+function gaDownsample2(plane) {
+  const w = Math.floor(plane.width / 2), h = Math.floor(plane.height / 2);
+  const data = new Float32Array(w * h);
+  const src = plane.data, sw = plane.width;
+  for (let y = 0; y < h; y++) {
+    const r0 = (2 * y) * sw, r1 = (2 * y + 1) * sw;
+    for (let x = 0; x < w; x++) {
+      const i = 2 * x;
+      data[y * w + x] = 0.25 * (src[r0 + i] + src[r0 + i + 1] + src[r1 + i] + src[r1 + i + 1]);
+    }
+  }
+  return { data, width: w, height: h };
+}
+
+// Approximate upper median of |residuals| from ga_eval's sqrt-binned
+// histogram (bin b covers sqrt(|r|) in [b/511, (b+1)/511)); linear
+// interpolation inside the crossing bin. `valid` = total histogram count.
+function gaMedianFromHist(hist, valid) {
+  if (!valid) return 0;
+  const k = valid >> 1;
+  let cum = 0;
+  for (let b = 0; b < GA_HIST_BINS; b++) {
+    const c = hist[b];
+    if (c && cum + c > k) {
+      const frac = (k - cum) / c;
+      const s = (b + frac) / (GA_HIST_BINS - 1);
+      return s * s;
+    }
+    cum += c;
+  }
+  return 1;
+}
+
+/**
+ * Per-frame global affines (ref->comp, sensor px) — GPU twin of
+ * computeGlobalAffineTransforms with seedMode 'pyramid' (prealigned grids
+ * seed when supplied, else a fresh pyramid search per frame). Same result
+ * shape: [{affine, bias, rms, inlierFraction, samples} | null], entry 0 null.
+ */
+export async function computeGlobalAffineTransformsGPU(gpu, frames, {
+  tileSize, searchDistance, prealigned = null, maxGuideDim = 1600, onProgress = null,
+  maxSamples = GA_GPU_MAX_SAMPLES, seedMode = 'pyramid',
+} = {}) {
+  const mosaic = frames[0].mosaic ?? 2;
+  const W = frames[0].width, H = frames[0].height;
+  const setup = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
+  const { downscaleFactorArray, tileSizeArray, nLevels, padX, padY } = setup;
+  const geom = alignmentGridGeometry(
+    Math.floor((W + 2 * padX) / mosaic), Math.floor((H + 2 * padY) / mosaic),
+    downscaleFactorArray, tileSizeArray);
+  const { nTilesX, nTilesY } = geom;
+  const geomForSeeds = { ...geom, paddedW: W + 2 * padX, paddedH: H + 2 * padY };
+  const meanBlack = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
+  const saturation = 0.999;
+
+  const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
+  const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, meanBlack(frames[0]));
+  refPadded.buf.destroy();
+
+  const cumDownscales = [];
+  { let acc = 1; for (const ds of downscaleFactorArray) { acc *= ds; cumDownscales.push(acc); } }
+  let guideLevel = refPyramid.length - 1;
+  for (let i = 0; i < refPyramid.length; i++) {
+    if (Math.max(refPyramid[i].w, refPyramid[i].h) <= maxGuideDim) { guideLevel = i; break; }
+  }
+  const cum = cumDownscales[guideLevel];
+  const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
+  const norm = 1 / Math.max(1, white - meanBlack(frames[0]));
+  const readGuide = async (plane) => {
+    const raw = new Float32Array(await gpu.readBack(plane.buf, plane.w * plane.h * 4));
+    const data = new Float32Array(raw.length);
+    for (let i = 0; i < raw.length; i++) data[i] = raw[i] * norm;
+    return { data, width: plane.w, height: plane.h };
+  };
+  const refGuide = await readGuide(refPyramid[guideLevel]);
+  const bx = cum / 2 - 0.5 - padX, by = cum / 2 - 0.5 - padY;
+  const sensorToGuideAffine = (A) => [
+    A[0], A[1], (A[0] * bx + A[1] * by + A[2] - bx) / cum,
+    A[3], A[4], (A[3] * bx + A[4] * by + A[5] - by) / cum,
+  ];
+  const guideToSensorAffine = (G) => [
+    G[0], G[1], cum * G[2] - G[0] * bx - G[1] * by + bx,
+    G[3], G[4], cum * G[5] - G[3] * bx - G[4] * by + by,
+  ];
+  const margin = cum;
+  const validRect = {
+    x0: (margin - bx) / cum, y0: (margin - by) / cum,
+    x1: (W - margin - bx) / cum, y1: (H - margin - by) / cum,
+  };
+
+  // Guide-space estimator levels, finest first (the CPU estimator's pyramid).
+  const buildLevels = (guide) => {
+    const levels = [guide];
+    while (Math.min(levels.at(-1).width, levels.at(-1).height) > 128 && levels.length < 7) {
+      levels.push(gaDownsample2(levels.at(-1)));
+    }
+    return levels;
+  };
+  const refLevels = buildLevels(refGuide);
+  const levelDims = refLevels.map((lv) => ({ w: lv.width, h: lv.height }));
+
+  // Centered/scaled LM parameterization conversions (mirror estimateGlobalAffine).
+  const toParams = (A, bias, w, h, scale) => {
+    const s = Math.max(w, h) / 2, cx = (w - 1) / 2, cy = (h - 1) / 2;
+    return [s * A[0], s * A[1], A[0] * cx + A[1] * cy + A[2] / scale,
+      s * A[3], s * A[4], A[3] * cx + A[4] * cy + A[5] / scale, bias];
+  };
+  const toAffine = (p, w, h, scale) => {
+    const s = Math.max(w, h) / 2, cx = (w - 1) / 2, cy = (h - 1) / 2;
+    const a = p[0] / s, b = p[1] / s, c = p[3] / s, d = p[4] / s;
+    return [a, b, scale * (p[2] - a * cx - b * cy), c, d, scale * (p[5] - c * cx - d * cy)];
+  };
+
+  const transforms = new Array(frames.length).fill(null);
+  try {
+    for (let chunkStart = 1; chunkStart < frames.length; chunkStart += GA_GPU_CHUNK) {
+      const chunkIdx = [];
+      for (let f = chunkStart; f < Math.min(frames.length, chunkStart + GA_GPU_CHUNK); f++) chunkIdx.push(f);
+      const nChunk = chunkIdx.length;
+
+      // Guides + pyramid seeds for this chunk (the CPU version's per-frame
+      // prep, one frame at a time; the fit below is what batches).
+      const seedsSensor = [];
+      const compLevels = []; // per chunk frame: level planes (finest first)
+      for (const f of chunkIdx) {
+        const comp = frames[f];
+        const pre = prealigned ? prealigned[f] : null;
+        if (pre && (pre.w !== nTilesX || pre.h !== nTilesY)) {
+          throw new Error(`global affine (GPU): prealigned grid ${pre.w}×${pre.h} does not match the derived tile grid ${nTilesX}×${nTilesY}`);
+        }
+        const compPadded = await prepareFrame(gpu, comp, padX, padY);
+        const compPyramid = buildPyramid(gpu, compPadded, downscaleFactorArray, meanBlack(comp));
+        const compGuide = await readGuide(compPyramid[guideLevel]);
+        let seed;
+        if (seedMode === 'coarse' && !pre) {
+          // Exhaustive translation on the guide (guide px -> sensor px),
+          // exactly as the CPU estimator's coarse seed for affine-seeded
+          // pyramid alignment (the GPU fit then absorbs rotation/scale).
+          const coarse = estimateCoarseTranslation(refGuide, compGuide, { maxShiftFrac: 0.4 });
+          seed = coarse
+            ? [1, 0, coarse.dx * cum, 0, 1, coarse.dy * cum]
+            : [...IDENTITY_AFFINE];
+        } else if (pre) {
+          seed = invertAffine(gridAffineSeed(pre.texels, geomForSeeds, padX, padY)) ?? [...IDENTITY_AFFINE];
+        } else {
+          const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
+            nLevels, downscaleFactorArray, tileSizeArray,
+            compBlackMean: meanBlack(comp), skipWarp: true, compPyramid,
+          });
+          const texInt = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
+          alignment.buf.destroy();
+          seed = invertAffine(gridAffineSeed(texInt, geomForSeeds, padX, padY)) ?? [...IDENTITY_AFFINE];
+        }
+        for (const p of compPyramid) p.buf.destroy();
+        compPadded.buf.destroy();
+        seedsSensor.push(seed);
+        compLevels.push(buildLevels(compGuide));
+      }
+
+      // Packed comp level buffers (wide-image layout: frame f at x = f*w).
+      const packedBufs = levelDims.map(({ w, h }, li) => {
+        const packedW = w * nChunk;
+        const data = new Float32Array(packedW * h);
+        for (let ci = 0; ci < nChunk; ci++) {
+          const lv = compLevels[ci][li].data;
+          for (let y = 0; y < h; y++) {
+            data.set(lv.subarray(y * w, y * w + w), y * packedW + ci * w);
+          }
+        }
+        return gpu.storageFromData('ga-comp-guide', data);
+      });
+
+      const states = chunkIdx.map((f, ci) => ({
+        f, seedSensor: seedsSensor[ci], A: sensorToGuideAffine(seedsSensor[ci]), bias: 0,
+        failed: false, done: false, lambda: 1e-3, p: null, trialP: null, delta: null,
+        sigma: 1e-6, k: 2.5e-6, curCost: Infinity, curStats: null, H: null, g: null,
+      }));
+
+      try {
+        for (let li = refLevels.length - 1; li >= 0; li--) {
+          const { w, h } = levelDims[li];
+          const scale = 2 ** li;
+          const packedW = w * nChunk;
+          const refLv = refLevels[li];
+          // Sample table for this level (shared by the chunk; mirror the CPU
+          // estimator's rect/step/saturation filtering).
+          const cx = (w - 1) / 2, cy = (h - 1) / 2, sMax = Math.max(w, h) / 2;
+          const rect = {
+            x0: Math.max(1, Math.ceil(validRect.x0 / scale)),
+            y0: Math.max(1, Math.ceil(validRect.y0 / scale)),
+            x1: Math.min(w - 1, Math.floor(validRect.x1 / scale)),
+            y1: Math.min(h - 1, Math.floor(validRect.y1 / scale)),
+          };
+          const step = Math.max(1, Math.ceil(Math.sqrt(((rect.x1 - rect.x0) * (rect.y1 - rect.y0)) / maxSamples)));
+          const sampleData = [];
+          for (let y = rect.y0; y < rect.y1; y += step) {
+            for (let x = rect.x0; x < rect.x1; x += step) {
+              const refVal = refLv.data[y * w + x];
+              if (refVal >= saturation) continue;
+              sampleData.push((x - cx) / sMax, (y - cy) / sMax, refVal, 0);
+            }
+          }
+          const nS = Math.round(sampleData.length / 4);
+          const nWg = Math.max(1, Math.ceil(nS / GA_SAMPLES_PER_WG));
+          const samplesBuf = gpu.storageFromData('ga-samples', new Float32Array(sampleData));
+          const residualsBuf = gpu.zeros('ga-residuals', Math.max(16, nChunk * nS * 4));
+          const compBuf = packedBufs[li];
+          // (the ref plane itself is not bound: samples carry refVal)
+
+          const writeParams = (getP) => {
+            const arr = new Float32Array(nChunk * 8);
+            states.forEach((st, ci) => {
+              const p = getP(st) ?? st.p;
+              for (let i = 0; i < 7; i++) arr[ci * 8 + i] = p[i];
+            });
+            return arr;
+          };
+          const uploadSmall = (label, arr) => gpu.storageFromData(label, arr);
+
+          // ga_eval for the given per-frame params + active flags; returns
+          // per-frame {valid, sigma, k} from the |r| histograms.
+          const runEval = async (getP, flagsArr) => {
+            const paramsBuf = uploadSmall('ga-params', writeParams(getP));
+            const flagsBuf = uploadSmall('ga-flags', flagsArr);
+            const histBuf = gpu.zeros('ga-hist', nChunk * GA_HIST_BINS * 4);
+            gpu.dispatch('ga_eval',
+              [{ buffer: compBuf }, { buffer: samplesBuf }, { buffer: paramsBuf }, { buffer: flagsBuf },
+               { buffer: residualsBuf }, { buffer: histBuf },
+               { buffer: packUniforms(['i32', 'i32', 'i32', 'u32', 'f32'], [packedW, w, h, nS, saturation]) }],
+              [Math.max(1, Math.ceil(nS / 256)), nChunk, 1]);
+            const hist = new Uint32Array(await gpu.readBack(histBuf, nChunk * GA_HIST_BINS * 4));
+            paramsBuf.destroy(); flagsBuf.destroy(); histBuf.destroy();
+            return states.map((_, ci) => {
+              const hf = hist.subarray(ci * GA_HIST_BINS, (ci + 1) * GA_HIST_BINS);
+              let valid = 0;
+              for (let b = 0; b < GA_HIST_BINS; b++) valid += hf[b];
+              const med = gaMedianFromHist(hf, valid);
+              const sigma = Math.max(1.4826 * med, 1e-6);
+              return { valid, sigma, k: 2.5 * sigma };
+            });
+          };
+
+          // ga_normal (mode 1 = collect H/g, mode 0 = cost only) for the
+          // flagged frames at their current sigma/k; returns per-frame
+          // {H (49), g (7), stats} summed from the workgroup partials.
+          const runNormal = async (mode, flagsArr) => {
+            const paramsBuf = uploadSmall('ga-params', writeParams((st) => st.p));
+            const sigBuf = uploadSmall('ga-sigmas', Float32Array.from(states.flatMap((st) => [st.sigma, st.k])));
+            const flagsBuf = uploadSmall('ga-flags', flagsArr);
+            const partBuf = gpu.zeros('ga-partials', nChunk * nWg * GA_PARTIAL_FLOATS * 4);
+            gpu.dispatch('ga_normal',
+              [{ buffer: compBuf }, { buffer: samplesBuf }, { buffer: residualsBuf }, { buffer: paramsBuf },
+               { buffer: sigBuf }, { buffer: flagsBuf }, { buffer: partBuf },
+               { buffer: packUniforms(['i32', 'i32', 'i32', 'u32', 'u32', 'u32', 'u32'],
+                 [packedW, w, h, nS, GA_SAMPLES_PER_WG, mode, nWg]) }],
+              [nWg, nChunk, 1]);
+            const part = new Float32Array(await gpu.readBack(partBuf, nChunk * nWg * GA_PARTIAL_FLOATS * 4));
+            paramsBuf.destroy(); sigBuf.destroy(); flagsBuf.destroy(); partBuf.destroy();
+            return states.map((_, ci) => {
+              const H49 = new Float64Array(49);
+              const g7 = new Float64Array(7);
+              let costSum = 0, sumsq = 0, inliers = 0, valid = 0;
+              for (let wg = 0; wg < nWg; wg++) {
+                const o = (ci * nWg + wg) * GA_PARTIAL_FLOATS;
+                for (let i = 0; i < 49; i++) H49[i] += part[o + i];
+                for (let i = 0; i < 7; i++) g7[i] += part[o + 49 + i];
+                costSum += part[o + 56]; sumsq += part[o + 57];
+                inliers += part[o + 58]; valid += part[o + 59];
+              }
+              return {
+                H: H49, g: g7,
+                stats: {
+                  cost: valid ? costSum / valid : Infinity,
+                  rms: valid ? Math.sqrt(sumsq / valid) : Infinity,
+                  inlierFraction: valid ? inliers / valid : 0,
+                  samples: valid,
+                },
+              };
+            });
+          };
+
+          try {
+            for (const st of states) {
+              st.p = toParams(st.A, st.bias, w, h, scale);
+              st.lambda = 1e-3;
+              st.done = st.failed;
+              st.curCost = Infinity;
+              st.trialP = null;
+            }
+            if (states.some((st) => !st.done)) {
+              // Initial collect: residuals + robust scale + H/g + stats.
+              let flags = Float32Array.from(states.map((st) => (st.done ? 0 : 1)));
+              let ev = await runEval((st) => st.p, flags);
+              states.forEach((st, ci) => {
+                if (st.done) return;
+                if (ev[ci].valid < 32) {
+                  st.failed = true; st.done = true;
+                  console.warn(`global affine (GPU) estimation failed for frame ${st.f} (only ${ev[ci].valid} usable samples at level ${li}); using pyramid seed`);
+                  return;
+                }
+                st.sigma = ev[ci].sigma; st.k = ev[ci].k;
+              });
+              flags = Float32Array.from(states.map((st) => (st.done ? 0 : 1)));
+              if (flags.some((v) => v > 0)) {
+                const nm = await runNormal(1, flags);
+                states.forEach((st, ci) => {
+                  if (st.done) return;
+                  st.H = nm[ci].H; st.g = nm[ci].g;
+                  st.curCost = nm[ci].stats.cost; st.curStats = nm[ci].stats;
+                });
+              }
+
+              for (let iter = 0; iter < 40; iter++) {
+                const active = states.filter((st) => !st.done);
+                if (!active.length) break;
+                // Host-side damped solves (with lambda retries on degenerate
+                // geometry — no GPU work involved).
+                for (const st of active) {
+                  st.trialP = null;
+                  for (let attempt = 0; attempt < 12; attempt++) {
+                    const damped = Array.from({ length: 7 }, (_, i) =>
+                      Array.from({ length: 7 }, (_, j) =>
+                        st.H[i * 7 + j] + (i === j ? st.lambda * (st.H[i * 7 + i] || 1) : 0)));
+                    const delta = solveLinear(damped, st.g.map((v) => -v));
+                    if (!delta || !delta.every(Number.isFinite)) { st.lambda *= 10; continue; }
+                    const next = st.p.map((v, i) => v + delta[i]);
+                    const det = (next[0] * next[4] - next[1] * next[3]) / (sMax * sMax);
+                    const frob2 = (next[0] ** 2 + next[1] ** 2 + next[3] ** 2 + next[4] ** 2) / (sMax * sMax);
+                    if (!(det > 0.2 && det < 5) || frob2 > 10 * Math.max(det, 1e-9)) { st.lambda *= 10; continue; }
+                    st.trialP = next; st.delta = delta;
+                    break;
+                  }
+                  if (!st.trialP || st.lambda > 1e9) st.done = true;
+                }
+                const trialing = states.filter((st) => !st.done && st.trialP);
+                if (!trialing.length) break;
+                // Trial evaluations (cost only) for frames with a step.
+                flags = Float32Array.from(states.map((st) => (st.trialP && !st.done ? 1 : 0)));
+                const evT = await runEval((st) => st.trialP ?? st.p, flags);
+                const trialIdx = new Set(trialing.map((st) => states.indexOf(st)));
+                states.forEach((st, ci) => { if (trialIdx.has(ci)) { st.sigma = evT[ci].sigma; st.k = evT[ci].k; } });
+                const nmT = await runNormal(0, flags);
+                const needCollect = new Set();
+                const needNormal = new Set();
+                for (const st of trialing) {
+                  const ci = states.indexOf(st);
+                  const tStats = nmT[ci].stats;
+                  if (tStats.samples >= 32 && tStats.cost < st.curCost) {
+                    const stepPx = Math.hypot(st.delta[2], st.delta[5]);
+                    st.p = st.trialP;
+                    st.curCost = tStats.cost; st.curStats = tStats;
+                    st.lambda = Math.max(st.lambda / 5, 1e-9);
+                    if (stepPx < 1e-4 && Math.abs(st.delta[0]) / sMax < 1e-7 && Math.abs(st.delta[4]) / sMax < 1e-7) {
+                      st.done = true;
+                    } else {
+                      needNormal.add(ci); // residuals buffer already holds the accepted trial
+                    }
+                  } else {
+                    st.lambda *= 10;
+                    if (st.lambda > 1e9) st.done = true;
+                    else needCollect.add(ci);
+                  }
+                  st.trialP = null;
+                }
+                if (needCollect.size) {
+                  const cf = Float32Array.from(states.map((_, ci) => (needCollect.has(ci) ? 1 : 0)));
+                  const evC = await runEval((st) => st.p, cf);
+                  for (const ci of needCollect) {
+                    states[ci].sigma = evC[ci].sigma; states[ci].k = evC[ci].k;
+                  }
+                }
+                const normalSet = new Set([...needNormal, ...needCollect]);
+                if (normalSet.size) {
+                  const nf = Float32Array.from(states.map((_, ci) => (normalSet.has(ci) ? 1 : 0)));
+                  const nm = await runNormal(1, nf);
+                  for (const ci of normalSet) {
+                    states[ci].H = nm[ci].H; states[ci].g = nm[ci].g;
+                  }
+                }
+              }
+            }
+            for (const st of states) {
+              if (st.failed) continue;
+              st.A = toAffine(st.p, w, h, scale);
+              st.bias = st.p[6];
+            }
+          } finally {
+            samplesBuf.destroy();
+            residualsBuf.destroy();
+          }
+        }
+      } finally {
+        for (const b of packedBufs) b.destroy();
+      }
+
+      for (const st of states) {
+        const f = st.f;
+        if (st.failed || !st.curStats) {
+          transforms[f] = { affine: st.seedSensor, bias: 0, rms: Infinity, inlierFraction: 0, samples: 0, seedFallback: true };
+          continue;
+        }
+        let result = {
+          affine: guideToSensorAffine(st.A),
+          bias: st.bias, rms: st.curStats.rms,
+          inlierFraction: st.curStats.inlierFraction, samples: st.curStats.samples,
+        };
+        const cornerDrift = Math.max(...[[0, 0], [W, 0], [0, H], [W, H]].map(([x, y]) => {
+          const ax = result.affine[0] * x + result.affine[1] * y + result.affine[2];
+          const ay = result.affine[3] * x + result.affine[4] * y + result.affine[5];
+          const sx = st.seedSensor[0] * x + st.seedSensor[1] * y + st.seedSensor[2];
+          const sy = st.seedSensor[3] * x + st.seedSensor[4] * y + st.seedSensor[5];
+          return Math.hypot(ax - sx, ay - sy);
+        }));
+        const driftOk = seedMode === 'coarse' || cornerDrift <= Math.max(64, searchDistance);
+        if (!driftOk || st.curStats.inlierFraction < 0.05) {
+          console.warn(`global affine (GPU) fit rejected for frame ${f} (drift ${cornerDrift.toFixed(1)}px, inliers ${st.curStats.inlierFraction.toFixed(3)}); using pyramid seed`);
+          result = { affine: st.seedSensor, bias: 0, rms: st.curStats.rms, inlierFraction: st.curStats.inlierFraction, samples: st.curStats.samples, seedFallback: true };
+        }
+        transforms[f] = result;
+      }
+      onProgress?.({ stage: 'global-affine-align', frame: chunkIdx.at(-1), total: frames.length - 1 });
+    }
+  } finally {
+    for (const p of refPyramid) p.buf.destroy();
+  }
+  return transforms;
+}
+
+
 // ---- affine-seeded pyramid alignment --------------------------------------
 //
 // The 'pyramid+affineSeed' aligner: find the single global affine first
@@ -1186,7 +1640,8 @@ export async function sampleGlobalAffineGrids(gpu, frames, options) {
  * consumes them through its prealigned path.
  */
 export async function computeAffineSeededPyramidGrids(gpu, frames, {
-  tileSize, searchDistance, onProgress = null,
+  tileSize, searchDistance, onProgress = null, gpuAffine = false,
+  edgePrior = null, slimSamEmb = null,
 } = {}) {
   const mosaic = frames[0].mosaic ?? 2;
   const W = frames[0].width, H = frames[0].height;
@@ -1200,9 +1655,29 @@ export async function computeAffineSeededPyramidGrids(gpu, frames, {
   const seedTile = tileSizeArray[seedLevel];
   const meanBlack = (f) => Math.max(0, f.blackLevel.reduce((a, b) => a + b, 0) / f.blackLevel.length);
 
-  const transforms = await computeGlobalAffineTransforms(gpu, frames, {
-    tileSize, searchDistance, seedMode: 'coarse', onProgress,
-  });
+  // Two per-frame phases (affine fit, then seeded pyramid search): report
+  // progress over both so frame/total stays monotonic for progress UIs.
+  // gpuAffine swaps the CPU estimator for the batched GPU kernels (same
+  // coarse seed + gate semantics; the seeded pyramid search is unchanged).
+  const nComp = frames.length - 1;
+  const affineOnProgress = onProgress ? (p) => onProgress({ ...p, total: 2 * nComp }) : null;
+  let transforms;
+  if (gpuAffine) {
+    try {
+      transforms = await computeGlobalAffineTransformsGPU(gpu, frames, {
+        tileSize, searchDistance, seedMode: 'coarse', onProgress: affineOnProgress,
+      });
+    } catch (err) {
+      console.warn('GPU global affine failed, falling back to the CPU estimator:', err?.stack ?? err);
+      transforms = await computeGlobalAffineTransforms(gpu, frames, {
+        tileSize, searchDistance, seedMode: 'coarse', onProgress: affineOnProgress,
+      });
+    }
+  } else {
+    transforms = await computeGlobalAffineTransforms(gpu, frames, {
+      tileSize, searchDistance, seedMode: 'coarse', onProgress: affineOnProgress,
+    });
+  }
 
   const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
   const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, meanBlack(frames[0]));
@@ -1239,12 +1714,20 @@ export async function computeAffineSeededPyramidGrids(gpu, frames, {
     const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
       nLevels, downscaleFactorArray, tileSizeArray,
       compBlackMean: meanBlack(frames[f]), skipWarp: true, seed,
+      // Optional pyramid-stage extras (the 'pyramid+edgePrior' /
+      // 'pyramid+slimsamEmb' aligners under a global-affine-first plan):
+      // scoring at the searched levels (seedLevel down) is unchanged.
+      ...(edgePrior ? { edgePrior } : {}),
+      ...(slimSamEmb ? {
+        slimSamEmb: { refField: slimSamEmb.fields[0], compField: slimSamEmb.fields[f], levels: slimSamEmb.levels },
+        embeddingFrame: { frameW: W, frameH: H, padX, padY },
+      } : {}),
     });
     const texels = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
     alignment.buf.destroy();
     compPadded.buf.destroy();
     grids[f] = { texels, w: nTilesX, h: nTilesY };
-    onProgress?.({ stage: 'affine-seeded-align', frame: f, total: frames.length - 1 });
+    onProgress?.({ stage: 'affine-seeded-align', frame: nComp + f, total: 2 * nComp });
   }
   for (const p of refPyramid) p.buf.destroy();
   return grids;

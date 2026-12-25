@@ -586,8 +586,11 @@
               <option value="pyramid+gnRefine">Pyramid + grid refine (LK-Reloaded)</option>
               <option value="pyramid+affineLocal">Pyramid → affine/local seed (LK-Reloaded)</option>
               <option value="pyramid+globalAffine">Pyramid → global affine (single transform)</option>
-              <option value="pyramid+affineSeed">Global affine → pyramid (residual search)</option>
             </select>
+          </label>
+          <label title="Fit one global affine per frame first (GPU kernels, coarse-translation seeded), then run the selected aligner's pyramid stage as an affine-seeded residual search instead of the plain coarse-to-fine search. Applies to every alignment provider above (for edge-prior/SlimSAM-embedding, their scoring still applies at the searched levels). Switching it re-inspects the burst; the inspector log records the seeded alignment.">
+            <input type="checkbox" id="planAffineFirst">
+            Global affine first (GPU)
           </label>
           <label>Trust (robustness)
             <select id="planTrust">

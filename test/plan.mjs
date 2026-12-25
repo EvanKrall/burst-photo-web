@@ -107,6 +107,23 @@ check('valid (sampled): globalAffine -> spatial-pairwise / freq-wiener / sr-gath
   && makePlan({ align: 'pyramid+globalAffine', trust: 'srRhat', merge: 'sr-gather' }).merge === 'sr-gather'
   && makePlan({ align: 'pyramid+globalAffine', trust: 'spatial', merge: 'weighted-average' }).merge === 'weighted-average'
   && makePlan({ align: 'pyramid+globalAffine', trust: 'lkrIterative', merge: 'lkr-hqs' }).merge === 'lkr-hqs');
+check('valid: affineSeedGPU integer aligner feeds every merge operator',
+  makePlan({ align: 'pyramid+affineSeedGPU', trust: 'spatial', merge: 'spatial-pairwise' }).merge === 'spatial-pairwise'
+  && makePlan({ align: 'pyramid+affineSeedGPU', trust: 'freqMismatch', merge: 'freq-wiener' }).merge === 'freq-wiener'
+  && makePlan({ align: 'pyramid+affineSeedGPU', trust: 'srRhat', merge: 'sr-gather' }).merge === 'sr-gather'
+  && makePlan({ align: 'pyramid+affineSeedGPU', trust: 'spatial', merge: 'weighted-average' }).merge === 'weighted-average'
+  && makePlan({ align: 'pyramid+affineSeedGPU', trust: 'lkrIterative', merge: 'lkr-hqs' }).merge === 'lkr-hqs');
+check('valid: affineFirst applies to every pyramid-beginning aligner',
+  makePlan({ align: 'pyramid', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true }).affineFirst === true
+  && makePlan({ align: 'pyramid+srLK', trust: 'srRhat', merge: 'sr-gather', affineFirst: true }).affineFirst === true
+  && makePlan({ align: 'pyramid+gnRefine', trust: 'freqMismatch', merge: 'freq-wiener', affineFirst: true }).affineFirst === true
+  && makePlan({ align: 'pyramid+affineLocal', trust: 'spatial', merge: 'weighted-average', affineFirst: true }).affineFirst === true
+  && makePlan({ align: 'pyramid+globalAffine', trust: 'spatial', merge: 'weighted-average', affineFirst: true }).affineFirst === true
+  && makePlan({ align: 'pyramid+edgePrior', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true }).affineFirst === true
+  && makePlan({ align: 'pyramid+slimsamEmb', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true }).affineFirst === true);
+check('reject: affineFirst redundant on affineSeed aligners',
+  throws(() => makePlan({ align: 'pyramid+affineSeed', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true }))
+  && throws(() => makePlan({ align: 'pyramid+affineSeedGPU', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true })));
 check('valid: affineSeed integer aligner feeds every merge operator',
   makePlan({ align: 'pyramid+affineSeed', trust: 'spatial', merge: 'spatial-pairwise' }).merge === 'spatial-pairwise'
   && makePlan({ align: 'pyramid+affineSeed', trust: 'freqMismatch', merge: 'freq-wiener' }).merge === 'freq-wiener'

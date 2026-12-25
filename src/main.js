@@ -367,11 +367,20 @@ function algorithmSetting() {
 function planFromUI() {
   const algo = algorithmSetting();
   if (algo.algorithm !== 'custom') return planForAlgorithm(algo.algorithm, algo.zoom);
+  let align = document.getElementById('planAlign').value;
+  let affineFirst = document.getElementById('planAffineFirst')?.checked ?? false;
+  // Legacy select values (pre-checkbox saves): the affineSeed aligners are
+  // now 'pyramid' + the affine-first checkbox.
+  if (align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
+    align = 'pyramid';
+    affineFirst = true;
+  }
   return makePlan({
-    align: document.getElementById('planAlign').value,
+    align,
     trust: document.getElementById('planTrust').value,
     merge: document.getElementById('planMerge').value,
     zoom: algo.zoom,
+    affineFirst,
   });
 }
 function planForCurrentSelectionOrNull() {
@@ -642,9 +651,17 @@ async function scanDirForFiles(dir, names) {
   return files;
 }
 function applyStateMergeSettings(settings) {
-  for (const [id, v] of Object.entries(settings ?? {})) {
+  const entries = { ...(settings ?? {}) };
+  // Legacy saves: affineSeed aligners are now 'pyramid' + affine-first.
+  if (entries.planAlign === 'pyramid+affineSeed' || entries.planAlign === 'pyramid+affineSeedGPU') {
+    entries.planAlign = 'pyramid';
+    entries.planAffineFirst = true;
+  }
+  for (const [id, v] of Object.entries(entries)) {
     const el = document.getElementById(id);
-    if (el && el.value !== String(v)) el.value = String(v);
+    if (!el) continue;
+    if (el.type === 'checkbox') el.checked = v === true || v === 'true';
+    else if (el.value !== String(v)) el.value = String(v);
   }
 }
 /** Transient status on the intro page (the settings log may be collapsed). */
@@ -2172,6 +2189,18 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     // resolved sequentially by the provider below (the shared encoder session
     // cannot run concurrently); any failure falls back to the plain pyramid.
     const slimAligner = effectiveAligner() === 'pyramid+slimsamEmb';
+    // The plan the inspector will display with: a refined aligner (srLK /
+    // gnRefine / affine(Local|Seed) / globalAffine) is not what
+    // performInspection computes (plain pyramid) — its grids are prewarmed
+    // below, under the progress bar, instead of freezing the first render.
+    // Exception: affineSeed(+GPU) — performInspection computes the seeded
+    // grids AS the session grids (affineSeedSession below), so there is no
+    // second pyramid pass and the prewarm is cache hits.
+    const initialPlan = planForCurrentSelectionOrNull();
+    const refinedInitial = !!initialPlan?.align
+      && !['pyramid', 'pyramid+edgePrior', 'pyramid+slimsamEmb'].includes(initialPlan.align);
+    const seededAtLoad = !!initialPlan?.affineFirst;
+    const inspectProgressScale = refinedInitial && !seededAtLoad ? 0.6 : 1;
     let slimFieldFailed = false;
     let slimFieldLogged = false;
     const options = {
@@ -2213,6 +2242,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
           return f;
         },
       } : {}),
+      ...(seededAtLoad ? { affineSeedSession: { gpu: true } } : {}),
       // the reference is already settled above (explicit designation, the
       // sharpest/center pick as a single candidate, or — "Best alignment"
       // mode — all frames as candidates for the bbox-align trial, scored on
@@ -2224,7 +2254,10 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     log(`Aligning ${loadedFrames.length} frames for inspection (tile=${options.tileSize}, search=${options.searchDistance})…`);
     recordTiming('inspectPrep', performance.now() - prepT0);
     const session = await performInspection(gpu, loadedFrames, options, (p) => {
-      setProgress(stageProgress('inspect', inspectStageInner(p)), `aligning ${p.frame}/${p.total}`);
+      // With a refined display aligner (non-seeded), the inspect slice
+      // reserves its last 40% for the prewarm below; seeded sessions compute
+      // their grids inside performInspection itself (full slice).
+      setProgress(stageProgress('inspect', inspectStageInner(p) * inspectProgressScale), `aligning ${p.frame}/${p.total}`);
       if (p.ms !== undefined) log(`aligned ${p.frame}/${p.total} — ${p.ms.toFixed(0)} ms`);
     });
     if (subjectMask) session.subjectMask = subjectMask; // inspector scores/overlay use it (most-recent subject)
@@ -2242,9 +2275,41 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
         log(`Align trial skipped (${trialSel.skipped}) — using ${loadedFrames[session.refIdx].name} instead.`);
       }
     }
+    // Refined display alignment, up front under the progress bar (see
+    // refinedInitial): the per-frame CPU solves must not block the first
+    // inspector render after the pane shows.
+    let prewarmMs = 0;
+    if (refinedInitial) {
+      const prewarmT0 = performance.now();
+      try {
+        await session.prewarmDisplayGrids(initialPlan, {
+          onProgress: (p) => {
+            if (p?.total > 0) {
+              // affineSeed reports over 2 passes (global affine, then seeded
+              // pyramid) as one 0…2(n−1) counter for a monotonic bar; label it
+              // per phase so the frame count reads /99, not /198.
+              const twoPhase = initialPlan.align === 'pyramid+affineSeed';
+              const phaseFrame = p.stage === 'affine-seeded-align' ? p.frame - p.total / 2 : p.frame;
+              const phaseTotal = twoPhase ? p.total / 2 : p.total;
+              const phaseName = !twoPhase ? null
+                : p.stage === 'affine-seeded-align' ? 'seeded pyramid' : 'global affine';
+              const label = phaseName
+                ? `refining alignment (${initialPlan.align}): ${phaseName} ${phaseFrame}/${phaseTotal}…`
+                : `refining alignment (${initialPlan.align}) ${p.frame}/${p.total}…`;
+              setProgress(stageProgress('inspect', 0.6 + 0.4 * clamp01(p.frame / p.total)), label);
+            }
+          },
+        });
+        prewarmMs = performance.now() - prewarmT0;
+        log(`Refined display alignment (${initialPlan.align}) computed up front in ${(prewarmMs / 1000).toFixed(2)} s.`);
+      } catch (err) {
+        console.warn('refined display alignment prewarm failed; inspector falls back to the seed grid', err);
+        log(`Refined display alignment (${initialPlan.align}) failed to precompute — the inspector will fall back to the pyramid seed grid.`);
+      }
+    }
     setProgress(stageProgress('inspect', 1), 'inspection ready');
     const at = session.timings;
-    if (at.frames > 0) recordTiming('inspectPerShot', at.totalMs / at.frames);
+    if (at.frames > 0) recordTiming('inspectPerShot', (at.totalMs + prewarmMs) / at.frames);
     const avg = at.frames > 0 ? at.totalMs / at.frames : 0;
     log(`Inspection ready: ${session.tileInfo.w}×${session.tileInfo.h} tile grid, shared alignment scale ${session.alignmentScale} l0-px — alignment took ${(at.totalMs / 1000).toFixed(2)} s (${avg.toFixed(0)} ms/frame). Background calibration measures the shared difference scale.`);
     showPane('inspector'); // pane must be visible before the UI measures its canvas area
@@ -2268,7 +2333,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
         [f.idx, f.isRef ? null : { texels: f.texels, w: session.tileInfo.w, h: session.tileInfo.h }]));
       // Mesh-warp override alpha (per tile node): SR/LK refinement in the merge
       // blends back to the seed flow where this is 1 (no refinement in-mask).
-      return { refCaptureIdx: session.refIdx, grids, meshAlpha: session.meshCombinedAlphaGrid?.() ?? null };
+      return { refCaptureIdx: session.refIdx, grids, meshAlpha: session.meshCombinedAlphaGrid?.() ?? null, seeded: !!session.seededSessionAlign };
     };
     inspectionReuse = alignmentReuse; // also used by the bottom-right action button
     // The auto-merge shares the action button's path: reuse the inspection
@@ -2300,7 +2365,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     });
     // the Robustness view mirrors the merge settings (algorithm + noise reduction)
     const algo = algorithmSetting();
-    inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForCurrentSelectionOrNull() });
+    inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: initialPlan });
     window.__inspector = inspector; // exposed for tests
     inspector.restoreState(carried);
     updateActionButton();
@@ -2495,6 +2560,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   // validate the reuse offer (grid presence is guaranteed — the inspection aligned
   // every frame — but stay defensive)
   let prealigned = null;
+  let seededPrealigned = false;
   if (reuse) {
     if (reuse.reason) {
       if (!quiet) log(`Not reusing the inspection alignment: ${reuse.reason} — aligning from scratch.`);
@@ -2505,6 +2571,8 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
       if (prealigned.slice(1).some((g) => !g)) {
         prealigned = null;
         if (!quiet) log('Not reusing the inspection alignment: missing alignment grids — aligning from scratch.');
+      } else {
+        seededPrealigned = !!reuse.seeded;
       }
     }
   }
@@ -2576,12 +2644,17 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
       }
     : null;
 
-  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, meshAlphaGrid: reuse?.meshAlpha ?? null, ...(edgeMap ? { edgeMap } : {}), ...(frameLoader ? { frameLoader } : {}), ...(wantStreaming && frameCacheDir && (plan.merge === 'sr-gather' || plan.merge === 'freq-wiener') ? { outDir: frameCacheDir } : {}) }, (p) => {
+  const result = await mergeBurst(gpu, frames, plan, { ...options, zoom, prealigned, meshAlphaGrid: reuse?.meshAlpha ?? null, ...(seededPrealigned ? { seededPrealigned: true } : {}), ...(edgeMap ? { edgeMap } : {}), ...(frameLoader ? { frameLoader } : {}), ...(wantStreaming && frameCacheDir && (plan.merge === 'sr-gather' || plan.merge === 'freq-wiener') ? { outDir: frameCacheDir } : {}) }, (p) => {
     if (quiet) return;
     // Per-pipeline event sequences differ (frequency restarts its frame
     // counter per iteration; striped wrappers report per band): fold them
     // into one monotonic inner fraction of the merge stage.
-    setProgress(stageProgress('alignMerge', mergeStageInner(p)), `${p.stage} ${p.frame}/${p.total}`);
+    // affineSeed's two passes report over one 0…2(n−1) counter (see the
+    // prewarm label): display per-phase frame counts against n−1.
+    const affSeed = plan.align === 'pyramid+affineSeed';
+    const dispFrame = affSeed && p.stage === 'affine-seeded-align' ? p.frame - p.total / 2 : p.frame;
+    const dispTotal = affSeed && (p.stage === 'global-affine-align' || p.stage === 'affine-seeded-align') ? p.total / 2 : p.total;
+    setProgress(stageProgress('alignMerge', mergeStageInner(p)), `${p.stage} ${dispFrame}/${dispTotal}`);
     const t = p.timings;
     log(`${p.stage} ${p.frame}/${p.total}${t ? ` — prepare ${t.prepareMs.toFixed(0)} ms, ${t.reused ? 'warp' : 'align'} ${t.alignMs.toFixed(0)} ms, merge ${t.mergeMs.toFixed(0)} ms` : ''}`);
   });
@@ -3021,7 +3094,18 @@ document.getElementById('mergedReprocess').addEventListener('click', () => {
   processBurst(null, { reuse: null, returnToInspector: false });
 });
 document.getElementById('mergedNewBurst').addEventListener('click', () => { showPane('intro'); pushHashFragment(''); });
-new ResizeObserver(() => layoutMergedCanvas()).observe(mergedWrap);
+// Deferred + size-deduped like the inspector's pane observer: laying out the
+// canvas synchronously inside the callback resizes scrollable content, which
+// re-triggers the observer in the same frame ("ResizeObserver loop ...").
+let mergedResizeQueued = false, mergedResizeSize = '';
+new ResizeObserver((entries) => {
+  const r = entries[0].contentRect;
+  const size = `${Math.round(r.width)}x${Math.round(r.height)}`;
+  if (size === mergedResizeSize || mergedResizeQueued) return;
+  mergedResizeSize = size;
+  mergedResizeQueued = true;
+  requestAnimationFrame(() => { mergedResizeQueued = false; layoutMergedCanvas(); });
+}).observe(mergedWrap);
 // mouse drag-to-scroll (touch uses native overflow scrolling)
 let mergedPan = null;
 mergedWrap.addEventListener('pointerdown', (e) => {
@@ -3230,7 +3314,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames'];
 
 function loadSettings() {
   let saved;
@@ -3245,6 +3329,11 @@ function loadSettings() {
   if (saved.compressDng === false && saved.dngCompression === undefined) {
     saved.dngCompression = 'none';
     delete saved.compressDng;
+  }
+  // migration: the affineSeed aligners became 'pyramid' + the affine-first checkbox
+  if (saved.planAlign === 'pyramid+affineSeed' || saved.planAlign === 'pyramid+affineSeedGPU') {
+    saved.planAlign = 'pyramid';
+    saved.planAffineFirst = true;
   }
   for (const id of SETTING_IDS) {
     const el = document.getElementById(id);
@@ -3317,7 +3406,7 @@ function seedCustomSelectsFromPreset(value) {
 updateBurstMinFramesLabel(); // in case a saved slider value was restored
 updateLkrPriorVisibility(); // in case a saved LK-Reloaded algorithm was restored
 updateJxlQualityVisibility(); // in case a saved Lossy compression was restored
-for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm', 'planAlign', 'planTrust', 'planMerge', 'planZoom']) {
+for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom']) {
   document.getElementById(id)?.addEventListener('change', () => {
     // Custom (advanced)… inherits the Alignment/Trust/Merge/Zoom of the
     // preset it was just switched from — seed BEFORE the handlers below
@@ -3336,19 +3425,27 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
       inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForCurrentSelectionOrNull() });
     }
     // The Alignment view shows the INSPECTION grids: toggling the
-    // edge-prior / SlimSAM-embedding aligner after loading must re-run the
-    // inspection (same reference, user state carried over) or the view
-    // silently keeps showing the plain-pyramid alignment. Session.edgeMap /
-    // Session.slimSamEmb record which provider the current grids used.
-    if (id === 'planAlign' && inspector && loadedFrames.length >= 2) {
-      const alignKind = (a) => (a === 'pyramid+edgePrior' ? 'edge' : a === 'pyramid+slimsamEmb' ? 'slim' : 'plain');
-      const nowKind = alignKind(effectiveAligner());
-      const wasKind = inspector.session.edgeMap ? 'edge' : inspector.session.slimSamEmb ? 'slim' : 'plain';
-      if (nowKind !== wasKind) {
-        void redesignateReference(inspector.session.refIdx,
-          nowKind === 'edge' ? 'semantic edge-prior aligner selected'
-            : nowKind === 'slim' ? 'SlimSAM-embedding aligner selected'
-              : 'plain pyramid aligner selected');
+    // edge-prior / SlimSAM-embedding aligner — or the global-affine-first
+    // checkbox, which switches the session grids between plain-pyramid and
+    // affine-seeded — after loading must re-run the inspection (same
+    // reference, user state carried over) or the view silently keeps showing
+    // the previous session alignment. Session.edgeMap / Session.slimSamEmb /
+    // Session.seededSessionAlign record which providers the current grids used.
+    if ((id === 'planAlign' || id === 'planAffineFirst') && inspector && loadedFrames.length >= 2) {
+      const planNow = planForCurrentSelectionOrNull();
+      if (planNow) {
+        const alignKind = (a) => (a === 'pyramid+edgePrior' ? 'edge' : a === 'pyramid+slimsamEmb' ? 'slim' : 'plain');
+        const nowKind = alignKind(effectiveAligner());
+        const wasKind = inspector.session.edgeMap ? 'edge' : inspector.session.slimSamEmb ? 'slim' : 'plain';
+        const nowSeeded = !!planNow.affineFirst;
+        const wasSeeded = !!inspector.session.seededSessionAlign;
+        if (nowKind !== wasKind || nowSeeded !== wasSeeded) {
+          void redesignateReference(inspector.session.refIdx,
+            nowSeeded ? 'global affine first selected'
+              : nowKind === 'edge' ? 'semantic edge-prior aligner selected'
+                : nowKind === 'slim' ? 'SlimSAM-embedding aligner selected'
+                  : 'plain pyramid aligner selected');
+        }
       }
     }
   });

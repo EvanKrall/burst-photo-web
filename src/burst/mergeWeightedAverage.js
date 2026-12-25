@@ -54,8 +54,8 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
   const mosaic = frames[0].mosaic ?? 2;
   const align = options.plan?.align ?? options.align ?? 'pyramid';
   const trustKind = options.plan?.trust ?? options.trust ?? 'spatial';
-  if (align !== 'pyramid' && align !== 'pyramid+srLK' && align !== 'pyramid+affineLocal' && align !== 'pyramid+globalAffine' && align !== 'pyramid+affineSeed') {
-    throw new Error(`weighted-average merge: aligner '${align}' is not supported (use 'pyramid', 'pyramid+srLK', 'pyramid+affineLocal', 'pyramid+globalAffine' or 'pyramid+affineSeed')`);
+  if (align !== 'pyramid' && align !== 'pyramid+srLK' && align !== 'pyramid+affineLocal' && align !== 'pyramid+globalAffine' && align !== 'pyramid+affineSeed' && align !== 'pyramid+affineSeedGPU') {
+    throw new Error(`weighted-average merge: aligner '${align}' is not supported (use 'pyramid', 'pyramid+srLK', 'pyramid+affineLocal', 'pyramid+globalAffine', 'pyramid+affineSeed' or 'pyramid+affineSeedGPU')`);
   }
   if (!['spatial', 'freqMismatch', 'srRhat', 'none'].includes(trustKind)) {
     throw new Error(`weighted-average merge: trust '${trustKind}' is not supported (use spatial | freqMismatch | srRhat | none)`);
@@ -118,9 +118,10 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
   // affineSeed without caller grids: compute the seeded grids here so a
   // direct call cannot silently degrade to the plain pyramid search.
   const prealigned = options.prealigned
-    ?? (align === 'pyramid+affineSeed'
+    ?? (align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU' || options.plan?.affineFirst
       ? await computeAffineSeededPyramidGrids(gpu, frames, {
           tileSize: options.tileSize, searchDistance: options.searchDistance,
+          gpuAffine: align === 'pyramid+affineSeedGPU' || !!options.plan?.affineFirst,
         })
       : null);
   // affine-local seed field sampled to level-0 grids (converted to LK units

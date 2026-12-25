@@ -99,8 +99,10 @@ function sample3(data, gx, gy, w, x, y) {
 }
 
 // Solve M z = rhs (small dense system) by Gaussian elimination with
-// partial pivoting. Returns null when singular.
-function solveLinear(M, rhs) {
+// partial pivoting. Returns null when singular. Exported for the GPU
+// estimator's host-side LM loop (align.js), which solves the same 7x7
+// damped system per frame between batched kernel rounds.
+export function solveLinear(M, rhs) {
   const n = rhs.length;
   const a = M.map((row, i) => [...row, rhs[i]]);
   for (let col = 0; col < n; col++) {
@@ -122,10 +124,51 @@ function solveLinear(M, rhs) {
   return z;
 }
 
-function median(values) {
-  if (!values.length) return 0;
-  const v = Float64Array.from(values).sort();
-  return v[v.length >> 1];
+// Upper median of |residuals| via quickselect (O(n)) instead of a full sort
+// (O(n log n) on up to maxSamples values, per cost evaluation — that sort was
+// the single largest self-time in the estimator's profile). The result is the
+// same element the old `sort()[n >> 1]` returned.
+function medianAbsResidual(residuals) {
+  const n = residuals.length;
+  if (!n) return 0;
+  const v = new Float64Array(n);
+  for (let i = 0; i < n; i++) v[i] = Math.abs(residuals[i]);
+  const k = n >> 1;
+  let lo = 0, hi = n - 1;
+  while (lo < hi) {
+    // Median-of-three pivot (value-based) to avoid quadratic behaviour on
+    // sorted/patterned residual distributions.
+    const mid = (lo + hi) >> 1;
+    let pivot;
+    if (v[lo] < v[mid]) {
+      pivot = v[mid] < v[hi] ? v[mid] : (v[lo] < v[hi] ? v[hi] : v[lo]);
+    } else {
+      pivot = v[lo] < v[hi] ? v[lo] : (v[mid] < v[hi] ? v[hi] : v[mid]);
+    }
+    // 3-way (Dutch flag) partition around the pivot value: [lo,lt) < pivot,
+    // [lt,gt] == pivot, (gt,hi] > pivot — the equal block stays contiguous,
+    // which the index-range narrowing below relies on.
+    let lt = lo, i = lo, gt = hi;
+    while (i <= gt) {
+      if (v[i] < pivot) {
+        const t = v[lt]; v[lt] = v[i]; v[i] = t;
+        lt++; i++;
+      } else if (v[i] > pivot) {
+        const t = v[gt]; v[gt] = v[i]; v[i] = t;
+        gt--;
+      } else {
+        i++;
+      }
+    }
+    if (k < lt) {
+      hi = lt - 1;
+    } else if (k > gt) {
+      lo = gt + 1;
+    } else {
+      return pivot;
+    }
+  }
+  return v[k];
 }
 
 /**
@@ -148,7 +191,10 @@ export function estimateGlobalAffine(ref, comp, {
   initial = IDENTITY_AFFINE,
   validRect = null,
   saturation = Infinity,
-  maxSamples = 50000,
+  // 12000 (was 50000): for a 7-parameter robust fit the extra samples bought
+  // no measurable accuracy (synthetic known-affine error unchanged at
+  // guide sizes up to 1600px) but cost ~2x per evaluation.
+  maxSamples = 12000,
   iterations = 40,
 } = {}) {
   if (!ref?.data || !comp?.data || ref.width !== comp.width || ref.height !== comp.height) {
@@ -219,7 +265,7 @@ export function estimateGlobalAffine(ref, comp, {
           if (collect) rows.push([u, v, gx, gy, r]);
         }
       }
-      const med = median(residuals.map(Math.abs));
+      const med = medianAbsResidual(residuals);
       const sigma = Math.max(1.4826 * med, 1e-6);
       const k = 2.5 * sigma;
       let cost = 0, inliers = 0, sumSq = 0;
@@ -325,19 +371,36 @@ export function estimateGlobalAffine(ref, comp, {
  * degree or two of rotation is a subpixel-to-few-px effect. Returns
  * {dx, dy, score, overlapFrac} or null when no shift has enough overlap.
  */
+// Downsampled-reference cache (WeakMap<refPlane, Map<targetWidth, {r, scale}>>):
+// the affine seeding loops call estimateCoarseTranslation once per burst
+// frame against the SAME reference guide object, so its downsample chain is
+// computed once instead of per frame.
+const refDownCache = new WeakMap();
+
 export function estimateCoarseTranslation(ref, comp, {
   targetWidth = 96, maxShiftFrac = 0.4, minOverlapFrac = 0.35,
 } = {}) {
   if (!ref?.data || !comp?.data || ref.width !== comp.width || ref.height !== comp.height) {
     throw new Error('estimateCoarseTranslation: ref and comp must be same-size guide planes');
   }
-  let r = ref, c = comp, scale = 1;
-  while (r.width > targetWidth && Math.min(r.width, r.height) > 16) {
-    r = downsample2(r); c = downsample2(c); scale *= 2;
+  let r, c = comp, scale = 1;
+  const cachedDown = refDownCache.get(ref)?.get(targetWidth);
+  if (cachedDown) {
+    r = cachedDown.r; scale = cachedDown.scale;
+    while (c.width > r.width) c = downsample2(c);
+  } else {
+    r = ref;
+    while (r.width > targetWidth && Math.min(r.width, r.height) > 16) {
+      r = downsample2(r); c = downsample2(c); scale *= 2;
+    }
+    let perRef = refDownCache.get(ref);
+    if (!perRef) { perRef = new Map(); refDownCache.set(ref, perRef); }
+    perRef.set(targetWidth, { r, scale });
   }
   const { width: w, height: h } = r;
   const maxDx = Math.floor(w * maxShiftFrac), maxDy = Math.floor(h * maxShiftFrac);
   let best = null;
+  let bestScore = Infinity;
   for (let dy = -maxDy; dy <= maxDy; dy++) {
     const y0 = Math.max(0, -dy), y1 = Math.min(h, h - dy);
     if (y1 - y0 < 8) continue;
@@ -346,18 +409,30 @@ export function estimateCoarseTranslation(ref, comp, {
       if (x1 - x0 < 8) continue;
       const overlapFrac = ((x1 - x0) * (y1 - y0)) / (w * h);
       if (overlapFrac < minOverlapFrac) continue;
-      let sum = 0, n = 0;
-      for (let y = y0; y < y1; y++) {
+      const n = (x1 - x0) * (y1 - y0);
+      // Exact-preserving pruning: this shift can only win with
+      // (sum/n)/sqrt(overlapFrac) < bestScore, i.e. sum < bestScore*n*sqrt(of);
+      // once the partial sum reaches that bound the shift is abandoned. The
+      // winning shift's accumulation order (hence score) is unchanged.
+      const limit = bestScore * n * Math.sqrt(overlapFrac);
+      let sum = 0;
+      let exceeded = false;
+      for (let y = y0; y < y1 && !exceeded; y++) {
         const rRow = y * w, cRow = (y + dy) * w + dx;
         for (let x = x0; x < x1; x++) {
           const d = c.data[cRow + x] - r.data[rRow + x];
-          sum += d * d; n++;
+          sum += d * d;
         }
+        if (sum >= limit) exceeded = true;
       }
+      if (exceeded) continue;
       // Mean over the overlap, with a mild penalty for shrinking overlap
       // so a tiny well-matching corner cannot beat the true shift.
       const score = (sum / n) / Math.sqrt(overlapFrac);
-      if (!best || score < best.score) best = { dx: dx * scale, dy: dy * scale, score, overlapFrac };
+      if (score < bestScore) {
+        bestScore = score;
+        best = { dx: dx * scale, dy: dy * scale, score, overlapFrac };
+      }
     }
   }
   return best;

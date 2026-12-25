@@ -576,6 +576,9 @@
             <option value="custom">Custom (advanced)…</option>
           </select>
         </label>
+        <label style="flex-direction:row; align-items:center;" title="Fit one global affine per frame first, then run the selected aligner's pyramid stage as an affine-seeded residual search instead of the plain coarse-to-fine search. Applies to every alignment provider (for edge-prior/SlimSAM-embedding, their scoring still applies at the searched levels) and to the presets. Switching it re-inspects the burst; the inspector log records the seeded alignment.">Global affine first
+          <input type="checkbox" id="planAffineFirst" style="accent-color:#4a9eff;">
+        </label>
         <div id="planControls" hidden>
           <label>Alignment
             <select id="planAlign" title="Alignment provider for Custom plans. “Pyramid + semantic edge prior” runs the pyramid search with SlimSAM boundary-continuity weights (and depth edges when enabled below) — switching to/from it re-aligns the inspection immediately; the log records whether the edge map was computed.">
@@ -587,10 +590,6 @@
               <option value="pyramid+affineLocal">Pyramid → affine/local seed (LK-Reloaded)</option>
               <option value="pyramid+globalAffine">Pyramid → global affine (single transform)</option>
             </select>
-          </label>
-          <label title="Fit one global affine per frame first (GPU kernels, coarse-translation seeded), then run the selected aligner's pyramid stage as an affine-seeded residual search instead of the plain coarse-to-fine search. Applies to every alignment provider above (for edge-prior/SlimSAM-embedding, their scoring still applies at the searched levels). Switching it re-inspects the burst; the inspector log records the seeded alignment.">
-            <input type="checkbox" id="planAffineFirst">
-            Global affine first (GPU)
           </label>
           <label>Trust (robustness)
             <select id="planTrust">

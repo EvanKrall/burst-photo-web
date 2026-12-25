@@ -9,7 +9,7 @@
 
 import { initGPU, GPUContext } from './gpu.js';
 import { WGSL } from './kernels.js';
-import { planForAlgorithm, makePlan, mergeBurst } from './burst/orchestrator.js';
+import { planForAlgorithm, makePlan, mergeBurst, validatePlan } from './burst/orchestrator.js';
 import { detectBurstRuns, runAlignmentStats, detectionFrameFromRgba, detectionFrameFromRaw, parseCaptureTime } from './burst/detect.js';
 import { performInspection } from './inspect.js';
 import { InspectorUI } from './inspector.js';
@@ -366,7 +366,12 @@ function algorithmSetting() {
 // that only need inspector context use planForCurrentSelectionOrNull).
 function planFromUI() {
   const algo = algorithmSetting();
-  if (algo.algorithm !== 'custom') return planForAlgorithm(algo.algorithm, algo.zoom);
+  if (algo.algorithm !== 'custom') {
+    // Presets honor the global-affine-first checkbox too (their aligners all
+    // begin with the pyramid search).
+    const plan = { ...planForAlgorithm(algo.algorithm, algo.zoom), affineFirst: document.getElementById('planAffineFirst')?.checked ?? false };
+    return validatePlan(plan);
+  }
   let align = document.getElementById('planAlign').value;
   let affineFirst = document.getElementById('planAffineFirst')?.checked ?? false;
   // Legacy select values (pre-checkbox saves): the affineSeed aligners are

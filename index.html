@@ -274,6 +274,22 @@
       padding: 8px 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
     }
     #inspColorPopover[hidden] { display: none; }
+    /* view settings (transparency backdrop + overlay) live in a popover behind
+       the gear button so the toolbar height never changes between tabs —
+       mode-dependent rows wrapping to a second line used to shift the image
+       when flipping e.g. Warped <-> Reference */
+    #inspViewSettingsBtn { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; flex: none; }
+    #inspViewSettingsBtn svg { display: block; }
+    #inspViewSettingsPopover {
+      position: absolute; top: calc(100% + 6px); right: 0.75rem; z-index: 30;
+      display: flex; flex-direction: column; gap: 8px;
+      width: min(340px, calc(100vw - 24px));
+      background: #161b22; border: 1px solid #2b333d; border-radius: 8px;
+      padding: 10px 12px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+    }
+    #inspViewSettingsPopover[hidden] { display: none; }
+    #inspViewSettingsPopover .insp-ctl { justify-content: space-between; }
+    #inspViewSettingsPopover select { flex: 1; min-width: 0; }
     #inspRoiColor, #inspMaskColor { font-size: 0.75rem; }
     #inspBackdrop, #inspOverlayKind { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 6px; padding: 0.2rem 0.4rem; font-size: 0.78rem; }
     #inspMain { flex: 1; display: flex; min-height: 0; position: relative; }
@@ -872,28 +888,31 @@
           </span>
           <label class="insp-ctl" id="inspSrControls" hidden title="Super-res diagnostic planes (Contribution / Weights / Σ Weights): linear brightness renders the weight magnitudes honestly (default). Gamma 1/2.2 lifts near-zero weights so keep/discard holes stay visible, but it flattens the Jacobian dimming you're trying to read.">
             <input type="checkbox" id="inspSrGamma"> γ 1/2.2</label>
-          <label class="insp-ctl" id="inspBackdropCtl" hidden title="How discarded (low-robustness) areas are shown in the Alignment/Difference/Original/Warped tabs — where the robustness mask is applied as opacity: composited over the reference frame, white, black, or the checkerboard grid, or ignore the transparency entirely. Applies to the main view and the zoom-in gesture preview.">transparency
-            <select id="inspBackdrop">
-              <option value="reference">reference</option>
-              <option value="white">white</option>
-              <option value="black">black</option>
-              <option value="grid" selected>grid</option>
-              <option value="ignore">ignore transparency</option>
-            </select>
-          </label>
-          <label class="insp-ctl" id="inspOverlayCtl" hidden title="Overlay a reference-derived layer on this view: the reference frame itself, its luma edges (Sobel edge detection as an opacity mask over the reference image), its high-frequency detail (reference minus a 2px Gaussian-blurred copy; alpha = residual magnitude, flat areas transparent), or the semantic edge map behind the edge prior (SlimSAM/depth boundaries of the reference frame — computed on demand when the session aligned without the prior)">overlay
-            <select id="inspOverlayKind">
-              <option value="none" selected>none</option>
-              <option value="reference">reference</option>
-              <option value="refEdges">reference edges</option>
-              <option value="refHF">reference HF</option>
-              <option value="semanticEdges">semantic edges</option>
-            </select>
-          </label>
-          <span class="insp-ctl" id="inspOverlayStrengthCtl" hidden title="Overlay strength">
-            <input type="range" id="inspOverlayStrength" min="0" max="100" step="1" value="50">
-            <span id="inspOverlayStrengthVal">50%</span>
-          </span>
+          <button id="inspViewSettingsBtn" aria-label="View settings" aria-expanded="false" title="View settings: transparency backdrop and reference overlay"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
+          <div id="inspViewSettingsPopover" hidden>
+            <label class="insp-ctl" id="inspBackdropCtl" hidden title="How discarded (low-robustness) areas are shown in the Alignment/Difference/Original/Warped tabs — where the robustness mask is applied as opacity: composited over the reference frame, white, black, or the checkerboard grid, or ignore the transparency entirely. Applies to the main view and the zoom-in gesture preview.">transparency
+              <select id="inspBackdrop">
+                <option value="reference">reference</option>
+                <option value="white">white</option>
+                <option value="black">black</option>
+                <option value="grid" selected>grid</option>
+                <option value="ignore">ignore transparency</option>
+              </select>
+            </label>
+            <label class="insp-ctl" id="inspOverlayCtl" hidden title="Overlay a reference-derived layer on this view: the reference frame itself, its luma edges (Sobel edge detection as an opacity mask over the reference image), its high-frequency detail (reference minus a 2px Gaussian-blurred copy; alpha = residual magnitude, flat areas transparent), or the semantic edge map behind the edge prior (SlimSAM/depth boundaries of the reference frame — computed on demand when the session aligned without the prior)">overlay
+              <select id="inspOverlayKind">
+                <option value="none" selected>none</option>
+                <option value="reference">reference</option>
+                <option value="refEdges">reference edges</option>
+                <option value="refHF">reference HF</option>
+                <option value="semanticEdges">semantic edges</option>
+              </select>
+            </label>
+            <span class="insp-ctl" id="inspOverlayStrengthCtl" hidden title="Overlay strength">
+              <input type="range" id="inspOverlayStrength" min="0" max="100" step="1" value="50">
+              <span id="inspOverlayStrengthVal">50%</span>
+            </span>
+          </div>
         </div>
         <div id="inspMain">
           <div id="inspSidebar">

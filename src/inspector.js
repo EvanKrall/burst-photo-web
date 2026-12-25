@@ -196,6 +196,8 @@ export class InspectorUI {
       roiColor: $('inspRoiColor'),
       colorSettings: $('inspColorSettings'),
       colorPopover: $('inspColorPopover'),
+      viewSettingsBtn: $('inspViewSettingsBtn'),
+      viewSettingsPopover: $('inspViewSettingsPopover'),
       colHead: $('inspColHead'),
       frameList: $('inspFrameList'),
       imageWrap: $('inspImageWrap'),
@@ -1029,6 +1031,29 @@ export class InspectorUI {
       if (e.key === 'Escape' && el.colorPopover && !el.colorPopover.hidden) {
         setColorPopoverOpen(false);
         e.stopImmediatePropagation(); // don't also clear the subject (main key handler below)
+      }
+    }, { signal });
+    // transparency/overlay settings live in the gear popover (constant
+    // toolbar height across tabs — no image shift when switching modes);
+    // same toggle/outside-click/Escape pattern as the color popover above
+    const setViewSettingsOpen = (open) => {
+      if (!el.viewSettingsPopover) return;
+      el.viewSettingsPopover.hidden = !open;
+      el.viewSettingsBtn?.setAttribute('aria-expanded', String(open));
+    };
+    el.viewSettingsBtn?.addEventListener('click', () => {
+      setViewSettingsOpen(el.viewSettingsPopover?.hidden === true);
+    }, { signal });
+    document.addEventListener('pointerdown', (e) => {
+      if (el.viewSettingsPopover && !el.viewSettingsPopover.hidden
+        && !el.viewSettingsPopover.contains(e.target) && !el.viewSettingsBtn?.contains(e.target)) {
+        setViewSettingsOpen(false);
+      }
+    }, { signal });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && el.viewSettingsPopover && !el.viewSettingsPopover.hidden) {
+        setViewSettingsOpen(false);
+        e.stopImmediatePropagation();
       }
     }, { signal });
 

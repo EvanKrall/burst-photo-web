@@ -116,6 +116,8 @@ const mergedDownloadBtn = document.getElementById('mergedDownload');
 let croppedDownloadPending = false; // one-shot: download the DNG right after the menu's cropped merge
 const progressFill = document.getElementById('progressFill');
 const progressText = document.getElementById('progressText');
+const progressRemergeBtn = document.getElementById('progressRemerge'); // shown only after a failed merge (the inspector's action button is hidden with its pane)
+const progressBackBtn = document.getElementById('progressBack'); // back to the inspector/merged pane a failed merge was launched from
 
 // Programmatic "save to Downloads": click a temp anchor with the blob URL. The URL
 // is revoked a minute later — immediately would risk cancelling the download, and
@@ -268,11 +270,39 @@ function setProgress(fraction, text) {
   if (text) progressText.textContent = text;
 }
 
+/** True after a merge failed with the burst still loaded: the progress
+ *  pane (which replaces the inspector/merged pane — and its Merge/Re-process
+ *  button — while a merge runs) offers Re-merge so the user can retry with
+ *  tweaked settings instead of reloading the page. Cleared whenever a new
+ *  run starts (resetProgress / a fresh processBurst attempt) or the user
+ *  leaves the progress pane. */
+let mergeRetryAvailable = false;
+
+function syncProgressFailureButtons() {
+  if (!progressRemergeBtn) return;
+  const canRetry = mergeRetryAvailable && loadedFrames.length >= 2;
+  progressRemergeBtn.hidden = !canRetry;
+  progressRemergeBtn.disabled = decoding || processing || !canRetry;
+  if (progressBackBtn) {
+    const backTarget = inspector ? 'inspector' : lastDngBlob ? 'merged' : null;
+    progressBackBtn.hidden = !canRetry || !backTarget;
+    progressBackBtn.textContent = backTarget === 'merged' ? 'Back to merged result' : 'Back to inspector';
+    progressBackBtn.title = backTarget === 'merged' ? 'Back to the merged result' : 'Back to the inspector';
+    progressBackBtn.disabled = decoding || processing || !canRetry;
+  }
+}
+
+function setMergeRetryAvailable(available) {
+  mergeRetryAvailable = !!available && loadedFrames.length >= 2;
+  syncProgressFailureButtons();
+}
+
 /** Restart the monotonic run at `fraction` (new burst, re-inspection, or a
  *  fresh merge launched from the inspector/merged pane). */
 function resetProgress(fraction = 0) {
   progressHighWater = Math.min(1, Math.max(0, fraction));
   progressFill.style.width = `${Math.round(progressHighWater * 100)}%`;
+  setMergeRetryAvailable(false); // a new run supersedes a failed merge's retry offer
 }
 
 /** Failure: keep the bar where it died (never rewind to 0), just label it.
@@ -886,6 +916,7 @@ function scrollPanelToLog() {
 }
 
 function showPane(name) {
+  if (name !== 'progress') setMergeRetryAvailable(false); // the failure actions live on the progress pane only
   if (name !== 'runs') closeRunPreview();
   for (const key of Object.keys(panes)) panes[key].hidden = key !== name;
   // Streaming merges (constrained devices: no inspector, direct merge):
@@ -2893,6 +2924,7 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
   }
   const tAll = performance.now(); // wall time of the whole merge (for the final summary)
   processing = true;
+  setMergeRetryAvailable(false); // a fresh attempt supersedes a previous failure's Re-merge offer
   // let background calibration finish first: it allocates full-frame planes
   // on the inspector's own GPU device — running it concurrently with the
   // merge doubles the live GPU working set (fatal on iOS)
@@ -3017,6 +3049,12 @@ async function processBurst(frameIndices = null, { reuse = null, returnToInspect
     log(`ERROR: ${err.message}`);
     console.error(err);
     failProgress('failed');
+    // The merge replaced the inspector/merged pane (and its merge button)
+    // with the progress pane: offer Re-merge here so the failure can be
+    // retried — with settings tweaked in the panel — instead of soft-locking
+    // the page until a reload. (processBurst's finally re-syncs the button
+    // enabled once `processing` clears.)
+    setMergeRetryAvailable(true);
     croppedDownloadPending = false;
   } finally {
     processing = false;
@@ -3248,6 +3286,7 @@ function updateActionButton() {
   actionDownloadCropped.title = roi
     ? 'Merge just the subject area and download the cropped DNG (the inspection alignment is not reused)'
     : 'Drag a box on the image (or “Set subject from autofocus point”) to choose the crop region';
+  syncProgressFailureButtons(); // keep a failed merge's Re-merge offer enabled/disabled with the busy flags
 }
 
 actionBtn.addEventListener('click', () => {
@@ -3257,6 +3296,33 @@ actionBtn.addEventListener('click', () => {
   }
   processBurst(inspector ? inspector.includedFrames().map((f) => f.idx) : null,
     { reuse: inspectionReuse ? inspectionReuse() : null, returnToInspector: !!inspector });
+});
+
+// The progress pane's failure actions: a failed merge leaves the user on the
+// progress pane (the inspector/merged pane and its merge button are hidden),
+// so Re-merge retries from here with the CURRENT settings/selection — the
+// same selection + alignment reuse the inspector's button would use, but
+// always merging (never its Download state: after a cropped-merge failure,
+// say, this must re-merge rather than download the previous DNG). Back
+// returns to the pane the merge was launched from, to adjust the selection
+// (or download the previous result) before trying again.
+progressRemergeBtn?.addEventListener('click', () => {
+  if (decoding || processing) return;
+  const included = inspector ? inspector.includedFrames().map((f) => f.idx) : null;
+  if (included && included.length < 2) {
+    log('At least 2 frames must be selected to merge.');
+    return;
+  }
+  log(included
+    ? `Re-merging ${included.length} of ${loadedFrames.length} images with the current settings…`
+    : 'Re-merging with the current settings…');
+  resetProgress(stageProgress('alignMerge', 0)); // restart the bar at the merge slice (processBurst only resets from the inspector/merged pane, both hidden here)
+  showPane('progress');
+  processBurst(included, { reuse: inspectionReuse ? inspectionReuse() : null, returnToInspector: !!inspector });
+});
+progressBackBtn?.addEventListener('click', () => {
+  if (inspector) showPane('inspector');
+  else if (lastDngBlob) showPane('merged');
 });
 
 // ---- the action button's ▾ menu ----

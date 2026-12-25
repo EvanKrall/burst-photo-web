@@ -4640,6 +4640,41 @@ try {
     check('merge allocation failure goes to the failed progress state',
       allocFailInfo.progressVisible && allocFailInfo.progressText === 'failed',
       JSON.stringify(allocFailInfo));
+    // The inspector (and its action button) is hidden behind the failed
+    // progress pane: a Re-merge button there must offer the retry — with
+    // settings tweaked while failed — instead of soft-locking the page
+    // until a reload. The armed failure was one-shot, so the retry succeeds.
+    const retryInfo = await page.evaluate(() => {
+      const b = document.getElementById('progressRemerge');
+      const r = b.getBoundingClientRect();
+      return {
+        text: b.textContent, hidden: b.hidden, disabled: b.disabled,
+        visible: r.width > 0 && r.height > 0,
+      };
+    });
+    check('failed merge shows a visible enabled Re-merge button on the progress pane',
+      retryInfo.text === 'Re-merge' && !retryInfo.hidden && !retryInfo.disabled && retryInfo.visible,
+      JSON.stringify(retryInfo));
+    await page.evaluate(() => {
+      const sel = document.getElementById('noiseReduction');
+      sel.value = sel.value === '8' ? '4' : '8';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await page.click('#progressRemerge');
+    await page.waitForFunction(() => !document.getElementById('inspectorPane').hidden
+      && document.getElementById('actionBtn')?.dataset.action === 'download'
+      && document.getElementById('progressRemerge').hidden,
+    { timeout: 120000 });
+    const remergedInfo = await page.evaluate(() => ({
+      inspectorVisible: !document.getElementById('inspectorPane').hidden,
+      action: document.getElementById('actionBtn')?.dataset.action,
+      remergeHidden: document.getElementById('progressRemerge').hidden,
+      logged: document.getElementById('log').textContent.includes('Re-merging'),
+    }));
+    check('Re-merge from the failed progress pane re-merges with the current settings',
+      remergedInfo.inspectorVisible && remergedInfo.action === 'download'
+      && remergedInfo.remergeHidden && remergedInfo.logged,
+      JSON.stringify(remergedInfo));
   }
 
   check('no page errors during e2e run', pageErrors.length === 0,

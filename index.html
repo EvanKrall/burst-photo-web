@@ -165,6 +165,13 @@
     #progressBar { height: 8px; background: #222a33; border-radius: 4px; overflow: hidden; }
     #progressFill { height: 100%; width: 0%; background: #4a9eff; }
     #progressText { font-size: 0.8rem; color: #8a929c; margin-top: 0.35rem; }
+    /* failure actions on the progress pane (shown by src/main.js after a
+       failed merge replaces the inspector/merged pane — and its merge
+       button — with the progress bar) */
+    #progressRemerge { margin-top: 0.75rem; cursor: pointer; }
+    #progressRemerge:disabled { opacity: 0.4; cursor: default; }
+    #progressBack { margin-top: 0.75rem; margin-left: 0.5rem; cursor: pointer; }
+    #progressBack:disabled { opacity: 0.4; cursor: default; }
     #log {
       /* one step lighter than the panel box it now sits in, so its edge stays visible */
       background: #111418; border: 1px solid #22272e; border-radius: 8px;
@@ -816,6 +823,8 @@
           <div id="progressBar"><div id="progressFill"></div></div>
           <div id="progressText"></div>
         </div>
+        <button id="progressRemerge" class="primary" hidden title="Merge again with the current settings">Re-merge</button>
+        <button id="progressBack" hidden title="Back to the inspector">Back to inspector</button>
       </section>
 
       <!-- burst detection results for a dropped folder: one card per candidate

@@ -270,6 +270,18 @@ export async function buildFrequencyMaskState(gpu, refFrame, { width, height, pa
 // ---- SR (Wronski) trust -----------------------------------------------------
 
 export const SR_ROBUSTNESS = { t: 0.12, s_static: 12, s_motion: 2, m_th: 1.6 }; // m_th in sensor px
+
+// NR -> sr_robust threshold t (inverse mapping, unlike the other pipelines'
+// robustness scales): R = clamp(s·exp(−d²/σ²) − t, 0, 1), so SMALLER t = more
+// tolerant = more temporal averaging, matching the other algorithms' NR
+// direction (higher NR → more averaging). t(NR) = 0.12 · 2^(−(NR−13)/10):
+// NR 13 keeps the published-pipeline value 0.12; NR 0 → ~0.30 (stricter),
+// NR 23 → 0.06 (more tolerant). Note t must stay well below s_motion (2) or
+// motion-prior tiles are rejected outright.
+export function srRobustTFromNR(noiseReduction) {
+  const nr = Number.isFinite(noiseReduction) ? Math.max(0, Math.min(23, noiseReduction)) : 13;
+  return SR_ROBUSTNESS.t * 2 ** (-(nr - 13) / 10);
+}
 export const GAT_LUT_BINS = 128;
 
 export function blurRGBA(gpu, plane, direction) {
@@ -436,7 +448,7 @@ export async function buildSrKernelCovariance(gpu, refPadded, refGuide,
 // inspector keeps cached; the merge builds the same pieces plus Omega).
 // Returns owned planes {refL0, refGrad, hess, refMeans, refVars} plus scalars.
 export async function buildSrMaskRefState(gpu, refFrame,
-  { padX, padY, nTilesX, nTilesY, lkTile, tileSensor, downscale, guideBlock, mosaic, cfa }) {
+  { padX, padY, nTilesX, nTilesY, lkTile, tileSensor, downscale, guideBlock, mosaic, cfa, noiseReduction = 13 }) {
   const W = refFrame.width, H = refFrame.height;
   const white = refFrame.whiteLevel > 0 ? refFrame.whiteLevel : 65535;
   const blackMean = Math.max(0, refFrame.blackLevel.reduce((x, y) => x + y, 0) / refFrame.blackLevel.length);
@@ -453,6 +465,7 @@ export async function buildSrMaskRefState(gpu, refFrame,
   return {
     refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh,
     nTilesX, nTilesY, lkTile, tileSensor, downscale, mosaic, guideBlock, cfa, padX, padY, W, H,
+    t: srRobustTFromNR(noiseReduction),
   };
 }
 
@@ -483,7 +496,7 @@ export function computeSrTrust(gpu, st, compPadded, flow, { W, H, mosaic, cfa })
      { buffer: flow.buf }, { buffer: sMap.buf }, { buffer: rob.buf },
      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32'],
        [st.gw, st.gh, st.nTilesX, st.nTilesY, st.tileSensor, st.guideBlock, st.guideBlock,
-        st.alpha, st.beta, st.white, SR_ROBUSTNESS.t, st.padX, st.padY]) }],
+        st.alpha, st.beta, st.white, st.t ?? SR_ROBUSTNESS.t, st.padX, st.padY]) }],
     groups(st.gw, st.gh));
   compMeans.buf.destroy();
   sMap.buf.destroy();

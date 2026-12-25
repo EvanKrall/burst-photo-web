@@ -13,6 +13,7 @@ function throws(fn) {
 
 const { PRESETS, planForAlgorithm, validatePlan, makePlan } =
   await import('../src/burst/orchestrator.js');
+const { srRobustTFromNR } = await import('../src/burst/trust.js');
 
 // presets
 check('preset fast = pyramid + spatial + spatial-pairwise/mosaic',
@@ -124,6 +125,12 @@ check('valid: affineFirst applies to every pyramid-beginning aligner',
 check('reject: affineFirst redundant on affineSeed aligners',
   throws(() => makePlan({ align: 'pyramid+affineSeed', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true }))
   && throws(() => makePlan({ align: 'pyramid+affineSeedGPU', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true })));
+check('srRobustTFromNR: inverse mapping around the NR 13 anchor',
+  Math.abs(srRobustTFromNR(13) - 0.12) < 1e-12
+  && Math.abs(srRobustTFromNR(0) - 0.12 * 2 ** 1.3) < 1e-12
+  && Math.abs(srRobustTFromNR(23) - 0.12 * 2 ** -1) < 1e-12
+  && srRobustTFromNR(23) < srRobustTFromNR(13) && srRobustTFromNR(13) < srRobustTFromNR(0)
+  && srRobustTFromNR(undefined) === 0.12 && srRobustTFromNR(99) === srRobustTFromNR(23));
 check('valid: affineSeed integer aligner feeds every merge operator',
   makePlan({ align: 'pyramid+affineSeed', trust: 'spatial', merge: 'spatial-pairwise' }).merge === 'spatial-pairwise'
   && makePlan({ align: 'pyramid+affineSeed', trust: 'freqMismatch', merge: 'freq-wiener' }).merge === 'freq-wiener'

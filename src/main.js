@@ -2555,6 +2555,8 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     tileSize: Number(document.getElementById('tileSize').value),
     searchDistance: Number(document.getElementById('searchDistance').value),
     noiseReduction: overrides?.noiseReduction ?? Number(document.getElementById('noiseReduction').value),
+    // Wronski gather kernel width (UI select; only consumed by sr-gather).
+    kernelScale: overrides?.kernelScale ?? Number(document.getElementById('srKernelSize')?.value),
     dctPrior: document.getElementById('lkrPrior').checked,
     // block-windowed merge (region updates only): same-size buffers, compute
     // dispatched only inside the rect; pixels there are bit-identical to a
@@ -2779,7 +2781,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // pipelines actually received (and the slot order of per-frame diagnostics like
     // lkrDiagnostics/srDiagnostics). The inspector's slot mapping and the LKR/sr
     // views translate capture idx → merge slot with indexOf on this list.
-    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
+    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, kernelScale: options.kernelScale, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
   };
 }
 
@@ -3170,12 +3172,13 @@ function currentSettingsSnapshot() {
     algorithm: algo.algorithm,
     zoom: algo.zoom,
     noiseReduction: Number(document.getElementById('noiseReduction').value),
+    kernelScale: Number(document.getElementById('srKernelSize')?.value),
     tileSize: Number(document.getElementById('tileSize').value),
     searchDistance: Number(document.getElementById('searchDistance').value),
     dctPrior: document.getElementById('lkrPrior').checked,
     compression: linearCompression(),
     jxlQuality: linearCompression() === 'jxl' ? jxlQualitySetting() : null,
-    plan: (() => { const pl = planForCurrentSelectionOrNull(); return pl ? JSON.stringify([pl.align, pl.trust, pl.merge, pl.zoom]) : null; })(),
+    plan: (() => { const pl = planForCurrentSelectionOrNull(); return pl ? JSON.stringify([pl.align, pl.trust, pl.merge, pl.zoom, !!pl.affineFirst]) : null; })(),
     robustness: robustnessStamp(),
   };
 }
@@ -3188,12 +3191,13 @@ function mergedSettingsMismatch() {
   const cur = currentSettingsSnapshot();
   if (ctx.algorithm !== cur.algorithm || ctx.zoom !== cur.zoom || ctx.noiseReduction !== cur.noiseReduction) return true;
   if (ctx.tileSize !== undefined && ctx.tileSize !== cur.tileSize) return true;
+  if (ctx.kernelScale !== undefined && ctx.kernelScale !== cur.kernelScale) return true;
   if (ctx.searchDistance !== undefined && ctx.searchDistance !== cur.searchDistance) return true;
   if (ctx.algorithm === 'lkr' && ctx.dctPrior !== undefined && ctx.dctPrior !== cur.dctPrior) return true;
   if (ctx.linear && ctx.compression !== undefined
     && (ctx.compression !== cur.compression
       || (ctx.compression === 'jxl' && (ctx.jxlQuality ?? 1) !== (cur.jxlQuality ?? 1)))) return true; // linear-DNG compression or JPEG XL quality toggled since the merge (absent jxlQuality = the pre-preset ×1 default; Bayer output is always uncompressed)
-  if (ctx.plan && cur.plan && JSON.stringify([ctx.plan.align, ctx.plan.trust, ctx.plan.merge, ctx.plan.zoom]) !== cur.plan) return true;
+  if (ctx.plan && cur.plan && JSON.stringify([ctx.plan.align, ctx.plan.trust, ctx.plan.merge, ctx.plan.zoom, !!ctx.plan.affineFirst]) !== cur.plan) return true;
   if (ctx.robustness !== undefined && ctx.robustness !== cur.robustness) return true; // painted overrides changed since the merge
   return false;
 }
@@ -3319,7 +3323,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize'];
 
 function loadSettings() {
   let saved;
@@ -3369,7 +3373,9 @@ function saveSettings() {
   }
 }
 
-/** The LK-Reloaded DCT-prior checkbox only exists for LK-Reloaded merges. */
+/** The LK-Reloaded DCT-prior checkbox only exists for LK-Reloaded merges;
+ *  likewise the SR kernel-size select only exists for Wronski gather merges
+ *  (the sr preset, or a Custom plan whose merge is sr-gather). */
 function updateLkrPriorVisibility() {
   const sel = document.getElementById('mergeAlgorithm')?.value;
   const planControls = document.getElementById('planControls');
@@ -3379,6 +3385,11 @@ function updateLkrPriorVisibility() {
     : algorithmSetting().algorithm === 'lkr';
   const lkrPriorWrap = document.getElementById('lkrPriorWrap');
   if (lkrPriorWrap) lkrPriorWrap.hidden = !isLkr;
+  const isSrGather = sel === 'custom'
+    ? document.getElementById('planMerge')?.value === 'sr-gather'
+    : algorithmSetting().algorithm === 'sr';
+  const srKernelWrap = document.getElementById('srKernelWrap');
+  if (srKernelWrap) srKernelWrap.hidden = !isSrGather;
 }
 
 loadSettings();
@@ -3411,7 +3422,7 @@ function seedCustomSelectsFromPreset(value) {
 updateBurstMinFramesLabel(); // in case a saved slider value was restored
 updateLkrPriorVisibility(); // in case a saved LK-Reloaded algorithm was restored
 updateJxlQualityVisibility(); // in case a saved Lossy compression was restored
-for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom']) {
+for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'srKernelSize']) {
   document.getElementById(id)?.addEventListener('change', () => {
     // Custom (advanced)… inherits the Alignment/Trust/Merge/Zoom of the
     // preset it was just switched from — seed BEFORE the handlers below

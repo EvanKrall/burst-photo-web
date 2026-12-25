@@ -625,6 +625,18 @@
             <option selected>13</option><option>16</option><option>20</option><option>23</option>
           </select>
         </label>
+        <label id="srKernelWrap" hidden style="flex-direction:row; align-items:center;" title="Wronski super-resolution merge-kernel width (gather phase only): narrower kernels keep detail (near-neighbor demosaic at the smallest), wider kernels average more samples (more denoising, softer/paintbrushy textures). Independent of Noise reduction, which scales the SR robust weights instead. Values are kernel σ scale factors relative to the published widths (1×).">SR kernel size
+          <select id="srKernelSize">
+            <option value="0.4064" selected>Extra small</option>
+            <option value="0.5359">Small</option>
+            <option value="0.7071">Medium</option>
+            <option value="0.9330">Large</option>
+            <option value="1">Paper widths (1×)</option>
+            <option value="1.2311">XL</option>
+            <option value="1.6245">2XL</option>
+            <option value="2">Max (2×)</option>
+          </select>
+        </label>
         <label>Tile size
           <select id="tileSize">
             <option value="8">Extra small</option>

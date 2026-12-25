@@ -72,7 +72,7 @@ import { srGuideBlock, frameCfa } from './burst/setup.js';
 import { buildLKGradHess, intGridPlaneToFloatFlow, texelsToFloatFlow, refineFlowLK, blendFlowPlaneTowardSeed } from './burst/align.js';
 import {
   SR_ROBUSTNESS, GAT_LUT_BINS, calibrateGatGains, srGuidePlane, fitSrNoiseModel,
-  buildSrRefStats, buildSrKernelCovariance, computeSrTrust,
+  buildSrRefStats, buildSrKernelCovariance, computeSrTrust, srRobustTFromNR,
   uploadRobustnessPlanes, applyRobustnessBlendVec4,
 } from './burst/trust.js';
 
@@ -351,6 +351,10 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   const srTrustRef = {
     refMeans, refVars, alpha, beta, white, gw, gh, nTilesX, nTilesY,
     tileSensor, guideBlock, padX, padY,
+    // NR now drives the robust threshold (inverse-tolerable direction, see
+    // srRobustTFromNR); kernel widths come from options.kernelScale (UI
+    // SR-kernel-size select), not NR.
+    t: srRobustTFromNR(options.noiseReduction),
   };
 
   // LK inputs: reference gradients + per-tile Hessian (constant across frames)

@@ -26,7 +26,7 @@ import { ROBUSTNESS as SR_ROBUSTNESS, buildSrReferenceDiagnostics, srMergeDispat
 import { buildLKGradHess, intGridPlaneToFloatFlow, refineFlowLK, computeRoundedRefinedGrids, computeAffineSeededPyramidGrids } from './burst/align.js';
 import {
   buildSpatialRefState, computeSpatialWeight, buildFrequencyMaskState,
-  computeFrequencyMismatch, frequencyMismatchWeight, buildSrMaskRefState, computeSrTrust,
+  computeFrequencyMismatch, frequencyMismatchWeight, buildSrMaskRefState, computeSrTrust, srRobustTFromNR,
 } from './burst/trust.js';
 import {
   alignmentStats, alignmentRoughness, alignmentVariationInRoi, alignmentVariationInMask, diffScoreInMask, normalizeRoi,
@@ -2434,7 +2434,7 @@ export class InspectionSession {
       throw new Error('mask view needs the alignment setup (session created by performInspection)');
     }
     const built = algorithm === 'hq' ? await this._maskFrequency(idx)
-      : algorithm === 'sr' ? await this._maskSuperres(idx)
+      : algorithm === 'sr' ? await this._maskSuperres(idx, noiseReduction)
         : await this._maskSpatial(idx, noiseReduction);
     this.maskCache.set(key, built);
     while (this.maskCache.size > 6) this.maskCache.delete(this.maskCache.keys().next().value);
@@ -2519,9 +2519,14 @@ export class InspectionSession {
 
   // ---- super-resolution: guide → noise fit → LK flow → motion prior → R̂ → erosion ----
 
-  /** Reference-side SR state: guide, noise fit (σ² = α·μ + β), stats, LK gradients/Hessian. */
-  async _superresRefState() {
-    if (this._srRef) return this._srRef;
+  /** Reference-side SR state: guide, noise fit (σ² = α·μ + β), stats, LK gradients/Hessian.
+   *  `t` (robust threshold) follows NR (srRobustTFromNR) — a scalar on the
+   *  cached state, updated in place when NR changes (planes unaffected). */
+  async _superresRefState(noiseReduction = 13) {
+    if (this._srRef) {
+      this._srRef.t = srRobustTFromNR(noiseReduction);
+      return this._srRef;
+    }
     const a = this.alignmentSetup;
     const ref = this.framesIn[this.refIdx];
     const W = this.width, H = this.height;
@@ -2545,13 +2550,14 @@ export class InspectionSession {
 
     this._srRef = await buildSrMaskRefState(this.gpu, ref, {
       padX: this.padX, padY: this.padY, nTilesX, nTilesY, lkTile, tileSensor, downscale, guideBlock, mosaic, cfa,
+      noiseReduction,
     });
     this._srRef.tile = tile; // retained-shape field used by diag helpers
     return this._srRef;
   }
 
-  async _maskSuperres(idx) {
-    const st = await this._superresRefState();
+  async _maskSuperres(idx, noiseReduction = 13) {
+    const st = await this._superresRefState(noiseReduction);
     const comp = this.framesIn[idx];
     const blackMean = Math.max(0, comp.blackLevel.reduce((x, y) => x + y, 0) / comp.blackLevel.length);
     const compPadded = await prepareFrame(this.gpu, comp, this.padX, this.padY);

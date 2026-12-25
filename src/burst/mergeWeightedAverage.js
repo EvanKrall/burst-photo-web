@@ -94,6 +94,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
     srRef = await buildSrMaskRefState(gpu, frames[0], {
       padX, padY, nTilesX, nTilesY, lkTile, tileSensor,
       downscale: downscaleFactorArray[0], guideBlock, mosaic, cfa,
+      noiseReduction: options.noiseReduction,
     });
     lkRef = srRef; // carries refL0/refGrad/hess
   } else if (floatAlign) {

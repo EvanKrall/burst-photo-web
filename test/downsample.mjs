@@ -166,11 +166,10 @@ check('downsampleRGBA: upsampling is nearest-neighbor',
 
   // Discontinuous grid (motion tear): left nodes shift 0, right nodes
   // −12 sensor px, so the interpolated mapping folds inside the transition
-  // strip. High-gradient output pixels supersample sub-positions at their
-  // own shifts and average — both sides of the source step contribute
-  // (intermediate values in the fold strip) instead of a center sample
-  // flipping/duplicating the edge into a hard bright/dark seam. A smooth
-  // grid keeps the single-sample path (no intermediates).
+  // strip. The center area-box sample spans both sides of the source step
+  // there (intermediate values in the fold strip) — one mapped position per
+  // output pixel, like the SR gather (no intra-pixel supersampling). A
+  // smooth grid likewise produces no intermediates.
   {
     const DW = 48, DH = 16;
     const dsrc = new Uint8ClampedArray(DW * DH * 4);

@@ -712,6 +712,8 @@ export class InspectionSession {
     for (const b of this._displayGridBuffers.values()) b.destroy();
     this.zeroGrid?.destroy();
     this._spatialRef?.refBlurred.buf.destroy();
+    this._warpSrcCache?.buf.destroy();
+    this._warpSrcCache = null;
     if (this._freqRef) {
       this._freqRef.refRGBA.buf.destroy();
       this._freqRef.rms.buf.destroy();
@@ -2751,6 +2753,40 @@ export class InspectionSession {
    * (fit sizes only; zoom crops are per-position). Null → caller falls
    * back to the mosaic-warp path.
    */
+  /**
+   * GPU twin of viz.js warpRgbaWindow (kernel warp_rgba_window mirrors its
+   * semantics exactly: area-box when minifying, nearest when magnifying,
+   * one mapped position per output pixel like the SR gather). The developed source is uploaded once
+   * per distinct rgba buffer (single-entry cache); the grid is uploaded per
+   * call. Returns null (caller falls back to the CPU warp) when the source
+   * bytes can't be viewed as u32 words.
+   */
+  async _subpixelWarpedBitmapGPU(dev, grid, outW, outH, x0, y0, x1, y1) {
+    if (!dev?.rgba || !grid) return null;
+    if (dev.rgba.byteOffset % 4 !== 0 || dev.rgba.byteLength % 4 !== 0) return null;
+    let cache = this._warpSrcCache;
+    if (!cache || cache.rgba !== dev.rgba) {
+      cache?.buf.destroy();
+      const words = new Uint32Array(dev.rgba.buffer, dev.rgba.byteOffset, dev.rgba.byteLength / 4);
+      cache = this._warpSrcCache = { rgba: dev.rgba, buf: this.gpu.storageFromData('warp-rgba-src', words) };
+    }
+    const geom = this._meshGeom();
+    const gridBuf = this.gpu.storageFromData('warp-grid', grid instanceof Float32Array ? grid : Float32Array.from(grid));
+    const outBuf = this.gpu.zeros('warp-rgba-out', outW * outH * 4);
+    try {
+      this.gpu.dispatch('warp_rgba_window',
+        [{ buffer: cache.buf }, { buffer: gridBuf }, { buffer: outBuf },
+         { buffer: packUniforms(Array(14).fill('i32'),
+           [dev.width, dev.height, geom.gridW, geom.gridH, geom.tileSize, geom.downscale, geom.padX | 0, geom.padY | 0, outW, outH, x0, y0, x1, y1]) }],
+        [Math.ceil(outW / 8), Math.ceil(outH / 8), 1]);
+      const bytes = await this.gpu.readBack(outBuf, outW * outH * 4);
+      return { rgba: new Uint8ClampedArray(bytes), width: outW, height: outH };
+    } finally {
+      gridBuf.destroy();
+      outBuf.destroy();
+    }
+  }
+
   async _subpixelWarpedBitmap(idx, outW, outH, crop) {
     const f = this.frame(idx);
     if (!f) return null;
@@ -2773,7 +2809,13 @@ export class InspectionSession {
       x1 = Math.max(x0 + 1, Math.round((crop.x + crop.w) * dev.width));
       y1 = Math.max(y0 + 1, Math.round((crop.y + crop.h) * dev.height));
     }
-    const bitmap = warpRgbaWindow(dev.rgba, dev.width, dev.height, grid, this._meshGeom(), outW, outH, x0, y0, x1, y1);
+    let bitmap = null;
+    try {
+      bitmap = await this._subpixelWarpedBitmapGPU(dev, grid, outW, outH, x0, y0, x1, y1);
+    } catch (err) {
+      console.warn('GPU subpixel warp failed; using CPU warp', err);
+    }
+    bitmap ??= warpRgbaWindow(dev.rgba, dev.width, dev.height, grid, this._meshGeom(), outW, outH, x0, y0, x1, y1);
     const entry = { bitmap, dx: 0, dy: 0 };
     if (!crop) this._rgbCache.set(key, entry);
     return entry;
@@ -2787,8 +2829,8 @@ export class InspectionSession {
         // warp_bayer/warp_xtrans-warped CFA plane, so show exactly that
         // (developed below via photoSource); gather operators (SR, LK-
         // Reloaded) consume per-output-pixel projected samples of the raw
-        // frames, shown by the subpixel warp (supersampled where the flow
-        // gradient folds/tears, so contributing regions blend).
+        // frames, shown by the subpixel warp (one mapped position per
+        // output pixel, like the gather itself).
         const mergeOp = this.displayPlan?.merge;
         const gatherMerge = mergeOp === 'sr-gather' || mergeOp === 'lkr-hqs';
         if (gatherMerge) {

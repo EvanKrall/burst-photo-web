@@ -1196,6 +1196,109 @@ fn align_field_rgba8(@builtin(global_invocation_id) gid3: vec3<u32>) {
     af8_out[oy * af8_p.out_w + ox] = r | (g << 8u) | (b << 16u) | (255u << 24u);
 }
 
+// ========================================================= warp_rgba_window
+// GPU twin of viz.js warpRgbaWindow (the inspector's subpixel Warped view):
+// warp a developed RGBA8 image by a float alignment grid, rendered directly
+// at output resolution. Per output pixel: bilinear grid shift at the pixel
+// center (one mapped position, like the SR gather — no intra-pixel
+// supersampling at folds/tears), then area-box sampling when minifying
+// (footprint ≥ 1 source px) or nearest sampling when magnifying. Source
+// RGBA8 is packed RGBA in u32 words. Params: src dims, grid dims, tile_size,
+// downscale, pad_x/y (sensor px), out dims, source window
+// [win_x0..win_x1] × [win_y0..win_y1].
+struct WrParams {
+    src_w: i32, src_h: i32, grid_w: i32, grid_h: i32,
+    tile_size: i32, downscale: i32, pad_x: i32, pad_y: i32,
+    out_w: i32, out_h: i32, win_x0: i32, win_y0: i32, win_x1: i32, win_y1: i32,
+};
+@group(0) @binding(0) var<storage, read>       wr_src:  array<u32>;
+@group(0) @binding(1) var<storage, read>       wr_grid: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> wr_out:  array<u32>;
+@group(0) @binding(3) var<uniform>             wr_p:    WrParams;
+
+// Bilinear grid shift (sensor px) at pixel-center coords
+// (cx, cy) = (index coord − 0.5), mirroring viz.js shiftAt.
+fn wr_shift(cx: f32, cy: f32) -> vec2<f32> {
+    if (wr_p.grid_w <= 0 || wr_p.grid_h <= 0) { return vec2<f32>(0.0); }
+    let half = f32(wr_p.tile_size) * 0.5;
+    let gx = clamp(((cx + f32(wr_p.pad_x)) / f32(wr_p.downscale)) / half - 1.0, 0.0, f32(wr_p.grid_w - 1));
+    let gy = clamp(((cy + f32(wr_p.pad_y)) / f32(wr_p.downscale)) / half - 1.0, 0.0, f32(wr_p.grid_h - 1));
+    let ix = i32(floor(gx));
+    let iy = i32(floor(gy));
+    let jx = min(wr_p.grid_w - 1, ix + 1);
+    let jy = min(wr_p.grid_h - 1, iy + 1);
+    let fx = gx - f32(ix);
+    let fy = gy - f32(iy);
+    let a = wr_grid[iy * wr_p.grid_w + ix];
+    let b = wr_grid[iy * wr_p.grid_w + jx];
+    let c = wr_grid[jy * wr_p.grid_w + ix];
+    let d = wr_grid[jy * wr_p.grid_w + jx];
+    return mix(mix(a, b, fx), mix(c, d, fx), fy) * f32(wr_p.downscale);
+}
+
+// Area-box (footprint ≥ 1) or nearest (footprint < 1) sample of the source
+// at index-coord center (qx, qy) with footprint (sfx, sfy) source px.
+// Returns (r, g, b, valid) with rgb in 0..255 float space.
+fn wr_sample(qx: f32, qy: f32, sfx: f32, sfy: f32) -> vec4<f32> {
+    var xStart = 0; var xEnd = -1; var xLo = 0.0; var xHi = 0.0;
+    if (sfx < 1.0) {
+        xStart = clamp(i32(floor(qx)), 0, wr_p.src_w - 1);
+        xEnd = xStart;
+    } else {
+        xLo = max(0.0, qx - sfx * 0.5);
+        xHi = min(f32(wr_p.src_w), qx + sfx * 0.5);
+        xStart = max(0, i32(floor(xLo)));
+        xEnd = min(wr_p.src_w - 1, i32(ceil(xHi)) - 1);
+    }
+    var yStart = 0; var yEnd = -1; var yLo = 0.0; var yHi = 0.0;
+    if (sfy < 1.0) {
+        yStart = clamp(i32(floor(qy)), 0, wr_p.src_h - 1);
+        yEnd = yStart;
+    } else {
+        yLo = max(0.0, qy - sfy * 0.5);
+        yHi = min(f32(wr_p.src_h), qy + sfy * 0.5);
+        yStart = max(0, i32(floor(yLo)));
+        yEnd = min(wr_p.src_h - 1, i32(ceil(yHi)) - 1);
+    }
+    var rgb = vec3<f32>(0.0);
+    var tot = 0.0;
+    for (var y = yStart; y <= yEnd; y++) {
+        let wy = select(1.0, max(0.0, min(yHi, f32(y + 1)) - max(yLo, f32(y))), sfy >= 1.0);
+        if (wy == 0.0) { continue; }
+        for (var x = xStart; x <= xEnd; x++) {
+            let wx = select(1.0, max(0.0, min(xHi, f32(x + 1)) - max(xLo, f32(x))), sfx >= 1.0);
+            let wgt = wy * wx;
+            if (wgt == 0.0) { continue; }
+            let px = wr_src[y * wr_p.src_w + x];
+            rgb += wgt * vec3<f32>(f32(px & 255u), f32((px >> 8u) & 255u), f32((px >> 16u) & 255u));
+            tot += wgt;
+        }
+    }
+    if (tot > 0.0) { return vec4<f32>(rgb / tot, 1.0); }
+    return vec4<f32>(0.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn warp_rgba_window(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    if (i32(gid3.x) >= wr_p.out_w || i32(gid3.y) >= wr_p.out_h) { return; }  // exact-dispatch guard
+    let ox = i32(gid3.x);
+    let oy = i32(gid3.y);
+    let fw = f32(wr_p.win_x1 - wr_p.win_x0) / f32(wr_p.out_w);
+    let fh = f32(wr_p.win_y1 - wr_p.win_y0) / f32(wr_p.out_h);
+    let cxIdx = f32(wr_p.win_x0) + (f32(ox) + 0.5) * fw;
+    let cyIdx = f32(wr_p.win_y0) + (f32(oy) + 0.5) * fh;
+    let sh = wr_shift(cxIdx - 0.5, cyIdx - 0.5);
+    var samp = wr_sample(cxIdx + sh.x, cyIdx + sh.y, fw, fh);
+    var packed = 255u << 24;
+    if (samp.w > 0.5) {
+        let r = u32(clamp(samp.x + 0.5, 0.0, 255.0));
+        let g = u32(clamp(samp.y + 0.5, 0.0, 255.0));
+        let b = u32(clamp(samp.z + 0.5, 0.0, 255.0));
+        packed |= r | (g << 8u) | (b << 16u);
+    }
+    wr_out[oy * wr_p.out_w + ox] = packed;
+}
+
 // ========================================================= color_difference
 // Port of merge/spatial.metal:color_difference (verbatim).
 // Params: w (plane width), out_h, mosaic

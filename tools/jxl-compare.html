@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>JPEG XL compression compare — Burst Photo Web</title>
+  <!--
+    Standalone compression-comparison viewer (NOT part of the committed app).
+    Loads one reference linear DNG (uncompressed or lossless) + one or more
+    lossy JPEG XL DNGs of the SAME merge output, and shows them in the
+    alignment inspector's viewer UI (same layout/CSS/zoom behavior): tabs
+    Reference / Original / Difference, frame list with thumbnails + mean
+    difference score, scroll-panned zoomable canvas with crop-at-pane
+    rendering, blue/red signed difference with a gain slider.
+
+    Serve the repo root (npm start) and open /tools/jxl-compare.html.
+  -->
+  <style>
+    :root { color-scheme: dark; }
+    [hidden] { display: none !important; }
+    html, body { height: 100%; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #111418; color: #d8dde4; margin: 0;
+      height: 100dvh; box-sizing: border-box; overflow: hidden; overscroll-behavior: none;
+      padding: 1.5rem 2rem;
+    }
+    select, button {
+      background: #222a33; color: #d8dde4; border: 1px solid #3a4149;
+      border-radius: 8px; padding: 0.4rem 0.8rem; font-size: 0.9rem;
+    }
+    .hint { color: #8a929c; font-size: 0.85rem; }
+
+    #cmpPane {
+      display: flex; flex-direction: column; height: 100%; min-height: 0; box-sizing: border-box;
+      background: #0c0e11; border: 1px solid #22272e; border-radius: 12px; overflow: hidden;
+    }
+    /* ---- load bar (collapses to the toolbar's Change button once filled) ---- */
+    #cmpLoadBar {
+      display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;
+      padding: 0.6rem 0.75rem; background: #181d24; border-bottom: 1px solid #22272e;
+    }
+    .cmp-drop {
+      flex: 1; min-width: 220px; border: 2px dashed #3a4149; border-radius: 10px;
+      padding: 0.55rem 0.8rem; font-size: 0.78rem; color: #8a929c; cursor: pointer;
+      transition: border-color .2s, background .2s;
+    }
+    .cmp-drop strong { color: #4a9eff; }
+    .cmp-drop.filled { border-style: solid; color: #aab4bf; }
+    .cmp-drop.drag { border-color: #4a9eff; background: #16202b; }
+    .cmp-drop .cmp-drop-file { display: block; color: #d8dde4; font-size: 0.72rem; margin-top: 2px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #cmpLoadBar .hint { flex-basis: 100%; margin: 0; }
+
+    /* ---- toolbar (mode tabs + difference controls) — same shapes as #inspToolbar ---- */
+    #cmpToolbar {
+      display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; position: relative;
+      padding: 0.5rem 0.75rem; background: #181d24; border-bottom: 1px solid #22272e;
+    }
+    .seg { display: inline-flex; border: 1px solid #3a4149; border-radius: 8px; overflow: hidden; }
+    .seg button { background: transparent; border: none; border-right: 1px solid #3a4149; border-radius: 0;
+      padding: 0.3rem 0.8rem; font-size: 0.8rem; cursor: pointer; color: #aab4bf; }
+    .seg button:last-child { border-right: none; }
+    .seg button.active { background: #1c4e80; color: #fff; font-weight: 600; }
+    .seg button:disabled { opacity: 0.4; cursor: default; }
+    .insp-ctl { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: #8a929c; }
+    .insp-ctl input[type="range"] { width: 110px; accent-color: #4a9eff; }
+    #cmpGainLabel { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+    #cmpToolbarSpacer { flex: 1; }
+    #cmpChange { font-size: 0.75rem; padding: 0.3rem 0.7rem; cursor: pointer; }
+
+    /* ---- main: sidebar (frame list) + image viewer — same shapes as #inspMain ---- */
+    #cmpMain { flex: 1; display: flex; min-height: 0; position: relative; }
+    #cmpSidebar {
+      flex: 0 0 252px; display: flex; flex-direction: column; min-height: 0;
+      /* min-width 0: the nowrap reference banner must not push the sidebar wider
+         (flex items' automatic minimum size) — it ellipsizes instead */
+      min-width: 0;
+      background: #111418; border-right: 1px solid #22272e;
+    }
+    #cmpRefBanner {
+      flex: none; padding: 0.45rem 0.6rem; border-bottom: 1px solid #22272e;
+      font-size: 0.68rem; color: #8a929c; line-height: 1.4;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    #cmpRefBanner .insp-refbadge { margin-right: 4px; }
+    #cmpFrameList { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0.25rem 0.4rem 0.5rem; }
+    .insp-row {
+      display: flex; align-items: center; gap: 6px; padding: 4px;
+      border-radius: 6px; cursor: pointer; margin-bottom: 2px;
+    }
+    .insp-row.selected { background: rgba(74, 158, 255, 0.22); }
+    .insp-thumb {
+      flex: none; width: 44px; height: 30px; border-radius: 3px;
+      background: #181d24; border: 0.5px solid #22272e; object-fit: contain;
+      image-rendering: pixelated;
+    }
+    .insp-meta { flex: 1; min-width: 0; line-height: 1.25; }
+    .insp-name { font-size: 0.72rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .insp-file { font-size: 0.62rem; color: #8a929c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .insp-score {
+      flex: none; width: 44px; text-align: right; font-size: 0.7rem;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace; opacity: 0.85;
+    }
+    .insp-score.none { opacity: 0.3; }
+    /* the frame list keeps the inspector's score column header */
+    #cmpColHead {
+      display: flex; align-items: center; gap: 6px;
+      padding: 0.3rem calc(0.4rem + 4px) 0.3rem;
+      font-size: 0.62rem; color: #5a626b;
+    }
+    #cmpColHead .h-sp { flex: none; }
+    #cmpColHead .h-thumb { width: 44px; }
+    #cmpColHead .h-fill { flex: 1; }
+    #cmpColHead .h-score { width: 44px; text-align: right; }
+
+    #cmpImageWrap { flex: 1; position: relative; overflow: auto; background: #000; display: flex; }
+    #cmpCanvasHolder { position: relative; margin: auto; flex-shrink: 0; }
+    #cmpCanvas { position: absolute; left: 0; top: 0; display: block; }
+    #cmpCanvasHolder.pixelated #cmpCanvas { image-rendering: pixelated; }
+    #cmpSpinner {
+      position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      color: #8a929c; font-size: 0.8rem; background: rgba(0,0,0,0.6); padding: 4px 10px;
+      border-radius: 6px; pointer-events: none; z-index: 5;
+    }
+    #cmpZoomBadge {
+      position: absolute; right: 10px; bottom: 10px; font-size: 0.68rem; color: #fff;
+      background: rgba(0, 0, 0, 0.55); border-radius: 4px; padding: 3px 6px; pointer-events: none; z-index: 5;
+    }
+    #cmpImageWrap.grabbable #cmpCanvasHolder { cursor: grab; }
+    #cmpImageWrap.panning #cmpCanvasHolder { cursor: grabbing; }
+
+    /* ---- info bar — same shape as #inspMergeBar ---- */
+    #cmpInfoBar {
+      display: flex; align-items: center; gap: 1rem; padding: 0.45rem 0.75rem;
+      border-top: 1px solid #22272e; background: #181d24;
+    }
+    #cmpInfoText { font-size: 0.75rem; color: #8a929c; flex: 1; min-width: 0;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #cmpInfoText.error { color: #ff6b6b; }
+    #cmpLegend { font-size: 0.7rem; flex: none; white-space: nowrap; }
+    #cmpLegend .sw-red { color: #ff5a4e; font-weight: 600; }
+    #cmpLegend .sw-blue { color: #6ba6ff; font-weight: 600; }
+
+    /* phones: sidebar below the image, like the inspector's */
+    @media (max-width: 560px) {
+      #cmpMain { flex-direction: column; }
+      #cmpImageWrap { order: -1; }
+      #cmpSidebar { flex: none; max-height: 40%; border-right: none; border-top: 1px solid #22272e; }
+      body { padding: 1rem; }
+    }
+  </style>
+</head>
+<body>
+  <section id="cmpPane">
+    <div id="cmpLoadBar">
+      <div class="cmp-drop" id="cmpDropRef">Drop or click — <strong>reference</strong> linear DNG (uncompressed or lossless)
+        <span class="cmp-drop-file" id="cmpRefFile">not loaded</span>
+        <input type="file" id="cmpRefInput" accept=".dng" hidden>
+      </div>
+      <div class="cmp-drop" id="cmpDropLossy">Drop or click — <strong>lossy</strong> JPEG XL DNGs (one or more, same merge output)
+        <span class="cmp-drop-file" id="cmpLossyFile">not loaded</span>
+        <input type="file" id="cmpLossyInput" accept=".dng" multiple hidden>
+      </div>
+      <p class="hint">Reference tab shows the uncompressed/lossless DNG · Original shows the selected lossy frame ·
+        Difference shows signed luma (lossy − reference) with the gain slider. Zoom: wheel / pinch about the cursor,
+        double-click resets, drag pans, ↑/↓ switch frames, ←/→ switch tabs.</p>
+    </div>
+    <div id="cmpToolbar">
+      <div class="seg" id="cmpModes">
+        <button data-mode="reference" class="active">Reference</button>
+        <button data-mode="original">Original</button>
+        <button data-mode="difference">Difference</button>
+      </div>
+      <span class="insp-ctl" id="cmpDiffControls" hidden>
+        <span id="cmpGainLabel">gain ×2.0</span>
+        <input type="range" id="cmpGain" min="0.5" max="20" step="0.5" value="2" title="Amplification of the signed difference: a luma difference of (mean |Δ| ÷ gain) saturates red/blue; 1 = the frame's typical difference is full-scale. Zoom in to see the actual per-pixel compression error — at fit zoom the box-averaging washes most of it out.">
+      </span>
+      <span id="cmpToolbarSpacer"></span>
+      <button id="cmpChange" hidden>Change files…</button>
+    </div>
+    <div id="cmpMain">
+      <div id="cmpSidebar">
+        <div id="cmpRefBanner" hidden></div>
+        <div id="cmpColHead" hidden>
+          <span class="h-sp h-thumb"></span>
+          <span style="flex:1">lossy frames</span>
+          <span class="h-score" title="Mean absolute luma difference vs the reference, over the whole frame (developed sRGB; lower = closer)">mean Δ</span>
+        </div>
+        <div id="cmpFrameList"></div>
+      </div>
+      <div id="cmpImageWrap">
+        <div id="cmpCanvasHolder"><canvas id="cmpCanvas"></canvas></div>
+        <div id="cmpSpinner" hidden>rendering…</div>
+        <div id="cmpZoomBadge" hidden></div>
+      </div>
+    </div>
+    <div id="cmpInfoBar">
+      <span id="cmpInfoText">Load a reference and at least one lossy DNG to compare.</span>
+      <span id="cmpLegend" hidden><span class="sw-red">lossy brighter</span> · neutral · <span class="sw-blue">reference brighter</span></span>
+    </div>
+  </section>
+
+  <script type="module">
+    // same fallback chain as raw.js (vendor copy first, then the npm install)
+    const { FlashRaw } = await (async () => {
+      for (const url of ['../vendor/flashraw/dist/browser.js', '/node_modules/flashraw/dist/browser.js']) {
+        try { return await import(/* @vite-ignore */ url); }
+        catch (err) { console.warn(`[jxl-compare] no flashraw at ${url}: ${err.message}`); }
+      }
+      throw new Error('flashraw not found — run `npm install` in burst-photo-web/');
+    })();
+
+    const $ = (id) => document.getElementById(id);
+    const els = {
+      loadBar: $('cmpLoadBar'), dropRef: $('cmpDropRef'), dropLossy: $('cmpDropLossy'),
+      refInput: $('cmpRefInput'), lossyInput: $('cmpLossyInput'),
+      refFile: $('cmpRefFile'), lossyFile: $('cmpLossyFile'),
+      modes: $('cmpModes'), diffControls: $('cmpDiffControls'),
+      gain: $('cmpGain'), gainLabel: $('cmpGainLabel'), change: $('cmpChange'),
+      refBanner: $('cmpRefBanner'), colHead: $('cmpColHead'), list: $('cmpFrameList'),
+      wrap: $('cmpImageWrap'), holder: $('cmpCanvasHolder'), canvas: $('cmpCanvas'),
+      spinner: $('cmpSpinner'), badge: $('cmpZoomBadge'),
+      info: $('cmpInfoText'), legend: $('cmpLegend'),
+    };
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const mb = (b) => `${(b / 1e6).toFixed(1)} MB`;
+
+    const state = {
+      ref: null,            // { name, size, file, dev, devPromise }  dev = { rgba, width, height }
+      frames: [],           // [{ name, size, file, thumbUrl, dev, devPromise, score, row }]
+      selected: 0,
+      mode: 'reference',    // 'reference' | 'original' | 'difference'
+      zoom: 1,              // 1 = fit
+      gain: 2,
+      fitScale: 1,
+      _dims: null,          // { w, h } image dims (all files must be the same merge output)
+    };
+
+    // ---------------- loading ----------------
+
+    function wireDrop(zone, input, handler) {
+      zone.addEventListener('click', () => input.click());
+      zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('drag'); });
+      zone.addEventListener('dragleave', () => zone.classList.remove('drag'));
+      zone.addEventListener('drop', (e) => {
+        e.preventDefault(); zone.classList.remove('drag');
+        if (e.dataTransfer?.files?.length) handler([...e.dataTransfer.files]);
+      });
+      input.addEventListener('change', () => handler([...input.files]));
+    }
+    wireDrop(els.dropRef, els.refInput, (files) => files.length && load(files[0], null).catch(showError));
+    wireDrop(els.dropLossy, els.lossyInput, (files) => files.length && load(null, files).catch(showError));
+    els.change.addEventListener('click', () => reset().catch(showError)); // start over
+
+    function showError(err) {
+      console.error(err);
+      els.info.textContent = `error: ${err.message ?? err}`;
+      els.info.classList.add('error');
+      els.spinner.hidden = true;
+    }
+
+    async function load(refFile, lossyFiles) {
+      if (refFile) {
+        // new reference: scores (computed against the old one) are stale — reset them
+        state.ref = { name: refFile.name, size: refFile.size, file: refFile, dev: null, devPromise: null };
+        for (const fr of state.frames) { fr.score = null; if (fr.row) { fr.row.score.textContent = '–'; fr.row.score.classList.add('none'); } }
+      }
+      if (lossyFiles?.length) {
+        state.frames = lossyFiles.map((file) => ({
+          name: file.name, size: file.size, file, thumbUrl: null, dev: null, devPromise: null, score: null, row: null,
+        }));
+        state.selected = clamp(state.selected, 0, state.frames.length - 1);
+      }
+      if (!state.ref || !state.frames.length) return;
+      els.info.classList.remove('error');
+      els.change.hidden = false;
+      buildList();
+      scheduleRender();
+      scoreFrames(); // background: thumbnails + mean-Δ scores (one develop each)
+    }
+
+    async function reset() {
+      state.ref = null;
+      state.frames = [];
+      state.selected = 0;
+      state.zoom = 1;
+      state._dims = null;
+      els.change.hidden = true;
+      els.refBanner.hidden = true;
+      els.colHead.hidden = true;
+      els.list.textContent = '';
+      els.refFile.textContent = 'not loaded';
+      els.lossyFile.textContent = 'not loaded';
+      els.dropRef.classList.remove('filled');
+      els.dropLossy.classList.remove('filled');
+      els.badge.hidden = true;
+      els.info.textContent = 'Load a reference and at least one lossy DNG to compare.';
+      paint(blank(Math.max(64, els.wrap.clientWidth), Math.max(64, els.wrap.clientHeight)), null);
+    }
+
+    function buildList() {
+      const f = state.ref ? ` · ${mb(state.ref.size)}` : '';
+      els.refBanner.textContent = '';
+      const b = document.createElement('span');
+      b.className = 'insp-refbadge'; b.textContent = 'REF';
+      els.refBanner.append(b, document.createTextNode(`reference · ${state.ref?.name ?? 'not loaded'}${f}`));
+      els.refBanner.hidden = false;
+      els.colHead.hidden = false;
+      els.refFile.textContent = state.ref ? state.ref.name : 'not loaded';
+      els.lossyFile.textContent = state.frames.length
+        ? `${state.frames.length} file(s): ${state.frames.map((x) => x.name).join(', ')}`
+        : 'not loaded';
+      els.dropRef.classList.toggle('filled', !!state.ref);
+      els.dropLossy.classList.toggle('filled', state.frames.length > 0);
+      els.list.textContent = '';
+      state.frames.forEach((fr, i) => {
+        const row = document.createElement('div');
+        row.className = 'insp-row' + (i === state.selected ? ' selected' : '');
+        const img = document.createElement('img');
+        img.className = 'insp-thumb';
+        if (fr.thumbUrl) img.src = fr.thumbUrl;
+        const meta = document.createElement('div');
+        meta.className = 'insp-meta';
+        const name = document.createElement('div');
+        name.className = 'insp-name';
+        name.textContent = `lossy #${i + 1}`;
+        const file = document.createElement('div');
+        file.className = 'insp-file';
+        file.textContent = `${fr.name} · ${mb(fr.size)}`;
+        meta.append(name, file);
+        const score = document.createElement('div');
+        score.className = 'insp-score none';
+        score.textContent = '–';
+        score.title = 'Mean absolute luma difference vs the reference over the whole frame (developed sRGB; lower = closer)';
+        row.append(img, meta, score);
+        row.addEventListener('click', () => selectFrame(i));
+        els.list.append(row);
+        fr.row = { row, img, score };
+      });
+    }
+
+    function selectFrame(i) {
+      if (i === state.selected) return;
+      state.selected = i;
+      // evict other frames' full-res develops (98 MP RGBA ≈ 0.4 GB each)
+      for (const [k, fr] of state.frames.entries()) {
+        fr.row?.row.classList.toggle('selected', k === i);
+        if (k !== i) { fr.dev = null; fr.devPromise = null; }
+      }
+      scheduleRender();
+    }
+
+    // ---------------- develop / score (memoized; one full-res develop per file) ----
+
+    function developMemo(entry, file) {
+      if (!entry.devPromise) {
+        entry.devPromise = developFile(file).then((dev) => { entry.dev = dev; return dev; });
+      }
+      return entry.devPromise;
+    }
+    const ensureRefDev = () => developMemo(state.ref, state.ref.file);
+    const ensureFrameDev = (fr) => developMemo(fr, fr.file);
+
+    async function developFile(file) {
+      // open the File directly — flashraw streams it from disk (a JS byte copy
+      // of the reference can be 0.6 GB, and the WASM decoder copies it again);
+      // full flashraw develop chain: as-shot WB, color matrix, sRGB, orientation.
+      // Alpha is dropped (always 255): 293 MB held per 98 MP frame instead of 391.
+      const raw = await FlashRaw.open(file);
+      try {
+        const frame = await raw.decode({ backend: 'cpu', output: 'rgba8', demosaic: 'auto', whiteBalance: 'as-shot' });
+        const data = frame.zeroCopy ? frame.detach() : frame.data;
+        const w = frame.width, h = frame.height;
+        const rgb = new Uint8Array(w * h * 3);
+        for (let i = 0, j = 0, k = 0; i < w * h; i++, j += 3, k += 4) {
+          rgb[j] = data[k]; rgb[j + 1] = data[k + 1]; rgb[j + 2] = data[k + 2];
+        }
+        return { width: w, height: h, rgb };
+      } finally { raw.close(); }
+    }
+
+    async function scoreFrames() {
+      try { await ensureRefDev(); } catch (err) { showError(err); return; }
+      for (const [i, fr] of state.frames.entries()) {
+        try {
+          if (!fr.thumbUrl) fr.thumbUrl = await thumbnailUrl(fr.file);
+          if (fr.row?.img && !fr.row.img.src) fr.row.img.src = fr.thumbUrl;
+        } catch (err) { console.warn(`thumbnail failed for ${fr.name}: ${err.message}`); }
+        try {
+          const dev = await ensureFrameDev(fr);
+          fr.score = meanAbsLumaDiff(dev, state.ref.dev);
+          if (i !== state.selected) { fr.dev = null; fr.devPromise = null; } // keep only the selected buffer
+          if (fr.row) {
+            fr.row.score.textContent = fr.score != null ? fr.score.toFixed(2) : '–';
+            fr.row.score.classList.remove('none');
+          }
+        } catch (err) {
+          console.warn(`develop failed for ${fr.name}: ${err.message}`);
+          if (fr.row) { fr.row.score.textContent = '!'; fr.row.score.classList.remove('none'); fr.row.score.title = String(err); }
+        }
+      }
+    }
+
+    async function thumbnailUrl(file) {
+      const raw = await FlashRaw.open(file); // streamed from disk — no JS byte copy
+      try {
+        const t = await raw.thumbnail(); // the DNG's embedded thumbnail (usually JPEG)
+        return t ? URL.createObjectURL(new Blob([t.data], { type: t.mimeType })) : null;
+      } finally { raw.close(); }
+    }
+
+    /** Mean absolute luma difference (0..255, developed sRGB) of `dev` vs the
+     *  reference over the whole frame, quarter-sampled. Null on a dim mismatch. */
+    function meanAbsLumaDiff(dev, refDev) {
+      if (!dev || !refDev || dev.width !== refDev.width || dev.height !== refDev.height) return null;
+      const { width: w, height: h } = dev;
+      let sum = 0, n = 0;
+      for (let y = 0; y < h; y += 2) {
+        let ia = (y * w) * 3;
+        for (let x = 0; x < w; x += 2, ia += 6) {
+          const la = 0.2126 * dev.rgb[ia] + 0.7152 * dev.rgb[ia + 1] + 0.0722 * dev.rgb[ia + 2];
+          const lb = 0.2126 * refDev.rgb[ia] + 0.7152 * refDev.rgb[ia + 1] + 0.0722 * refDev.rgb[ia + 2];
+          sum += Math.abs(lb - la); n++;
+        }
+      }
+      return sum / n;
+    }
+
+    // ---------------- rendering (inspector model: fit render or 1:1 crop render) ----
+
+    let renderQueue = [];
+    let renderBusy = false;
+    let lastKey = '';
+
+    function renderParams() {
+      const wrap = els.wrap;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const full = fullCssSize();
+      let crop = null;
+      let outWidth, outHeight;
+      if (state.zoom > 1) {
+        // visible fraction of the image, measured from the holder origin in content
+        // coordinates (clamped — an axis the image still fits centers at scroll 0)
+        const ox = els.holder.offsetLeft, oy = els.holder.offsetTop;
+        const x0 = clamp((wrap.scrollLeft - ox) / full.w, 0, 1);
+        const y0 = clamp((wrap.scrollTop - oy) / full.h, 0, 1);
+        const x1 = clamp((wrap.scrollLeft - ox + wrap.clientWidth) / full.w, 0, 1);
+        const y1 = clamp((wrap.scrollTop - oy + wrap.clientHeight) / full.h, 0, 1);
+        if (x1 - x0 > 0.01 && y1 - y0 > 0.01) {
+          crop = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+          outWidth = clamp(Math.round(wrap.clientWidth * dpr / 4) * 4, 64, 4096);
+          outHeight = clamp(Math.round(wrap.clientHeight * dpr / 4) * 4, 64, 4096);
+        }
+      }
+      if (!crop) {
+        // fit: the whole image at pane device resolution
+        const cw = wrap.clientWidth || 900, ch = wrap.clientHeight || 700;
+        outWidth = clamp(Math.round(cw * dpr / 4) * 4, 64, 4096);
+        outHeight = clamp(Math.round(ch * dpr / 4) * 4, 64, 4096);
+      }
+      return { mode: state.mode, idx: state.selected, gain: state.gain, crop, outWidth, outHeight };
+    }
+
+    function scheduleRender() {
+      els.diffControls.hidden = state.mode !== 'difference';
+      els.legend.hidden = state.mode !== 'difference';
+      for (const b of els.modes.querySelectorAll('button')) b.classList.toggle('active', b.dataset.mode === state.mode);
+      if (state._dims) state.fitScale = fitScaleFor(state._dims.w, state._dims.h);
+      const p = renderParams();
+      const key = JSON.stringify(p);
+      if (key !== lastKey) { renderQueue = []; lastKey = key; }
+      if (!renderQueue.some((r) => r.key === key)) renderQueue.push({ ...p, key });
+      pumpRenders();
+    }
+
+    async function pumpRenders() {
+      if (renderBusy) return;
+      const req = renderQueue.pop();
+      if (!req) return;
+      renderQueue = [];
+      renderBusy = true;
+      els.spinner.hidden = false;
+      els.spinner.textContent = 'rendering…';
+      try {
+        const ref = state.ref;
+        const fr = state.frames[req.idx];
+        let bitmap = null, info = '';
+        if (!ref) {
+          bitmap = blank(req.outWidth, req.outHeight);
+          info = 'load a reference DNG (uncompressed or lossless) to compare against';
+        } else if (req.mode !== 'reference' && !fr) {
+          bitmap = blank(req.outWidth, req.outHeight);
+          info = 'load at least one lossy JPEG XL DNG to compare';
+        } else {
+          els.spinner.textContent = `developing ${req.mode === 'original' ? fr.name : req.mode === 'difference' ? `${fr.name} + ${ref.name}` : ref.name}…`;
+          const img = await ensureRefDev();
+          if (req.mode !== 'reference') await ensureFrameDev(fr);
+          const view = req.mode === 'original' ? fr.dev : ref.dev;
+          state._dims = { w: img.width, h: img.height };
+          state.fitScale = fitScaleFor(img.width, img.height); // dims only known now (first render)
+          const src = req.crop ? cropRect(req.crop, img.width, img.height) : { x: 0, y: 0, w: img.width, h: img.height };
+          if (req.mode === 'difference') {
+            // inspector white-point model with amplification semantics: a
+            // difference of (whole-frame mean |Δ| ÷ gain) saturates — gain 1
+            // makes the typical difference full-scale, higher gains magnify.
+            // (score may still be computing on first open — fall back to
+            // measuring it from the developed pair)
+            const base = fr.score ?? meanAbsLumaDiff(fr.dev, ref.dev) ?? 0;
+            const white = base > 0 ? base / req.gain : 0;
+            const r = diffRender(ref.dev, fr.dev, src, req.outWidth, req.outHeight, white);
+            bitmap = r.bitmap;
+            info = `lossy #${req.idx + 1} − reference · signed luma difference (developed sRGB)`
+              + (white > 0
+                ? ` · gain ×${req.gain.toFixed(1)} of mean |Δ| ${base.toFixed(2)}`
+                : ' · no difference (bit-exact)')
+              + ` · crop mean |Δ| ${r.meanAbs.toFixed(2)} · p99.5 ${r.p995.toFixed(1)} · max ${r.max}`
+              + ` · ${req.crop ? 'visible region' : 'whole frame'} @ ${img.width}×${img.height}`;
+          } else {
+            bitmap = sampleRGBA(view, src, req.outWidth, req.outHeight);
+            const size = req.mode === 'reference' ? ref.size : fr.size;
+            const head = req.mode === 'reference'
+              ? `reference · ${ref.name} · ${mb(ref.size)}`
+              : `lossy #${req.idx + 1} · ${fr.name} · ${mb(fr.size)}${fr.score != null ? ` · mean Δ ${fr.score.toFixed(2)}` : ''}`;
+            info = `${head} · ${(100 * size / (img.width * img.height * 6)).toFixed(1)}% of raw RGB16`
+              + ` · developed RGB (flashraw: as-shot WB, color matrix, sRGB) · ${req.crop ? 'visible region' : 'fit'} @ ${img.width}×${img.height}`;
+          }
+        }
+        paint(bitmap, req.crop);
+        els.info.textContent = info;
+        updateZoomBadge();
+      } catch (err) {
+        showError(err);
+      } finally {
+        renderBusy = false;
+        els.spinner.hidden = true;
+        if (renderQueue.length) pumpRenders();
+      }
+    }
+
+    const blank = (w, h) => ({ rgba: new Uint8ClampedArray(w * h * 4), width: w, height: h });
+    const cropRect = (crop, w, h) => ({
+      x: clamp(Math.round(crop.x * w), 0, w - 1),
+      y: clamp(Math.round(crop.y * h), 0, h - 1),
+      w: Math.max(1, Math.min(w, Math.round(crop.w * w))),
+      h: Math.max(1, Math.min(h, Math.round(crop.h * h))),
+    });
+
+    /** Box-average the source window into outW×outH RGBA (nearest once the window
+     *  is at or below output resolution — the inspector's downsampleRGBAWindow
+     *  behavior: one source px per output px at deep zoom). */
+    function sampleRGBA(src, win, outW, outH) {
+      const { rgb, width: sw } = src;
+      const { x: wx, y: wy, w: ww, h: wh } = win;
+      const out = new Uint8ClampedArray(outW * outH * 4);
+      const minify = ww >= outW && wh >= outH;
+      for (let oy = 0; oy < outH; oy++) {
+        const sy0 = wy + Math.floor(oy * wh / outH);
+        const sy1 = Math.max(sy0 + 1, wy + Math.floor((oy + 1) * wh / outH));
+        const syL = minify ? sy1 : Math.min(sy0 + 1, wy + wh);
+        for (let ox = 0; ox < outW; ox++) {
+          const sx0 = wx + Math.floor(ox * ww / outW);
+          const sx1 = Math.max(sx0 + 1, wx + Math.floor((ox + 1) * ww / outW));
+          const sxL = minify ? sx1 : Math.min(sx0 + 1, wx + ww);
+          const o = (oy * outW + ox) * 4;
+          if (minify) {
+            let r = 0, g = 0, b = 0, n = 0;
+            for (let sy = sy0; sy < syL; sy++) {
+              let i = (sy * sw + sx0) * 3;
+              for (let sx = sx0; sx < sxL; sx++, i += 3) { r += rgb[i]; g += rgb[i + 1]; b += rgb[i + 2]; n++; }
+            }
+            out[o] = r / n; out[o + 1] = g / n; out[o + 2] = b / n; out[o + 3] = 255;
+          } else {
+            const i = ((syL - 1) * sw + (sxL - 1)) * 3;
+            out[o] = rgb[i]; out[o + 1] = rgb[i + 1]; out[o + 2] = rgb[i + 2]; out[o + 3] = 255;
+          }
+        }
+      }
+      return { rgba: out, width: outW, height: outH };
+    }
+
+    /** Signed luma difference of two aligned developed images over `win`,
+     *  rendered with the blue/red convention (lossy brighter = red, reference
+     *  brighter = blue, neutral = mid gray), plus |Δ| statistics. The white
+     *  point follows the inspector's model: a difference is fully saturated
+     *  when it reaches `white` = the WHOLE-FRAME mean |Δ| × gain — so the
+     *  error structure stays visible at every zoom (box-averaging washes
+     *  absolute differences out at fit; relative-to-mean does not). white ≤ 0
+     *  (bit-exact frames) renders flat neutral. */
+    function diffRender(a, b, win, outW, outH, white) {
+      const out = new Uint8ClampedArray(outW * outH * 4);
+      const hist = new Float64Array(256);
+      let sumAbs = 0, max = 0, n = 0;
+      const { x: wx, y: wy, w: ww, h: wh } = win;
+      const minify = ww >= outW && wh >= outH;
+      for (let oy = 0; oy < outH; oy++) {
+        const sy0 = wy + Math.floor(oy * wh / outH);
+        const sy1 = Math.max(sy0 + 1, wy + Math.floor((oy + 1) * wh / outH));
+        const syL = minify ? sy1 : Math.min(sy0 + 1, wy + wh);
+        for (let ox = 0; ox < outW; ox++) {
+          const sx0 = wx + Math.floor(ox * ww / outW);
+          const sx1 = Math.max(sx0 + 1, wx + Math.floor((ox + 1) * ww / outW));
+          const sxL = minify ? sx1 : Math.min(sx0 + 1, wx + ww);
+          let d = 0, cnt = 0;
+          for (let sy = sy0; sy < syL; sy++) {
+            let ia = (sy * a.width + sx0) * 3;
+            let ib = (sy * b.width + sx0) * 3;
+            for (let sx = sx0; sx < sxL; sx++, ia += 3, ib += 3) {
+              const la = 0.2126 * a.rgb[ia] + 0.7152 * a.rgb[ia + 1] + 0.0722 * a.rgb[ia + 2];
+              const lb = 0.2126 * b.rgb[ib] + 0.7152 * b.rgb[ib + 1] + 0.0722 * b.rgb[ib + 2];
+              d += lb - la; cnt++;
+            }
+          }
+          d /= cnt;
+          const abs = Math.min(255, Math.abs(d));
+          sumAbs += abs; n++;
+          hist[abs | 0]++;
+          if (abs > max) max = abs;
+          const t = white > 0 ? clamp(d / white, -1, 1) : 0;
+          const o = (oy * outW + ox) * 4;
+          out[o] = 128 + (t >= 0 ? t * 127 : t * 51);
+          out[o + 1] = 128 - Math.abs(t) * 96;
+          out[o + 2] = 128 + (t <= 0 ? -t * 127 : t * 51);
+          out[o + 3] = 255;
+        }
+      }
+      // p99.5 of |Δ| from the histogram
+      let acc = 0, p995 = 0;
+      const target = n * 0.995;
+      for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= target) { p995 = v; break; } }
+      return { bitmap: { rgba: out, width: outW, height: outH }, meanAbs: sumAbs / n, p995, max };
+    }
+
+    // ---------------- geometry / zoom / pan (inspector model) ----------------
+
+    function fitScaleFor(imgW, imgH) {
+      const wrap = els.wrap;
+      return Math.min((wrap.clientWidth || 900) / imgW, (wrap.clientHeight || 700) / imgH, 1);
+    }
+    function fullCssSize() {
+      const d = state._dims;
+      if (!d) return { w: els.wrap.clientWidth, h: els.wrap.clientHeight };
+      return { w: d.w * state.fitScale * state.zoom, h: d.h * state.fitScale * state.zoom };
+    }
+    function zoomMagnification() {
+      const d = state._dims;
+      if (!d) return state.zoom;
+      return (fullCssSize().w / d.w) * (window.devicePixelRatio || 1);
+    }
+    function updateZoomBadge() {
+      if (!state._dims) { els.badge.hidden = true; return; }
+      const m = zoomMagnification();
+      els.badge.hidden = false;
+      els.badge.textContent = `${m < 0.1 ? (m * 100).toFixed(1) : Math.round(m * 100)}%${state.zoom > 1 ? '  (double-click to reset)' : ''}`;
+    }
+
+    function paint(bitmap, crop) {
+      const ctx = els.canvas.getContext('2d');
+      els.canvas.width = bitmap.width;
+      els.canvas.height = bitmap.height;
+      ctx.putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+      const full = fullCssSize();
+      const w = Math.round(full.w), h = Math.round(full.h);
+      els.holder.style.width = `${w}px`;
+      els.holder.style.height = `${h}px`;
+      if (crop) {
+        els.canvas.style.position = 'absolute';
+        els.canvas.style.left = `${Math.round(crop.x * w)}px`;
+        els.canvas.style.top = `${Math.round(crop.y * h)}px`;
+        els.canvas.style.width = `${Math.round(crop.w * w)}px`;
+        els.canvas.style.height = `${Math.round(crop.h * h)}px`;
+      } else {
+        els.canvas.style.position = 'static';
+        els.canvas.style.left = 'auto';
+        els.canvas.style.top = 'auto';
+        els.canvas.style.width = `${w}px`;
+        els.canvas.style.height = `${h}px`;
+      }
+      els.holder.classList.toggle('pixelated', !crop && state.fitScale * state.zoom > 2);
+      els.wrap.classList.toggle('grabbable', state.zoom > 1);
+    }
+
+    function setZoom(zoom, anchor = null) {
+      const wrap = els.wrap;
+      const r = wrap.getBoundingClientRect();
+      const full0 = fullCssSize();
+      const ox = els.holder.offsetLeft, oy = els.holder.offsetTop;
+      // content point under the anchor (or viewport center), normalized
+      const ax = anchor ? anchor.clientX - r.left : wrap.clientWidth / 2;
+      const ay = anchor ? anchor.clientY - r.top : wrap.clientHeight / 2;
+      const fx = clamp((wrap.scrollLeft + ax - ox) / full0.w, 0, 1);
+      const fy = clamp((wrap.scrollTop + ay - oy) / full0.h, 0, 1);
+      state.zoom = clamp(zoom, 1, 64);
+      const full1 = fullCssSize();
+      wrap.scrollLeft = fx * full1.w - ax;
+      wrap.scrollTop = fy * full1.h - ay;
+      scheduleRender();
+    }
+
+    // wheel zoom with the inspector's burst preview: scale the holder in CSS
+    // about the cursor for instant feedback, commit the real render on idle
+    let wheelPreview = null;
+    els.wrap.addEventListener('wheel', (e) => {
+      if (!state._dims) return;
+      e.preventDefault();
+      if (e.shiftKey) { // horizontal pan
+        els.wrap.scrollLeft += e.deltaY;
+        return;
+      }
+      const factor = clamp(Math.exp(-e.deltaY * (e.ctrlKey ? 0.010 : 0.0015)), 1 / 1.4, 1.4);
+      if (wheelPreview && state.zoom !== wheelPreview.baseZoom) { clearTimeout(wheelPreview.timer); wheelPreview = null; els.holder.style.transform = ''; }
+      if (!wheelPreview) wheelPreview = { baseZoom: state.zoom, target: state.zoom, timer: null };
+      wheelPreview.target = clamp(wheelPreview.target * factor, 1, 64);
+      // preview: scale the holder about the anchor from the COMMITTED zoom
+      const base = wheelPreview.baseZoom;
+      const r = els.wrap.getBoundingClientRect();
+      const cx = e.clientX - r.left + els.wrap.scrollLeft - els.holder.offsetLeft;
+      const cy = e.clientY - r.top + els.wrap.scrollTop - els.holder.offsetTop;
+      els.holder.style.transformOrigin = `${cx}px ${cy}px`;
+      els.holder.style.transform = `scale(${wheelPreview.target / base})`;
+      clearTimeout(wheelPreview.timer);
+      wheelPreview.timer = setTimeout(() => {
+        const { target, baseZoom } = wheelPreview;
+        wheelPreview = null;
+        els.holder.style.transform = '';
+        if (target !== baseZoom) setZoom(target, { clientX: e.clientX, clientY: e.clientY });
+      }, 150);
+    }, { passive: false });
+
+    els.wrap.addEventListener('dblclick', () => { if (state.zoom !== 1) setZoom(1); });
+
+    // drag to pan when zoomed (the inspector pans by native scroll; the grab
+    // cursor just makes the same scroll direct-manipulation)
+    let pan = null;
+    els.wrap.addEventListener('pointerdown', (e) => {
+      if (state.zoom <= 1 || e.button !== 0) return;
+      pan = { x: e.clientX, y: e.clientY, sl: els.wrap.scrollLeft, st: els.wrap.scrollTop };
+      els.wrap.classList.add('panning');
+      els.wrap.setPointerCapture(e.pointerId);
+    });
+    els.wrap.addEventListener('pointermove', (e) => {
+      if (!pan) return;
+      els.wrap.scrollLeft = pan.sl - (e.clientX - pan.x);
+      els.wrap.scrollTop = pan.st - (e.clientY - pan.y);
+    });
+    const endPan = () => { pan = null; els.wrap.classList.remove('panning'); };
+    els.wrap.addEventListener('pointerup', endPan);
+    els.wrap.addEventListener('pointercancel', endPan);
+
+    // ---------------- tabs / keys / resize ----------------
+
+    for (const b of els.modes.querySelectorAll('button')) {
+      b.addEventListener('click', () => { state.mode = b.dataset.mode; scheduleRender(); });
+    }
+    els.gain.addEventListener('input', () => {
+      state.gain = Number(els.gain.value);
+      els.gainLabel.textContent = `gain ×${state.gain.toFixed(1)}`;
+      if (state.mode === 'difference') scheduleRender();
+    });
+    els.gainLabel.textContent = `gain ×${state.gain.toFixed(1)}`;
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+      const modes = ['reference', 'original', 'difference'];
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        const d = e.key === 'ArrowRight' ? 1 : -1;
+        state.mode = modes[(modes.indexOf(state.mode) + d + modes.length) % modes.length];
+        scheduleRender();
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        if (!state.frames.length) return;
+        e.preventDefault();
+        const d = e.key === 'ArrowDown' ? 1 : -1;
+        selectFrame((state.selected + d + state.frames.length) % state.frames.length);
+      }
+    });
+
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => scheduleRender(), 100);
+    });
+  </script>
+</body>
+</html>

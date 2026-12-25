@@ -1,0 +1,1218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>SlimSAM embedding PCA — Burst Photo Web tools</title>
+  <!--
+    Standalone SlimSAM-embedding PCA viewer (NOT part of the committed app).
+    Loads one or more images (JPEG/PNG/WebP/… photos, or RAW files developed
+    through the app's flashraw path), runs the SlimSAM image encoder once per
+    image (the same src/segment.js prepareSegmentation the app uses — the
+    ~14 MB model downloads from Hugging Face on first use), and renders the
+    first three principal components of the spatial embedding tokens as RGB
+    (PC1→R, PC2→G, PC3→B):
+
+      * by default every image gets its OWN PCA (mean + axes + scale fit on
+        that image's tokens);
+      * choosing a reference image (the Projection menu, or a row's
+        "Make ref" button) fits the mean, the PC axes AND the per-component
+        colour scale on the reference's tokens only, and projects every
+        other image through that same projection, so colours are directly
+        comparable across images.
+
+    The embedding tensor is the SAM neck output [1, C, 64, 64] (C = 256)
+    over the processor's 1024×1024 padded square; tokens take the valid
+    (non-padding) top-left region the processor reports. The colour scale
+    per component is the fit image's 2nd–98th percentile of scores.
+
+    GUI shapes (mode tabs, frame list with thumbnails/scores, scroll-panned
+    zoomable canvas, info bar) mirror the alignment inspector in index.html,
+    as in tools/jxl-compare.html.
+
+    Serve the repo root (npm start) and open /tools/slimsam-pca.html.
+  -->
+  <style>
+    :root { color-scheme: dark; }
+    [hidden] { display: none !important; }
+    html, body { height: 100%; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #111418; color: #d8dde4; margin: 0;
+      height: 100dvh; box-sizing: border-box; overflow: hidden; overscroll-behavior: none;
+      padding: 1.5rem 2rem;
+    }
+    select, button {
+      background: #222a33; color: #d8dde4; border: 1px solid #3a4149;
+      border-radius: 8px; padding: 0.4rem 0.8rem; font-size: 0.9rem;
+    }
+    .hint { color: #8a929c; font-size: 0.85rem; }
+
+    #pcaPane {
+      display: flex; flex-direction: column; height: 100%; min-height: 0; box-sizing: border-box;
+      background: #0c0e11; border: 1px solid #22272e; border-radius: 12px; overflow: hidden;
+    }
+    /* ---- load bar ---- */
+    #pcaLoadBar {
+      display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;
+      padding: 0.6rem 0.75rem; background: #181d24; border-bottom: 1px solid #22272e;
+    }
+    .pca-drop {
+      flex: 1; min-width: 220px; border: 2px dashed #3a4149; border-radius: 10px;
+      padding: 0.55rem 0.8rem; font-size: 0.78rem; color: #8a929c; cursor: pointer;
+      transition: border-color .2s, background .2s;
+    }
+    .pca-drop strong { color: #4a9eff; }
+    .pca-drop.filled { border-style: solid; color: #aab4bf; }
+    .pca-drop.drag { border-color: #4a9eff; background: #16202b; }
+    .pca-drop .pca-drop-file { display: block; color: #d8dde4; font-size: 0.72rem; margin-top: 2px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #pcaLoadBar .hint { flex-basis: 100%; margin: 0; }
+
+    /* ---- toolbar (mode tabs + projection controls) — same shapes as #inspToolbar ---- */
+    #pcaToolbar {
+      display: flex; align-items: center; gap: 0.7rem; flex-wrap: wrap; position: relative;
+      padding: 0.5rem 0.75rem; background: #181d24; border-bottom: 1px solid #22272e;
+    }
+    .seg { display: inline-flex; border: 1px solid #3a4149; border-radius: 8px; overflow: hidden; }
+    .seg button { background: transparent; border: none; border-right: 1px solid #3a4149; border-radius: 0;
+      padding: 0.3rem 0.8rem; font-size: 0.8rem; cursor: pointer; color: #aab4bf; }
+    .seg button:last-child { border-right: none; }
+    .seg button.active { background: #1c4e80; color: #fff; font-weight: 600; }
+    .seg button:disabled { opacity: 0.4; cursor: default; }
+    .insp-ctl { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: #8a929c; }
+    .insp-ctl input[type="checkbox"] { accent-color: #4a9eff; }
+    .insp-ctl select { max-width: 200px; font-size: 0.8rem; padding: 0.25rem 0.5rem; }
+    #pcaToolbarSpacer { flex: 1; }
+    #pcaToolbar button.tool { font-size: 0.75rem; padding: 0.3rem 0.7rem; cursor: pointer; }
+    #pcaToolbar button.tool:disabled { opacity: 0.4; cursor: default; }
+
+    /* ---- main: sidebar (image list) + viewer — same shapes as #inspMain ---- */
+    #pcaMain { flex: 1; display: flex; min-height: 0; position: relative; }
+    #pcaSidebar {
+      flex: 0 0 252px; display: flex; flex-direction: column; min-height: 0;
+      min-width: 0;
+      background: #111418; border-right: 1px solid #22272e;
+    }
+    #pcaProjBanner {
+      flex: none; padding: 0.45rem 0.6rem; border-bottom: 1px solid #22272e;
+      font-size: 0.68rem; color: #8a929c; line-height: 1.4;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    #pcaProjBanner .insp-refbadge { margin-right: 4px; }
+    #pcaFrameList { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0.25rem 0.4rem 0.5rem; }
+    .insp-row {
+      display: flex; align-items: center; gap: 6px; padding: 4px;
+      border-radius: 6px; cursor: pointer; margin-bottom: 2px;
+    }
+    .insp-row.selected { background: rgba(74, 158, 255, 0.22); }
+    .insp-thumb {
+      flex: none; width: 44px; height: 30px; border-radius: 3px;
+      background: #181d24; border: 0.5px solid #22272e; object-fit: contain;
+      image-rendering: pixelated;
+    }
+    .insp-meta { flex: 1; min-width: 0; line-height: 1.25; }
+    .insp-name { font-size: 0.72rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .insp-file { font-size: 0.62rem; color: #8a929c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .insp-refbadge {
+      font-size: 0.55rem; font-weight: 700; background: #1c4e80; color: #fff;
+      border-radius: 3px; padding: 0 3px; vertical-align: 1px;
+    }
+    .pca-rowside { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; }
+    .insp-score {
+      flex: none; min-width: 40px; text-align: right; font-size: 0.7rem;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace; opacity: 0.85;
+    }
+    .insp-score.none { opacity: 0.3; }
+    .pca-ref-btn {
+      font-size: 0.6rem; padding: 0.1rem 0.4rem; border-radius: 5px; cursor: pointer;
+      background: transparent; color: #8a929c; border: 1px solid #3a4149;
+    }
+    .pca-ref-btn:hover:not(:disabled) { color: #d8dde4; border-color: #4a9eff; }
+    .pca-ref-btn.is-ref { background: #1c4e80; color: #fff; border-color: #2b6cb0; cursor: default; }
+    .pca-ref-btn:disabled { opacity: 0.75; }
+    /* the image list keeps the inspector's column-header shape */
+    #pcaColHead {
+      display: flex; align-items: center; gap: 6px;
+      padding: 0.3rem calc(0.4rem + 4px) 0.3rem;
+      font-size: 0.62rem; color: #5a626b;
+    }
+    #pcaColHead .h-sp { flex: none; }
+    #pcaColHead .h-thumb { width: 44px; }
+    #pcaColHead .h-fill { flex: 1; }
+    #pcaColHead .h-score { width: 52px; text-align: right; }
+
+    #pcaImageWrap { flex: 1; position: relative; overflow: auto; background: #000; display: flex; }
+    #pcaCanvasHolder { position: relative; margin: auto; flex-shrink: 0; }
+    #pcaCanvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; }
+    #pcaCanvasHolder.pixelated #pcaCanvas { image-rendering: pixelated; }
+    #pcaSpinner {
+      position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      color: #8a929c; font-size: 0.8rem; background: rgba(0,0,0,0.6); padding: 4px 10px;
+      border-radius: 6px; pointer-events: none; z-index: 5; white-space: nowrap;
+    }
+    #pcaZoomBadge {
+      position: absolute; right: 10px; bottom: 10px; font-size: 0.68rem; color: #fff;
+      background: rgba(0, 0, 0, 0.55); border-radius: 4px; padding: 3px 6px; pointer-events: none; z-index: 5;
+    }
+    #pcaImageWrap.grabbable #pcaCanvasHolder { cursor: grab; }
+    #pcaImageWrap.panning #pcaCanvasHolder { cursor: grabbing; }
+
+    /* ---- info bar — same shape as #inspMergeBar ---- */
+    #pcaInfoBar {
+      display: flex; align-items: center; gap: 1rem; padding: 0.45rem 0.75rem;
+      border-top: 1px solid #22272e; background: #181d24;
+    }
+    #pcaInfoText { font-size: 0.75rem; color: #8a929c; flex: 1; min-width: 0;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #pcaInfoText.error { color: #ff6b6b; }
+    #pcaLegend { font-size: 0.7rem; flex: none; white-space: nowrap; }
+    #pcaLegend .sw-r { color: #ff6b5a; font-weight: 600; }
+    #pcaLegend .sw-g { color: #5fd35f; font-weight: 600; }
+    #pcaLegend .sw-b { color: #6ba6ff; font-weight: 600; }
+
+    /* phones: sidebar below the image, like the inspector's */
+    @media (max-width: 760px) {
+      select { font-size: 1rem; } /* iOS Safari zooms the page on <select> focus below 16px */
+      .insp-ctl select { font-size: 1rem; }
+    }
+    /* cramped viewports: one scrollable toolbar row (as in the inspector) */
+    @media (max-width: 1024px) {
+      #pcaToolbar { flex-wrap: nowrap; overflow-x: auto; }
+      #pcaToolbar > * { flex: none; }
+      #pcaToolbarSpacer { flex: 0 0 8px; }
+    }
+    @media (max-width: 560px) {
+      #pcaMain { flex-direction: column; }
+      #pcaImageWrap { order: -1; }
+      #pcaSidebar { flex: none; max-height: 40%; border-right: none; border-top: 1px solid #22272e; }
+      body { padding: 1rem; }
+    }
+  </style>
+</head>
+<body>
+  <section id="pcaPane">
+    <div id="pcaLoadBar">
+      <div class="pca-drop" id="pcaDrop">Drop or click — <strong>images</strong> (JPEG/PNG/WebP/AVIF… or RAW .dng/.nef/.arw/.cr3/.raf…, one or more; drop anywhere in the pane to add more)
+        <span class="pca-drop-file" id="pcaDropFile">no images loaded</span>
+        <input type="file" id="pcaFileInput" accept="image/*,.dng,.nef,.nrw,.arw,.srf,.sr2,.arq,.cr2,.cr3,.crw,.raf,.rwl,.rw2,.orf,.ori,.pef,.srw,.mrw,.iiq,.mos,.3fr,.fff,.kdc,.dcr,.dcs,.erf,.mef,.x3f,.ari,.tif,.tiff" multiple hidden>
+      </div>
+      <p class="hint">Runs the SlimSAM encoder (src/segment.js, same model as the main app — downloaded once from Hugging Face) on each image and
+        shows PC1/PC2/PC3 of the spatial embedding tokens as R/G/B. Pick a reference image below to project every image through that image's
+        PCA (same mean, axes and colour scale). Zoom: wheel / pinch about the cursor, double-click resets, drag pans, ↑/↓ switch images, ←/→ switch tabs.</p>
+    </div>
+    <div id="pcaToolbar">
+      <div class="seg" id="pcaModes">
+        <button data-mode="pca" class="active">PCA RGB</button>
+        <button data-mode="original">Original</button>
+      </div>
+      <label class="insp-ctl" title="Which PCA to display. “Own PCA per image”: every image's mean, axes and colour scale are fit on that image alone. A named reference: the fit (mean, PC1–PC3, percentile scale) comes from that image's tokens only, and every image — including the reference — is projected through it, so colours are comparable across images. Equivalent to the row's “Make ref” button.">Projection
+        <select id="pcaRefSelect">
+          <option value="-1">Own PCA per image</option>
+        </select>
+      </label>
+      <label class="insp-ctl" id="pcaSmoothWrap" title="Bilinearly upscale the PCA token grid (~64×64) to the view instead of showing one square pixel per token. Off (default) shows the raw token cells.">Smooth tokens
+        <input type="checkbox" id="pcaSmooth">
+      </label>
+      <span id="pcaToolbarSpacer"></span>
+      <button class="tool" id="pcaAdd">Add images…</button>
+      <button class="tool" id="pcaSave" disabled title="Save the current view as a PNG (the PCA view is exported bilinearly upscaled to ~1024 px on its long side)">Save PNG</button>
+      <button class="tool" id="pcaClear" hidden>Clear</button>
+    </div>
+    <div id="pcaMain">
+      <div id="pcaSidebar">
+        <div id="pcaProjBanner" hidden></div>
+        <div id="pcaColHead" hidden>
+          <span class="h-sp h-thumb"></span>
+          <span style="flex:1">images</span>
+          <span class="h-score" title="Variance share of PC1+PC2+PC3 in this image's OWN PCA fit (lower = more of the embedding spread lives beyond the first three components)">PC1–3</span>
+        </div>
+        <div id="pcaFrameList"></div>
+      </div>
+      <div id="pcaImageWrap">
+        <div id="pcaCanvasHolder"><canvas id="pcaCanvas"></canvas></div>
+        <div id="pcaSpinner" hidden>loading…</div>
+        <div id="pcaZoomBadge" hidden></div>
+      </div>
+    </div>
+    <div id="pcaInfoBar">
+      <span id="pcaInfoText">Load one or more images to see their SlimSAM embedding PCA.</span>
+      <span id="pcaLegend" hidden><span class="sw-r">R = PC1</span> · <span class="sw-g">G = PC2</span> · <span class="sw-b">B = PC3</span></span>
+    </div>
+  </section>
+
+  <script type="module">
+    import { prepareSegmentation } from '../src/segment.js';
+
+    const $ = (id) => document.getElementById(id);
+    const els = {
+      pane: $('pcaPane'), drop: $('pcaDrop'), dropFile: $('pcaDropFile'), fileInput: $('pcaFileInput'),
+      modes: $('pcaModes'), refSelect: $('pcaRefSelect'),
+      smooth: $('pcaSmooth'), smoothWrap: $('pcaSmoothWrap'),
+      add: $('pcaAdd'), save: $('pcaSave'), clear: $('pcaClear'),
+      projBanner: $('pcaProjBanner'), colHead: $('pcaColHead'), list: $('pcaFrameList'),
+      wrap: $('pcaImageWrap'), holder: $('pcaCanvasHolder'), canvas: $('pcaCanvas'),
+      spinner: $('pcaSpinner'), badge: $('pcaZoomBadge'),
+      info: $('pcaInfoText'), legend: $('pcaLegend'),
+    };
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const mb = (b) => `${(b / 1e6).toFixed(1)} MB`;
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    const extOf = (name) => (name.split('.').pop() ?? '').toLowerCase();
+
+    // Same RAW extension set the main app accepts (flashraw formats); anything
+    // else that the browser itself can decode (<img>) is treated as a photo.
+    const RAW_EXTENSIONS = new Set([
+      'dng', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'arq', 'cr2', 'cr3', 'crw', 'raf',
+      'rwl', 'rw2', 'orf', 'ori', 'pef', 'srw', 'mrw', 'iiq', 'mos', '3fr', 'fff',
+      'kdc', 'dcr', 'dcs', 'erf', 'mef', 'x3f', 'ari',
+    ]);
+    const RASTER_EXTENSIONS = new Set([
+      'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif', 'tif', 'tiff', 'heic', 'heif', 'jxl', 'svg',
+    ]);
+    const isRawFile = (f) => RAW_EXTENSIONS.has(extOf(f.name));
+    const isSupportedFile = (f) =>
+      isRawFile(f) || (f.type?.startsWith('image/') ?? false) || RASTER_EXTENSIONS.has(extOf(f.name));
+
+    // Stored/display images are capped at this long side (the encoder input is
+    // 1024 — SAM's own working size — so more pixels would only cost memory).
+    const STORE_LONG = 1600;
+    const ENCODE_LONG = 1024;
+
+    const state = {
+      frames: [],        // {name,size,file,thumbUrl,via,width,height,rgba,status,statusText,error,
+                         //  device,encodeMs,embW,embH,gridW,gridH,D,tokens,pcaOwn,row:{...},_pcaKey,_pcaBitmap}
+      selected: -1,
+      refIdx: -1,        // -1 = own PCA per image; >= 0 = shared reference projection
+      mode: 'pca',       // 'pca' | 'original'
+      smooth: false,
+      zoom: 1,           // 1 = fit
+      _dims: null,       // {w,h} of the current bitmap (viewer geometry)
+      _gen: 0,           // bumped by Clear: stale async work checks it and bows out
+    };
+
+    // ------------------------------------------------------------ image decode
+
+    /** Exact-partition box average of RGBA to outW×outH (the viz.downsampleRGBA algorithm). */
+    function boxDownsampleRGBA(rgba, width, height, outW, outH) {
+      const out = new Uint8ClampedArray(outW * outH * 4);
+      for (let oy = 0; oy < outH; oy++) {
+        const ly0 = Math.floor((oy * height) / outH);
+        const ly1 = Math.max(ly0 + 1, Math.floor(((oy + 1) * height) / outH));
+        for (let ox = 0; ox < outW; ox++) {
+          const lx0 = Math.floor((ox * width) / outW);
+          const lx1 = Math.max(lx0 + 1, Math.floor(((ox + 1) * width) / outW));
+          let r = 0, g = 0, b = 0, n = 0;
+          for (let y = ly0; y < ly1; y++) {
+            let i = (y * width + lx0) * 4;
+            for (let x = lx0; x < lx1; x++, i += 4) { r += rgba[i]; g += rgba[i + 1]; b += rgba[i + 2]; n++; }
+          }
+          const o = (oy * outW + ox) * 4;
+          out[o] = r / n; out[o + 1] = g / n; out[o + 2] = b / n; out[o + 3] = 255;
+        }
+      }
+      return { rgba: out, width: outW, height: outH };
+    }
+
+    /** Downscale an RGBA image so its long side is at most maxLong (copies when already clamped arrays). */
+    function fitRGBA(rgba, width, height, maxLong) {
+      const src = rgba instanceof Uint8ClampedArray ? rgba : new Uint8ClampedArray(rgba);
+      const scale = Math.min(1, maxLong / Math.max(width, height));
+      if (scale >= 1) return { rgba: src, width, height };
+      const ow = Math.max(1, Math.round(width * scale)), oh = Math.max(1, Math.round(height * scale));
+      return boxDownsampleRGBA(src, width, height, ow, oh);
+    }
+
+    async function decodeRasterImage(file) {
+      const url = URL.createObjectURL(file);
+      try {
+        const img = new Image();
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = () => reject(new Error(`the browser cannot decode ${file.name} (${file.type || 'unknown type'})`));
+          img.src = url;
+        });
+        // naturalWidth/Height already include EXIF orientation in modern browsers
+        // (and drawImage applies it), so the canvas below is display-oriented.
+        const nw = img.naturalWidth, nh = img.naturalHeight;
+        if (!nw || !nh) throw new Error(`${file.name}: empty image`);
+        const scale = Math.min(1, STORE_LONG / Math.max(nw, nh));
+        const w = Math.max(1, Math.round(nw * scale)), h = Math.max(1, Math.round(nh * scale));
+        const cv = new OffscreenCanvas(w, h);
+        const ctx = cv.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        return { rgba: ctx.getImageData(0, 0, w, h).data, width: w, height: h, via: 'photo' };
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    let rawModPromise = null;
+    async function decodeRawImage(file) {
+      if (!rawModPromise) rawModPromise = import('../src/raw.js');
+      const { decodePreviewRgba, decodeRaw, developBayer } = await rawModPromise;
+      // Fast path (as in burst detection): the embedded preview, no demosaic.
+      let previewErr = null;
+      try {
+        const pv = await decodePreviewRgba(file);
+        if (pv && pv.width >= 8 && pv.height >= 8) {
+          return { rgba: pv.rgba, width: pv.width, height: pv.height, via: 'RAW preview' };
+        }
+      } catch (err) { previewErr = err; }
+      // Fallback: full RAW decode + the app's develop chain (half-size demosaic —
+      // the encoder works at 1024 px anyway).
+      try {
+        const frame = await decodeRaw(file, file.name);
+        const dev = await developBayer(frame, { demosaic: 'half-size' });
+        return { rgba: dev.rgba, width: dev.width, height: dev.height, via: 'RAW developed' };
+      } catch (err) {
+        throw new Error(previewErr
+          ? `${file.name}: no usable embedded preview (${previewErr.message}) and develop failed (${err.message})`
+          : err.message);
+      }
+    }
+
+    async function decodeImageFile(file) {
+      const raw = isRawFile(file) ? await decodeRawImage(file) : await decodeRasterImage(file);
+      return { ...fitRGBA(raw.rgba, raw.width, raw.height, STORE_LONG), via: raw.via };
+    }
+
+    function thumbnailUrl(stored) {
+      const tw = 176;
+      const th = Math.max(1, Math.round(tw * stored.height / stored.width));
+      const cv = document.createElement('canvas');
+      cv.width = tw; cv.height = th;
+      const ctx = cv.getContext('2d');
+      const src = new OffscreenCanvas(stored.width, stored.height);
+      src.getContext('2d').putImageData(new ImageData(stored.rgba, stored.width, stored.height), 0, 0);
+      ctx.drawImage(src, 0, 0, tw, th);
+      return cv.toDataURL('image/jpeg', 0.82);
+    }
+
+    // ------------------------------------------------------------ embeddings
+
+    /**
+     * Pull token vectors out of a prepareSegmentation handle: the SAM neck
+     * output image_embeddings tensor ([1,C,H,W], or NHWC [1,H,W,C] — the
+     * square spatial dims disambiguate), cropped to the processor's valid
+     * (non-padding) top-left region at token resolution. Returns a
+     * token-major Float32Array (tokens[y*gridW+x][c]) plus geometry.
+     */
+    function extractTokens(handle) {
+      const embObj = handle?.embeddings ?? {};
+      let t = embObj.image_embeddings ?? embObj.image_embeds ?? embObj.vision_embeds ?? null;
+      if (!t) {
+        for (const v of Object.values(embObj)) if (v?.data && v?.dims?.length) { t = v; break; }
+      }
+      if (!t?.data || !t.dims?.length) throw new Error('no image_embeddings tensor in the SlimSAM handle');
+      const dims = [...t.dims];
+      let C, H, W, nhwc = false;
+      if (dims.length === 4 && dims[0] === 1) {
+        if (dims[2] === dims[3]) { C = dims[1]; H = dims[2]; W = dims[3]; }
+        else if (dims[1] === dims[2]) { nhwc = true; H = dims[1]; W = dims[2]; C = dims[3]; }
+        else { C = dims[1]; H = dims[2]; W = dims[3]; }
+      } else if (dims.length === 3) {
+        if (dims[1] === dims[2]) { C = dims[0]; H = dims[1]; W = dims[2]; }
+        else { nhwc = true; H = dims[0]; W = dims[1]; C = dims[2]; }
+      } else {
+        throw new Error(`unexpected image_embeddings dims [${dims.join(', ')}]`);
+      }
+      const data = t.data;
+      if (data.length < C * H * W) throw new Error(`image_embeddings too short (${data.length} < ${C * H * W})`);
+      const reshaped = handle.reshaped ?? handle.reshapedInputSizes?.[0] ?? null;
+      const gridW = reshaped ? clamp(Math.round(reshaped[1] / 1024 * W), 1, W) : W;
+      const gridH = reshaped ? clamp(Math.round(reshaped[0] / 1024 * H), 1, H) : H;
+      const tokens = new Float32Array(gridW * gridH * C);
+      const HW = H * W;
+      for (let y = 0; y < gridH; y++) {
+        for (let x = 0; x < gridW; x++) {
+          const tok = y * gridW + x;
+          const srcTok = y * W + x;
+          const dst = tok * C;
+          if (nhwc) {
+            const src = srcTok * C;
+            for (let c = 0; c < C; c++) tokens[dst + c] = data[src + c];
+          } else {
+            for (let c = 0; c < C; c++) tokens[dst + c] = data[c * HW + srcTok];
+          }
+        }
+      }
+      return { tokens, N: gridW * gridH, D: C, gridW, gridH, embW: W, embH: H, device: handle.device ?? null, dims };
+    }
+
+    // ------------------------------------------------------------ PCA (pure JS)
+
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return () => {
+        a = (a + 0x6D2B79F5) >>> 0;
+        let t = a;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    /**
+     * PCA of token-major vectors (N×D): mean, top-3 eigenvectors/eigenvalues
+     * of the covariance (power iteration + deflation; D = 256, so the
+     * covariance accumulation dominates), total variance, and per-component
+     * colour ranges (2nd–98th percentile of the fit tokens' scores).
+     * Sign convention: the largest-|loading| entry of each axis is positive.
+     */
+    async function fitPCA(tokens, N, D, k = 3) {
+      const mean = new Float64Array(D);
+      for (let n = 0; n < N; n++) {
+        const off = n * D;
+        for (let c = 0; c < D; c++) mean[c] += tokens[off + c];
+      }
+      for (let c = 0; c < D; c++) mean[c] /= Math.max(1, N);
+      const centered = new Float32Array(N * D);
+      for (let i = 0; i < centered.length; i++) centered[i] = tokens[i] - mean[i % D];
+
+      const cov = new Float64Array(D * D);
+      for (let n = 0; n < N; n++) {
+        const off = n * D;
+        for (let i = 0; i < D; i++) {
+          const xi = centered[off + i];
+          if (!xi) continue;
+          const row = i * D;
+          for (let j = i; j < D; j++) cov[row + j] += xi * centered[off + j];
+        }
+        if ((n & 255) === 255) await tick(); // keep the spinner painting on big fits
+      }
+      const invN = 1 / Math.max(1, N);
+      let totalVar = 0;
+      for (let i = 0; i < D; i++) {
+        totalVar += cov[i * D + i] * invN;
+        for (let j = i + 1; j < D; j++) cov[j * D + i] = cov[i * D + j];
+      }
+      for (let i = 0; i < cov.length; i++) cov[i] *= invN;
+
+      const work = Float64Array.from(cov); // deflated copy
+      const vectors = [], values = [];
+      const matvec = (A, v, out) => {
+        for (let i = 0; i < D; i++) {
+          let s = 0;
+          const row = i * D;
+          for (let j = 0; j < D; j++) s += A[row + j] * v[j];
+          out[i] = s;
+        }
+        return out;
+      };
+      const kk = Math.min(k, D);
+      for (let c = 0; c < kk; c++) {
+        const rand = mulberry32(0x9E3779B9 ^ Math.imul(c + 1, 0x85EBCA6B));
+        let v = new Float64Array(D);
+        for (let i = 0; i < D; i++) v[i] = rand() * 2 - 1;
+        const w = new Float64Array(D);
+        let norm = Math.hypot(...v) || 1;
+        for (let i = 0; i < D; i++) v[i] /= norm;
+        for (let iter = 0; iter < 300; iter++) {
+          matvec(work, v, w);
+          for (const prev of vectors) { // stay orthogonal to earlier axes
+            let d = 0;
+            for (let i = 0; i < D; i++) d += w[i] * prev[i];
+            for (let i = 0; i < D; i++) w[i] -= d * prev[i];
+          }
+          norm = 0;
+          for (let i = 0; i < D; i++) norm += w[i] * w[i];
+          norm = Math.sqrt(norm);
+          if (!(norm > 1e-20)) break; // flat direction: keep the last v
+          let dot = 0;
+          for (let i = 0; i < D; i++) { w[i] /= norm; dot += w[i] * v[i]; }
+          v = w.slice();
+          if (Math.abs(dot) > 1 - 1e-12) break;
+        }
+        matvec(work, v, w);
+        let eig = 0;
+        for (let i = 0; i < D; i++) eig += v[i] * w[i];
+        eig = Math.max(0, eig);
+        // sign convention: largest-|loading| entry positive
+        let mi = 0;
+        for (let i = 1; i < D; i++) if (Math.abs(v[i]) > Math.abs(v[mi])) mi = i;
+        if (v[mi] < 0) for (let i = 0; i < D; i++) v[i] = -v[i];
+        vectors.push(Float32Array.from(v));
+        values.push(eig);
+        for (let i = 0; i < D; i++) { // deflate: A -= λ v vᵀ
+          const row = i * D, vi = eig * v[i];
+          for (let j = 0; j < D; j++) work[row + j] -= vi * v[j];
+        }
+      }
+      while (vectors.length < k) { vectors.push(new Float32Array(D)); values.push(0); }
+
+      // Per-component colour ranges from the fit tokens' projected scores.
+      const ranges = [];
+      for (let c = 0; c < k; c++) {
+        const vec = vectors[c];
+        const scores = new Float32Array(N);
+        for (let n = 0; n < N; n++) {
+          const off = n * D;
+          let s = 0;
+          for (let d = 0; d < D; d++) s += centered[off + d] * vec[d];
+          scores[n] = s;
+        }
+        const sorted = Float32Array.from(scores).sort();
+        const at = (q) => sorted[clamp(Math.floor(q * (N - 1)), 0, N - 1)];
+        let lo = at(0.02), hi = at(0.98);
+        if (!(hi > lo)) { lo = at(0); hi = at(1); }
+        if (!(hi > lo)) hi = lo + 1;
+        ranges.push([lo, hi]);
+      }
+      return { mean: Float32Array.from(mean), vectors, values, totalVar, ranges, D };
+    }
+
+    /** Project tokens through a fit: scores[n*3 + c] = (x_n − mean)·PC_c. */
+    function projectScores(tokens, N, D, proj) {
+      const scores = new Float32Array(N * 3);
+      const { mean, vectors } = proj;
+      for (let n = 0; n < N; n++) {
+        const off = n * D, so = n * 3;
+        for (let c = 0; c < 3; c++) {
+          const vec = vectors[c];
+          let s = 0;
+          for (let d = 0; d < D; d++) s += (tokens[off + d] - mean[d]) * vec[d];
+          scores[so + c] = s;
+        }
+      }
+      return scores;
+    }
+
+    /**
+     * Render a frame's PCA view: PC scores mapped through the fit's ranges
+     * (shared reference ranges in reference mode). smooth=true bilinearly
+     * upscales the token grid to ~1024 px on its long side.
+     */
+    function renderPCABitmap(frame, proj, smooth) {
+      const { tokens, N, D, gridW, gridH } = frame;
+      const scores = projectScores(tokens, N, D, proj);
+      const { ranges } = proj;
+      let clipped = 0;
+      for (let n = 0; n < N; n++) {
+        for (let c = 0; c < 3; c++) {
+          const s = scores[n * 3 + c], [lo, hi] = ranges[c];
+          if (s < lo || s > hi) { clipped++; break; }
+        }
+      }
+      const byte = (s, c) => {
+        const [lo, hi] = ranges[c];
+        return clamp((s - lo) / (hi - lo), 0, 1) * 255;
+      };
+      let rgba, width, height;
+      if (!smooth) {
+        width = gridW; height = gridH;
+        rgba = new Uint8ClampedArray(width * height * 4);
+        for (let n = 0; n < N; n++) {
+          const o = n * 4;
+          rgba[o] = byte(scores[n * 3], 0);
+          rgba[o + 1] = byte(scores[n * 3 + 1], 1);
+          rgba[o + 2] = byte(scores[n * 3 + 2], 2);
+          rgba[o + 3] = 255;
+        }
+      } else {
+        const factor = Math.max(1, Math.floor(1024 / Math.max(gridW, gridH)));
+        width = gridW * factor; height = gridH * factor;
+        rgba = new Uint8ClampedArray(width * height * 4);
+        const sample = (fx, fy, c) => {
+          const gx = clamp(fx, 0, 1) * (gridW - 1), gy = clamp(fy, 0, 1) * (gridH - 1);
+          const x0 = Math.floor(gx), y0 = Math.floor(gy);
+          const x1 = Math.min(gridW - 1, x0 + 1), y1 = Math.min(gridH - 1, y0 + 1);
+          const tx = gx - x0, ty = gy - y0;
+          const v00 = scores[(y0 * gridW + x0) * 3 + c], v10 = scores[(y0 * gridW + x1) * 3 + c];
+          const v01 = scores[(y1 * gridW + x0) * 3 + c], v11 = scores[(y1 * gridW + x1) * 3 + c];
+          return (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
+        };
+        for (let y = 0; y < height; y++) {
+          for (let x = 0; x < width; x++) {
+            const o = (y * width + x) * 4;
+            rgba[o] = byte(sample((x + 0.5) / width, (y + 0.5) / height, 0), 0);
+            rgba[o + 1] = byte(sample((x + 0.5) / width, (y + 0.5) / height, 1), 1);
+            rgba[o + 2] = byte(sample((x + 0.5) / width, (y + 0.5) / height, 2), 2);
+            rgba[o + 3] = 255;
+          }
+        }
+      }
+      return { rgba, width, height, clippedFrac: N ? clipped / N : 0 };
+    }
+
+    const varFrac = (proj, c) => (proj && proj.totalVar > 0 ? proj.values[c] / proj.totalVar : 0);
+    const top3Frac = (proj) => varFrac(proj, 0) + varFrac(proj, 1) + varFrac(proj, 2);
+
+    // ------------------------------------------------------------ view plumbing
+
+    function projectionFor(frame) {
+      if (!frame?.tokens) return null;
+      const idx = state.frames.indexOf(frame);
+      if (state.refIdx < 0) {
+        return frame.pcaOwn ? { proj: frame.pcaOwn, fitIdx: idx } : null;
+      }
+      const ref = state.frames[state.refIdx];
+      if (!ref?.pcaOwn) return null;
+      if (ref.pcaOwn.D !== frame.D) return null;
+      return { proj: ref.pcaOwn, fitIdx: state.refIdx };
+    }
+
+    function currentBitmap() {
+      const frame = state.frames[state.selected];
+      if (!frame) return null;
+      if (state.mode === 'original') {
+        if (!frame.rgba) return null;
+        return { rgba: frame.rgba, width: frame.width, height: frame.height, pixelated: false };
+      }
+      const pr = projectionFor(frame);
+      if (!pr) return null;
+      const key = `${pr.fitIdx}|${state.smooth ? 1 : 0}`;
+      if (frame._pcaKey !== key || !frame._pcaBitmap) {
+        frame._pcaBitmap = renderPCABitmap(frame, pr.proj, state.smooth);
+        frame._pcaKey = key;
+      }
+      return { ...frame._pcaBitmap, pixelated: !state.smooth };
+    }
+
+    function fitScaleFor(imgW, imgH) {
+      const wrap = els.wrap;
+      // The PCA token grid (~64 px) must be allowed to upscale to fill the
+      // pane; the Original view keeps the inspector's ≤1 fit cap.
+      const cap = state.mode === 'pca' ? Infinity : 1;
+      return Math.min((wrap.clientWidth || 900) / imgW, (wrap.clientHeight || 700) / imgH, cap);
+    }
+    function fullCssSize() {
+      const d = state._dims;
+      if (!d) return { w: els.wrap.clientWidth, h: els.wrap.clientHeight };
+      const s = fitScaleFor(d.w, d.h) * state.zoom;
+      return { w: d.w * s, h: d.h * s };
+    }
+    function zoomMagnification() {
+      const d = state._dims;
+      if (!d) return state.zoom;
+      return fitScaleFor(d.w, d.h) * state.zoom * (window.devicePixelRatio || 1);
+    }
+    function updateZoomBadge() {
+      if (!state._dims || state.zoom <= 1) { els.badge.hidden = true; return; }
+      const m = zoomMagnification();
+      els.badge.hidden = false;
+      els.badge.textContent = `${m < 0.1 ? (m * 100).toFixed(1) : Math.round(m * 100)}%  (double-click to reset)`;
+    }
+
+    let lastPaintKey = '';
+    function paint() {
+      const bitmap = currentBitmap();
+      els.smoothWrap.hidden = state.mode !== 'pca';
+      els.legend.hidden = !(state.mode === 'pca' && bitmap);
+      if (!bitmap) {
+        state._dims = null;
+        els.badge.hidden = true;
+        els.holder.style.width = '0px';
+        els.holder.style.height = '0px';
+        els.canvas.width = 1; els.canvas.height = 1;
+        lastPaintKey = '';
+        updateInfo(null);
+        return;
+      }
+      state._dims = { w: bitmap.width, h: bitmap.height };
+      const full = fullCssSize();
+      els.holder.style.width = `${Math.round(full.w)}px`;
+      els.holder.style.height = `${Math.round(full.h)}px`;
+      els.holder.classList.toggle('pixelated', !!bitmap.pixelated);
+      els.wrap.classList.toggle('grabbable', state.zoom > 1);
+      const frame = state.frames[state.selected];
+      const key = `${state.selected}|${state.mode}|${frame?._pcaKey ?? ''}|${bitmap.width}x${bitmap.height}`;
+      if (key !== lastPaintKey) {
+        lastPaintKey = key;
+        els.canvas.width = bitmap.width;
+        els.canvas.height = bitmap.height;
+        els.canvas.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+      }
+      updateZoomBadge();
+      updateInfo(bitmap);
+    }
+
+    function updateInfoInner(bitmap) {
+      const frame = state.frames[state.selected];
+      els.save.disabled = !frame || (state.mode === 'pca' ? !bitmap : !frame.rgba);
+      if (!frame) {
+        els.info.textContent = 'Load one or more images to see their SlimSAM embedding PCA.';
+        els.info.classList.remove('error');
+        return;
+      }
+      const head = `#${state.selected + 1} ${frame.name}`;
+      if (frame.status === 'error') {
+        els.info.textContent = `${head} — failed: ${frame.error?.message ?? frame.error}`;
+        els.info.classList.add('error');
+        return;
+      }
+      els.info.classList.remove('error');
+      if (state.mode === 'original') {
+        els.info.textContent = frame.rgba
+          ? `${head} · original (${frame.via}) · ${frame.width}×${frame.height}`
+          : `${head} · decoding…`;
+        return;
+      }
+      const pr = projectionFor(frame);
+      if (!pr || !bitmap) {
+        const ref = state.frames[state.refIdx];
+        els.info.textContent = state.refIdx >= 0 && ref && ref.status !== 'ready'
+          ? `${head} · waiting for the reference image (#${state.refIdx + 1} ${ref.name}) to be encoded…`
+          : `${head} · ${frame.statusText ?? 'working…'}`;
+        return;
+      }
+      const { proj, fitIdx } = pr;
+      const fitName = state.frames[fitIdx]?.name ?? '?';
+      const vars = [0, 1, 2].map((c) => `${(varFrac(proj, c) * 100).toFixed(1)}%`).join(' / ');
+      const projDesc = fitIdx === state.selected && state.refIdx < 0
+        ? 'own PCA fit'
+        : `projection of #${fitIdx + 1} ${fitName} (mean, PC axes & scale from the reference)`;
+      const clip = bitmap.clippedFrac > 0.005 ? ` · ${(bitmap.clippedFrac * 100).toFixed(1)}% of tokens clipped by the p2–p98 colour scale` : '';
+      els.info.textContent =
+        `${head} · SlimSAM PCA (${projDesc}) · PC1/2/3 variance ${vars} (top-3 ${(top3Frac(proj) * 100).toFixed(1)}%)` +
+        ` · tokens ${frame.gridW}×${frame.gridH}×${frame.D}${frame.device ? ` · encoder ${frame.device}` : ''}${clip}`;
+    }
+
+    function updateInfo(bitmap) {
+      updateInfoInner(bitmap);
+      els.info.title = els.info.textContent; // the info line ellipsizes: hover shows the full text
+    }
+
+    function updateSpinner() {
+      const frame = state.frames[state.selected];
+      let text = null;
+      if (frame && frame.status !== 'ready' && frame.status !== 'error') {
+        text = frame.statusText ?? 'working…';
+      } else if (frame && state.mode === 'pca' && !projectionFor(frame)) {
+        const ref = state.frames[state.refIdx];
+        text = ref && ref.status !== 'ready' && state.refIdx >= 0
+          ? `waiting for reference #${state.refIdx + 1} ${ref.name}…`
+          : 'computing PCA…';
+      }
+      els.spinner.hidden = !text;
+      if (text) els.spinner.textContent = text;
+    }
+
+    function scheduleRender() {
+      for (const b of els.modes.querySelectorAll('button')) b.classList.toggle('active', b.dataset.mode === state.mode);
+      paint();
+      updateSpinner();
+      updateZoomBadge();
+    }
+
+    function setZoom(zoom, anchor = null) {
+      if (!state._dims) return;
+      const wrap = els.wrap;
+      const r = wrap.getBoundingClientRect();
+      const full0 = fullCssSize();
+      const ox0 = els.holder.offsetLeft, oy0 = els.holder.offsetTop;
+      const ax = anchor ? anchor.clientX - r.left : wrap.clientWidth / 2;
+      const ay = anchor ? anchor.clientY - r.top : wrap.clientHeight / 2;
+      const fx = clamp((wrap.scrollLeft + ax - ox0) / Math.max(full0.w, 1), 0, 1);
+      const fy = clamp((wrap.scrollTop + ay - oy0) / Math.max(full0.h, 1), 0, 1);
+      state.zoom = clamp(zoom, 1, 64);
+      paint(); // holder takes the new size (painter is cheap: same bitmap, CSS only)
+      const full1 = fullCssSize();
+      wrap.scrollLeft = fx * full1.w + els.holder.offsetLeft - ax;
+      wrap.scrollTop = fy * full1.h + els.holder.offsetTop - ay;
+      updateZoomBadge();
+    }
+
+    els.wrap.addEventListener('wheel', (e) => {
+      if (!state._dims) return;
+      e.preventDefault();
+      if (e.shiftKey) { els.wrap.scrollLeft += e.deltaY; return; }
+      const factor = clamp(Math.exp(-e.deltaY * (e.ctrlKey ? 0.010 : 0.0015)), 1 / 1.4, 1.4);
+      setZoom(state.zoom * factor, { clientX: e.clientX, clientY: e.clientY });
+    }, { passive: false });
+    els.wrap.addEventListener('dblclick', () => {
+      if (state.zoom !== 1) { state.zoom = 1; els.wrap.scrollLeft = 0; els.wrap.scrollTop = 0; scheduleRender(); }
+    });
+    let pan = null;
+    els.wrap.addEventListener('pointerdown', (e) => {
+      if (state.zoom <= 1 || e.button !== 0) return;
+      pan = { x: e.clientX, y: e.clientY, sl: els.wrap.scrollLeft, st: els.wrap.scrollTop };
+      els.wrap.classList.add('panning');
+      els.wrap.setPointerCapture(e.pointerId);
+    });
+    els.wrap.addEventListener('pointermove', (e) => {
+      if (!pan) return;
+      els.wrap.scrollLeft = pan.sl - (e.clientX - pan.x);
+      els.wrap.scrollTop = pan.st - (e.clientY - pan.y);
+    });
+    const endPan = () => { pan = null; els.wrap.classList.remove('panning'); };
+    els.wrap.addEventListener('pointerup', endPan);
+    els.wrap.addEventListener('pointercancel', endPan);
+
+    // ------------------------------------------------------------ list / rows
+
+    function setStatus(frame, status, text) {
+      frame.status = status;
+      frame.statusText = text;
+      if (state.frames[state.selected] === frame) updateSpinner();
+      updateRow(frame);
+    }
+
+    function buildRow(frame, i) {
+      const row = document.createElement('div');
+      row.className = 'insp-row' + (i === state.selected ? ' selected' : '');
+      const img = document.createElement('img');
+      img.className = 'insp-thumb';
+      img.alt = '';
+      if (frame.thumbUrl) img.src = frame.thumbUrl;
+      const meta = document.createElement('div');
+      meta.className = 'insp-meta';
+      const name = document.createElement('div');
+      name.className = 'insp-name';
+      name.textContent = `#${i + 1} ${frame.name}`;
+      name.title = frame.name;
+      const file = document.createElement('div');
+      file.className = 'insp-file';
+      meta.append(name, file);
+      const side = document.createElement('div');
+      side.className = 'pca-rowside';
+      const score = document.createElement('div');
+      score.className = 'insp-score none';
+      score.textContent = '–';
+      const refBtn = document.createElement('button');
+      refBtn.className = 'pca-ref-btn';
+      refBtn.textContent = 'Make ref';
+      refBtn.title = 'Project every image through this image\'s PCA (mean, PC axes and colour scale fit on this image only)';
+      refBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setReference(i);
+      });
+      side.append(score, refBtn);
+      row.append(img, meta, side);
+      row.addEventListener('click', () => selectFrame(i));
+      els.list.append(row);
+      frame.row = { row, img, name, file, score, refBtn };
+      updateRow(frame);
+    }
+
+    function updateRow(frame) {
+      const r = frame.row;
+      if (!r) return;
+      const i = state.frames.indexOf(frame);
+      r.row.classList.toggle('selected', i === state.selected);
+      if (frame.thumbUrl && !r.img.src) r.img.src = frame.thumbUrl;
+      const bits = [];
+      if (frame.status === 'error') bits.push(`failed: ${frame.error?.message ?? frame.error}`);
+      else if (frame.status === 'ready') {
+        bits.push(`${frame.width}×${frame.height} · grid ${frame.gridW}×${frame.gridH}`);
+        if (frame.device) bits.push(frame.device);
+        if (frame.encodeMs != null) bits.push(`${Math.round(frame.encodeMs)} ms`);
+      } else bits.push(frame.statusText ?? 'queued…');
+      r.file.textContent = bits.join(' · ');
+      r.file.title = r.file.textContent;
+      if (frame.status === 'ready' && frame.pcaOwn) {
+        r.score.textContent = `${(top3Frac(frame.pcaOwn) * 100).toFixed(0)}%`;
+        r.score.title = `PC1 ${(varFrac(frame.pcaOwn, 0) * 100).toFixed(1)}% · PC2 ${(varFrac(frame.pcaOwn, 1) * 100).toFixed(1)}% · PC3 ${(varFrac(frame.pcaOwn, 2) * 100).toFixed(1)}% of variance (own fit)`;
+        r.score.classList.remove('none');
+      } else if (frame.status === 'error') {
+        r.score.textContent = '!';
+        r.score.title = String(frame.error?.message ?? frame.error);
+        r.score.classList.remove('none');
+      } else {
+        r.score.textContent = '…';
+        r.score.classList.add('none');
+        r.score.title = 'encoding…';
+      }
+      const isRef = state.refIdx === i;
+      r.refBtn.textContent = isRef ? 'REF' : 'Make ref';
+      r.refBtn.classList.toggle('is-ref', isRef);
+      r.refBtn.disabled = isRef;
+    }
+
+    function updateBanner() {
+      const has = state.frames.length > 0;
+      els.projBanner.hidden = !has;
+      els.colHead.hidden = !has;
+      els.clear.hidden = !has;
+      if (!has) return;
+      els.projBanner.textContent = '';
+      if (state.refIdx < 0) {
+        els.projBanner.textContent = 'Projection: own PCA per image · pick “Make ref” on a row (or the Projection menu) to share one image\'s axes';
+      } else {
+        const ref = state.frames[state.refIdx];
+        const b = document.createElement('span');
+        b.className = 'insp-refbadge'; b.textContent = 'REF';
+        const vars = ref?.pcaOwn
+          ? ` · PC1–3 ${(top3Frac(ref.pcaOwn) * 100).toFixed(1)}%`
+          : '';
+        els.projBanner.append(b, document.createTextNode(
+          `projection from #${state.refIdx + 1} ${ref?.name ?? '?'}${vars} · every image through this mean/axes/scale`));
+      }
+      els.projBanner.title = els.projBanner.textContent;
+    }
+
+    function rebuildRefSelect() {
+      const prev = state.refIdx;
+      els.refSelect.textContent = '';
+      const own = document.createElement('option');
+      own.value = '-1';
+      own.textContent = 'Own PCA per image';
+      els.refSelect.append(own);
+      state.frames.forEach((f, i) => {
+        const o = document.createElement('option');
+        o.value = String(i);
+        o.textContent = `Reference: #${i + 1} ${f.name}`;
+        els.refSelect.append(o);
+      });
+      state.refIdx = prev < state.frames.length ? prev : -1;
+      els.refSelect.value = String(state.refIdx);
+    }
+
+    function setReference(i) {
+      if (i === state.refIdx) return;
+      state.refIdx = i;
+      els.refSelect.value = String(i);
+      for (const f of state.frames) { f._pcaKey = null; updateRow(f); }
+      updateBanner();
+      scheduleRender();
+    }
+
+    function selectFrame(i) {
+      if (i < 0 || i >= state.frames.length) return;
+      const changed = i !== state.selected;
+      state.selected = i;
+      if (changed) {
+        state.zoom = 1;
+        els.wrap.scrollLeft = 0;
+        els.wrap.scrollTop = 0;
+        lastPaintKey = '';
+      }
+      for (const f of state.frames) updateRow(f);
+      scheduleRender();
+    }
+
+    // ------------------------------------------------------------ loading
+
+    const encodeQueue = [];
+    let queueBusy = false;
+
+    function onModelProgress(e) {
+      // transformers.js download progress (first encode only): surface it in
+      // the spinner the way the main app surfaces model downloads.
+      if (e?.status === 'progress' && e.progress != null) {
+        const label = `downloading SlimSAM model… ${Math.round(e.progress)}%${e.file ? ` (${e.file.split('/').pop()})` : ''}`;
+        for (const f of state.frames) if (f.status === 'encoding') f.statusText = label;
+        if (state.frames.some((f) => f.status === 'encoding')) {
+          els.spinner.hidden = false;
+          els.spinner.textContent = label;
+        }
+      }
+    }
+
+    async function processFrame(frame, gen) {
+      const alive = () => gen === state._gen;
+      try {
+        setStatus(frame, 'decoding', 'decoding…');
+        const dec = await decodeImageFile(frame.file);
+        if (!alive()) return;
+        const stored = fitRGBA(dec.rgba, dec.width, dec.height, STORE_LONG);
+        frame.rgba = stored.rgba;
+        frame.width = stored.width;
+        frame.height = stored.height;
+        frame.via = dec.via;
+        frame.naturalWidth = dec.width;
+        frame.naturalHeight = dec.height;
+        try { frame.thumbUrl = thumbnailUrl(stored); } catch { frame.thumbUrl = null; }
+        updateRow(frame);
+        if (state.frames[state.selected] === frame) scheduleRender();
+
+        setStatus(frame, 'encoding', `encoding ${frame.name} with SlimSAM…`);
+        await tick();
+        const enc = fitRGBA(stored.rgba, stored.width, stored.height, ENCODE_LONG);
+        frame.encW = enc.width; frame.encH = enc.height;
+        const t0 = performance.now();
+        const handle = await prepareSegmentation(
+          { rgba: enc.rgba, width: enc.width, height: enc.height },
+          { onProgress: onModelProgress },
+        );
+        if (!alive()) return;
+        frame.encodeMs = performance.now() - t0;
+        if (!handle) throw new Error('SlimSAM encoding failed (model download or runtime unavailable — see the console)');
+        const ext = extractTokens(handle);
+        frame.tokens = ext.tokens;
+        frame.N = ext.N;
+        frame.D = ext.D;
+        frame.gridW = ext.gridW;
+        frame.gridH = ext.gridH;
+        frame.embW = ext.embW;
+        frame.embH = ext.embH;
+        frame.embDims = ext.dims;
+        frame.device = ext.device;
+        console.log(`[slimsam-pca] ${frame.name}: image_embeddings [${ext.dims.join(', ')}] → tokens ${ext.gridW}×${ext.gridH}×${ext.D} (valid region of ${ext.embW}×${ext.embH}), encoder ${ext.device}`);
+        setStatus(frame, 'pca', 'fitting PCA…');
+        await tick();
+        frame.pcaOwn = await fitPCA(ext.tokens, ext.N, ext.D);
+        if (!alive()) return;
+        frame.status = 'ready';
+        frame.statusText = 'ready';
+        updateRow(frame);
+        updateBanner();
+        if (state.frames[state.selected] === frame || state.frames.indexOf(frame) === state.refIdx) scheduleRender();
+      } catch (err) {
+        if (!alive()) return;
+        console.warn(`[slimsam-pca] ${frame.name} failed:`, err?.stack ?? err);
+        frame.error = err;
+        setStatus(frame, 'error', 'failed');
+        if (state.frames[state.selected] === frame) scheduleRender();
+      }
+    }
+
+    async function pumpQueue() {
+      if (queueBusy) return;
+      queueBusy = true;
+      const gen = state._gen;
+      while (encodeQueue.length && gen === state._gen) {
+        const frame = encodeQueue.shift();
+        await processFrame(frame, gen);
+      }
+      queueBusy = false;
+      updateSpinner();
+    }
+
+    function addFiles(fileList) {
+      const files = [...fileList];
+      const supported = files.filter(isSupportedFile);
+      const skipped = files.length - supported.length;
+      if (skipped) {
+        els.info.textContent = `Skipped ${skipped} unsupported file(s): ${files.filter((f) => !isSupportedFile(f)).map((f) => f.name).join(', ')}`;
+        els.info.classList.add('error');
+      }
+      if (!supported.length) return;
+      const firstNew = state.frames.length;
+      for (const file of supported) {
+        const frame = {
+          name: file.name, size: file.size, file,
+          thumbUrl: null, via: null,
+          width: 0, height: 0, rgba: null,
+          status: 'queued', statusText: 'queued…', error: null,
+          device: null, encodeMs: null,
+          tokens: null, N: 0, D: 0, gridW: 0, gridH: 0, embW: 0, embH: 0, embDims: null,
+          pcaOwn: null, row: null, _pcaKey: null, _pcaBitmap: null,
+        };
+        state.frames.push(frame);
+        buildRow(frame, state.frames.length - 1);
+        encodeQueue.push(frame);
+      }
+      els.drop.classList.add('filled');
+      els.dropFile.textContent =
+        `${state.frames.length} image${state.frames.length === 1 ? '' : 's'}: ${state.frames.map((f) => f.name).join(', ')}`;
+      els.dropFile.title = state.frames.map((f) => f.name).join('\n');
+      rebuildRefSelect();
+      updateBanner();
+      if (state.selected < 0 || state.selected >= state.frames.length) selectFrame(firstNew);
+      els.clear.hidden = false;
+      pumpQueue();
+    }
+
+    function clearAll() {
+      state._gen++;
+      encodeQueue.length = 0;
+      state.frames = [];
+      state.selected = -1;
+      state.refIdx = -1;
+      state.zoom = 1;
+      state._dims = null;
+      lastPaintKey = '';
+      els.list.textContent = '';
+      els.drop.classList.remove('filled');
+      els.dropFile.textContent = 'no images loaded';
+      els.dropFile.title = '';
+      els.refSelect.value = '-1';
+      rebuildRefSelect();
+      updateBanner();
+      els.wrap.scrollLeft = 0;
+      els.wrap.scrollTop = 0;
+      scheduleRender();
+    }
+
+    // ------------------------------------------------------------ wiring
+
+    els.drop.addEventListener('click', () => els.fileInput.click());
+    els.add.addEventListener('click', () => els.fileInput.click());
+    els.clear.addEventListener('click', clearAll);
+    els.fileInput.addEventListener('change', () => {
+      addFiles(els.fileInput.files);
+      els.fileInput.value = ''; // re-picking the same files must fire change again
+    });
+    els.pane.addEventListener('dragover', (e) => { e.preventDefault(); els.drop.classList.add('drag'); });
+    els.pane.addEventListener('dragleave', (e) => { if (!els.pane.contains(e.relatedTarget)) els.drop.classList.remove('drag'); });
+    els.pane.addEventListener('drop', (e) => {
+      e.preventDefault();
+      els.drop.classList.remove('drag');
+      if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+    });
+
+    for (const b of els.modes.querySelectorAll('button')) {
+      b.addEventListener('click', () => { state.mode = b.dataset.mode; state.zoom = 1; lastPaintKey = ''; scheduleRender(); });
+    }
+    els.refSelect.addEventListener('change', () => {
+      setReference(Number(els.refSelect.value));
+    });
+    els.smooth.addEventListener('change', () => {
+      state.smooth = els.smooth.checked;
+      scheduleRender();
+    });
+
+    els.save.addEventListener('click', async () => {
+      const frame = state.frames[state.selected];
+      if (!frame) return;
+      try {
+        let bitmap;
+        if (state.mode === 'pca') {
+          const pr = projectionFor(frame);
+          if (!pr) return;
+          bitmap = renderPCABitmap(frame, pr.proj, true); // export always smooth/upscaled
+        } else {
+          if (!frame.rgba) return;
+          bitmap = { rgba: frame.rgba, width: frame.width, height: frame.height };
+        }
+        const cv = new OffscreenCanvas(bitmap.width, bitmap.height);
+        cv.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+        const blob = await cv.convertToBlob({ type: 'image/png' });
+        const base = frame.name.replace(/\.[^.]+$/, '');
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${base}-slimsam-${state.mode === 'pca' ? 'pca' : 'original'}.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      } catch (err) {
+        console.error(err);
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+      const modes = ['pca', 'original'];
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        const d = e.key === 'ArrowRight' ? 1 : -1;
+        state.mode = modes[(modes.indexOf(state.mode) + d + modes.length) % modes.length];
+        state.zoom = 1;
+        lastPaintKey = '';
+        scheduleRender();
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        if (!state.frames.length) return;
+        e.preventDefault();
+        const d = e.key === 'ArrowDown' ? 1 : -1;
+        selectFrame((state.selected + d + state.frames.length) % state.frames.length);
+      }
+    });
+
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => scheduleRender(), 100);
+    });
+
+    // Test seam (mirrors the app's window.__* hooks): lets browser tests call
+    // the pure PCA helpers and inspect loaded frames without driving the file
+    // picker. Not used by the page itself.
+    window.__pcaTool = { state, fitPCA, extractTokens, renderPCABitmap, projectScores, boxDownsampleRGBA };
+
+    scheduleRender();
+  </script>
+</body>
+</html>

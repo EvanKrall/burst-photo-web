@@ -1816,7 +1816,8 @@ export class InspectionSession {
   setSrOptions(srOptions) {
     const next = srOptions ?? {};
     const changed = ['srSmoothFlow', 'srSlopeRobustness', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc']
-      .some((k) => !!next[k] !== !!this.srOptions?.[k]);
+      .some((k) => !!next[k] !== !!this.srOptions?.[k])
+      || (next.srSlopeK ?? 0.1) !== (this.srOptions?.srSlopeK ?? 0.1);
     this.srOptions = next;
     if (changed) {
       this._invalidateDisplayGrids();
@@ -2631,7 +2632,7 @@ export class InspectionSession {
     // motion prior + monochrome robustness + erosion (shared trust provider)
     const robEroded = computeSrTrust(this.gpu, st, compPadded, flow,
       { W: this.width, H: this.height, mosaic: st.mosaic, cfa: st.cfa,
-        slopeRobustness: !!this.srOptions?.srSlopeRobustness });
+        slopeRobustness: !!this.srOptions?.srSlopeRobustness, slopeK: this.srOptions?.srSlopeK ?? 0.1 });
     flow.buf.destroy();
     compPadded.buf.destroy();
     const f32 = new Float32Array(await this.gpu.readBack(robEroded.buf, st.gw * st.gh * 16));

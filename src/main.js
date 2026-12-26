@@ -3391,7 +3391,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSmoothFlow', 'srSlopeRobustness', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSmoothFlow', 'srSlopeRobustness', 'srSlopeK', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc'];
 
 function loadSettings() {
   let saved;
@@ -3434,6 +3434,7 @@ function srOptionsFromUI() {
     srSmoothFlow: on('srSmoothFlow'),
     pyramidNcc: on('pyramidNcc'),
     srSlopeRobustness: on('srSlopeRobustness'),
+    srSlopeK: Number(document.getElementById('srSlopeK')?.value ?? 0.1),
     srHighPassAlign: on('srHighPassAlign'),
     srExposureComp: on('srExposureComp'),
     srLkDamping: on('srLkDamping'),
@@ -3596,9 +3597,17 @@ for (const el of [inspectFirst, autoDownload]) {
 document.getElementById('refMode')?.addEventListener('change', saveSettings);
 document.getElementById('segmentSubject')?.addEventListener('change', saveSettings);
 
+const syncSlopeKLabel = () => {
+  const el = document.getElementById('srSlopeK');
+  const lab = document.getElementById('srSlopeKVal');
+  if (el && lab) lab.textContent = Number(el.value).toFixed(2);
+};
+document.getElementById('srSlopeK')?.addEventListener('input', syncSlopeKLabel);
+syncSlopeKLabel();
+
 // SR regularization toggles: persist, stale-mark the merge, and refresh the
 // inspector's display alignment / robustness mask live.
-for (const id of ['srSmoothFlow', 'srSlopeRobustness', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc']) {
+for (const id of ['srSmoothFlow', 'srSlopeRobustness', 'srSlopeK', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc']) {
   document.getElementById(id)?.addEventListener('change', () => {
     saveSettings();
     updateActionButton();

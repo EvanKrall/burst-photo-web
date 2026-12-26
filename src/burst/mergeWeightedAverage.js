@@ -252,7 +252,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
       weightPlane = cropRectFn(gpu, upFull, W, H, freqRef.placeOx + padX, freqRef.placeOy + padY);
       upFull.buf.destroy();
     } else { // srRhat
-      const rob = computeSrTrust(gpu, srRef, compPadded, flow, { W, H, mosaic, cfa, slopeRobustness: !!options.srSlopeRobustness });
+      const rob = computeSrTrust(gpu, srRef, compPadded, flow, { W, H, mosaic, cfa, slopeRobustness: !!options.srSlopeRobustness, slopeK: options.srSlopeK ?? 0.1 });
       const guideScalar = new Plane(gpu.zeros('wa-rob-x', srRef.gw * srRef.gh * 4), srRef.gw, srRef.gh);
       gpu.dispatch('wa_extract_x',
         [{ buffer: rob.buf }, { buffer: guideScalar.buf },

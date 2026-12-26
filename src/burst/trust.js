@@ -475,7 +475,7 @@ export async function buildSrMaskRefState(gpu, refFrame,
 // `st` carries the reference state (see buildSrMaskRefState; the merge
 // assembles an equivalent object). `flow` stays caller-owned. Returns the
 // owned eroded robustness plane (guide resolution, vec4, broadcast in .xyz).
-export function computeSrTrust(gpu, st, compPadded, flow, { W, H, mosaic, cfa, slopeRobustness = false }) {
+export function computeSrTrust(gpu, st, compPadded, flow, { W, H, mosaic, cfa, slopeRobustness = false, slopeK = 0.1 }) {
   // motion prior (eq. 7-8) from the refined flow
   const sMap = new Plane(gpu.zeros('sr-s', st.nTilesX * st.nTilesY * 8), st.nTilesX, st.nTilesY, 'vec2f');
   gpu.dispatch('sr_motion_s',
@@ -497,7 +497,7 @@ export function computeSrTrust(gpu, st, compPadded, flow, { W, H, mosaic, cfa, s
      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32', 'f32'],
        [st.gw, st.gh, st.nTilesX, st.nTilesY, st.tileSensor, st.guideBlock, st.guideBlock,
         st.alpha, st.beta, st.white, st.t ?? SR_ROBUSTNESS.t, st.padX, st.padY,
-        slopeRobustness ? 0.1 : 0]) }],
+        slopeRobustness ? slopeK : 0]) }],
     groups(st.gw, st.gh));
   compMeans.buf.destroy();
   sMap.buf.destroy();

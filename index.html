@@ -681,8 +681,10 @@
         <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment: confidence-weighted diffusion of the refined flow grid. Low-detail tiles (small LK Hessian, where alignment is noise/exposure-driven) blend toward their neighbors; well-constrained tiles barely move. Targets the dark/light lines where background alignment changes rapidly between tiles.">SR flow smoothness prior
           <input type="checkbox" id="srSmoothFlow" style="accent-color:#4a9eff;">
         </label>
-        <label style="flex-direction:row; align-items:center;" title="Super-res robustness: multiply each pixel's robustness weight by exp(−(slope/0.1)²) where slope is |∇flow| (sensor px per sensor px). Areas where the warp itself compresses/stretches content into lines are rejected even when their color distance looks fine.">SR slope robustness
+        <label style="flex-direction:row; align-items:center;" title="Super-res robustness: multiply each pixel's robustness weight by exp(−(slope/k)²) where slope is |∇flow| (sensor px per sensor px) and k is the slider. Areas where the warp itself compresses/stretches content into lines are rejected even when their color distance looks fine. Smaller k rejects more (0.1 is aggressive; 0.25–0.5 keeps subject boundaries).">SR slope robustness
           <input type="checkbox" id="srSlopeRobustness" style="accent-color:#4a9eff;">
+          <input type="range" id="srSlopeK" min="0.02" max="1" step="0.01" value="0.1" style="width:90px; accent-color:#4a9eff;">
+          <span id="srSlopeKVal">0.10</span>
         </label>
         <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment on high-pass planes (image minus binomial blur): low-frequency brightness structure — bokeh balls, vignette, slow illumination drift — cannot pull the alignment; only edges and texture constrain it.">SR high-pass alignment
           <input type="checkbox" id="srHighPassAlign" style="accent-color:#4a9eff;">

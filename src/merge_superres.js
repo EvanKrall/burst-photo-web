@@ -499,7 +499,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     const tLk = performance.now();
 
     // motion prior + monochrome robustness + erosion (shared trust provider)
-    const robEroded = computeSrTrust(gpu, srTrustRef, compPadded, flow, { W, H, mosaic, cfa, slopeRobustness: !!options.srSlopeRobustness });
+    const robEroded = computeSrTrust(gpu, srTrustRef, compPadded, flow, { W, H, mosaic, cfa, slopeRobustness: !!options.srSlopeRobustness, slopeK: options.srSlopeK ?? 0.1 });
     // user-painted robustness override (guide resolution, after erosion)
     const robustUp = uploadRobustnessPlanes(gpu, options.robustnessOverrides?.[f] ?? null, gw, gh, `robust-${f}`);
     if (robustUp) {

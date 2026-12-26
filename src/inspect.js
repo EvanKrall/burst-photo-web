@@ -233,6 +233,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
   // to a pyramid-family aligner mid-session. Reference-trial scoring above
   // still uses pyramid alignments on crops (unchanged selection behavior).
   const seededSession = options.affineSeedSession ?? null;
+  const pyramidNcc = !!options.pyramidNcc;
   const mosaic = frames[0].mosaic ?? 2; // 2 Bayer / 6 X-Trans — the pyramid base
   const { downscaleFactorArray, tileSizeArray, padX, padY } = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
   const nLevels = downscaleFactorArray.length;
@@ -344,7 +345,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
           const { alignment } = alignTextureEx(gpu, cropPyramids[c], paddedCrops[i], {
             nLevels: cNl, downscaleFactorArray: cDs, tileSizeArray: cTs,
             compPyramid: cropPyramids[i], // one pyramid per frame, shared across all candidates
-            skipWarp: true, // residuals are scored host-side from the grid + level-0 planes
+            skipWarp: true, ncc: pyramidNcc, // residuals are scored host-side from the grid + level-0 planes
           });
           const texels = new Int32Array(await gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
           const gw = alignment.w, gh = alignment.h;
@@ -392,7 +393,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
           const { alignment } = alignTextureEx(gpu, candPyramid, compPadded, {
             nLevels, downscaleFactorArray, tileSizeArray,
             compBlackMean: blackMean(frames[pi]),
-            skipWarp: true,
+            skipWarp: true, ncc: pyramidNcc,
           });
           const texels = new Int32Array(await gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
           const gw = alignment.w, gh = alignment.h;
@@ -518,7 +519,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
     const tSeed = performance.now();
     const orderedIdx = [refIdx, ...frames.map((_, i) => i).filter((i) => i !== refIdx)];
     const grids = await computeAffineSeededPyramidGrids(gpu, orderedIdx.map((i) => frames[i]), {
-      tileSize, searchDistance, gpuAffine: !!seededSession.gpu, onProgress,
+      tileSize, searchDistance, gpuAffine: !!seededSession.gpu, onProgress, ncc: pyramidNcc,
       // Edge-prior / SlimSAM-embedding scoring at the searched levels when
       // those providers resolved (affine-first + those aligners).
       ...(edgePrior ? { edgePrior } : {}),
@@ -561,7 +562,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
     const { warped, alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
       nLevels, downscaleFactorArray, tileSizeArray,
       compBlackMean: blackMean(frames[i]),
-      skipWarp: true,   // warped views render on demand from the grid — the
+      skipWarp: true, ncc: pyramidNcc,   // warped views render on demand from the grid — the
                       // upfront full-frame warp here was destroyed unread
       edgePrior,
       ...(slimFields ? {
@@ -589,6 +590,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
     trialMs,
   };
   if (refPyramid) for (const p of refPyramid) p.buf.destroy();
+  session.pyramidNcc = pyramidNcc; // scoring the session grids were computed with (merge reuse gate)
   session.timings = alignTimings; // exposed for the UI log
   session.refSelection = refSelection; // trial outcome (null for an explicit/center reference)
   return session;
@@ -683,6 +685,7 @@ export class InspectionSession {
     this._spatialRef = null;    // { refBlurred: Plane, noiseSd }
     this._freqRef = null;       // { refRGBA, rms, canvasW, canvasH, nTilesX, nTilesY, geometry, placeOx, placeOy, meanW, meanH, cropL, cropT }
     this._srRef = null;         // { refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh, nTilesX, nTilesY, tile, downscale, cfa }
+    this._srRefGen = 0;         // bumped whenever _srRef/grid buffers are destroyed under in-flight mask work
   }
 
   addFrame(entry) {
@@ -706,6 +709,7 @@ export class InspectionSession {
 
   destroy() {
     this.destroyed = true;
+    this._srRefGen++;
     this.refCropped?.buf.destroy();
     this._refL0?.buf.destroy();
     for (const b of this.gridBuffers.values()) b.destroy();
@@ -719,7 +723,7 @@ export class InspectionSession {
       this._freqRef.rms.buf.destroy();
     }
     if (this._srRef) {
-      for (const p of [this._srRef.refL0, this._srRef.refGrad, this._srRef.hess,
+      for (const p of [this._srRef.refL0, this._srRef.refL0Raw, this._srRef.refGrad, this._srRef.hess,
                        this._srRef.refMeans, this._srRef.refVars]) p.buf.destroy();
     }
   }
@@ -1809,6 +1813,31 @@ export class InspectionSession {
    * (integer-rounded for float/affine-local aligners). Returns whether the
    * aligner changed (callers then refresh warped-derived caches).
    */
+  /** SR alignment regularization toggles (settings): display grids and
+   *  the SR mask state depend on them, so changing any invalidates both. */
+  setSrOptions(srOptions) {
+    const next = srOptions ?? {};
+    const changed = ['srSmoothFlow', 'srSlopeRobustness', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc']
+      .some((k) => !!next[k] !== !!this.srOptions?.[k])
+      || (next.srSlopeK ?? 0.1) !== (this.srOptions?.srSlopeK ?? 0.1);
+    this.srOptions = next;
+    if (changed) {
+      this._invalidateDisplayGrids();
+      this._meshOrigAlignVersion++;
+      this._meshOrigAlignCache = null;
+      this._meshOrigAlignMap = null;
+      this.maskCache.clear();
+      this._pyramidCache = null;
+      this._srRefGen++;
+      if (this._srRef) {
+        for (const p of [this._srRef.refL0, this._srRef.refL0Raw, this._srRef.refGrad, this._srRef.hess,
+          this._srRef.refMeans, this._srRef.refVars]) p?.buf?.destroy();
+        this._srRef = null;
+      }
+    }
+    return changed;
+  }
+
   setDisplayPlan(plan) {
     const align = plan?.align ?? null;
     const changed = (this.displayPlan?.align ?? null) !== align;
@@ -1873,6 +1902,7 @@ export class InspectionSession {
           const { alignment } = alignTextureEx(this.gpu, refPyramid, compPadded, {
             nLevels, downscaleFactorArray, tileSizeArray,
             compBlackMean: blackLevelMean(this.framesIn[f.idx]), skipWarp: true,
+            ncc: !!this.srOptions?.pyramidNcc,
           });
           const texels = new Int32Array(await this.gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
           alignment.buf.destroy();
@@ -1963,7 +1993,7 @@ export class InspectionSession {
       });
       const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
         align, tileSize: this.tileInfo.tileSize,
-        searchDistance: this.searchDistance, prealigned: orderedPre, floatGrids: true, onProgress,
+        searchDistance: this.searchDistance, prealigned: orderedPre, floatGrids: true, onProgress, ...(this.srOptions ?? {}),
       });
       orderedIdx.forEach((idx, k) => {
         if (idx === this.refIdx) return;
@@ -2435,9 +2465,22 @@ export class InspectionSession {
     if (!this.alignmentSetup) {
       throw new Error('mask view needs the alignment setup (session created by performInspection)');
     }
-    const built = algorithm === 'hq' ? await this._maskFrequency(idx)
-      : algorithm === 'sr' ? await this._maskSuperres(idx, noiseReduction)
-        : await this._maskSpatial(idx, noiseReduction);
+    let built;
+    try {
+      built = algorithm === 'hq' ? await this._maskFrequency(idx)
+        : algorithm === 'sr' ? await this._maskSuperres(idx, noiseReduction)
+          : await this._maskSpatial(idx, noiseReduction);
+    } catch (err) {
+      // Session destroyed / SR state invalidated mid-build (e.g. reference
+      // frame changed while the mask was computing): the caller is showing
+      // a newer session by now, so hand back a placeholder instead of
+      // dispatching against destroyed buffers.
+      if (err?.staleSession) {
+        const rgba = new Uint8ClampedArray(8 * 6 * 4).fill(255);
+        return { rgba, width: 8, height: 6, kind: 'ref', mean: 1 };
+      }
+      throw err;
+    }
     this.maskCache.set(key, built);
     while (this.maskCache.size > 6) this.maskCache.delete(this.maskCache.keys().next().value);
     return built;
@@ -2550,19 +2593,32 @@ export class InspectionSession {
     // LK-plane px; seed flow scales by downscale/guideBlock (see merge_superres)
     const lkTile = (tile * downscale) / guideBlock;
 
-    this._srRef = await buildSrMaskRefState(this.gpu, ref, {
+    const gen = this._srRefGen;
+    const built = await buildSrMaskRefState(this.gpu, ref, {
       padX: this.padX, padY: this.padY, nTilesX, nTilesY, lkTile, tileSensor, downscale, guideBlock, mosaic, cfa,
       noiseReduction,
+      highPassAlign: !!this.srOptions?.srHighPassAlign,
     });
+    if (this.destroyed || gen !== this._srRefGen) {
+      for (const p of [built.refL0, built.refL0Raw, built.refGrad, built.hess,
+                       built.refMeans, built.refVars]) p?.buf?.destroy();
+      const err = new Error('super-res mask state superseded'); err.staleSession = true; throw err;
+    }
+    this._srRef = built;
     this._srRef.tile = tile; // retained-shape field used by diag helpers
     return this._srRef;
   }
 
   async _maskSuperres(idx, noiseReduction = 13) {
+    const gen = this._srRefGen;
     const st = await this._superresRefState(noiseReduction);
     const comp = this.framesIn[idx];
     const blackMean = Math.max(0, comp.blackLevel.reduce((x, y) => x + y, 0) / comp.blackLevel.length);
     const compPadded = await prepareFrame(this.gpu, comp, this.padX, this.padY);
+    if (this.destroyed || gen !== this._srRefGen || st !== this._srRef) {
+      compPadded.buf.destroy();
+      const err = new Error('super-res mask superseded'); err.staleSession = true; throw err;
+    }
     const compL0 = avgPool(this.gpu, compPadded, st.guideBlock, blackMean);
 
     // the merge refines the (reused) integer inspection grids with 3 LK iterations —
@@ -2571,12 +2627,16 @@ export class InspectionSession {
       new Plane(this.gridBufferFor(idx), st.nTilesX, st.nTilesY),
       st.downscale / st.guideBlock, 'sr-grid');
     flow = refineFlowLK(this.gpu, st, compL0, flow,
-      { lkTile: st.lkTile, lkRatio: st.downscale / st.guideBlock });
+      { lkTile: st.lkTile, lkRatio: st.downscale / st.guideBlock,
+        lkDamping: !!this.srOptions?.srLkDamping, exposureComp: !!this.srOptions?.srExposureComp,
+        highPassAlign: !!this.srOptions?.srHighPassAlign, smoothFlow: !!this.srOptions?.srSmoothFlow,
+        white: st.white });
     compL0.buf.destroy();
 
     // motion prior + monochrome robustness + erosion (shared trust provider)
     const robEroded = computeSrTrust(this.gpu, st, compPadded, flow,
-      { W: this.width, H: this.height, mosaic: st.mosaic, cfa: st.cfa });
+      { W: this.width, H: this.height, mosaic: st.mosaic, cfa: st.cfa,
+        slopeRobustness: !!this.srOptions?.srSlopeRobustness, slopeK: this.srOptions?.srSlopeK ?? 0.1 });
     flow.buf.destroy();
     compPadded.buf.destroy();
     const f32 = new Float32Array(await this.gpu.readBack(robEroded.buf, st.gw * st.gh * 16));
@@ -2640,8 +2700,9 @@ export class InspectionSession {
       this._freqRef.rms?.buf.destroy();
       this._freqRef = null;
     }
+    this._srRefGen++;
     if (this._srRef) {
-      for (const p of [this._srRef.refL0, this._srRef.refGrad, this._srRef.hess,
+      for (const p of [this._srRef.refL0, this._srRef.refL0Raw, this._srRef.refGrad, this._srRef.hess,
                        this._srRef.refMeans, this._srRef.refVars]) p?.buf.destroy();
       this._srRef = null;
     }

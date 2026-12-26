@@ -92,7 +92,7 @@ function upsampleNearest(gpu, align, outW, outH) {
 // The returned tile geometry describes the level-0 grid: tiles of `tileSize` level-0 px with
 // 50% overlap, grid pitch = tileSize/2, tile (ix, iy) centered at level-0 (ix+1, iy+1)*tileSize/2
 // (see the warp kernel).
-export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null, seed = null }) {
+export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null, seed = null, ncc = false }) {
   // prebuiltComp: a caller-owned comparison pyramid (the reference trial aligns
   // one comparison frame against many candidates, so its pyramid is built once
   // and shared) — no rebuild here and no internal destruction of its levels.
@@ -211,16 +211,16 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     } else {
       gpu.dispatch('correct_upsampling_error',
         [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUpRaw.buf }, { buffer: prevUp.buf },
-         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-           [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, downscale, useSsd]) }], groups(nTilesX, nTilesY));
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+           [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, downscale, useSsd, ncc ? 1 : 0]) }], groups(nTilesX, nTilesY));
     }
     prevUpRaw.buf.destroy();
 
     tileDiff = new Plane(gpu.zeros('tile-diff', nTilesX * nTilesY * nPos2d * 4), nTilesX * nPos2d, nTilesY);
     const ctdResources = [
       { buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUp.buf }, { buffer: tileDiff.buf },
-      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-        [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, 2, downscale, useSsd]) },
+      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+        [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, 2, downscale, useSsd, ncc ? 1 : 0]) },
     ];
     if (useEmb) {
       gpu.dispatch('compute_tile_differences_emb',
@@ -502,12 +502,32 @@ export function localFieldSeed(tex, A, { nTilesX, nTilesY, halfTile, downscale, 
 // flow plane consume it (and destroy intermediates), callers keep owning
 // planes they pass by reference (compL0, gridsInt planes).
 
+// High-pass version of an LK plane (plane − binomial blur, kernel 8):
+// low-frequency brightness structure (bokeh, vignette, illumination
+// drift) is removed so LK alignment is constrained by edges/texture
+// only. Returns an owned plane; caller destroys it.
+export function highPassPlane(gpu, plane, label = 'sr-hp') {
+  const blurred = blurPlane(gpu, plane, 8, 1);
+  const out = new Plane(gpu.zeros(label, plane.w * plane.h * 4), plane.w, plane.h);
+  gpu.dispatch('sr_highpass',
+    [{ buffer: plane.buf }, { buffer: blurred.buf }, { buffer: out.buf },
+     { buffer: packUniforms(['i32', 'i32'], [plane.w, plane.h]) }],
+    groups(plane.w, plane.h));
+  blurred.buf.destroy();
+  return out;
+}
+
 // Reference gradients + per-tile LK Hessian for the SR refinement, from the
-// reference's LK plane (refL0). Returns owned planes {refGrad, hess}.
-export function buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile }) {
+// reference's LK plane (refL0). Returns owned planes {refGrad, hess} plus
+// the plane the LK residual must be computed against (`refL0` — the
+// high-pass plane when options.highPassAlign, else the input plane,
+// which the caller still owns; a returned high-pass plane is owned by
+// the caller of this function and must be destroyed with refGrad/hess).
+export function buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile, highPassAlign = false }) {
+  const lkRefPlane = highPassAlign ? highPassPlane(gpu, refL0, 'sr-ref-hp') : refL0;
   const refGrad = new Plane(gpu.zeros('sr-ref-grad', refL0.w * refL0.h * 16), refL0.w, refL0.h, 'vec4f');
   gpu.dispatch('sr_grad',
-    [{ buffer: refL0.buf }, { buffer: refGrad.buf },
+    [{ buffer: lkRefPlane.buf }, { buffer: refGrad.buf },
      { buffer: packUniforms(['i32', 'i32'], [refL0.w, refL0.h]) }],
     groups(refL0.w, refL0.h));
   const hess = new Plane(gpu.zeros('sr-hess', nTilesX * nTilesY * 16), nTilesX, nTilesY, 'vec4f');
@@ -516,7 +536,7 @@ export function buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile }) {
      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
        [refL0.w, refL0.h, nTilesX, nTilesY, lkTile]) }],
     groups(nTilesX, nTilesY));
-  return { refGrad, hess };
+  return { refGrad, hess, refL0: lkRefPlane, highPassAlign: !!highPassAlign };
 }
 
 // Integer alignment grid plane (vec2<i32>, level-0 px) -> float flow plane
@@ -550,19 +570,58 @@ export function texelsToFloatFlow(gpu, texels, w, h, lkRatio, label = 'sr-grid')
 // 3 Lucas-Kanade iterations (paper §3.2) refining a float flow grid against
 // the reference LK state. Consumes `flow` (destroyed); caller owns compL0
 // and lkRef. Returns the refined flow plane.
-export function refineFlowLK(gpu, lkRef, compL0, flow, { lkTile, lkRatio, iterations = 3, label = 'sr-lk' }) {
+//
+// Optional regularizations (settings toggles, all default off):
+//  * lkDamping: Levenberg damping toward the seed with absolute μ =
+//    (0.002·white)²·lkTile² — low-detail tiles (tiny Hessian) stay near
+//    the pyramid seed instead of amplifying noise/exposure residuals.
+//  * exposureComp: per-tile gain+bias photometric fit inside sr_lk.
+//  * highPassAlign: comp plane high-passed to match a high-pass lkRef
+//    (buildLKGradHess must be called with the same option).
+//  * smoothFlow: confidence-weighted diffusion of the refined grid
+//    (sr_flow_smooth), 16 steps at max alpha 0.45, before and after LK.
+// `white` scales the damping/confidence μ; callers pass the frame white
+// level (default 16383, 14-bit).
+export function refineFlowLK(gpu, lkRef, compL0, flow, {
+  lkTile, lkRatio, iterations = 3, label = 'sr-lk',
+  lkDamping = false, exposureComp = false, highPassAlign = false,
+  smoothFlow = false, white = 16383,
+} = {}) {
   const { refL0, refGrad, hess } = lkRef;
+  const compPlane = highPassAlign ? highPassPlane(gpu, compL0, `${label}-comp-hp`) : compL0;
+  const dampMu = lkDamping ? (0.002 * white) ** 2 * lkTile * lkTile : 0;
+  // Smoothness prior, applied to the SEED as well as the refined grid:
+  // the integer pyramid seed is where most background wander originates
+  // (LK only moves ±clamp per iteration), so smoothing only afterwards
+  // leaves the seed's tile-to-tile jumps largely intact.
+  const smoothPass = (flowIn, tag) => {
+    const confMu = (0.002 * white) ** 2 * lkTile * lkTile;
+    let f = flowIn;
+    for (let it = 0; it < 16; it++) {
+      const next = new Plane(gpu.zeros(`${label}-${tag}-${it}`, f.w * f.h * 8), f.w, f.h, 'vec2f');
+      gpu.dispatch('sr_flow_smooth',
+        [{ buffer: f.buf }, { buffer: hess.buf }, { buffer: next.buf },
+         { buffer: packUniforms(['i32', 'i32', 'f32', 'f32'], [f.w, f.h, 0.45, confMu]) }],
+        groups(f.w, f.h));
+      f.buf.destroy();
+      f = next;
+    }
+    return f;
+  };
+  if (smoothFlow) flow = smoothPass(flow, 'smooth-seed');
   for (let it = 0; it < iterations; it++) {
     const next = new Plane(gpu.zeros(`${label}-${it}`, flow.w * flow.h * 8), flow.w, flow.h, 'vec2f');
     gpu.dispatch('sr_lk',
-      [{ buffer: refL0.buf }, { buffer: compL0.buf }, { buffer: refGrad.buf }, { buffer: hess.buf },
+      [{ buffer: refL0.buf }, { buffer: compPlane.buf }, { buffer: refGrad.buf }, { buffer: hess.buf },
        { buffer: flow.buf }, { buffer: next.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
-         [refL0.w, refL0.h, flow.w, flow.h, lkTile, lkRatio]) }],
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'i32'],
+         [refL0.w, refL0.h, flow.w, flow.h, lkTile, lkRatio, dampMu, exposureComp ? 1 : 0]) }],
       groups(flow.w, flow.h));
     flow.buf.destroy(); // safe after submit — keep only the latest ping alive
     flow = next;
   }
+  if (compPlane !== compL0) compPlane.buf.destroy();
+  if (smoothFlow) flow = smoothPass(flow, 'smooth');
   return flow;
 }
 
@@ -689,7 +748,7 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, srLkDamping = false, srExposureComp = false, srHighPassAlign = false, srSmoothFlow = false }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
@@ -701,7 +760,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         ? await sampleGlobalAffineGrids(gpu, frames, { tileSize, searchDistance, prealigned, onProgress })
         : (await computeAffineSeededPyramidGrids(gpu, frames, {
             tileSize, searchDistance, onProgress, gpuAffine: align === 'pyramid+affineSeedGPU',
-            edgePrior, slimSamEmb,
+            edgePrior, slimSamEmb, ncc: pyramidNcc,
           }))
           .map((g) => (g ? Float32Array.from(g.texels) : null));
     const mosaic0 = frames[0].mosaic ?? 2;
@@ -744,7 +803,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   let lkRef = null;
   if (align === 'pyramid+srLK') {
     const refL0 = avgPool(gpu, refPadded, guideBlock, meanBlack(frames[0]));
-    lkRef = { refL0, ...buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile }) };
+    lkRef = { refL0, ...buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile, highPassAlign: !!srHighPassAlign }) };
   }
   refPadded.buf.destroy();
 
@@ -775,7 +834,10 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       compPadded ??= await prepareFrame(gpu, comp, padX, padY);
       const compL0 = avgPool(gpu, compPadded, guideBlock, meanBlack(comp));
       const flow = refineFlowLK(gpu, lkRef, compL0, flow0,
-        { lkTile, lkRatio, label: `round-lk-${f}` });
+        { lkTile, lkRatio, label: `round-lk-${f}`,
+          lkDamping: !!srLkDamping, exposureComp: !!srExposureComp,
+          highPassAlign: !!srHighPassAlign, smoothFlow: !!srSmoothFlow,
+          white: frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 16383 });
       compL0.buf.destroy();
       compPadded.buf.destroy();
       const tex = new Float32Array(await gpu.readBack(flow.buf, nTilesX * nTilesY * 8));
@@ -1641,7 +1703,7 @@ export async function computeGlobalAffineTransformsGPU(gpu, frames, {
  */
 export async function computeAffineSeededPyramidGrids(gpu, frames, {
   tileSize, searchDistance, onProgress = null, gpuAffine = false,
-  edgePrior = null, slimSamEmb = null,
+  edgePrior = null, slimSamEmb = null, ncc = false,
 } = {}) {
   const mosaic = frames[0].mosaic ?? 2;
   const W = frames[0].width, H = frames[0].height;
@@ -1713,7 +1775,7 @@ export async function computeAffineSeededPyramidGrids(gpu, frames, {
     }
     const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
       nLevels, downscaleFactorArray, tileSizeArray,
-      compBlackMean: meanBlack(frames[f]), skipWarp: true, seed,
+      compBlackMean: meanBlack(frames[f]), skipWarp: true, seed, ncc,
       // Optional pyramid-stage extras (the 'pyramid+edgePrior' /
       // 'pyramid+slimsamEmb' aligners under a global-affine-first plan):
       // scoring at the searched levels (seedLevel down) is unchanged.

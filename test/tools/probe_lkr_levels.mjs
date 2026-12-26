@@ -103,15 +103,15 @@ try {
       const corrected = gpu.zeros('align-corr', nTx * nTy * 8);
       gpu.dispatch('correct_upsampling_error',
         [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: upBuf }, { buffer: corrected },
-         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-           [compLayer.w, compLayer.h, nTx, nTy, tile, downscale, useSsd]) }],
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+           [compLayer.w, compLayer.h, nTx, nTy, tile, downscale, useSsd, 0]) }],
         groups(nTx, nTy));
 
       const diffBuf = gpu.zeros('tile-diff', nTx * nTy * nPos2d * 4);
       gpu.dispatch('compute_tile_differences25',
         [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: corrected }, { buffer: diffBuf },
-         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-           [compLayer.w, compLayer.h, nTx, nTy, tile, 2, downscale, useSsd]) }],
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+           [compLayer.w, compLayer.h, nTx, nTy, tile, 2, downscale, useSsd, 0]) }],
         [nTx, nTy, 1]);
 
       const next = gpu.zeros('align-cur', nTx * nTy * 8);

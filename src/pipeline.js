@@ -126,6 +126,7 @@ export async function alignMergeSpatial(gpu, frames, options, onProgress) {
       alignedPadded = alignTexture(gpu, refPyramid, compPadded, {
         nLevels, downscaleFactorArray, tileSizeArray,
         compBlackMean: Math.max(0, comp.blackLevel.reduce((a, b) => a + b, 0) / comp.blackLevel.length),
+        ncc: !!options.pyramidNcc,
       });
     }
     const aligned = crop(gpu, alignedPadded, padX, padY, blkWide);

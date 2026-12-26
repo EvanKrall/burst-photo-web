@@ -448,7 +448,7 @@ export async function buildSrKernelCovariance(gpu, refPadded, refGuide,
 // inspector keeps cached; the merge builds the same pieces plus Omega).
 // Returns owned planes {refL0, refGrad, hess, refMeans, refVars} plus scalars.
 export async function buildSrMaskRefState(gpu, refFrame,
-  { padX, padY, nTilesX, nTilesY, lkTile, tileSensor, downscale, guideBlock, mosaic, cfa, noiseReduction = 13 }) {
+  { padX, padY, nTilesX, nTilesY, lkTile, tileSensor, downscale, guideBlock, mosaic, cfa, noiseReduction = 13, highPassAlign = false }) {
   const W = refFrame.width, H = refFrame.height;
   const white = refFrame.whiteLevel > 0 ? refFrame.whiteLevel : 65535;
   const blackMean = Math.max(0, refFrame.blackLevel.reduce((x, y) => x + y, 0) / refFrame.blackLevel.length);
@@ -460,10 +460,10 @@ export async function buildSrMaskRefState(gpu, refFrame,
   const { alpha, beta } = await fitSrNoiseModel(gpu, refGuide, white);
   const { refMeans, refVars } = buildSrRefStats(gpu, refGuide);
   refGuide.buf.destroy();
-  const { refGrad, hess } = buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile });
+  const { refGrad, hess, refL0: lkRefPlane } = buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile, highPassAlign });
   refPadded.buf.destroy();
   return {
-    refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh,
+    refL0: lkRefPlane, refL0Raw: refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh,
     nTilesX, nTilesY, lkTile, tileSensor, downscale, mosaic, guideBlock, cfa, padX, padY, W, H,
     t: srRobustTFromNR(noiseReduction),
   };
@@ -475,7 +475,7 @@ export async function buildSrMaskRefState(gpu, refFrame,
 // `st` carries the reference state (see buildSrMaskRefState; the merge
 // assembles an equivalent object). `flow` stays caller-owned. Returns the
 // owned eroded robustness plane (guide resolution, vec4, broadcast in .xyz).
-export function computeSrTrust(gpu, st, compPadded, flow, { W, H, mosaic, cfa }) {
+export function computeSrTrust(gpu, st, compPadded, flow, { W, H, mosaic, cfa, slopeRobustness = false, slopeK = 0.1 }) {
   // motion prior (eq. 7-8) from the refined flow
   const sMap = new Plane(gpu.zeros('sr-s', st.nTilesX * st.nTilesY * 8), st.nTilesX, st.nTilesY, 'vec2f');
   gpu.dispatch('sr_motion_s',
@@ -494,9 +494,10 @@ export function computeSrTrust(gpu, st, compPadded, flow, { W, H, mosaic, cfa })
   gpu.dispatch('sr_robust',
     [{ buffer: st.refMeans.buf }, { buffer: st.refVars.buf }, { buffer: compMeans.buf },
      { buffer: flow.buf }, { buffer: sMap.buf }, { buffer: rob.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32'],
+     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32', 'f32'],
        [st.gw, st.gh, st.nTilesX, st.nTilesY, st.tileSensor, st.guideBlock, st.guideBlock,
-        st.alpha, st.beta, st.white, st.t ?? SR_ROBUSTNESS.t, st.padX, st.padY]) }],
+        st.alpha, st.beta, st.white, st.t ?? SR_ROBUSTNESS.t, st.padX, st.padY,
+        slopeRobustness ? slopeK : 0]) }],
     groups(st.gw, st.gh));
   compMeans.buf.destroy();
   sMap.buf.destroy();

@@ -429,6 +429,23 @@ try {
     && uiChrome.colorPopoverHidden === true && uiChrome.selectCollapsed === true
     && uiChrome.toolsInSelect && uiChrome.afInSelect && uiChrome.gearInSelect && uiChrome.brushInSelect,
     JSON.stringify(uiChrome));
+  // per-tab display controls (alignment scale, difference gain, SR γ) live in
+  // the gear popover with the transparency/overlay rows — the toolbar itself
+  // (mode tabs + gear button) is identical in every tab
+  const viewSettingsChrome = await page.evaluate(() => ({
+    alignInPopover: !!document.getElementById('inspAlignControls')?.closest('#inspViewSettingsPopover'),
+    diffInPopover: !!document.getElementById('inspDiffControls')?.closest('#inspViewSettingsPopover'),
+    srInPopover: !!document.getElementById('inspSrControls')?.closest('#inspViewSettingsPopover'),
+    popoverHidden: document.getElementById('inspViewSettingsPopover')?.hidden,
+    toolbarChildIds: [...document.getElementById('inspToolbar').children].map((e) => e.id),
+  }));
+  check('per-tab display controls live in the gear popover, not the toolbar',
+    viewSettingsChrome.alignInPopover && viewSettingsChrome.diffInPopover && viewSettingsChrome.srInPopover
+    && viewSettingsChrome.popoverHidden === true
+    && !viewSettingsChrome.toolbarChildIds.includes('inspAlignControls')
+    && !viewSettingsChrome.toolbarChildIds.includes('inspDiffControls')
+    && !viewSettingsChrome.toolbarChildIds.includes('inspSrControls'),
+    JSON.stringify(viewSettingsChrome));
   await page.click('#inspSelectPanelHead'); // expand Select (persisted open for the rest of the run)
   await page.click('#inspColorSettings');
   const popOpen = await page.evaluate(() => ({
@@ -3511,6 +3528,44 @@ try {
   check('re-merge updates the Merged view pixels (super-res vs frequency)',
     fpSr.mergedWidth !== fpHq.mergedWidth && fpSr.sum !== fpHq.sum,
     `width ${fpHq.mergedWidth}->${fpSr.mergedWidth}, fingerprint ${fpHq.sum}->${fpSr.sum}`);
+
+  // SR alignment-affecting settings stale the merge: each toggle (and the
+  // slope pair) flips Download DNG -> Re-process burst, and restoring it
+  // flips back. Regression: the toggles called updateActionButton but the
+  // mismatch check never stored/compared the SR options, so Download stuck.
+  const srDirty = await page.evaluate(() => {
+    const btn = () => document.getElementById('actionBtn').textContent;
+    const setToggle = (id, checked) => {
+      const el = document.getElementById(id);
+      el.checked = checked;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    const out = { before: btn() };
+    for (const id of ['srSmoothFlow', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc', 'srSlopeRobustness']) {
+      setToggle(id, true);
+      out[id] = btn();
+      setToggle(id, false);
+      out[`${id}Restored`] = btn();
+    }
+    // slope k is inert while slope robustness is off; with it on, k is part
+    // of the snapshotted settings — restoring both returns to Download
+    const k = document.getElementById('srSlopeK');
+    setToggle('srSlopeRobustness', true);
+    k.value = '0.25';
+    k.dispatchEvent(new Event('change', { bubbles: true }));
+    out.slopePair = btn();
+    k.value = '0.1';
+    k.dispatchEvent(new Event('change', { bubbles: true }));
+    setToggle('srSlopeRobustness', false);
+    out.slopePairRestored = btn();
+    return out;
+  });
+  check('SR alignment settings flip Download DNG <-> Re-process burst',
+    srDirty.before === 'Download DNG'
+    && ['srSmoothFlow', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc', 'srSlopeRobustness']
+      .every((id) => srDirty[id] === 'Re-process burst' && srDirty[`${id}Restored`] === 'Download DNG')
+    && srDirty.slopePair === 'Re-process burst' && srDirty.slopePairRestored === 'Download DNG',
+    JSON.stringify(srDirty));
 
   // the super-res merge's per-frame diagnostics: Contribution / Weights / Σ Weights
   // are DEBUG views — gated behind the "Enable debug views" settings checkbox

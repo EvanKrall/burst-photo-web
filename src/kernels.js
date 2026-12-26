@@ -181,7 +181,7 @@ fn upsample_nearest_i32(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // Params: level_w, level_h, n_tiles_x, n_tiles_y, tile_size, downscale, weight_ssd
 struct CueParams {
     level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
-    tile_size: i32, downscale: i32, weight_ssd: i32,
+    tile_size: i32, downscale: i32, weight_ssd: i32, use_ncc: i32,
 };
 @group(0) @binding(0) var<storage, read>       cue_ref:    array<f32>;
 @group(0) @binding(1) var<storage, read>       cue_comp:   array<f32>;
@@ -210,6 +210,10 @@ fn correct_upsampling_error(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let dy0 = cue_p.downscale * vec3<i32>(p0.y, p1.y, p2.y);
 
     var diff = vec3<f32>(0.0, 0.0, 0.0);
+    // NCC sums per candidate (use_ncc; see compute_tile_differences)
+    var sr = vec3<f32>(0.0); var sc = vec3<f32>(0.0);
+    var srr = vec3<f32>(0.0); var scc = vec3<f32>(0.0); var src = vec3<f32>(0.0);
+    var n_in = vec3<f32>(0.0);
     for (var dx1 = 0; dx1 < cue_p.tile_size; dx1++) {
         for (var dy1 = 0; dy1 < cue_p.tile_size; dy1++) {
             let ref_tile_x = x0 + dx1;
@@ -218,9 +222,18 @@ fn correct_upsampling_error(@builtin(global_invocation_id) gid3: vec3<u32>) {
             for (var c = 0; c < 3; c++) {
                 let comp_tile_x = ref_tile_x + dx0[c];
                 let comp_tile_y = ref_tile_y + dy0[c];
+                let in_frame = comp_tile_x >= 0 && comp_tile_y >= 0 &&
+                    comp_tile_x < cue_p.level_w && comp_tile_y < cue_p.level_h;
+                if (cue_p.use_ncc != 0) {
+                    if (in_frame) {
+                        let cv = cue_comp[comp_tile_y * cue_p.level_w + comp_tile_x];
+                        sr[c] += ref_v; sc[c] += cv; srr[c] += ref_v * ref_v;
+                        scc[c] += cv * cv; src[c] += ref_v * cv; n_in[c] += 1.0;
+                    }
+                    continue;
+                }
                 var diff_abs: f32;
-                if (comp_tile_x < 0 || comp_tile_y < 0 ||
-                    comp_tile_x >= cue_p.level_w || comp_tile_y >= cue_p.level_h) {
+                if (!in_frame) {
                     // out of frame: same large penalty as compute_tile_differences
                     diff_abs = abs(ref_v - 2.0 * FLOAT16_MIN_VAL);
                 } else {
@@ -228,6 +241,20 @@ fn correct_upsampling_error(@builtin(global_invocation_id) gid3: vec3<u32>) {
                 }
                 diff[c] += (1.0 - f32(cue_p.weight_ssd)) * diff_abs
                           + f32(cue_p.weight_ssd) * diff_abs * diff_abs;
+            }
+        }
+    }
+    if (cue_p.use_ncc != 0) {
+        let n = f32(cue_p.tile_size * cue_p.tile_size);
+        for (var c = 0; c < 3; c++) {
+            if (n_in[c] > 0.0) {
+                let crr = max(srr[c] - sr[c] * sr[c] / n_in[c], 0.0);
+                let ccc = max(scc[c] - sc[c] * sc[c] / n_in[c], 0.0);
+                let crc = src[c] - sr[c] * sc[c] / n_in[c];
+                diff[c] = max(crr - crc * crc / (ccc + 0.02 * crr + 1e-12), 0.0)
+                        + (n - n_in[c]) / n * crr;
+            } else {
+                diff[c] = 1e30;
             }
         }
     }
@@ -420,6 +447,7 @@ fn correct_upsampling_error_emb(@builtin(global_invocation_id) gid3: vec3<u32>) 
 struct CtdParams {
     level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
     tile_size: i32, search_dist: i32, downscale: i32, weight_ssd: i32,
+    use_ncc: i32,
 };
 @group(0) @binding(0) var<storage, read>       ctd_ref:  array<f32>;
 @group(0) @binding(1) var<storage, read>       ctd_comp: array<f32>;
@@ -446,24 +474,55 @@ fn compute_tile_differences(@builtin(global_invocation_id) gid3: vec3<u32>) {
     dy0 += ctd_p.downscale * prev.y;
 
     var diff = 0.0;
+    // NCC (use_ncc): zero-mean normalized cross-correlation scoring — the
+    // residual sum of squares after the optimal per-tile gain+bias fit,
+    // Srr - Src^2/(Scc + 0.02*Srr). Invariant to per-tile exposure gain/
+    // offset, so a brighter bokeh ball cannot reduce the score by being
+    // compressed to a spot/line the way SSD/L1 allow. The 0.02*Srr term
+    // regularizes the gain (flat comp tiles score ~Srr, the max) and
+    // keeps the cost scale-free. Out-of-frame pixels are excluded from
+    // the sums and charged their share of Srr instead of the sentinel.
+    var sr = 0.0; var sc = 0.0; var srr = 0.0; var scc = 0.0; var src = 0.0;
+    var n_in = 0.0;
     for (var dx1 = 0; dx1 < ctd_p.tile_size; dx1++) {
         for (var dy1 = 0; dy1 < ctd_p.tile_size; dy1++) {
             let ref_tile_x = x0 + dx1;
             let ref_tile_y = y0 + dy1;
             let comp_tile_x = ref_tile_x + dx0;
             let comp_tile_y = ref_tile_y + dy0;
+            let rv = ctd_ref[ref_tile_y * ctd_p.level_w + ref_tile_x];
 
+            if (ctd_p.use_ncc != 0) {
+                if (comp_tile_x >= 0 && comp_tile_y >= 0 &&
+                    comp_tile_x < ctd_p.level_w && comp_tile_y < ctd_p.level_h) {
+                    let cv = ctd_comp[comp_tile_y * ctd_p.level_w + comp_tile_x];
+                    sr += rv; sc += cv; srr += rv * rv; scc += cv * cv; src += rv * cv;
+                    n_in += 1.0;
+                }
+                continue;
+            }
             var diff_abs: f32;
             if (comp_tile_x < 0 || comp_tile_y < 0 ||
                 comp_tile_x >= ctd_p.level_w || comp_tile_y >= ctd_p.level_h) {
                 // out of frame: compare against a large negative value (Metal: 2*FLOAT16_MIN_VAL)
-                diff_abs = abs(ctd_ref[ref_tile_y * ctd_p.level_w + ref_tile_x] - 2.0 * FLOAT16_MIN_VAL);
+                diff_abs = abs(rv - 2.0 * FLOAT16_MIN_VAL);
             } else {
-                diff_abs = abs(ctd_ref[ref_tile_y * ctd_p.level_w + ref_tile_x]
-                             - ctd_comp[comp_tile_y * ctd_p.level_w + comp_tile_x]);
+                diff_abs = abs(rv - ctd_comp[comp_tile_y * ctd_p.level_w + comp_tile_x]);
             }
             diff += (1.0 - f32(ctd_p.weight_ssd)) * diff_abs
                   + f32(ctd_p.weight_ssd) * diff_abs * diff_abs;
+        }
+    }
+    if (ctd_p.use_ncc != 0) {
+        let n = f32(ctd_p.tile_size * ctd_p.tile_size);
+        if (n_in > 0.0) {
+            let crr = max(srr - sr * sr / n_in, 0.0);
+            let ccc = max(scc - sc * sc / n_in, 0.0);
+            let crc = src - sr * sc / n_in;
+            diff = max(crr - crc * crc / (ccc + 0.02 * crr + 1e-12), 0.0)
+                 + (n - n_in) / n * crr;
+        } else {
+            diff = 1e30;
         }
     }
     let n_pos_2d = n_pos_1d * n_pos_1d;
@@ -489,6 +548,7 @@ fn compute_tile_differences(@builtin(global_invocation_id) gid3: vec3<u32>) {
 struct Ctd25Params {
     level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
     tile: i32, search_dist: i32, downscale: i32, weight_ssd: i32,
+    use_ncc: i32,
 };
 @group(0) @binding(0) var<storage, read>       ctd25_ref:  array<f32>;
 @group(0) @binding(1) var<storage, read>       ctd25_comp: array<f32>;
@@ -498,6 +558,8 @@ struct Ctd25Params {
 
 var<workgroup> ctd25_B:   array<f32, 1296>;   // (tile+4)² union, max tile 32
 var<workgroup> ctd25_red: array<f32, 256>;
+var<workgroup> ctd25_red4: array<vec4<f32>, 256>;
+var<workgroup> ctd25_red2: array<vec2<f32>, 256>;
 
 @compute @workgroup_size(16, 16)
 fn compute_tile_differences25(@builtin(local_invocation_id) lid: vec3<u32>,
@@ -548,6 +610,55 @@ fn compute_tile_differences25(@builtin(local_invocation_id) lid: vec3<u32>,
     for (var c = 0; c < 25; c++) {
         let dx = c % 5 - 2;
         let dy = c / 5 - 2;
+        if (P.use_ncc != 0) {
+            // NCC scoring (see compute_tile_differences): per-candidate
+            // sums sr/sc/srr/scc/src over in-frame pixels. The union load
+            // marked out-of-frame slots with the sentinel; detect and
+            // exclude them here.
+            var sums = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            for (var k = 0; k < 4; k++) {
+                var rv = 0.0; var cv = 0.0; var valid = false;
+                if (k == 0 && li < tile && lj < tile) {
+                    rv = r0; cv = ctd25_B[(li + dy + 2) * U + (lj + dx + 2)]; valid = true;
+                } else if (wide && k == 1 && li + 16 < tile && lj < tile) {
+                    rv = r1; cv = ctd25_B[(li + 16 + dy + 2) * U + (lj + dx + 2)]; valid = true;
+                } else if (wide && k == 2 && li < tile && lj + 16 < tile) {
+                    rv = r2; cv = ctd25_B[(li + dy + 2) * U + (lj + 16 + dx + 2)]; valid = true;
+                } else if (wide && k == 3 && li + 16 < tile && lj + 16 < tile) {
+                    rv = r3; cv = ctd25_B[(li + 16 + dy + 2) * U + (lj + 16 + dx + 2)]; valid = true;
+                }
+                if (valid && cv != 2.0 * FLOAT16_MIN_VAL) {
+                    sums[0] += rv; sums[1] += cv; sums[2] += rv * rv;
+                    sums[3] += cv * cv; sums[4] += rv * cv; sums[5] += 1.0;
+                }
+            }
+            ctd25_red4[lix] = vec4<f32>(sums[0], sums[1], sums[2], sums[3]);
+            ctd25_red2[lix] = vec2<f32>(sums[4], sums[5]);
+            workgroupBarrier();
+            for (var stride = 128u; stride >= 1u; stride = stride >> 1u) {
+                if (lix < stride) {
+                    ctd25_red4[lix] = ctd25_red4[lix] + ctd25_red4[lix + stride];
+                    ctd25_red2[lix] = ctd25_red2[lix] + ctd25_red2[lix + stride];
+                }
+                workgroupBarrier();
+            }
+            if (lix == 0u) {
+                let t4 = ctd25_red4[0];
+                let t2 = ctd25_red2[0];
+                let n = f32(tile * tile);
+                var cost = 1e30;
+                if (t2.y > 0.0) {
+                    let crr = max(t4.z - t4.x * t4.x / t2.y, 0.0);
+                    let ccc = max(t4.w - t4.y * t4.y / t2.y, 0.0);
+                    let crc = t2.x - t4.x * t4.y / t2.y;
+                    cost = max(crr - crc * crc / (ccc + 0.02 * crr + 1e-12), 0.0)
+                         + (n - t2.y) / n * crr;
+                }
+                ctd25_diff[(ty * P.n_tiles_x + tx) * 25 + c] = cost;
+            }
+            workgroupBarrier();
+            continue;
+        }
         var contrib = 0.0;
         if (li < tile && lj < tile) {
             let d = abs(r0 - ctd25_B[(li + dy + 2) * U + (lj + dx + 2)]);
@@ -2861,7 +2972,7 @@ fn reduce_artifacts_tile_border(@builtin(global_invocation_id) gid3: vec3<u32>) 
 // correction range matches the old level-0 clamp: ±6 sensor px on X-Trans);
 // flow += Δ.
 // Params: w, h (LK-plane dims), n_tiles_x, n_tiles_y, tile (LK-plane px)
-struct LkParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, clamp_px: f32, };
+struct LkParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, clamp_px: f32, damp_mu: f32, exp_comp: i32, };
 @group(0) @binding(0) var<storage, read>       lk_ref:      array<f32>;
 @group(0) @binding(1) var<storage, read>       lk_mov:      array<f32>;
 @group(0) @binding(2) var<storage, read>       lk_grad:     array<vec4<f32>>;
@@ -2893,11 +3004,29 @@ fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let tile_idx = ty * lk_p.n_tiles_x + tx;
     let flow = lk_flow_in[tile_idx];
     let h = lk_hess[tile_idx];
-    // flat tiles (ill-conditioned Hessian) barely move — the +1e-6 guard keeps
-    // the update bounded; Δ itself is clamped to ±clamp_px plane px per iteration
-    let det = h.x * h.z - h.y * h.y + 1e-6;
     let x0 = tx * (tile / 2);
     let y0 = ty * (tile / 2);
+    // per-tile exposure fit: ref ≈ gain·warped + bias (least squares)
+    var gain = 1.0;
+    var bias = 0.0;
+    if (lk_p.exp_comp != 0) {
+        var sw = 0.0; var sr = 0.0; var sww = 0.0; var swr = 0.0;
+        for (var dy = 0; dy < tile; dy++) {
+            for (var dx = 0; dx < tile; dx++) {
+                let px = x0 + dx;
+                let py = y0 + dy;
+                let warped = lk_sample(&lk_mov, lk_p.w, lk_p.h, f32(px) + flow.x, f32(py) + flow.y);
+                let r = lk_ref[py * lk_p.w + px];
+                sw += warped; sr += r; sww += warped * warped; swr += warped * r;
+            }
+        }
+        let n = f32(tile * tile);
+        let var_w = sww - sw * sw / n;
+        if (var_w > 1e-6) {
+            gain = clamp((swr - sw * sr / n) / var_w, 0.8, 1.25);
+            bias = (sr - gain * sw) / n;
+        }
+    }
     var bx = 0.0;
     var by = 0.0;
     for (var dy = 0; dy < tile; dy++) {
@@ -2905,14 +3034,21 @@ fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
             let px = x0 + dx;
             let py = y0 + dy;
             let warped = lk_sample(&lk_mov, lk_p.w, lk_p.h, f32(px) + flow.x, f32(py) + flow.y);
-            let res = lk_ref[py * lk_p.w + px] - warped;
+            let res = lk_ref[py * lk_p.w + px] - (gain * warped + bias);
             let g = lk_grad[py * lk_p.w + px];
             bx += g.x * res;
             by += g.y * res;
         }
     }
-    let ddx = clamp((h.z * bx - h.y * by) / det, -lk_p.clamp_px, lk_p.clamp_px);
-    let ddy = clamp((h.x * by - h.y * bx) / det, -lk_p.clamp_px, lk_p.clamp_px);
+    // Δ solves (gain²H + μI)Δ = gain·b; with gain=1, μ=0 this is the
+    // original H⁻¹b (the +1e-6 guard keeps flat tiles bounded, Δ clamped
+    // to ±clamp_px plane px per iteration)
+    let hxx = gain * gain * h.x + lk_p.damp_mu;
+    let hyy = gain * gain * h.z + lk_p.damp_mu;
+    let hxy = gain * gain * h.y;
+    let det = hxx * hyy - hxy * hxy + 1e-6;
+    let ddx = clamp(gain * (hyy * bx - hxy * by) / det, -lk_p.clamp_px, lk_p.clamp_px);
+    let ddy = clamp(gain * (hxx * by - hxy * bx) / det, -lk_p.clamp_px, lk_p.clamp_px);
     lk_flow_out[tile_idx] = flow + vec2<f32>(ddx, ddy);
 }
 
@@ -3083,6 +3219,60 @@ fn ga_normal(@builtin(global_invocation_id) gid3: vec3<u32>,
     }
 }
 
+// ---------------------------------------------------------- sr_flow_smooth
+// One confidence-weighted diffusion step of the LK flow grid (smoothness
+// prior): each tile blends toward its 4-neighbor mean with weight
+// alpha = strength · conf_mu/(conf_mu + trace(H)) — low-detail tiles
+// (small Hessian trace, where LK is noise/exposure-driven) smooth most,
+// well-constrained tiles barely move, so real motion boundaries backed
+// by image structure survive while background wander is diffused away.
+// Host iterates this (diffusion length ~sqrt(iterations·alpha) tiles).
+// Params: n_tiles_x, n_tiles_y, strength (max alpha), conf_mu (DN²)
+struct FsParams { n_tiles_x: i32, n_tiles_y: i32, strength: f32, conf_mu: f32, };
+@group(0) @binding(0) var<storage, read>       fs_flow_in:  array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read>       fs_hess:     array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> fs_flow_out: array<vec2<f32>>;
+@group(0) @binding(3) var<uniform>             fs_p:        FsParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_flow_smooth(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= fs_p.n_tiles_x || ty >= fs_p.n_tiles_y) { return; }
+    let idx = ty * fs_p.n_tiles_x + tx;
+    let xl = clampi(tx - 1, 0, fs_p.n_tiles_x - 1);
+    let xr = clampi(tx + 1, 0, fs_p.n_tiles_x - 1);
+    let yu = clampi(ty - 1, 0, fs_p.n_tiles_y - 1);
+    let yd = clampi(ty + 1, 0, fs_p.n_tiles_y - 1);
+    let mean = 0.25 * (fs_flow_in[ty * fs_p.n_tiles_x + xl] + fs_flow_in[ty * fs_p.n_tiles_x + xr]
+                     + fs_flow_in[yu * fs_p.n_tiles_x + tx] + fs_flow_in[yd * fs_p.n_tiles_x + tx]);
+    let h = fs_hess[idx];
+    let trace = h.x + h.z;
+    let alpha = fs_p.strength * fs_p.conf_mu / (fs_p.conf_mu + trace);
+    fs_flow_out[idx] = mix(fs_flow_in[idx], mean, alpha);
+}
+
+// ----------------------------------------------------------- sr_highpass
+// out = in − blurred (host supplies the blurred plane): the high-pass
+// alignment plane. LK on high-pass content cannot be pulled by
+// low-frequency brightness structure (bokeh balls, vignette, slow
+// illumination drift) — only edges/texture constrain the flow.
+// Params: w, h
+struct HpParams { w: i32, h: i32, };
+@group(0) @binding(0) var<storage, read>       hp_in:   array<f32>;
+@group(0) @binding(1) var<storage, read>       hp_blur: array<f32>;
+@group(0) @binding(2) var<storage, read_write> hp_out:  array<f32>;
+@group(0) @binding(3) var<uniform>             hp_p:    HpParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_highpass(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= hp_p.w || y >= hp_p.h) { return; }
+    let i = y * hp_p.w + x;
+    hp_out[i] = hp_in[i] - hp_blur[i];
+}
+
 // -------------------------------------------------------------- sr_motion_s
 // Motion prior (paper eq. 7-8): per tile, M = span of the flow over the 3×3
 // tile neighborhood; s = s_motion if M > M_th else s_static. Stored as vec2
@@ -3166,7 +3356,7 @@ fn sr_sample_v4(img: ptr<storage, array<vec4<f32>>, read>, w: i32, h: i32, u: f3
 struct RbParams {
     guide_w: i32, guide_h: i32, n_tiles_x: i32, n_tiles_y: i32,
     tile_s: i32, downscale: i32, block: i32, alpha: f32, beta: f32, white: f32, t: f32,
-    pad_x: i32, pad_y: i32,
+    pad_x: i32, pad_y: i32, slope_k: f32,
 };
 @group(0) @binding(0) var<storage, read>       rb_ref_means: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read>       rb_ref_vars:  array<vec4<f32>>;
@@ -3218,7 +3408,23 @@ fn sr_robust(@builtin(global_invocation_id) gid3: vec3<u32>) {
     // implementations' reading: d² ← d²·(σ_ms²/(σ_ms² + σ_md²))²)
     let shrink = select(0.0, sigma_ms2 / (sigma_ms2 + sigma_md2), sigma_ms2 + sigma_md2 > 0.0);
     let dd2 = d2 * shrink * shrink;
-    let r = clamp(s * exp(-dd2 / sigma2) - rb_p.t, 0.0, 1.0);
+    var r = clamp(s * exp(-dd2 / sigma2) - rb_p.t, 0.0, 1.0);
+    // Optional alignment-slope rejection: where the flow field itself
+    // changes rapidly (dimensionless |∇flow|, sensor px per sensor px),
+    // the warp compresses/stretches content into lines even when the
+    // local color distance looks fine — downweight by exp(−(slope/k)²).
+    // slope_k = 0 disables (bit-identical to the paper mask).
+    if (rb_p.slope_k > 0.0) {
+        let ts = f32(rb_p.tile_s);
+        let fx1 = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, ts, psx + ts, psy) * f32(rb_p.downscale);
+        let fx0 = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, ts, psx - ts, psy) * f32(rb_p.downscale);
+        let fy1 = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, ts, psx, psy + ts) * f32(rb_p.downscale);
+        let fy0 = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, ts, psx, psy - ts) * f32(rb_p.downscale);
+        let dfdx = (fx1 - fx0) / (2.0 * ts);
+        let dfdy = (fy1 - fy0) / (2.0 * ts);
+        let slope = sqrt(dot(dfdx, dfdx) + dot(dfdy, dfdy));
+        r *= exp(-(slope / rb_p.slope_k) * (slope / rb_p.slope_k));
+    }
     // broadcast: sr_merge reads .x for every channel
     rb_out[gi] = vec4<f32>(r, r, r, 0.0);
 }

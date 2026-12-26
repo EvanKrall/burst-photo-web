@@ -281,10 +281,11 @@
       padding: 8px 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
     }
     #inspColorPopover[hidden] { display: none; }
-    /* view settings (transparency backdrop + overlay) live in a popover behind
-       the gear button so the toolbar height never changes between tabs —
-       mode-dependent rows wrapping to a second line used to shift the image
-       when flipping e.g. Warped <-> Reference */
+    /* view settings (the per-tab display controls plus the transparency
+       backdrop + overlay) live in a popover behind the gear button so the
+       toolbar is identical in every tab — mode-dependent rows appearing /
+       wrapping to a second line used to shift the image when flipping
+       e.g. Warped <-> Reference */
     #inspViewSettingsBtn { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; flex: none; }
     #inspViewSettingsBtn svg { display: block; }
     #inspViewSettingsPopover {
@@ -297,6 +298,13 @@
     #inspViewSettingsPopover[hidden] { display: none; }
     #inspViewSettingsPopover .insp-ctl { justify-content: space-between; }
     #inspViewSettingsPopover select { flex: 1; min-width: 0; }
+    /* per-tab control groups (alignment scale / difference gain): their rows
+       stack vertically inside the popover instead of running along the toolbar */
+    #inspViewSettingsPopover #inspAlignControls,
+    #inspViewSettingsPopover #inspDiffControls {
+      flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 6px;
+    }
+    #inspViewSettingsPopover input[type="range"] { flex: 1; min-width: 0; width: auto; }
     #inspRoiColor, #inspMaskColor { font-size: 0.75rem; }
     #inspBackdrop, #inspOverlayKind { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 6px; padding: 0.2rem 0.4rem; font-size: 0.78rem; }
     #inspMain { flex: 1; display: flex; min-height: 0; position: relative; }
@@ -678,6 +686,26 @@
         <label id="lkrPriorWrap" style="flex-direction:row; align-items:center;" title="LK-Reloaded only: the repo's non-learned sliding-DCT prior (empirical-Wiener shrinkage in luma/chroma, Hann overlap-add), scheduled on alternating HQS iterations with the 10σ → 1σ noise schedule. It trades detail for spatial denoising — strongest where the robust weights are low. Off = pure data-term reconstruction (the desktop CLI default, sharpest).">LK-Reloaded DCT prior
           <input type="checkbox" id="lkrPrior" style="accent-color:#4a9eff;">
         </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment: confidence-weighted diffusion of the refined flow grid. Low-detail tiles (small LK Hessian, where alignment is noise/exposure-driven) blend toward their neighbors; well-constrained tiles barely move. Targets the dark/light lines where background alignment changes rapidly between tiles.">SR flow smoothness prior
+          <input type="checkbox" id="srSmoothFlow" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res robustness: multiply each pixel's robustness weight by exp(−(slope/k)²) where slope is |∇flow| (sensor px per sensor px) and k is the slider. Areas where the warp itself compresses/stretches content into lines are rejected even when their color distance looks fine. Smaller k rejects more (0.1 is aggressive; 0.25–0.5 keeps subject boundaries).">SR slope robustness
+          <input type="checkbox" id="srSlopeRobustness" style="accent-color:#4a9eff;">
+          <input type="range" id="srSlopeK" min="0.02" max="1" step="0.01" value="0.1" style="width:90px; accent-color:#4a9eff;">
+          <span id="srSlopeKVal">0.10</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment on high-pass planes (image minus binomial blur): low-frequency brightness structure — bokeh balls, vignette, slow illumination drift — cannot pull the alignment; only edges and texture constrain it.">SR high-pass alignment
+          <input type="checkbox" id="srHighPassAlign" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment with a per-tile photometric gain+bias fit (gain clamped 0.8–1.25) before each residual: a region brighter in this frame than the reference is explained by exposure, not by compressing it toward a line. The tile grid makes this a low-frequency exposure field (vignette, slow brightness changes).">SR exposure compensation
+          <input type="checkbox" id="srExposureComp" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment: Levenberg damping of each tile's update toward the pyramid seed, with an absolute μ — low-detail tiles stay near the seed instead of amplifying noise/exposure residuals through an ill-conditioned Hessian.">SR LK damping
+          <input type="checkbox" id="srLkDamping" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Pyramid alignment: score tile candidates by zero-mean normalized cross-correlation (residual after per-tile gain+bias fit) instead of SSD/L1, so per-tile exposure differences cannot pull the integer alignment (e.g. compressing a brighter bokeh ball). Applies to affine-seeded pyramid searches in merges and inspector refined grids.">Pyramid NCC scoring
+          <input type="checkbox" id="pyramidNcc" style="accent-color:#4a9eff;">
+        </label>
         <label style="flex-direction:row; align-items:center;">Inspect alignment first
           <input type="checkbox" id="inspectFirst" style="accent-color:#4a9eff;">
         </label>
@@ -884,21 +912,32 @@
             <button data-mode="srflow" hidden title="Super-res merge: this frame's refined LK flow — what the merge actually warps by; the Alignment tab shows the coarser pre-refinement match. Hue = direction, brightness = magnitude">Flow</button>
             <button id="inspMergedMode" data-mode="merged" hidden>Merged</button>
           </div>
-          <span class="insp-ctl" id="inspAlignControls" hidden>
-            <label class="insp-ctl"><input type="checkbox" id="inspAlignShared" checked> Shared scale</label>
-            <span id="inspAlignScaleLabel" hidden></span>
-            <input type="range" id="inspAlignScale" min="4" max="252" step="2" value="32" hidden>
-          </span>
-          <span class="insp-ctl" id="inspDiffControls" hidden>
-            <label class="insp-ctl"><input type="checkbox" id="inspMatchExposure" checked> Match brightness</label>
-            <label class="insp-ctl"><input type="checkbox" id="inspDiffShared" checked> Shared scale</label>
-            <span id="inspDiffGainLabel">gain 4.0</span>
-            <input type="range" id="inspDiffGain" min="0.5" max="20" step="0.5" value="4">
-          </span>
-          <label class="insp-ctl" id="inspSrControls" hidden title="Super-res diagnostic planes (Contribution / Weights / Σ Weights): linear brightness renders the weight magnitudes honestly (default). Gamma 1/2.2 lifts near-zero weights so keep/discard holes stay visible, but it flattens the Jacobian dimming you're trying to read.">
-            <input type="checkbox" id="inspSrGamma"> γ 1/2.2</label>
-          <button id="inspViewSettingsBtn" aria-label="View settings" aria-expanded="false" title="View settings: transparency backdrop and reference overlay"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
+          <button id="inspViewSettingsBtn" aria-label="View settings" aria-expanded="false" title="View settings: this tab's display options, transparency backdrop and reference overlay"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
           <div id="inspViewSettingsPopover" hidden>
+            <span class="insp-ctl" id="inspAlignControls" hidden>
+              <label class="insp-ctl">shared scale
+                <input type="checkbox" id="inspAlignShared" checked>
+              </label>
+              <span class="insp-ctl" id="inspAlignScaleCtl" hidden>
+                <span id="inspAlignScaleLabel">±32 px</span>
+                <input type="range" id="inspAlignScale" min="4" max="252" step="2" value="32">
+              </span>
+            </span>
+            <span class="insp-ctl" id="inspDiffControls" hidden>
+              <label class="insp-ctl">match brightness
+                <input type="checkbox" id="inspMatchExposure" checked>
+              </label>
+              <label class="insp-ctl">shared scale
+                <input type="checkbox" id="inspDiffShared" checked>
+              </label>
+              <span class="insp-ctl">
+                <span id="inspDiffGainLabel">gain 4.0</span>
+                <input type="range" id="inspDiffGain" min="0.5" max="20" step="0.5" value="4">
+              </span>
+            </span>
+            <label class="insp-ctl" id="inspSrControls" hidden title="Super-res diagnostic planes (Contribution / Weights / Σ Weights): linear brightness renders the weight magnitudes honestly (default). Gamma 1/2.2 lifts near-zero weights so keep/discard holes stay visible, but it flattens the Jacobian dimming you're trying to read.">γ 1/2.2
+              <input type="checkbox" id="inspSrGamma">
+            </label>
             <label class="insp-ctl" id="inspBackdropCtl" hidden title="How discarded (low-robustness) areas are shown in the Alignment/Difference/Original/Warped tabs — where the robustness mask is applied as opacity: composited over the reference frame, white, black, or the checkerboard grid, or ignore the transparency entirely. Applies to the main view and the zoom-in gesture preview.">transparency
               <select id="inspBackdrop">
                 <option value="reference">reference</option>

@@ -429,6 +429,23 @@ try {
     && uiChrome.colorPopoverHidden === true && uiChrome.selectCollapsed === true
     && uiChrome.toolsInSelect && uiChrome.afInSelect && uiChrome.gearInSelect && uiChrome.brushInSelect,
     JSON.stringify(uiChrome));
+  // per-tab display controls (alignment scale, difference gain, SR γ) live in
+  // the gear popover with the transparency/overlay rows — the toolbar itself
+  // (mode tabs + gear button) is identical in every tab
+  const viewSettingsChrome = await page.evaluate(() => ({
+    alignInPopover: !!document.getElementById('inspAlignControls')?.closest('#inspViewSettingsPopover'),
+    diffInPopover: !!document.getElementById('inspDiffControls')?.closest('#inspViewSettingsPopover'),
+    srInPopover: !!document.getElementById('inspSrControls')?.closest('#inspViewSettingsPopover'),
+    popoverHidden: document.getElementById('inspViewSettingsPopover')?.hidden,
+    toolbarChildIds: [...document.getElementById('inspToolbar').children].map((e) => e.id),
+  }));
+  check('per-tab display controls live in the gear popover, not the toolbar',
+    viewSettingsChrome.alignInPopover && viewSettingsChrome.diffInPopover && viewSettingsChrome.srInPopover
+    && viewSettingsChrome.popoverHidden === true
+    && !viewSettingsChrome.toolbarChildIds.includes('inspAlignControls')
+    && !viewSettingsChrome.toolbarChildIds.includes('inspDiffControls')
+    && !viewSettingsChrome.toolbarChildIds.includes('inspSrControls'),
+    JSON.stringify(viewSettingsChrome));
   await page.click('#inspSelectPanelHead'); // expand Select (persisted open for the rest of the run)
   await page.click('#inspColorSettings');
   const popOpen = await page.evaluate(() => ({

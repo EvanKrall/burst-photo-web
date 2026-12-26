@@ -175,6 +175,7 @@ export class InspectorUI {
       modes: $('inspModes'),
       alignControls: $('inspAlignControls'),
       alignShared: $('inspAlignShared'),
+      alignScaleCtl: $('inspAlignScaleCtl'),
       alignScaleLabel: $('inspAlignScaleLabel'),
       alignScale: $('inspAlignScale'),
       diffControls: $('inspDiffControls'),
@@ -950,7 +951,8 @@ export class InspectorUI {
     });
     this.paneObserver.observe(el.imageWrap);
 
-    // toolbar: mode + per-mode controls
+    // toolbar: mode tabs; the per-mode display controls live in the gear
+    // popover (wired below) so the toolbar is identical in every tab
     el.modes.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-mode]');
       if (btn) this.setMode(btn.dataset.mode);
@@ -1033,8 +1035,9 @@ export class InspectorUI {
         e.stopImmediatePropagation(); // don't also clear the subject (main key handler below)
       }
     }, { signal });
-    // transparency/overlay settings live in the gear popover (constant
-    // toolbar height across tabs — no image shift when switching modes);
+    // per-tab display controls + transparency/overlay settings live in the
+    // gear popover (constant toolbar across tabs — no image shift when
+    // switching modes); each row's visibility follows the current tab
     // same toggle/outside-click/Escape pattern as the color popover above
     const setViewSettingsOpen = (open) => {
       if (!el.viewSettingsPopover) return;
@@ -5854,6 +5857,7 @@ export class InspectorUI {
     el.alignControls.hidden = !MODE_IS_ALIGNMENT(mode);
     el.diffControls.hidden = mode !== 'difference';
     el.srControls.hidden = !(SR_MODES.includes(mode) && mode !== 'srflow');
+    el.alignScaleCtl.hidden = this.state.alignShared;
     el.alignScaleLabel.hidden = this.state.alignShared;
     el.alignScale.hidden = this.state.alignShared;
     el.alignScaleLabel.textContent = `±${Math.round(this.state.alignManualScale)} px`;
@@ -6894,7 +6898,7 @@ export class InspectorUI {
         ? s.diffGain * this.session.medianDiffMean : null,
       diffGain: s.diffGain,
       matchExposure: s.matchExposure,
-      // SR diagnostic planes: linear by default, γ 1/2.2 when the toolbar toggle is on
+      // SR diagnostic planes: linear by default, γ 1/2.2 when the gear-popover toggle is on
       linear: !s.srDiagGamma,
       outWidth,
       outHeight,

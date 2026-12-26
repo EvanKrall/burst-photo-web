@@ -1410,6 +1410,38 @@ fn warp_rgba_window(@builtin(global_invocation_id) gid3: vec3<u32>) {
     wr_out[oy * wr_p.out_w + ox] = packed;
 }
 
+// ========================================================= extract_r
+// Copy channel 0 of a vec4-f32 buffer into a dense f32 buffer (the SR trust
+// broadcasts one weight into .xyz; the inspector's mask readback only needs
+// r — 16 B/px -> 4 B/px host transfer). Params: w, h.
+struct ExtractRParams { w: i32, h: i32, };
+@group(0) @binding(0) var<storage, read>       exr_in: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> exr_out: array<f32>;
+@group(0) @binding(2) var<uniform>             exr_p: ExtractRParams;
+@compute @workgroup_size(8, 8)
+fn extract_r(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    if (i32(gid3.x) >= exr_p.w || i32(gid3.y) >= exr_p.h) { return; }
+    exr_out[gid3.y * u32(exr_p.w) + gid3.x] = exr_in[gid3.y * u32(exr_p.w) + gid3.x].x;
+}
+
+// ========================================================= mask_quantize
+// SR trust vec4 plane (monochrome weight broadcast into .xyz) -> packed gray
+// RGBA u32 words for the inspector's mask bitmap: v = floor(clamp(w)*255+0.5)
+// (JS Math.round semantics for w in [0,1]), packed v | v<<8 | v<<16 | 255<<24.
+// Replaces the host extract+convert loops over the whole guide plane.
+struct MaskQuantParams { w: i32, h: i32, };
+@group(0) @binding(0) var<storage, read>       mq_in: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> mq_out: array<u32>;
+@group(0) @binding(2) var<uniform>             mq_p: MaskQuantParams;
+@compute @workgroup_size(8, 8)
+fn mask_quantize(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    if (i32(gid3.x) >= mq_p.w || i32(gid3.y) >= mq_p.h) { return; }
+    let i = gid3.y * u32(mq_p.w) + gid3.x;
+    let wgt = clamp(mq_in[i].x, 0.0, 1.0);
+    let v = u32(floor(wgt * 255.0 + 0.5));
+    mq_out[i] = v | (v << 8u) | (v << 16u) | (255u << 24u);
+}
+
 // ========================================================= color_difference
 // Port of merge/spatial.metal:color_difference (verbatim).
 // Params: w (plane width), out_h, mosaic

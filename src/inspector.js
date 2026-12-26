@@ -51,11 +51,13 @@ const ROBUST_EDIT_MODES = ['alignment', 'difference', 'mask', 'original', 'warpe
 // Difference/Original/Warped). The Robustness tab itself is excluded: there
 // the mask is shown as brightness, opaque.
 const OPACITY_MODES = ['alignment', 'difference', 'original', 'warped'];
-// Minimum dwell for held ↑/↓ scrubbing: the next step is applied no earlier
-// than this long after the previous frame actually finished displaying
-// (its render completed), so a slow cold frame is followed by a normal
-// pause instead of an immediate burst of fast warm frames.
-const SCRUB_DWELL_MS = 67;
+// Minimum dwell for held ↑/↓ scrubbing: a scrubbed frame is not drawn until
+// this long after the previous frame finished displaying (its render
+// completed), so a slow cold frame is followed by a normal pause instead
+// of an immediate burst of fast warm frames. The next render still starts
+// immediately (pipelined) — only the draw waits — so the display interval
+// is max(dwell, render time): 33 ms ≈ 30 fps when renders keep up.
+const SCRUB_DWELL_MS = 33;
 // What shows through discarded (low-robustness) areas in the opacity tabs:
 // composited over the reference frame's own render ("reference"), over the
 // holder background ("white"/"black"/"grid" — the checkerboard, the default
@@ -543,7 +545,6 @@ export class InspectorUI {
     this.pendingMoves = 0;
     this._scrubHeldDir = 0; // ±1 while ArrowUp/ArrowDown is held (incl. auto-repeat)
     this._lastScrubDir = 0; // last scrub direction (prefetch priority)
-    this._scrubTimer = null;
     this._lastDisplayedAt = 0; // performance.now() when the last render completed on screen
     this.lastQueuedKey = null;
     this.lastThumbKey = null;
@@ -753,7 +754,7 @@ export class InspectorUI {
     el?.row.scrollIntoView({ block: 'nearest' });
     // Warm the ±10 neighbours' develops (worker pool, fire-and-forget) so
     // stepping with ↑/↓ or clicking rows hits the cache in photo views.
-    this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, this.state.mode, this.currentSubject(), this._lastScrubDir);
+    this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, this.state.mode, this.currentSubject(), this._lastScrubDir, this._currentCropRectPx(), { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction }, this.state.zoom <= 1 ? this.currentRenderParams().outWidth : 0);
   }
 
   refreshIncluded() {
@@ -2248,7 +2249,7 @@ export class InspectorUI {
         e.preventDefault();
         const dir = e.key === 'ArrowDown' ? 1 : -1;
         this._scrubHeldDir = dir;
-        this.requestSelectionMove(dir, { immediate: !e.repeat });
+        this.requestSelectionMove(dir);
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
         this.moveMode(e.key === 'ArrowRight' ? 1 : -1);
@@ -2296,19 +2297,17 @@ export class InspectorUI {
       }
     };
     window.addEventListener('keydown', this.keyHandler, { signal });
-    // Releasing ↑/↓ cancels any queued scrub step + dwell timer, so the
-    // view settles on the last displayed frame instead of stepping once more.
+    // Releasing ↑/↓ cancels any queued scrub step, so the view settles on
+    // the last displayed frame instead of stepping once more.
     window.addEventListener('keyup', (e) => {
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
       const dir = e.key === 'ArrowDown' ? 1 : -1;
       if (this._scrubHeldDir === dir) this._scrubHeldDir = 0;
       if (this.pendingMoves === dir) this.pendingMoves = 0;
-      if (this._scrubTimer) { clearTimeout(this._scrubTimer); this._scrubTimer = null; }
     }, { signal });
     window.addEventListener('blur', () => {
       this._scrubHeldDir = 0;
       this.pendingMoves = 0;
-      if (this._scrubTimer) { clearTimeout(this._scrubTimer); this._scrubTimer = null; }
     }, { signal });
   }
 
@@ -2328,7 +2327,6 @@ export class InspectorUI {
     }
     if (this.el.canvas) this.el.canvas.style.visibility = '';
     window.removeEventListener('keydown', this.keyHandler); // legacy no-op, kept for safety
-    if (this._scrubTimer) { clearTimeout(this._scrubTimer); this._scrubTimer = null; }
     if (this._maskCrawlRaf != null) { cancelAnimationFrame(this._maskCrawlRaf); this._maskCrawlRaf = null; }
     if (this._meshTimer) { clearTimeout(this._meshTimer); this._meshTimer = null; }
     if (this._meshParamTimer) { clearTimeout(this._meshParamTimer); this._meshParamTimer = null; }
@@ -2438,7 +2436,7 @@ export class InspectorUI {
     this._updateShiftBadge();
     this.scheduleRender();
     // Entering a photo view: warm the neighbours' develops for that mode.
-    this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, mode, this.currentSubject(), this._lastScrubDir);
+    this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, mode, this.currentSubject(), this._lastScrubDir, this._currentCropRectPx(), { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction }, this.state.zoom <= 1 ? this.currentRenderParams().outWidth : 0);
     // keep the active tab in view when the tab strip scrolls (narrow screens)
     this.el.modes.querySelector('button.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     // entering the Merged tab flushes a deferred region update: the refinement that
@@ -5583,45 +5581,19 @@ export class InspectorUI {
   }
 
   /**
-   * Scrub-step request from ↑/↓. A fresh press (immediate) steps right away
-   * (or queues one step behind an in-flight render). Held-key repeats only
-   * record intent: the step applies once the currently displayed frame has
-   * had its dwell (SCRUB_DWELL_MS from when its render completed) AND no
-   * render is in flight — without this, a slow cold frame is followed by an
-   * immediate burst of fast warm frames, which reads as multi-frame jumps.
+   * Scrub-step request from ↑/↓. Steps apply (and renders start) right away
+   * — pipelined ahead of the dwell — while repeats during a render coalesce
+   * into one pending step applied when it finishes. The *display* of each
+   * scrubbed frame is held until SCRUB_DWELL_MS after the previous frame
+   * finished displaying (see pumpRenders), so a slow cold frame is followed
+   * by a normal pause instead of an immediate burst of fast warm frames.
    */
-  requestSelectionMove(delta, { immediate = false } = {}) {
+  requestSelectionMove(delta) {
     if (delta) this._lastScrubDir = delta;
-    if (immediate) {
-      if (this._scrubTimer) { clearTimeout(this._scrubTimer); this._scrubTimer = null; }
-      if (this.renderBusy) {
-        this.pendingMoves = delta;
-        return;
-      }
-      this.applySelectionMove(delta);
+    if (this.renderBusy) {
+      this.pendingMoves = delta;
       return;
     }
-    this.pendingMoves = delta;
-    this._armScrubTimer();
-  }
-
-  /** Schedule the pending scrub step for when the displayed frame's dwell
-   *  elapses (no-op while a step is already queued or nothing is pending). */
-  _armScrubTimer() {
-    if (this._scrubTimer || this.pendingMoves === 0 || this.aborted) return;
-    const wait = Math.max(0, SCRUB_DWELL_MS - (performance.now() - this._lastDisplayedAt));
-    this._scrubTimer = setTimeout(() => {
-      this._scrubTimer = null;
-      this._applyPendingScrub();
-    }, wait);
-  }
-
-  /** Apply the queued scrub step if no render is in flight (the render
-   *  pump's finally re-arms the timer when one was). */
-  _applyPendingScrub() {
-    if (this.pendingMoves === 0 || this.renderBusy || this.aborted) return;
-    const delta = this.pendingMoves;
-    this.pendingMoves = 0;
     this.applySelectionMove(delta);
   }
 
@@ -6920,6 +6892,19 @@ export class InspectorUI {
     el.hidden = false;
   }
 
+  /** Visible-window sensor-px rect when zoomed into a photo view (else null) —
+   *  passed to neighbour prefetch so zoomed scrubs warm region develops. */
+  _currentCropRectPx() {
+    if (this.state.zoom <= 1) return null;
+    const c = this.currentRenderParams().crop;
+    if (!c) return null;
+    const W = this.session.width, H = this.session.height;
+    return {
+      x0: Math.round(c.x * W), y0: Math.round(c.y * H),
+      x1: Math.round((c.x + c.w) * W), y1: Math.round((c.y + c.h) * H),
+    };
+  }
+
   currentRenderParams() {
     const s = this.state;
     const target = this.renderTargetSize();
@@ -7013,13 +6998,42 @@ export class InspectorUI {
     if (!m?.rgba || !m.width || !m.height) return bitmap.rgba;
     const { width: w, height: h } = bitmap;
     const mw = m.width, mh = m.height;
-    const weights = new Float32Array(mw * mh);
-    for (let i = 0; i < weights.length; i++) weights[i] = m.rgba[i * 4] / 255;
-    const rect = crop ? { x0: crop.x, y0: crop.y, x1: crop.x + crop.w, y1: crop.y + crop.h } : null;
-    const sampled = sampleFloatPlane(weights, mw, mh, w, h, rect);
+    // Cache the float weights on the (shared, cached) mask object — this ran
+    // a full-mask conversion loop on EVERY render before.
+    if (!m._weightsF32) {
+      const weights = new Float32Array(mw * mh);
+      for (let i = 0; i < weights.length; i++) weights[i] = m.rgba[i * 4] / 255;
+      m._weightsF32 = weights;
+    }
+    const weights = m._weightsF32;
+    // Sampling rect in MASK-plane fractions: full masks map by frame
+    // fractions; windowed masks (m.origin set) map the sensor crop window
+    // into the cropped mask's local coordinates.
+    let rx0 = 0, ry0 = 0, rw = mw, rh = mh;
+    if (m.origin) {
+      const gb = m.guideBlock || 1;
+      const fw = m.frameW || mw * gb, fh = m.frameH || mh * gb;
+      const sx0 = crop ? crop.x * fw : 0, sy0 = crop ? crop.y * fh : 0;
+      const sw = crop ? crop.w * fw : fw, sh = crop ? crop.h * fh : fh;
+      rx0 = (sx0 - m.origin.x) / gb; ry0 = (sy0 - m.origin.y) / gb;
+      rw = sw / gb; rh = sh / gb;
+    } else if (crop) {
+      rx0 = crop.x * mw; ry0 = crop.y * mh;
+      rw = crop.w * mw; rh = crop.h * mh;
+    }
+    // Fused bilinear sample (sampleFloatPlane math) + alpha write, one pass.
     const rgba = new Uint8ClampedArray(bitmap.rgba);
-    for (let i = 0; i < sampled.length; i++) {
-      rgba[i * 4 + 3] = Math.round(Math.min(1, Math.max(0, sampled[i])) * 255);
+    for (let y = 0; y < h; y++) {
+      const sy = Math.min(mh - 1, Math.max(0, ry0 + ((y + 0.5) / h) * rh - 0.5));
+      const y0 = Math.floor(sy), y1 = Math.min(mh - 1, y0 + 1), fy = sy - y0;
+      for (let x = 0; x < w; x++) {
+        const sx = Math.min(mw - 1, Math.max(0, rx0 + ((x + 0.5) / w) * rw - 0.5));
+        const x0 = Math.floor(sx), x1 = Math.min(mw - 1, x0 + 1), fx = sx - x0;
+        const i00 = y0 * mw + x0, i10 = y0 * mw + x1, i01 = y1 * mw + x0, i11 = y1 * mw + x1;
+        const v = (1 - fy) * ((1 - fx) * weights[i00] + fx * weights[i10])
+          + fy * ((1 - fx) * weights[i01] + fx * weights[i11]);
+        rgba[(y * w + x) * 4 + 3] = Math.round(Math.min(1, Math.max(0, v)) * 255);
+      }
     }
     return rgba;
   }
@@ -7250,7 +7264,16 @@ export class InspectorUI {
     if (backdrop === 'ignore') return bitmap.rgba; // no transparency at all
     let m = null;
     try {
-      m = await this.session.maskFor(idx, { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction });
+      // Zoomed SR: windowed mask (only the visible window's weights are
+      // computed) instead of the full-frame mask.
+      if (crop && this.state.algorithm === 'sr') {
+        const W = this.session.width, H = this.session.height;
+        m = await this.session.maskForWindow(idx, {
+          x0: Math.round(crop.x * W), y0: Math.round(crop.y * H),
+          x1: Math.round((crop.x + crop.w) * W), y1: Math.round((crop.y + crop.h) * H),
+        }, { algorithm: 'sr', noiseReduction: this.state.noiseReduction }).catch(() => null);
+      }
+      m ??= await this.session.maskFor(idx, { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction });
     } catch { return bitmap.rgba; }
     const modulated = this._opacityRgbaWithMask(bitmap, crop, m);
     if (backdrop !== 'reference') return modulated; // white/black/grid: the holder background shows through
@@ -7305,6 +7328,15 @@ export class InspectorUI {
       const rgba = OPACITY_MODES.includes(req.params.mode)
         ? await this._applyRobustnessOpacity(bitmap, crop, req.idx, req.params)
         : bitmap.rgba;
+      // Scrub dwell, pipelined: this frame's render already completed ahead;
+      // hold the draw (and the canvas resize that clears the previous frame)
+      // until the previous displayed frame has had its dwell. Display
+      // interval is then max(dwell, render time) instead of dwell + render.
+      if (this._scrubHeldDir !== 0 && this._lastDisplayedAt) {
+        const wait = SCRUB_DWELL_MS - (performance.now() - this._lastDisplayedAt);
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        if (this.aborted) return;
+      }
       this.el.canvas.width = bitmap.width;
       this.el.canvas.height = bitmap.height;
       ctx.putImageData(new ImageData(rgba, bitmap.width, bitmap.height), 0, 0);
@@ -7363,11 +7395,14 @@ export class InspectorUI {
     } finally {
       this.renderBusy = false;
       this.el.spinner.hidden = true;
-      const more = this.renderQueue.length > 0;
-      // A queued scrub step waits out the just-displayed frame's dwell
-      // (armed here, where _lastDisplayedAt was just stamped) instead of
-      // applying instantly — cold-then-warm scrubs pace evenly.
-      if (this.pendingMoves !== 0 && !more) this._armScrubTimer();
+      let more = this.renderQueue.length > 0;
+      if (this.pendingMoves !== 0) {
+        const delta = this.pendingMoves;
+        this.pendingMoves = 0;
+        // Start the next scrub render immediately (ahead of the dwell —
+        // pumpRenders delays its draw); hitting the end is a no-op.
+        more = this.applySelectionMove(delta) || more;
+      }
       if (more) this.pumpRenders();
     }
   }
@@ -7507,6 +7542,7 @@ export class InspectorUI {
 
   /** Draw a bitmap into a 44×30 thumbnail canvas, preserving aspect. */
   drawThumbBitmap(thumb, bitmap) {
+    if (!bitmap?.width || !bitmap?.height) return;
     const ctx = thumb.getContext('2d');
     const tmp = new OffscreenCanvas(bitmap.width, bitmap.height);
     tmp.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);

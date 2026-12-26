@@ -693,6 +693,8 @@ export class InspectionSession {
     // on the first mask render, freed in destroy()); per-frame masks are cached as small
     // CPU bitmaps in an LRU keyed by algorithm|noiseReduction|idx.
     this.maskCache = new Map(); // key -> { rgba, width, height, kind, mean, ...algorithm extras }
+    this._windowMaskCache = new Map(); // maskForWindow results (cropped SR masks, promises settled to values)
+    this._srWindowRefCache = new Map(); // bbox key -> cropped SR ref state (owned GPU planes)
     this._spatialRef = null;    // { refBlurred: Plane, noiseSd }
     this._freqRef = null;       // { refRGBA, rms, canvasW, canvasH, nTilesX, nTilesY, geometry, placeOx, placeOy, meanW, meanH, cropL, cropT }
     this._srRef = null;         // { refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh, nTilesX, nTilesY, tile, downscale, cfa }
@@ -737,6 +739,7 @@ export class InspectionSession {
       for (const p of [this._srRef.refL0, this._srRef.refL0Raw, this._srRef.refGrad, this._srRef.hess,
                        this._srRef.refMeans, this._srRef.refVars]) p.buf.destroy();
     }
+    this._clearWindowMaskCaches();
   }
 
   // ------------------------------------------------------------- alignment access
@@ -1853,6 +1856,7 @@ export class InspectionSession {
       this._meshOrigAlignCache = null;
       this._meshOrigAlignMap = null;
       this.maskCache.clear();
+      this._clearWindowMaskCaches();
       this._pyramidCache = null;
       this._srRefGen++;
       if (this._srRef) {
@@ -1885,6 +1889,7 @@ export class InspectionSession {
       this._meshOrigAlignCache = null;
       this._meshOrigAlignMap = null;
       this.maskCache.clear();
+      this._clearWindowMaskCaches();
     }
     return changed;
   }
@@ -2466,9 +2471,11 @@ export class InspectionSession {
     return this.framesIn?.[idx]?.robustnessOverride ?? null;
   }
 
-  /** Cached mask entry or null (used by the frame-list thumbnails, which render synchronously). */
+  /** Cached mask entry or null (used by the frame-list thumbnails, which render synchronously).
+   *  In-flight entries are promises (maskFor dedup) — treated as misses here. */
   peekMask(idx, algorithm, noiseReduction) {
-    return this.maskCache.get(this.maskKey(algorithm, noiseReduction, idx)) ?? null;
+    const entry = this.maskCache.get(this.maskKey(algorithm, noiseReduction, idx));
+    return entry && entry.rgba ? entry : null;
   }
 
   /**
@@ -2491,25 +2498,36 @@ export class InspectionSession {
     if (!this.alignmentSetup) {
       throw new Error('mask view needs the alignment setup (session created by performInspection)');
     }
-    let built;
-    try {
-      built = algorithm === 'hq' ? await this._maskFrequency(idx)
-        : algorithm === 'sr' ? await this._maskSuperres(idx, noiseReduction)
-          : await this._maskSpatial(idx, noiseReduction);
-    } catch (err) {
-      // Session destroyed / SR state invalidated mid-build (e.g. reference
-      // frame changed while the mask was computing): the caller is showing
-      // a newer session by now, so hand back a placeholder instead of
-      // dispatching against destroyed buffers.
-      if (err?.staleSession) {
-        const rgba = new Uint8ClampedArray(8 * 6 * 4).fill(255);
-        return { rgba, width: 8, height: 6, kind: 'ref', mean: 1 };
+    // Cache the in-flight PROMISE (dedup): a render and a neighbour prefetch
+    // for the same frame share one compute instead of queueing it twice.
+    const promise = (async () => {
+      try {
+        return algorithm === 'hq' ? await this._maskFrequency(idx)
+          : algorithm === 'sr' ? await this._maskSuperres(idx, noiseReduction)
+            : await this._maskSpatial(idx, noiseReduction);
+      } catch (err) {
+        // Session destroyed / SR state invalidated mid-build (e.g. reference
+        // frame changed while the mask was computing): the caller is showing
+        // a newer session by now, so hand back a placeholder instead of
+        // dispatching against destroyed buffers (and don't retain it).
+        if (err?.staleSession) {
+          if (this.maskCache.get(key) === promise) this.maskCache.delete(key);
+          const rgba = new Uint8ClampedArray(8 * 6 * 4).fill(255);
+          return { rgba, width: 8, height: 6, kind: 'ref', mean: 1 };
+        }
+        throw err;
       }
-      throw err;
-    }
-    this.maskCache.set(key, built);
-    while (this.maskCache.size > 6) this.maskCache.delete(this.maskCache.keys().next().value);
-    return built;
+    })();
+    this.maskCache.set(key, promise);
+    // Entries are tile-sized (except SR guide-res ~6 MB): the desktop cap
+    // covers the ±10 neighbour working set so opacity-mode scrubs hit.
+    while (this.maskCache.size > (this._developCacheCap > 3 ? 32 : 6)) this.maskCache.delete(this.maskCache.keys().next().value);
+    // Settle the cache entry to the built mask so synchronous peekers
+    // (frame-list thumbnails) can use it without awaiting.
+    promise.then((built) => {
+      if (this.maskCache.get(key) === promise) this.maskCache.set(key, built);
+    }).catch(() => { if (this.maskCache.get(key) === promise) this.maskCache.delete(key); });
+    return promise;
   }
 
   static clamp01(v) { return Math.min(Math.max(v, 0), 1); }
@@ -2665,17 +2683,71 @@ export class InspectionSession {
         slopeRobustness: !!this.srOptions?.srSlopeRobustness, slopeK: this.srOptions?.srSlopeK ?? 0.1 });
     flow.buf.destroy();
     compPadded.buf.destroy();
-    const f32 = new Float32Array(await this.gpu.readBack(robEroded.buf, st.gw * st.gh * 16));
-    robEroded.buf.destroy();
-
-    // monochrome R̂ (sr_robust broadcasts one weight into .xyz) → gray bitmap
     const count = st.gw * st.gh;
-    const weights = new Float32Array(count);
-    for (let i = 0; i < count; i++) weights[i] = InspectionSession.clamp01(f32[i * 4]);
     const ov = this.robustnessOverrideFor(idx);
-    applyRobustnessToWeights(weights, ov, st.gw, st.gh);
+    let robDestroyed = false;
+    const destroyRob = () => { if (!robDestroyed) { robDestroyed = true; robEroded.buf.destroy(); } };
+    // Fast path (no painted override): quantize vec4 -> packed gray RGBA on
+    // GPU and read that back directly (count*4 bytes; was a 98MB vec4
+    // readback + two 6M-iteration JS loops). Mean is a sampled estimate
+    // (display stat only).
+    if (!ov) {
+      try {
+        const qBuf = this.gpu.zeros('sr-mask-q', count * 4);
+        try {
+          this.gpu.dispatch('mask_quantize',
+            [{ buffer: robEroded.buf }, { buffer: qBuf },
+             { buffer: packUniforms(['i32', 'i32'], [st.gw, st.gh]) }],
+            groups(st.gw, st.gh));
+          const rgba = new Uint8ClampedArray(await this.gpu.readBack(qBuf, count * 4));
+          destroyRob();
+          let sum = 0, n = 0;
+          for (let i = 0; i < count; i += 16) { sum += rgba[i * 4]; n++; }
+          return { rgba, width: st.gw, height: st.gh, kind: 'gray', mean: n ? (sum / n) / 255 : 0, robustEdited: false };
+        } finally {
+          qBuf.destroy();
+        }
+      } catch (err) {
+        console.warn('GPU sr-mask quantize failed; falling back to channel extract', err);
+      }
+    }
+    // Monochrome R̂ (sr_robust broadcasts one weight into .xyz): extract the
+    // r channel on-GPU so the readback moves count*4 bytes instead of the
+    // vec4 plane's count*16 (the readback dominated cold-mask time).
+    let weights = null;
+    try {
+      const rBuf = this.gpu.zeros('sr-mask-r', count * 4);
+      try {
+        this.gpu.dispatch('extract_r',
+          [{ buffer: robEroded.buf }, { buffer: rBuf },
+           { buffer: packUniforms(['i32', 'i32'], [st.gw, st.gh]) }],
+          groups(st.gw, st.gh));
+        weights = new Float32Array(await this.gpu.readBack(rBuf, count * 4));
+      } finally {
+        rBuf.destroy();
+      }
+    } catch (err) {
+      console.warn('GPU sr-mask channel extract failed; reading vec4 plane', err);
+      const f32 = new Float32Array(await this.gpu.readBack(robEroded.buf, count * 16));
+      weights = new Float32Array(count);
+      for (let i = 0; i < count; i++) weights[i] = f32[i * 4];
+    }
+    destroyRob();
     const rgba = new Uint8ClampedArray(count * 4);
     let sum = 0;
+    if (!ov) {
+      // Single fused pass: clamp + gray-convert + mean (was two full loops).
+      for (let i = 0; i < count; i++) {
+        const w = InspectionSession.clamp01(weights[i]);
+        const v = Math.round(w * 255);
+        rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = v;
+        rgba[i * 4 + 3] = 255;
+        sum += w;
+      }
+      return { rgba, width: st.gw, height: st.gh, kind: 'gray', mean: sum / count, robustEdited: false };
+    }
+    for (let i = 0; i < count; i++) weights[i] = InspectionSession.clamp01(weights[i]);
+    applyRobustnessToWeights(weights, ov, st.gw, st.gh);
     for (let i = 0; i < count; i++) {
       const w = weights[i];
       const v = Math.round(w * 255);
@@ -2684,6 +2756,175 @@ export class InspectionSession {
       sum += w;
     }
     return { rgba, width: st.gw, height: st.gh, kind: 'gray', mean: sum / count, robustEdited: !!ov?.painted };
+  }
+
+  /** Clear windowed-mask caches (results + cropped ref states). */
+  _clearWindowMaskCaches() {
+    this._windowMaskCache?.clear();
+    if (this._srWindowRefCache) {
+      for (const st of this._srWindowRefCache.values()) this._destroySrRefState(st);
+      this._srWindowRefCache.clear();
+    }
+  }
+
+  /** Destroy a cropped SR ref state's GPU planes. */
+  _destroySrRefState(st) {
+    for (const p of [st?.refL0, st?.refL0Raw, st?.refGrad, st?.hess, st?.refMeans, st?.refVars]) p?.buf?.destroy();
+  }
+
+  /**
+   * Snap a sensor rect outward to LK-tile-aligned bounds (+ margin baked in
+   * by the caller): origins align to the global LK window grid
+   * (sensor ≡ −padX mod lkTile·guideBlock) so cropped LK/refine/trust
+   * windows coincide with the full-frame compute inside the margin.
+   */
+  _snapMaskRect(rect, st) {
+    const pitch = st.lkTile * st.guideBlock;
+    const alignDown = (v, pad) => v - (((v + pad) % pitch) + pitch) % pitch;
+    const alignUp = (v, pad) => v + ((pitch - (((v + pad) % pitch) + pitch) % pitch) % pitch);
+    return {
+      x0: Math.max(0, alignDown(rect.x0, this.padX)),
+      y0: Math.max(0, alignDown(rect.y0, this.padY)),
+      x1: Math.min(this.width, alignUp(rect.x1, this.padX)),
+      y1: Math.min(this.height, alignUp(rect.y1, this.padY)),
+    };
+  }
+
+  /**
+   * Windowed SR mask for the opacity path at zoom: compute _maskSuperres'
+   * chain on a cropped bbox (display window, displacement-expanded via
+   * _warpExpandedRect by the caller, + margin here) instead of the full
+   * frame. The cropped ref state (pad-0 build on the cropped reference
+   * frame, noise fit copied from the full state) is cached per bbox; the
+   * result carries origin/guideBlock/frameW/H so the inspector's opacity
+   * sampler can address it. Interior weights match the full mask (margin
+   * exceeds LK-window + smoothing reach); the Robustness tab keeps using
+   * the full maskFor. Returns null when not applicable (non-SR handled by
+   * caller, painted override, whole-frame bbox, no pixel data).
+   */
+  async maskForWindow(idx, rectSensor, { algorithm, noiseReduction } = {}) {
+    if (algorithm !== 'sr') return null;
+    const f = this.frame(idx);
+    if (!f || f.isRef || !this.framesIn[idx]?.data || this.robustnessOverrideFor(idx)?.painted) return null;
+    const stFull = await this._superresRefState(noiseReduction);
+    const MARGIN = 256;
+    // Expand by the local displacement range first: comp sampling at
+    // ref+flow must land inside the cropped comp/ref planes.
+    const exp = await this._warpExpandedRect(idx, rectSensor);
+    const bbox = this._snapMaskRect({
+      x0: exp.x0 - MARGIN, y0: exp.y0 - MARGIN,
+      x1: exp.x1 + MARGIN, y1: exp.y1 + MARGIN,
+    }, stFull);
+    const bw = bbox.x1 - bbox.x0, bh = bbox.y1 - bbox.y0;
+    if (bw >= this.width * 0.9 || bh >= this.height * 0.9) return null; // whole frame: use maskFor
+    const flags = [this.srOptions?.srSmoothFlow, this.srOptions?.srHighPassAlign, this.srOptions?.srExposureComp,
+      this.srOptions?.srLkDamping, this.srOptions?.srSlopeRobustness, this.srOptions?.srSlopeK ?? 0.1]
+      .map((v) => (v ? 1 : 0)).join('');
+    const key = `wm:${idx}:${bbox.x0},${bbox.y0},${bbox.x1},${bbox.y1}:${noiseReduction}:${flags}`;
+    const hit = this._windowMaskCache.get(key);
+    if (hit) {
+      this._windowMaskCache.delete(key);
+      this._windowMaskCache.set(key, hit);
+      return hit;
+    }
+    const gen = this._srRefGen;
+    const promise = (async () => {
+      // Cropped ref state (cached per bbox; noise fit copied from full).
+      const refKey = `wref:${bbox.x0},${bbox.y0},${bbox.x1},${bbox.y1}:${stFull.guideBlock}`;
+      let st = this._srWindowRefCache.get(refKey);
+      if (!st) {
+        const refFrame = this.framesIn[this.refIdx];
+        const refCrop = cropBayerFrame(refFrame, bbox, { minSize: 32 });
+        if (!refCrop) return null;
+        // Tile range aligned to the bbox origin: cropped flow tile i must be
+        // the global node whose LK window coincides with cropped guide
+        // window i. Global node tx covers guide px starting at tx*nodePitchG
+        // (node pitch in guide px = half*downscale/guideBlock, and the bbox
+        // origin is snapped so (bbox+pad) is a multiple of lkTile*guideBlock,
+        // hence of nodePitch) — so tx0 = (bbox.x0+padX)/nodePitchSensor.
+        const ti = this.tileInfo;
+        const nodePitch = (ti.tileSize / 2) * ti.downscale; // sensor px per grid node
+        const tx0 = Math.max(0, Math.min(ti.w - 1, Math.floor((bbox.x0 + this.padX) / nodePitch)));
+        const ty0 = Math.max(0, Math.min(ti.h - 1, Math.floor((bbox.y0 + this.padY) / nodePitch)));
+        const tx1 = Math.min(ti.w - 1, tx0 + Math.ceil((bbox.x1 - bbox.x0) / nodePitch));
+        const ty1 = Math.min(ti.h - 1, ty0 + Math.ceil((bbox.y1 - bbox.y0) / nodePitch));
+        if (tx1 < tx0 || ty1 < ty0) return null;
+        st = await buildSrMaskRefState(this.gpu, refCrop, {
+          padX: 0, padY: 0,
+          nTilesX: tx1 - tx0 + 1, nTilesY: ty1 - ty0 + 1,
+          lkTile: stFull.lkTile, tileSensor: stFull.tileSensor, downscale: stFull.downscale,
+          guideBlock: stFull.guideBlock, mosaic: stFull.mosaic, cfa: stFull.cfa,
+          noiseReduction, highPassAlign: !!this.srOptions?.srHighPassAlign,
+        });
+        st.alpha = stFull.alpha; st.beta = stFull.beta; // global fit from the full frame
+        st._tileRange = { tx0, ty0 };
+        this._srWindowRefCache.set(refKey, st);
+        while (this._srWindowRefCache.size > 4) {
+          const oldest = this._srWindowRefCache.keys().next().value;
+          this._destroySrRefState(this._srWindowRefCache.get(oldest));
+          this._srWindowRefCache.delete(oldest);
+        }
+      }
+      if (this.destroyed || gen !== this._srRefGen) return null;
+      const compCrop = cropBayerFrame(this.framesIn[idx], bbox, { minSize: 32 });
+      if (!compCrop) return null;
+      const compPadded = await prepareFrame(this.gpu, compCrop, 0, 0);
+      if (this.destroyed || gen !== this._srRefGen) { compPadded.buf.destroy(); return null; }
+      const blackMean = Math.max(0, compCrop.blackLevel.reduce((x, y) => x + y, 0) / compCrop.blackLevel.length);
+      const compL0 = avgPool(this.gpu, compPadded, st.guideBlock, blackMean);
+      // Cropped seed flow from the frame's integer texels (tile subset).
+      const { tx0, ty0 } = st._tileRange;
+      const fullTex = roundTexels(this.frame(idx).texels);
+      const cropTex = new Int32Array(st.nTilesX * st.nTilesY * 2);
+      const fullW = this.tileInfo.w;
+      for (let ty = 0; ty < st.nTilesY; ty++) {
+        const srcOff = ((ty0 + ty) * fullW + tx0) * 2;
+        cropTex.set(fullTex.subarray(srcOff, srcOff + st.nTilesX * 2), ty * st.nTilesX * 2);
+      }
+      const gridBuf = this.gpu.storageFromData('sr-grid-crop', cropTex);
+      let flow = intGridPlaneToFloatFlow(this.gpu, new Plane(gridBuf, st.nTilesX, st.nTilesY), st.downscale / st.guideBlock, 'sr-grid-crop');
+      gridBuf.destroy();
+      flow = refineFlowLK(this.gpu, st, compL0, flow,
+        { lkTile: st.lkTile, lkRatio: st.downscale / st.guideBlock,
+          lkDamping: !!this.srOptions?.srLkDamping, exposureComp: !!this.srOptions?.srExposureComp,
+          highPassAlign: !!this.srOptions?.srHighPassAlign, smoothFlow: !!this.srOptions?.srSmoothFlow,
+          white: st.white });
+      compL0.buf.destroy();
+      const robEroded = computeSrTrust(this.gpu, st, compPadded, flow,
+        { W: bbox.x1 - bbox.x0, H: bbox.y1 - bbox.y0, mosaic: st.mosaic, cfa: st.cfa,
+          slopeRobustness: !!this.srOptions?.srSlopeRobustness, slopeK: this.srOptions?.srSlopeK ?? 0.1 });
+      flow.buf.destroy();
+      compPadded.buf.destroy();
+      try {
+        const count = st.gw * st.gh;
+        const qBuf = this.gpu.zeros('sr-mask-q', count * 4);
+        try {
+          this.gpu.dispatch('mask_quantize',
+            [{ buffer: robEroded.buf }, { buffer: qBuf },
+             { buffer: packUniforms(['i32', 'i32'], [st.gw, st.gh]) }],
+            groups(st.gw, st.gh));
+          const rgba = new Uint8ClampedArray(await this.gpu.readBack(qBuf, count * 4));
+          robEroded.buf.destroy();
+          let sum = 0, n = 0;
+          for (let i = 0; i < count; i += 16) { sum += rgba[i * 4]; n++; }
+          return {
+            rgba, width: st.gw, height: st.gh, kind: 'gray',
+            mean: n ? (sum / n) / 255 : 0, robustEdited: false,
+            origin: { x: bbox.x0, y: bbox.y0 }, guideBlock: st.guideBlock,
+            frameW: this.width, frameH: this.height,
+          };
+        } finally {
+          qBuf.destroy();
+        }
+      } catch (err) {
+        robEroded.buf.destroy();
+        throw err;
+      }
+    })();
+    this._windowMaskCache.set(key, promise);
+    while (this._windowMaskCache.size > 24) this._windowMaskCache.delete(this._windowMaskCache.keys().next().value);
+    promise.catch(() => { if (this._windowMaskCache.get(key) === promise) this._windowMaskCache.delete(key); });
+    return promise;
   }
 
   // ---------------------------------------------------------------------- rendering
@@ -2717,6 +2958,7 @@ export class InspectionSession {
    *  outright when the GPU process OOMs). Views re-develop lazily after. */
   releaseImageCaches() {
     this._prefetchGen = (this._prefetchGen ?? 0) + 1; // stop neighbour prefetch chains
+    this._clearWindowMaskCaches();
     this._developCache?.clear();
     this._rgbCache?.clear();
     // retained reference planes are lazily rebuilt on next use — freeing
@@ -2736,14 +2978,14 @@ export class InspectionSession {
     }
   }
 
-  developSourceCached(key, makeFrame) {
+  developSourceCached(key, makeFrame, demosaic = 'bilinear') {
     const hit = this._developCache.get(key);
     if (hit) {
       this._developCache.delete(key);
       this._developCache.set(key, hit); // LRU touch
       return hit;
     }
-    const promise = Promise.resolve(makeFrame()).then((frame) => developBayer(frame));
+    const promise = Promise.resolve(makeFrame()).then((frame) => developBayer(frame, { demosaic }));
     promise.catch(() => this._developCache.delete(key)); // drop failures, keep rejection for the caller
     this._developCache.set(key, promise);
     while (this._developCache.size > this._developCacheCap) {
@@ -2817,6 +3059,18 @@ export class InspectionSession {
   }
 
   /**
+   * Half-size developed source (flashraw `half-size` demosaic → half
+   * dimensions): for fit-to-pane display (magnification < 50%) the full-res
+   * develop's GPU upload + warp sampling dominates scrub cost, while the
+   * half-size source (24 MB vs 98 MB at 24 MP) still covers the pane's
+   * device pixels. Cached under `h:<idx>` in the shared develop cache.
+   */
+  async photoSourceHalf(idx) {
+    const dev = await this.developSourceCached(`h:${idx}`, async () => this.framesIn[idx], 'half-size');
+    return { dev, dx: 0, dy: 0 };
+  }
+
+  /**
    * Warm the develop cache for the ±10 capture neighbours of frame idx in the
    * given photo mode (Original/Warped), fire-and-forget: stepping through
    * frames with ↑/↓ (or clicking rows) then hits the cache instead of paying
@@ -2827,11 +3081,16 @@ export class InspectionSession {
    * call bumps a generation — a new selection abandons not-yet-started jobs
    * from the previous centre (in-flight ones finish into the cache).
    * photoSource/developSourceCached dedup in-flight keys and the LRU cap
-   * bounds memory. No-op on constrained browsers (3-entry cache —
-   * prefetching there would just churn it) and for non-photo modes.
+   * bounds memory. The robustness opacity mask (maskCtx) is warmed for
+   * neighbours in every opacity mode (Alignment/Difference/Original/
+   * Warped) — at zoomed scrubbing a cold mask (~70 ms) otherwise dominates
+   * the step. No-op on constrained browsers (3-entry caches — prefetching
+   * there would just churn them) and for non-opacity modes.
    */
-  prefetchPhotoNeighbors(idx, mode, subject = null, dir = 0) {
-    if (mode !== 'original' && mode !== 'warped') return;
+  prefetchPhotoNeighbors(idx, mode, subject = null, dir = 0, cropRectPx = null, maskCtx = null, fitOutWidth = 0) {
+    const isPhoto = mode === 'original' || mode === 'warped';
+    const isOpacity = isPhoto || mode === 'alignment' || mode === 'difference';
+    if (!isOpacity) return;
     if (this._developCacheCap <= 3 || this.destroyed) return;
     const order = this.frameList.map((f) => f.idx);
     const pos = order.indexOf(idx);
@@ -2844,12 +3103,40 @@ export class InspectionSession {
       if (ahead >= 0 && ahead < order.length) jobs.push(order[ahead]);
       if (behind >= 0 && behind < order.length) jobs.push(order[behind]);
     }
+    // Warped displays warp the Original develop with NO subject shift (see
+    // _subpixelWarpedBitmap), so warming 'original' sources serves both
+    // tabs — with a null subject in Warped mode to hit the plain p:<idx> keys.
+    const warmMode = mode === 'warped' ? 'original' : mode;
+    const warmSubject = mode === 'warped' ? null : subject;
+    // Zoomed: warm region develops at the visible window instead of full
+    // frames (Warped displays and unshifted Original both consume these).
+    const warmCrop = cropRectPx && (mode === 'warped' || !subject) ? cropRectPx : null;
     let next = 0;
     const worker = async () => {
       while (gen === this._prefetchGen && !this.destroyed) {
         const i = next++;
         if (i >= jobs.length) return;
-        try { await this.photoSource(mode, jobs[i], subject); } catch { /* failures drop from the cache; the real render retries */ }
+        try {
+          // Mask first: it's the long pole (~70-100 ms GPU-serial) for the
+          // next scrubbed frame, and a foreground render joins the same
+          // in-flight maskFor promise instead of queueing a second compute.
+          // Zoomed SR scrubs warm the windowed mask instead of the full one.
+          if (maskCtx) {
+            if (warmCrop && maskCtx.algorithm === 'sr') await this.maskForWindow(jobs[i], warmCrop, maskCtx);
+            else await this.maskFor(jobs[i], maskCtx);
+          }
+          if (gen !== this._prefetchGen) continue;
+          if (isPhoto) {
+            if (warmCrop) {
+              const exp = mode === 'warped' ? await this._warpExpandedRect(jobs[i], warmCrop) : warmCrop;
+              await this._cropDevelopSource(jobs[i], exp);
+            } else if (fitOutWidth && this.width / 2 >= fitOutWidth && (mode === 'warped' || !subject)) {
+              // Fit view consumes half-size develops (see _subpixelWarpedBitmap /
+              // developedPhotoView) — warm those instead of full-res ones.
+              await this.photoSourceHalf(jobs[i]);
+            } else await this.photoSource(warmMode, jobs[i], warmSubject);
+          }
+        } catch { /* failures drop from the caches; the real render retries */ }
       }
     };
     for (let w = 0; w < 3; w++) worker();
@@ -2898,7 +3185,7 @@ export class InspectionSession {
    * call. Returns null (caller falls back to the CPU warp) when the source
    * bytes can't be viewed as u32 words.
    */
-  async _subpixelWarpedBitmapGPU(dev, grid, outW, outH, x0, y0, x1, y1) {
+  async _subpixelWarpedBitmapGPU(dev, grid, outW, outH, x0, y0, x1, y1, geomOverride = null) {
     if (!dev?.rgba || !grid) return null;
     if (dev.rgba.byteOffset % 4 !== 0 || dev.rgba.byteLength % 4 !== 0) return null;
     let cache = this._warpSrcCache;
@@ -2907,7 +3194,7 @@ export class InspectionSession {
       const words = new Uint32Array(dev.rgba.buffer, dev.rgba.byteOffset, dev.rgba.byteLength / 4);
       cache = this._warpSrcCache = { rgba: dev.rgba, buf: this.gpu.storageFromData('warp-rgba-src', words) };
     }
-    const geom = this._meshGeom();
+    const geom = geomOverride ?? this._meshGeom();
     const gridBuf = this.gpu.storageFromData('warp-grid', grid instanceof Float32Array ? grid : Float32Array.from(grid));
     const outBuf = this.gpu.zeros('warp-rgba-out', outW * outH * 4);
     try {
@@ -2924,6 +3211,79 @@ export class InspectionSession {
     }
   }
 
+  /**
+   * Snap a sensor-px rect outward to a 256px grid (+ margin for demosaic
+   * context at the displayed edges), clamped to the frame. Snapping makes
+   * crop-develop cache keys stable across small pans at a fixed zoom.
+   */
+  _snappedCropRect(x0, y0, x1, y1) {
+    const SNAP = 256, MARGIN = 8;
+    const sx = Math.floor((x0 - MARGIN) / SNAP) * SNAP;
+    const sy = Math.floor((y0 - MARGIN) / SNAP) * SNAP;
+    return {
+      x0: Math.max(0, sx), y0: Math.max(0, sy),
+      x1: Math.min(this.width, Math.ceil((x1 + MARGIN) / SNAP) * SNAP),
+      y1: Math.min(this.height, Math.ceil((y1 + MARGIN) / SNAP) * SNAP),
+    };
+  }
+
+  /**
+   * Region develop for zoomed photo views: develop ONLY the (snapped) visible
+   * window of frame idx's original records — Bayer-crop first (small temp DNG),
+   * then the usual developBayer chain — instead of developing the whole frame
+   * and downsampling a window out of it. Cached in the shared develop cache
+   * (`c:<idx>:x0,y0,x1,y1`); the result carries `origin` (its top-left in
+   * sensor px) so display code can address sub-windows/grid offsets within it.
+   * Null when the frame has no pixel data (constrained loads have no inspector).
+   */
+  /**
+   * Expand a display rect by the alignment field's local displacement range
+   * (signed, sensor px) over the tiles intersecting it: warp sampling reads
+   * the source at refPos + shift, so with large displacements (far frames /
+   * global affine) the developed window must cover where those samples
+   * actually land, not just the reference-visible window.
+   */
+  async _warpExpandedRect(idx, rect) {
+    try {
+      const grid = await this.displayFloatTexels(idx);
+      if (!grid) return rect;
+      const geom = this._meshGeom();
+      const half = geom.tileSize / 2;
+      const pitch = geom.tileSize * geom.downscale;
+      let minDx = Infinity, maxDx = -Infinity, minDy = Infinity, maxDy = -Infinity, found = false;
+      for (let ty = 0; ty < geom.gridH; ty++) {
+        const cy = (ty + 1) * half * geom.downscale - (geom.padY | 0);
+        if (cy < rect.y0 - pitch || cy > rect.y1 + pitch) continue;
+        for (let tx = 0; tx < geom.gridW; tx++) {
+          const cx = (tx + 1) * half * geom.downscale - (geom.padX | 0);
+          if (cx < rect.x0 - pitch || cx > rect.x1 + pitch) continue;
+          const o = (ty * geom.gridW + tx) * 2;
+          const dx = grid[o] * geom.downscale, dy = grid[o + 1] * geom.downscale;
+          if (dx < minDx) minDx = dx;
+          if (dx > maxDx) maxDx = dx;
+          if (dy < minDy) minDy = dy;
+          if (dy > maxDy) maxDy = dy;
+          found = true;
+        }
+      }
+      if (!found) return rect;
+      return { x0: rect.x0 + minDx, y0: rect.y0 + minDy, x1: rect.x1 + maxDx, y1: rect.y1 + maxDy };
+    } catch {
+      return rect;
+    }
+  }
+
+  async _cropDevelopSource(idx, rect) {
+    const srcFrame = this.framesIn[idx];
+    if (!srcFrame?.data) return null;
+    const snapped = this._snappedCropRect(rect.x0, rect.y0, rect.x1, rect.y1);
+    const key = `c:${idx}:${snapped.x0},${snapped.y0},${snapped.x1},${snapped.y1}`;
+    const tf = cropBayerFrame(srcFrame, snapped, { minSize: 32 });
+    const dev = await this.developSourceCached(key, async () => tf ?? srcFrame);
+    if (dev && !dev.origin) dev.origin = tf ? { x: tf.cropOrigin.x, y: tf.cropOrigin.y } : { x: 0, y: 0 };
+    return dev;
+  }
+
   async _subpixelWarpedBitmap(idx, outW, outH, crop) {
     const f = this.frame(idx);
     if (!f) return null;
@@ -2937,22 +3297,73 @@ export class InspectionSession {
       const hit = this._rgbCache.get(key);
       if (hit) return hit;
     }
-    const { dev } = await this.photoSource('original', idx, null);
+    let dev = null;
+    let x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    let geomOverride = null;
+    if (crop) {
+      // Zoomed: develop only the (snapped, margined) visible window and warp
+      // it with pad-adjusted grid geometry — at 3x zoom that's ~1/9 of the
+      // full-frame develop + upload cost per scrub step.
+      const rect = {
+        x0: Math.round(crop.x * this.width), y0: Math.round(crop.y * this.height),
+        x1: Math.round((crop.x + crop.w) * this.width), y1: Math.round((crop.y + crop.h) * this.height),
+      };
+      // Warp sampling reads source at refPos + shift — develop the
+      // displacement-expanded bbox, not just the visible window.
+      const expRect = await this._warpExpandedRect(idx, rect);
+      const cdev = await this._cropDevelopSource(idx, expRect).catch(() => null);
+      if (cdev?.rgba) {
+        dev = cdev;
+        const base = this._meshGeom();
+        geomOverride = { ...base, padX: (base.padX | 0) + cdev.origin.x, padY: (base.padY | 0) + cdev.origin.y };
+        // Window in crop-dev coords — may legitimately be negative / extend
+        // past the crop when shifts are single-signed (the developed bbox is
+        // the displacement-translated rect, not a superset of the display
+        // window). Both warp kernels clamp source reads to the dev bounds,
+        // matching full-frame behaviour at frame edges; do NOT clamp the
+        // window itself (that rescaled/shifted the image per frame).
+        x0 = rect.x0 - cdev.origin.x; y0 = rect.y0 - cdev.origin.y;
+        x1 = rect.x1 - cdev.origin.x; y1 = rect.y1 - cdev.origin.y;
+      }
+    }
+    if (!dev && !crop && this.width / 2 >= outW) {
+      // Fit view: the half-size develop (¼ the upload bytes, ¼ the warp
+      // footprint samples) still covers the pane's device pixels. Grid
+      // geometry scales by devScale (downscale/pads in dev px).
+      const half = await this.photoSourceHalf(idx).catch(() => null);
+      if (half?.dev?.rgba && half.dev.width >= outW) {
+        dev = half.dev;
+        x0 = 0; y0 = 0; x1 = dev.width; y1 = dev.height;
+        const base = this._meshGeom();
+        const scale = dev.width / this.width;
+        geomOverride = {
+          ...base,
+          downscale: Math.max(1, Math.round(base.downscale * scale)),
+          padX: Math.round(base.padX * scale), padY: Math.round(base.padY * scale),
+        };
+      }
+    }
+    if (!dev) {
+      ({ dev } = await this.photoSource('original', idx, null));
+      x0 = 0; y0 = 0; x1 = dev.width; y1 = dev.height;
+      if (crop) {
+        x0 = Math.round(crop.x * dev.width); y0 = Math.round(crop.y * dev.height);
+        x1 = Math.max(x0 + 1, Math.round((crop.x + crop.w) * dev.width));
+        y1 = Math.max(y0 + 1, Math.round((crop.y + crop.h) * dev.height));
+      }
+    }
     const grid = await this.displayFloatTexels(idx);
     if (!grid || !dev?.rgba) return null;
-    let x0 = 0, y0 = 0, x1 = dev.width, y1 = dev.height;
-    if (crop) {
-      x0 = Math.round(crop.x * dev.width); y0 = Math.round(crop.y * dev.height);
-      x1 = Math.max(x0 + 1, Math.round((crop.x + crop.w) * dev.width));
-      y1 = Math.max(y0 + 1, Math.round((crop.y + crop.h) * dev.height));
-    }
     let bitmap = null;
     try {
-      bitmap = await this._subpixelWarpedBitmapGPU(dev, grid, outW, outH, x0, y0, x1, y1);
+      bitmap = await this._subpixelWarpedBitmapGPU(dev, grid, outW, outH, x0, y0, x1, y1, geomOverride);
     } catch (err) {
       console.warn('GPU subpixel warp failed; using CPU warp', err);
     }
-    bitmap ??= warpRgbaWindow(dev.rgba, dev.width, dev.height, grid, this._meshGeom(), outW, outH, x0, y0, x1, y1);
+    // CPU fallback only makes sense with the full-frame dev + full-frame
+    // window geometry; with a crop dev the geom/grid offsets already
+    // encode the origin, so adjust the geom the same way.
+    bitmap ??= warpRgbaWindow(dev.rgba, dev.width, dev.height, grid, geomOverride ?? this._meshGeom(), outW, outH, x0, y0, x1, y1);
     const entry = { bitmap, dx: 0, dy: 0 };
     if (!crop) this._rgbCacheSet(key, entry);
     return entry;
@@ -2981,19 +3392,60 @@ export class InspectionSession {
   async developedPhotoView(mode, idx, outW, outH, subject, crop = null) {
     try {
       if (mode === 'warped') {
-        // The Warped view shows the selected merge operator's actual input:
-        // mosaic operators (spatial/frequency/weighted-average) consume the
-        // warp_bayer/warp_xtrans-warped CFA plane, so show exactly that
-        // (developed below via photoSource); gather operators (SR, LK-
-        // Reloaded) consume per-output-pixel projected samples of the raw
-        // frames, shown by the subpixel warp (one mapped position per
-        // output pixel, like the gather itself).
-        const mergeOp = this.displayPlan?.merge;
-        const gatherMerge = mergeOp === 'sr-gather' || mergeOp === 'lkr-hqs';
-        if (gatherMerge) {
-          const sub = await this._subpixelWarpedBitmap(idx, outW, outH, crop)
-            .catch((err) => { console.warn('subpixel warped view failed; using mosaic warp', err); return null; });
-          if (sub) return sub;
+        // Display warp: develop the frame once (the Original view's cached
+        // source, shared + prefetched) and warp the DEVELOPED image by the
+        // display grid on the GPU (warp_rgba_window) — ~3 ms warm / ~80 ms
+        // cold at 24 MP, vs warp-CFA-then-develop's extra GPU warp +
+        // planeToBayer + second full develop per frame. For gather merges
+        // (SR, LK-Reloaded) this also matches the merge's own sampling (one
+        // mapped position per output pixel, like the gather). For mosaic
+        // merges it is a display approximation of the merge's CFA-plane
+        // warp (measured mean |Δ| 0.75/255 vs the faithful path, differences
+        // at tears/edges only): the faithful warp-then-develop path below
+        // remains as the fallback when the subpixel warp is unavailable.
+        const sub = await this._subpixelWarpedBitmap(idx, outW, outH, crop)
+          .catch((err) => { console.warn('subpixel warped view failed; using mosaic warp', err); return null; });
+        if (sub) return sub;
+      }
+      // Zoomed Original/Reference (no subject-medoid shift to bake in):
+      // develop only the visible window instead of the whole frame.
+      if (crop && (mode === 'original' || mode === 'reference')
+        && !(mode === 'original' && subject && !this.frame(idx)?.isRef)) {
+        const srcIdx = mode === 'reference' ? this.refIdx : idx;
+        const rect = {
+          x0: Math.round(crop.x * this.width), y0: Math.round(crop.y * this.height),
+          x1: Math.round((crop.x + crop.w) * this.width), y1: Math.round((crop.y + crop.h) * this.height),
+        };
+        const cdev = await this._cropDevelopSource(srcIdx, rect).catch(() => null);
+        if (cdev?.rgba) {
+          const sx0 = Math.max(0, rect.x0 - cdev.origin.x), sy0 = Math.max(0, rect.y0 - cdev.origin.y);
+          const sx1 = Math.min(cdev.width, Math.max(sx0 + 1, rect.x1 - cdev.origin.x));
+          const sy1 = Math.min(cdev.height, Math.max(sy0 + 1, rect.y1 - cdev.origin.y));
+          const gpuBmp = await this._gpuDownsampledBitmap(cdev, outW, outH, sx0, sy0, sx1, sy1);
+          return { bitmap: gpuBmp ?? downsampleRGBAWindow(cdev.rgba, cdev.width, cdev.height, sx0, sy0, sx1, sy1, outW, outH), dx: 0, dy: 0 };
+        }
+      }
+      // Fit view without a subject shift: serve from the half-size develop
+      // when it still covers the pane's device pixels (¼ upload/downsample
+      // work); the full-res path below remains for zoomed/shifted views.
+      if (!crop && (mode === 'original' || mode === 'reference')
+        && !(mode === 'original' && subject && !this.frame(idx)?.isRef)
+        && this.width / 2 >= outW) {
+        const srcIdx = mode === 'reference' ? this.refIdx : idx;
+        const key = this._photoKey(mode, idx, 0, 0);
+        const size = `${outW}x${outH}`;
+        if (this._rgbCacheSize !== size) {
+          this._rgbCache.clear();
+          this._rgbCacheSize = size;
+        }
+        const hit = this._rgbCache.get(key);
+        if (hit) return hit;
+        const { dev } = await this.photoSourceHalf(srcIdx).catch(() => ({ dev: null }));
+        if (dev?.rgba && dev.width >= outW) {
+          const gpuBmp = await this._gpuDownsampledBitmap(dev, outW, outH, 0, 0, dev.width, dev.height);
+          const entry = { bitmap: gpuBmp ?? downsampleRGBA(dev.rgba, dev.width, dev.height, outW, outH), dx: 0, dy: 0 };
+          this._rgbCacheSet(key, entry);
+          return entry;
         }
       }
       // develop source (cached, full resolution); the expensive part stays identical for

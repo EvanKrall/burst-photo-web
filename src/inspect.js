@@ -233,6 +233,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
   // to a pyramid-family aligner mid-session. Reference-trial scoring above
   // still uses pyramid alignments on crops (unchanged selection behavior).
   const seededSession = options.affineSeedSession ?? null;
+  const pyramidNcc = !!options.pyramidNcc;
   const mosaic = frames[0].mosaic ?? 2; // 2 Bayer / 6 X-Trans — the pyramid base
   const { downscaleFactorArray, tileSizeArray, padX, padY } = deriveAlignmentSetup(W, H, tileSize, searchDistance, mosaic);
   const nLevels = downscaleFactorArray.length;
@@ -344,7 +345,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
           const { alignment } = alignTextureEx(gpu, cropPyramids[c], paddedCrops[i], {
             nLevels: cNl, downscaleFactorArray: cDs, tileSizeArray: cTs,
             compPyramid: cropPyramids[i], // one pyramid per frame, shared across all candidates
-            skipWarp: true, // residuals are scored host-side from the grid + level-0 planes
+            skipWarp: true, ncc: pyramidNcc, // residuals are scored host-side from the grid + level-0 planes
           });
           const texels = new Int32Array(await gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
           const gw = alignment.w, gh = alignment.h;
@@ -392,7 +393,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
           const { alignment } = alignTextureEx(gpu, candPyramid, compPadded, {
             nLevels, downscaleFactorArray, tileSizeArray,
             compBlackMean: blackMean(frames[pi]),
-            skipWarp: true,
+            skipWarp: true, ncc: pyramidNcc,
           });
           const texels = new Int32Array(await gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
           const gw = alignment.w, gh = alignment.h;
@@ -518,7 +519,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
     const tSeed = performance.now();
     const orderedIdx = [refIdx, ...frames.map((_, i) => i).filter((i) => i !== refIdx)];
     const grids = await computeAffineSeededPyramidGrids(gpu, orderedIdx.map((i) => frames[i]), {
-      tileSize, searchDistance, gpuAffine: !!seededSession.gpu, onProgress,
+      tileSize, searchDistance, gpuAffine: !!seededSession.gpu, onProgress, ncc: pyramidNcc,
       // Edge-prior / SlimSAM-embedding scoring at the searched levels when
       // those providers resolved (affine-first + those aligners).
       ...(edgePrior ? { edgePrior } : {}),
@@ -561,7 +562,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
     const { warped, alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
       nLevels, downscaleFactorArray, tileSizeArray,
       compBlackMean: blackMean(frames[i]),
-      skipWarp: true,   // warped views render on demand from the grid — the
+      skipWarp: true, ncc: pyramidNcc,   // warped views render on demand from the grid — the
                       // upfront full-frame warp here was destroyed unread
       edgePrior,
       ...(slimFields ? {
@@ -589,6 +590,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
     trialMs,
   };
   if (refPyramid) for (const p of refPyramid) p.buf.destroy();
+  session.pyramidNcc = pyramidNcc; // scoring the session grids were computed with (merge reuse gate)
   session.timings = alignTimings; // exposed for the UI log
   session.refSelection = refSelection; // trial outcome (null for an explicit/center reference)
   return session;
@@ -1825,6 +1827,7 @@ export class InspectionSession {
       this._meshOrigAlignCache = null;
       this._meshOrigAlignMap = null;
       this.maskCache.clear();
+      this._pyramidCache = null;
       this._srRefGen++;
       if (this._srRef) {
         for (const p of [this._srRef.refL0, this._srRef.refL0Raw, this._srRef.refGrad, this._srRef.hess,
@@ -1899,6 +1902,7 @@ export class InspectionSession {
           const { alignment } = alignTextureEx(this.gpu, refPyramid, compPadded, {
             nLevels, downscaleFactorArray, tileSizeArray,
             compBlackMean: blackLevelMean(this.framesIn[f.idx]), skipWarp: true,
+            ncc: !!this.srOptions?.pyramidNcc,
           });
           const texels = new Int32Array(await this.gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
           alignment.buf.destroy();

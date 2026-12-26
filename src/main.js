@@ -2243,6 +2243,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     const options = {
       tileSize: Number(document.getElementById('tileSize').value),
       searchDistance: Number(document.getElementById('searchDistance').value),
+      pyramidNcc: document.getElementById('pyramidNcc')?.checked ?? false,
       ...(edgeAligner ? {
         edgePriorProvider: async (idx) => {
           setProgress(stageProgress('inspect', 0.02), 'computing semantic edge map…');
@@ -2359,6 +2360,9 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
       const searchDistance = Number(document.getElementById('searchDistance').value);
       if (tileSize !== options.tileSize || searchDistance !== options.searchDistance) {
         return { reason: `alignment parameters changed since the inspection (tile=${tileSize}, search=${searchDistance} vs ${options.tileSize}/${options.searchDistance})` };
+      }
+      if (!!session.pyramidNcc !== (document.getElementById('pyramidNcc')?.checked ?? false)) {
+        return { reason: 'Pyramid NCC scoring was toggled since the inspection aligned — merging aligns from scratch with the current scoring' };
       }
       if (effectiveAligner() === 'pyramid+edgePrior' && !session.edgeMap) {
         return { reason: 'the edge-prior aligner is selected but the inspection aligned with the plain pyramid search — merging aligns from scratch with the edge prior' };

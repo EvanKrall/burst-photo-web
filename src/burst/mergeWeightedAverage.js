@@ -173,7 +173,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
       } else {
         const { alignment: grid32 } = alignTextureEx(gpu, refPyramid, compPadded, {
           nLevels, downscaleFactorArray, tileSizeArray,
-          compBlackMean: frameBlackMean(comp), skipWarp: true,
+          compBlackMean: frameBlackMean(comp), skipWarp: true, ncc: !!options.pyramidNcc,
         });
         gridFloat = intGridPlaneToFloatFlow(gpu, grid32, lkRatio, `wa-grid-${f}`);
         grid32.buf.destroy();
@@ -212,7 +212,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
       } else {
         const { warped, alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
           nLevels, downscaleFactorArray, tileSizeArray,
-          compBlackMean: frameBlackMean(comp),
+          compBlackMean: frameBlackMean(comp), ncc: !!options.pyramidNcc,
         });
         alignedPadded = warped;
         grid32Plane = alignment;

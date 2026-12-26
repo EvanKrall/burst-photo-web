@@ -1123,7 +1123,7 @@ export async function alignMergeLkr(gpu, frames, options, onProgress) {
         const { warped, alignment: grid32 } = alignTextureEx(gpu, refPyramid, cp, {
           nLevels: alignment.nLevels, downscaleFactorArray: alignment.downscaleFactorArray,
           tileSizeArray: alignment.tileSizeArray, compBlackMean: compBlackMean(frames[f]),
-          skipWarp: true,   // the merge only needs the grid; the solver warps itself
+          skipWarp: true, ncc: !!options.pyramidNcc,   // the merge only needs the grid; the solver warps itself
         });
         warped?.buf?.destroy();
         const tex = new Int32Array(await gpu.readBack(grid32.buf, nTilesX * nTilesY * 8));

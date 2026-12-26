@@ -472,7 +472,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
       const { alignment: grid32 } = alignTextureEx(gpu, refPyramid, compPadded, {
         nLevels: alignment.nLevels, downscaleFactorArray: alignment.downscaleFactorArray,
         tileSizeArray: alignment.tileSizeArray, compBlackMean: blackMean(comp),
-        skipWarp: true, // only the alignment grid feeds the SR pipeline (LK refines it)
+        skipWarp: true, ncc: !!options.pyramidNcc, // only the alignment grid feeds the SR pipeline (LK refines it)
       });
       grid = intGridPlaneToFloatFlow(gpu, grid32, lkRatio, `sr-grid-${f}`);
       grid32.buf.destroy();

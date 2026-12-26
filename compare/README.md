@@ -13,10 +13,18 @@ point and remain the fallback source for `prepare`.
 ## Quick start
 
 ```bash
-# from the repo root, with the generated images in compare/img/ (see below)
+# from the repo root
 npm start      # static server for the whole repo
 # → http://localhost:8080/compare/
 ```
+
+The page first looks for the generated 16-bit images in `compare/img/`
+(gitignored, see *Regenerating* below); if that directory is absent — a
+fresh clone, or deleted to save space — it automatically falls back to the
+committed lightweight AVIF set in `compare/web/` (lossy 8-bit, q72; fine
+for viewing, but regenerate `img/` for pixel-peeping noise at high zoom).
+Serve over HTTP as above rather than opening the file directly:
+`fetch()` of the manifest is blocked on `file://`.
 
 **Hosted version:** `make_assets.py web` generates a lightweight AVIF set
 in `compare/web/` (mirroring `img/`, q72), and `npm run build` copies the

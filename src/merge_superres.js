@@ -358,7 +358,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   };
 
   // LK inputs: reference gradients + per-tile Hessian (constant across frames)
-  const { refGrad, hess } = buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile });
+  const { refGrad, hess, refL0: lkRefPlane } = buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile, highPassAlign: !!options.srHighPassAlign });
 
   // reference pyramid only needed when fresh pyramid searches happen below
   const prealigned = options.prealigned ?? null;
@@ -484,8 +484,10 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     let flow = grid;
     let initialTexels = null;
     if (DIAG) initialTexels = new Float32Array(await gpu.readBack(flow.buf, gridBytes));
-    flow = refineFlowLK(gpu, { refL0, refGrad, hess }, compL0, flow,
-      { lkTile, lkRatio, iterations: LK_ITERATIONS, label: `sr-lk-${f}` });
+    flow = refineFlowLK(gpu, { refL0: lkRefPlane, refGrad, hess }, compL0, flow,
+      { lkTile, lkRatio, iterations: LK_ITERATIONS, label: `sr-lk-${f}`,
+        lkDamping: !!options.srLkDamping, exposureComp: !!options.srExposureComp,
+        highPassAlign: !!options.srHighPassAlign, smoothFlow: !!options.srSmoothFlow, white });
     // Mesh-warp override: inside the mask (alpha=1) the prealigned seed flow
     // (the inspector's mesh field) is kept exactly — no LK refinement there;
     // the feather band lerps back to the refined flow outside.
@@ -497,7 +499,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     const tLk = performance.now();
 
     // motion prior + monochrome robustness + erosion (shared trust provider)
-    const robEroded = computeSrTrust(gpu, srTrustRef, compPadded, flow, { W, H, mosaic, cfa });
+    const robEroded = computeSrTrust(gpu, srTrustRef, compPadded, flow, { W, H, mosaic, cfa, slopeRobustness: !!options.srSlopeRobustness });
     // user-painted robustness override (guide resolution, after erosion)
     const robustUp = uploadRobustnessPlanes(gpu, options.robustnessOverrides?.[f] ?? null, gw, gh, `robust-${f}`);
     if (robustUp) {
@@ -603,6 +605,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
   }
   zeroGrid.buf.destroy();
   refL0.buf.destroy(); // was leaked per call (one guide-res plane; ~3.9 MB × 32 bands in strip mode)
+  if (lkRefPlane !== refL0) lkRefPlane.buf.destroy();
   refMeans.buf.destroy();
   refVars.buf.destroy();
   refGrad.buf.destroy();

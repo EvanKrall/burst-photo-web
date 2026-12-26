@@ -2401,7 +2401,7 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
     });
     // the Robustness view mirrors the merge settings (algorithm + noise reduction)
     const algo = algorithmSetting();
-    inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: initialPlan });
+    inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: initialPlan, srOptions: srOptionsFromUI() });
     window.__inspector = inspector; // exposed for tests
     inspector.restoreState(carried);
     updateActionButton();
@@ -2589,6 +2589,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // Wronski gather kernel width (UI select; only consumed by sr-gather).
     kernelScale: overrides?.kernelScale ?? Number(document.getElementById('srKernelSize')?.value),
     dctPrior: document.getElementById('lkrPrior').checked,
+    ...srOptionsFromUI(),
     // block-windowed merge (region updates only): same-size buffers, compute
     // dispatched only inside the rect; pixels there are bit-identical to a
     // full merge. Null (user merges) = full frame, exactly as before.
@@ -3214,6 +3215,7 @@ function currentSettingsSnapshot() {
     tileSize: Number(document.getElementById('tileSize').value),
     searchDistance: Number(document.getElementById('searchDistance').value),
     dctPrior: document.getElementById('lkrPrior').checked,
+    ...srOptionsFromUI(),
     compression: linearCompression(),
     jxlQuality: linearCompression() === 'jxl' ? jxlQualitySetting() : null,
     plan: (() => { const pl = planForCurrentSelectionOrNull(); return pl ? JSON.stringify([pl.align, pl.trust, pl.merge, pl.zoom, !!pl.affineFirst]) : null; })(),
@@ -3389,7 +3391,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // to localStorage and the saved values are restored at startup (falling back to
 // the HTML defaults on the first visit or when the entry is corrupted).
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSmoothFlow', 'srSlopeRobustness', 'srHighPassAlign', 'srExposureComp', 'srLkDamping'];
 
 function loadSettings() {
   let saved;
@@ -3423,6 +3425,18 @@ function loadSettings() {
       el.value = value; // ignore values that no longer exist among the options
     }
   }
+}
+
+// SR alignment regularization toggles (settings checkboxes -> merge options)
+function srOptionsFromUI() {
+  const on = (id) => document.getElementById(id)?.checked ?? false;
+  return {
+    srSmoothFlow: on('srSmoothFlow'),
+    srSlopeRobustness: on('srSlopeRobustness'),
+    srHighPassAlign: on('srHighPassAlign'),
+    srExposureComp: on('srExposureComp'),
+    srLkDamping: on('srLkDamping'),
+  };
 }
 
 function saveSettings() {
@@ -3504,7 +3518,7 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
     // an open inspector's Robustness view mirrors the merge settings live
     if (inspector) {
       const algo = algorithmSetting();
-      inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForCurrentSelectionOrNull() });
+      inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForCurrentSelectionOrNull(), srOptions: srOptionsFromUI() });
     }
     // The Alignment view shows the INSPECTION grids: toggling the
     // edge-prior / SlimSAM-embedding aligner — or the global-affine-first
@@ -3580,3 +3594,16 @@ for (const el of [inspectFirst, autoDownload]) {
 // change it there with "Make reference"), so it just persists.
 document.getElementById('refMode')?.addEventListener('change', saveSettings);
 document.getElementById('segmentSubject')?.addEventListener('change', saveSettings);
+
+// SR regularization toggles: persist, stale-mark the merge, and refresh the
+// inspector's display alignment / robustness mask live.
+for (const id of ['srSmoothFlow', 'srSlopeRobustness', 'srHighPassAlign', 'srExposureComp', 'srLkDamping']) {
+  document.getElementById(id)?.addEventListener('change', () => {
+    saveSettings();
+    updateActionButton();
+    if (inspector) {
+      const algo = algorithmSetting();
+      inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForCurrentSelectionOrNull(), srOptions: srOptionsFromUI() });
+    }
+  });
+}

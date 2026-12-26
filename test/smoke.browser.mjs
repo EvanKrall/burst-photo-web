@@ -952,6 +952,26 @@ try {
       t15.reuseIdentical = srReuseDelta === 0;
       t15.snr = rs1.noise.snr;
 
+      // T15-reg: SR alignment regularization toggles (smoothness prior,
+      // slope robustness, high-pass alignment, exposure compensation, LK
+      // damping) — each alone and all together must produce finite output
+      // and finite flows on the shifted burst.
+      t15.reg = {};
+      for (const [name, extra] of [
+        ['smooth', { srSmoothFlow: true }],
+        ['slope', { srSlopeRobustness: true }],
+        ['highpass', { srHighPassAlign: true }],
+        ['exposure', { srExposureComp: true }],
+        ['damping', { srLkDamping: true }],
+        ['all', { srSmoothFlow: true, srSlopeRobustness: true, srHighPassAlign: true, srExposureComp: true, srLkDamping: true }],
+      ]) {
+        const r = await alignMergeSuperres(gpu, framesS, { ...srOpts, ...extra }, null);
+        let bad = 0;
+        for (const v of r.pixels) if (!Number.isFinite(v)) bad++;
+        for (const f of r.flows) for (const v of f.texels) if (!Number.isFinite(v)) bad++;
+        t15.reg[name] = bad;
+      }
+
       // T15k: per-frame merge diagnostics (payload.srDiagnostics — the inspector's
       // Contribution / Weights / Σ Weights views). The 64-px frames are narrower than
       // the 1024 diagnostic-width target → D = 1, so the planes are exact readbacks
@@ -1149,8 +1169,8 @@ try {
         const robOut = new Plane(gpu.zeros('t15n-rob', gw * gh * 16), gw, gh);
         gpu.dispatch('sr_robust',
           [{ buffer: refM }, { buffer: refV }, { buffer: movM }, { buffer: flowBuf }, { buffer: sBuf }, { buffer: robOut.buf },
-           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32'],
-             [gw, gh, ntx, nty, tileSensor, downscale, block, 1e-5, 1e-6, 4095, 0.12, padX, padY]) }],
+           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'i32', 'i32', 'f32'],
+             [gw, gh, ntx, nty, tileSensor, downscale, block, 1e-5, 1e-6, 4095, 0.12, padX, padY, 0]) }],
           [Math.ceil(gw / 8), Math.ceil(gh / 8), 1]);
         const robF = new Float32Array(await gpu.readBack(robOut.buf, gw * gh * 16));
         const robAtCenter = robF[(8 * gw + 8) * 4];
@@ -2402,6 +2422,8 @@ try {
     check('T15 noisy comparison frame keeps the merge finite', out.t15.noisyFinite === 0,
       `nonFinite=${out.t15.noisyFinite}`);
     check('T15 super-res: fresh alignment == inspection-grid reuse (bit-identical)', out.t15.reuseIdentical);
+    check('T15-reg SR regularization toggles: finite pixels/flows (each + all)',
+      Object.values(out.t15.reg ?? {}).every((v) => v === 0), JSON.stringify(out.t15.reg));
     check('T15k per-frame merge diagnostics: per-frame planes re-sum to the totals, Σnum/Σden reproduces the output, identical frames split weights 50/50',
       out.t15.diag && out.t15.diag.framesN === 2 && out.t15.diag.w === out.t15.dims1.w && out.t15.diag.h === out.t15.dims1.h && out.t15.diag.D === 1
         && out.t15.diag.nonFiniteDg === 0 && out.t15.diag.totalGe0

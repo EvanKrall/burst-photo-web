@@ -719,7 +719,7 @@ export class InspectionSession {
       this._freqRef.rms.buf.destroy();
     }
     if (this._srRef) {
-      for (const p of [this._srRef.refL0, this._srRef.refGrad, this._srRef.hess,
+      for (const p of [this._srRef.refL0, this._srRef.refL0Raw, this._srRef.refGrad, this._srRef.hess,
                        this._srRef.refMeans, this._srRef.refVars]) p.buf.destroy();
     }
   }
@@ -1809,6 +1809,28 @@ export class InspectionSession {
    * (integer-rounded for float/affine-local aligners). Returns whether the
    * aligner changed (callers then refresh warped-derived caches).
    */
+  /** SR alignment regularization toggles (settings): display grids and
+   *  the SR mask state depend on them, so changing any invalidates both. */
+  setSrOptions(srOptions) {
+    const next = srOptions ?? {};
+    const changed = ['srSmoothFlow', 'srSlopeRobustness', 'srHighPassAlign', 'srExposureComp', 'srLkDamping']
+      .some((k) => !!next[k] !== !!this.srOptions?.[k]);
+    this.srOptions = next;
+    if (changed) {
+      this._invalidateDisplayGrids();
+      this._meshOrigAlignVersion++;
+      this._meshOrigAlignCache = null;
+      this._meshOrigAlignMap = null;
+      this.maskCache.clear();
+      if (this._srRef) {
+        for (const p of [this._srRef.refL0, this._srRef.refL0Raw, this._srRef.refGrad, this._srRef.hess,
+          this._srRef.refMeans, this._srRef.refVars]) p?.buf?.destroy();
+        this._srRef = null;
+      }
+    }
+    return changed;
+  }
+
   setDisplayPlan(plan) {
     const align = plan?.align ?? null;
     const changed = (this.displayPlan?.align ?? null) !== align;
@@ -1963,7 +1985,7 @@ export class InspectionSession {
       });
       const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
         align, tileSize: this.tileInfo.tileSize,
-        searchDistance: this.searchDistance, prealigned: orderedPre, floatGrids: true, onProgress,
+        searchDistance: this.searchDistance, prealigned: orderedPre, floatGrids: true, onProgress, ...(this.srOptions ?? {}),
       });
       orderedIdx.forEach((idx, k) => {
         if (idx === this.refIdx) return;
@@ -2553,6 +2575,7 @@ export class InspectionSession {
     this._srRef = await buildSrMaskRefState(this.gpu, ref, {
       padX: this.padX, padY: this.padY, nTilesX, nTilesY, lkTile, tileSensor, downscale, guideBlock, mosaic, cfa,
       noiseReduction,
+      highPassAlign: !!this.srOptions?.srHighPassAlign,
     });
     this._srRef.tile = tile; // retained-shape field used by diag helpers
     return this._srRef;
@@ -2571,12 +2594,16 @@ export class InspectionSession {
       new Plane(this.gridBufferFor(idx), st.nTilesX, st.nTilesY),
       st.downscale / st.guideBlock, 'sr-grid');
     flow = refineFlowLK(this.gpu, st, compL0, flow,
-      { lkTile: st.lkTile, lkRatio: st.downscale / st.guideBlock });
+      { lkTile: st.lkTile, lkRatio: st.downscale / st.guideBlock,
+        lkDamping: !!this.srOptions?.srLkDamping, exposureComp: !!this.srOptions?.srExposureComp,
+        highPassAlign: !!this.srOptions?.srHighPassAlign, smoothFlow: !!this.srOptions?.srSmoothFlow,
+        white: st.white });
     compL0.buf.destroy();
 
     // motion prior + monochrome robustness + erosion (shared trust provider)
     const robEroded = computeSrTrust(this.gpu, st, compPadded, flow,
-      { W: this.width, H: this.height, mosaic: st.mosaic, cfa: st.cfa });
+      { W: this.width, H: this.height, mosaic: st.mosaic, cfa: st.cfa,
+        slopeRobustness: !!this.srOptions?.srSlopeRobustness });
     flow.buf.destroy();
     compPadded.buf.destroy();
     const f32 = new Float32Array(await this.gpu.readBack(robEroded.buf, st.gw * st.gh * 16));
@@ -2641,7 +2668,7 @@ export class InspectionSession {
       this._freqRef = null;
     }
     if (this._srRef) {
-      for (const p of [this._srRef.refL0, this._srRef.refGrad, this._srRef.hess,
+      for (const p of [this._srRef.refL0, this._srRef.refL0Raw, this._srRef.refGrad, this._srRef.hess,
                        this._srRef.refMeans, this._srRef.refVars]) p?.buf.destroy();
       this._srRef = null;
     }

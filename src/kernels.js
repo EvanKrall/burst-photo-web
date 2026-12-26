@@ -2861,7 +2861,7 @@ fn reduce_artifacts_tile_border(@builtin(global_invocation_id) gid3: vec3<u32>) 
 // correction range matches the old level-0 clamp: ±6 sensor px on X-Trans);
 // flow += Δ.
 // Params: w, h (LK-plane dims), n_tiles_x, n_tiles_y, tile (LK-plane px)
-struct LkParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, clamp_px: f32, };
+struct LkParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, clamp_px: f32, damp_mu: f32, exp_comp: i32, };
 @group(0) @binding(0) var<storage, read>       lk_ref:      array<f32>;
 @group(0) @binding(1) var<storage, read>       lk_mov:      array<f32>;
 @group(0) @binding(2) var<storage, read>       lk_grad:     array<vec4<f32>>;
@@ -2893,11 +2893,29 @@ fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let tile_idx = ty * lk_p.n_tiles_x + tx;
     let flow = lk_flow_in[tile_idx];
     let h = lk_hess[tile_idx];
-    // flat tiles (ill-conditioned Hessian) barely move — the +1e-6 guard keeps
-    // the update bounded; Δ itself is clamped to ±clamp_px plane px per iteration
-    let det = h.x * h.z - h.y * h.y + 1e-6;
     let x0 = tx * (tile / 2);
     let y0 = ty * (tile / 2);
+    // per-tile exposure fit: ref ≈ gain·warped + bias (least squares)
+    var gain = 1.0;
+    var bias = 0.0;
+    if (lk_p.exp_comp != 0) {
+        var sw = 0.0; var sr = 0.0; var sww = 0.0; var swr = 0.0;
+        for (var dy = 0; dy < tile; dy++) {
+            for (var dx = 0; dx < tile; dx++) {
+                let px = x0 + dx;
+                let py = y0 + dy;
+                let warped = lk_sample(&lk_mov, lk_p.w, lk_p.h, f32(px) + flow.x, f32(py) + flow.y);
+                let r = lk_ref[py * lk_p.w + px];
+                sw += warped; sr += r; sww += warped * warped; swr += warped * r;
+            }
+        }
+        let n = f32(tile * tile);
+        let var_w = sww - sw * sw / n;
+        if (var_w > 1e-6) {
+            gain = clamp((swr - sw * sr / n) / var_w, 0.8, 1.25);
+            bias = (sr - gain * sw) / n;
+        }
+    }
     var bx = 0.0;
     var by = 0.0;
     for (var dy = 0; dy < tile; dy++) {
@@ -2905,14 +2923,21 @@ fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
             let px = x0 + dx;
             let py = y0 + dy;
             let warped = lk_sample(&lk_mov, lk_p.w, lk_p.h, f32(px) + flow.x, f32(py) + flow.y);
-            let res = lk_ref[py * lk_p.w + px] - warped;
+            let res = lk_ref[py * lk_p.w + px] - (gain * warped + bias);
             let g = lk_grad[py * lk_p.w + px];
             bx += g.x * res;
             by += g.y * res;
         }
     }
-    let ddx = clamp((h.z * bx - h.y * by) / det, -lk_p.clamp_px, lk_p.clamp_px);
-    let ddy = clamp((h.x * by - h.y * bx) / det, -lk_p.clamp_px, lk_p.clamp_px);
+    // Δ solves (gain²H + μI)Δ = gain·b; with gain=1, μ=0 this is the
+    // original H⁻¹b (the +1e-6 guard keeps flat tiles bounded, Δ clamped
+    // to ±clamp_px plane px per iteration)
+    let hxx = gain * gain * h.x + lk_p.damp_mu;
+    let hyy = gain * gain * h.z + lk_p.damp_mu;
+    let hxy = gain * gain * h.y;
+    let det = hxx * hyy - hxy * hxy + 1e-6;
+    let ddx = clamp(gain * (hyy * bx - hxy * by) / det, -lk_p.clamp_px, lk_p.clamp_px);
+    let ddy = clamp(gain * (hxx * by - hxy * bx) / det, -lk_p.clamp_px, lk_p.clamp_px);
     lk_flow_out[tile_idx] = flow + vec2<f32>(ddx, ddy);
 }
 
@@ -3083,6 +3108,60 @@ fn ga_normal(@builtin(global_invocation_id) gid3: vec3<u32>,
     }
 }
 
+// ---------------------------------------------------------- sr_flow_smooth
+// One confidence-weighted diffusion step of the LK flow grid (smoothness
+// prior): each tile blends toward its 4-neighbor mean with weight
+// alpha = strength · conf_mu/(conf_mu + trace(H)) — low-detail tiles
+// (small Hessian trace, where LK is noise/exposure-driven) smooth most,
+// well-constrained tiles barely move, so real motion boundaries backed
+// by image structure survive while background wander is diffused away.
+// Host iterates this (diffusion length ~sqrt(iterations·alpha) tiles).
+// Params: n_tiles_x, n_tiles_y, strength (max alpha), conf_mu (DN²)
+struct FsParams { n_tiles_x: i32, n_tiles_y: i32, strength: f32, conf_mu: f32, };
+@group(0) @binding(0) var<storage, read>       fs_flow_in:  array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read>       fs_hess:     array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> fs_flow_out: array<vec2<f32>>;
+@group(0) @binding(3) var<uniform>             fs_p:        FsParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_flow_smooth(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= fs_p.n_tiles_x || ty >= fs_p.n_tiles_y) { return; }
+    let idx = ty * fs_p.n_tiles_x + tx;
+    let xl = clampi(tx - 1, 0, fs_p.n_tiles_x - 1);
+    let xr = clampi(tx + 1, 0, fs_p.n_tiles_x - 1);
+    let yu = clampi(ty - 1, 0, fs_p.n_tiles_y - 1);
+    let yd = clampi(ty + 1, 0, fs_p.n_tiles_y - 1);
+    let mean = 0.25 * (fs_flow_in[ty * fs_p.n_tiles_x + xl] + fs_flow_in[ty * fs_p.n_tiles_x + xr]
+                     + fs_flow_in[yu * fs_p.n_tiles_x + tx] + fs_flow_in[yd * fs_p.n_tiles_x + tx]);
+    let h = fs_hess[idx];
+    let trace = h.x + h.z;
+    let alpha = fs_p.strength * fs_p.conf_mu / (fs_p.conf_mu + trace);
+    fs_flow_out[idx] = mix(fs_flow_in[idx], mean, alpha);
+}
+
+// ----------------------------------------------------------- sr_highpass
+// out = in − blurred (host supplies the blurred plane): the high-pass
+// alignment plane. LK on high-pass content cannot be pulled by
+// low-frequency brightness structure (bokeh balls, vignette, slow
+// illumination drift) — only edges/texture constrain the flow.
+// Params: w, h
+struct HpParams { w: i32, h: i32, };
+@group(0) @binding(0) var<storage, read>       hp_in:   array<f32>;
+@group(0) @binding(1) var<storage, read>       hp_blur: array<f32>;
+@group(0) @binding(2) var<storage, read_write> hp_out:  array<f32>;
+@group(0) @binding(3) var<uniform>             hp_p:    HpParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_highpass(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= hp_p.w || y >= hp_p.h) { return; }
+    let i = y * hp_p.w + x;
+    hp_out[i] = hp_in[i] - hp_blur[i];
+}
+
 // -------------------------------------------------------------- sr_motion_s
 // Motion prior (paper eq. 7-8): per tile, M = span of the flow over the 3×3
 // tile neighborhood; s = s_motion if M > M_th else s_static. Stored as vec2
@@ -3166,7 +3245,7 @@ fn sr_sample_v4(img: ptr<storage, array<vec4<f32>>, read>, w: i32, h: i32, u: f3
 struct RbParams {
     guide_w: i32, guide_h: i32, n_tiles_x: i32, n_tiles_y: i32,
     tile_s: i32, downscale: i32, block: i32, alpha: f32, beta: f32, white: f32, t: f32,
-    pad_x: i32, pad_y: i32,
+    pad_x: i32, pad_y: i32, slope_k: f32,
 };
 @group(0) @binding(0) var<storage, read>       rb_ref_means: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read>       rb_ref_vars:  array<vec4<f32>>;
@@ -3218,7 +3297,23 @@ fn sr_robust(@builtin(global_invocation_id) gid3: vec3<u32>) {
     // implementations' reading: d² ← d²·(σ_ms²/(σ_ms² + σ_md²))²)
     let shrink = select(0.0, sigma_ms2 / (sigma_ms2 + sigma_md2), sigma_ms2 + sigma_md2 > 0.0);
     let dd2 = d2 * shrink * shrink;
-    let r = clamp(s * exp(-dd2 / sigma2) - rb_p.t, 0.0, 1.0);
+    var r = clamp(s * exp(-dd2 / sigma2) - rb_p.t, 0.0, 1.0);
+    // Optional alignment-slope rejection: where the flow field itself
+    // changes rapidly (dimensionless |∇flow|, sensor px per sensor px),
+    // the warp compresses/stretches content into lines even when the
+    // local color distance looks fine — downweight by exp(−(slope/k)²).
+    // slope_k = 0 disables (bit-identical to the paper mask).
+    if (rb_p.slope_k > 0.0) {
+        let ts = f32(rb_p.tile_s);
+        let fx1 = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, ts, psx + ts, psy) * f32(rb_p.downscale);
+        let fx0 = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, ts, psx - ts, psy) * f32(rb_p.downscale);
+        let fy1 = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, ts, psx, psy + ts) * f32(rb_p.downscale);
+        let fy0 = sr_grid_lookup(&rb_flow, rb_p.n_tiles_x, rb_p.n_tiles_y, ts, psx, psy - ts) * f32(rb_p.downscale);
+        let dfdx = (fx1 - fx0) / (2.0 * ts);
+        let dfdy = (fy1 - fy0) / (2.0 * ts);
+        let slope = sqrt(dot(dfdx, dfdx) + dot(dfdy, dfdy));
+        r *= exp(-(slope / rb_p.slope_k) * (slope / rb_p.slope_k));
+    }
     // broadcast: sr_merge reads .x for every channel
     rb_out[gi] = vec4<f32>(r, r, r, 0.0);
 }

@@ -678,6 +678,21 @@
         <label id="lkrPriorWrap" style="flex-direction:row; align-items:center;" title="LK-Reloaded only: the repo's non-learned sliding-DCT prior (empirical-Wiener shrinkage in luma/chroma, Hann overlap-add), scheduled on alternating HQS iterations with the 10σ → 1σ noise schedule. It trades detail for spatial denoising — strongest where the robust weights are low. Off = pure data-term reconstruction (the desktop CLI default, sharpest).">LK-Reloaded DCT prior
           <input type="checkbox" id="lkrPrior" style="accent-color:#4a9eff;">
         </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment: confidence-weighted diffusion of the refined flow grid. Low-detail tiles (small LK Hessian, where alignment is noise/exposure-driven) blend toward their neighbors; well-constrained tiles barely move. Targets the dark/light lines where background alignment changes rapidly between tiles.">SR flow smoothness prior
+          <input type="checkbox" id="srSmoothFlow" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res robustness: multiply each pixel's robustness weight by exp(−(slope/0.1)²) where slope is |∇flow| (sensor px per sensor px). Areas where the warp itself compresses/stretches content into lines are rejected even when their color distance looks fine.">SR slope robustness
+          <input type="checkbox" id="srSlopeRobustness" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment on high-pass planes (image minus binomial blur): low-frequency brightness structure — bokeh balls, vignette, slow illumination drift — cannot pull the alignment; only edges and texture constrain it.">SR high-pass alignment
+          <input type="checkbox" id="srHighPassAlign" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment with a per-tile photometric gain+bias fit (gain clamped 0.8–1.25) before each residual: a region brighter in this frame than the reference is explained by exposure, not by compressing it toward a line. The tile grid makes this a low-frequency exposure field (vignette, slow brightness changes).">SR exposure compensation
+          <input type="checkbox" id="srExposureComp" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment: Levenberg damping of each tile's update toward the pyramid seed, with an absolute μ — low-detail tiles stay near the seed instead of amplifying noise/exposure residuals through an ill-conditioned Hessian.">SR LK damping
+          <input type="checkbox" id="srLkDamping" style="accent-color:#4a9eff;">
+        </label>
         <label style="flex-direction:row; align-items:center;">Inspect alignment first
           <input type="checkbox" id="inspectFirst" style="accent-color:#4a9eff;">
         </label>

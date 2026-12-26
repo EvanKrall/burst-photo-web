@@ -2423,7 +2423,8 @@ export class InspectorUI {
    * Changing either re-renders the mask view and its thumbnails (the render and
    * thumbnail keys include them), so the view always shows the current merge's weights.
    */
-  setMergeContext({ algorithm, noiseReduction, plan }) {
+  setMergeContext({ algorithm, noiseReduction, plan, srOptions }) {
+    if (srOptions !== undefined) this.session?.setSrOptions?.(srOptions);
     if (noiseReduction !== undefined) this.state.noiseReduction = noiseReduction;
     // plan === null means the current UI selection is an invalid combination
     // (planForCurrentSelectionOrNull): keep the last valid algorithm/plan —

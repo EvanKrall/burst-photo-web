@@ -64,6 +64,9 @@ import { encodeJxlTilesParallel, encodeJxlTilesStreamed, jxlDistanceForWhite, JX
 // TIFF field types
 const BYTE = 1, ASCII = 2, SHORT = 3, LONG = 4, RATIONAL = 5, UNDEFINED = 7, SRATIONAL = 10;
 
+// Host byte order probe (for the uncompressed-strip fast memcpy below).
+const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
 // EXIF tags (subset)
 const TAG_EXIF_IFD_POINTER = 34665;
 const TAG_EXPOSURE_TIME = 33434;
@@ -841,10 +844,17 @@ function buildDng(pixels, meta, thumb, { compression = 'none', predictor, restar
     });
   } else {
     timed(profile, 'mux.writeUncompressed', () => {
-      let p = pixelOffset;
-      for (let i = 0; i < pixels.length; i++) {
-        dv.setUint16(p, pixels[i], true);
-        p += 2;
+      // The file is little-endian ('II'): on a little-endian host the u16
+      // samples memcpy verbatim (was a per-sample setUint16 loop, ~40 ms at
+      // 24 MP); big-endian hosts keep the explicit-swap loop.
+      if (HOST_LITTLE_ENDIAN && pixels instanceof Uint16Array) {
+        u8.set(new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength), pixelOffset);
+      } else {
+        let p = pixelOffset;
+        for (let i = 0; i < pixels.length; i++) {
+          dv.setUint16(p, pixels[i], true);
+          p += 2;
+        }
       }
     });
   }

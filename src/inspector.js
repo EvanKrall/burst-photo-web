@@ -51,6 +51,11 @@ const ROBUST_EDIT_MODES = ['alignment', 'difference', 'mask', 'original', 'warpe
 // Difference/Original/Warped). The Robustness tab itself is excluded: there
 // the mask is shown as brightness, opaque.
 const OPACITY_MODES = ['alignment', 'difference', 'original', 'warped'];
+// Minimum dwell for held ↑/↓ scrubbing: the next step is applied no earlier
+// than this long after the previous frame actually finished displaying
+// (its render completed), so a slow cold frame is followed by a normal
+// pause instead of an immediate burst of fast warm frames.
+const SCRUB_DWELL_MS = 67;
 // What shows through discarded (low-robustness) areas in the opacity tabs:
 // composited over the reference frame's own render ("reference"), over the
 // holder background ("white"/"black"/"grid" — the checkerboard, the default
@@ -536,6 +541,10 @@ export class InspectorUI {
     this.renderQueue = [];
     this.renderBusy = false;
     this.pendingMoves = 0;
+    this._scrubHeldDir = 0; // ±1 while ArrowUp/ArrowDown is held (incl. auto-repeat)
+    this._lastScrubDir = 0; // last scrub direction (prefetch priority)
+    this._scrubTimer = null;
+    this._lastDisplayedAt = 0; // performance.now() when the last render completed on screen
     this.lastQueuedKey = null;
     this.lastThumbKey = null;
     this._renderedMode = null;   // mode of the last completed render
@@ -742,6 +751,9 @@ export class InspectorUI {
     }
     const el = this.rows.get(this.state.selectedIdx);
     el?.row.scrollIntoView({ block: 'nearest' });
+    // Warm the ±10 neighbours' develops (worker pool, fire-and-forget) so
+    // stepping with ↑/↓ or clicking rows hits the cache in photo views.
+    this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, this.state.mode, this.currentSubject(), this._lastScrubDir);
   }
 
   refreshIncluded() {
@@ -2234,7 +2246,9 @@ export class InspectorUI {
       }
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        this.requestSelectionMove(e.key === 'ArrowDown' ? 1 : -1);
+        const dir = e.key === 'ArrowDown' ? 1 : -1;
+        this._scrubHeldDir = dir;
+        this.requestSelectionMove(dir, { immediate: !e.repeat });
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
         this.moveMode(e.key === 'ArrowRight' ? 1 : -1);
@@ -2282,6 +2296,20 @@ export class InspectorUI {
       }
     };
     window.addEventListener('keydown', this.keyHandler, { signal });
+    // Releasing ↑/↓ cancels any queued scrub step + dwell timer, so the
+    // view settles on the last displayed frame instead of stepping once more.
+    window.addEventListener('keyup', (e) => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      const dir = e.key === 'ArrowDown' ? 1 : -1;
+      if (this._scrubHeldDir === dir) this._scrubHeldDir = 0;
+      if (this.pendingMoves === dir) this.pendingMoves = 0;
+      if (this._scrubTimer) { clearTimeout(this._scrubTimer); this._scrubTimer = null; }
+    }, { signal });
+    window.addEventListener('blur', () => {
+      this._scrubHeldDir = 0;
+      this.pendingMoves = 0;
+      if (this._scrubTimer) { clearTimeout(this._scrubTimer); this._scrubTimer = null; }
+    }, { signal });
   }
 
   destroy() {
@@ -2300,6 +2328,7 @@ export class InspectorUI {
     }
     if (this.el.canvas) this.el.canvas.style.visibility = '';
     window.removeEventListener('keydown', this.keyHandler); // legacy no-op, kept for safety
+    if (this._scrubTimer) { clearTimeout(this._scrubTimer); this._scrubTimer = null; }
     if (this._maskCrawlRaf != null) { cancelAnimationFrame(this._maskCrawlRaf); this._maskCrawlRaf = null; }
     if (this._meshTimer) { clearTimeout(this._meshTimer); this._meshTimer = null; }
     if (this._meshParamTimer) { clearTimeout(this._meshParamTimer); this._meshParamTimer = null; }
@@ -2408,6 +2437,8 @@ export class InspectorUI {
     this.refreshToolbar();
     this._updateShiftBadge();
     this.scheduleRender();
+    // Entering a photo view: warm the neighbours' develops for that mode.
+    this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, mode, this.currentSubject(), this._lastScrubDir);
     // keep the active tab in view when the tab strip scrolls (narrow screens)
     this.el.modes.querySelector('button.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     // entering the Merged tab flushes a deferred region update: the refinement that
@@ -5551,13 +5582,46 @@ export class InspectorUI {
     this._scheduleStateAutosave();
   }
 
-  requestSelectionMove(delta) {
-    // coalesce into the pending move while a render is in flight — applied when it finishes,
-    // so the selected row and the preview advance in lockstep at render speed
-    if (this.renderBusy) {
-      this.pendingMoves = delta;
+  /**
+   * Scrub-step request from ↑/↓. A fresh press (immediate) steps right away
+   * (or queues one step behind an in-flight render). Held-key repeats only
+   * record intent: the step applies once the currently displayed frame has
+   * had its dwell (SCRUB_DWELL_MS from when its render completed) AND no
+   * render is in flight — without this, a slow cold frame is followed by an
+   * immediate burst of fast warm frames, which reads as multi-frame jumps.
+   */
+  requestSelectionMove(delta, { immediate = false } = {}) {
+    if (delta) this._lastScrubDir = delta;
+    if (immediate) {
+      if (this._scrubTimer) { clearTimeout(this._scrubTimer); this._scrubTimer = null; }
+      if (this.renderBusy) {
+        this.pendingMoves = delta;
+        return;
+      }
+      this.applySelectionMove(delta);
       return;
     }
+    this.pendingMoves = delta;
+    this._armScrubTimer();
+  }
+
+  /** Schedule the pending scrub step for when the displayed frame's dwell
+   *  elapses (no-op while a step is already queued or nothing is pending). */
+  _armScrubTimer() {
+    if (this._scrubTimer || this.pendingMoves === 0 || this.aborted) return;
+    const wait = Math.max(0, SCRUB_DWELL_MS - (performance.now() - this._lastDisplayedAt));
+    this._scrubTimer = setTimeout(() => {
+      this._scrubTimer = null;
+      this._applyPendingScrub();
+    }, wait);
+  }
+
+  /** Apply the queued scrub step if no render is in flight (the render
+   *  pump's finally re-arms the timer when one was). */
+  _applyPendingScrub() {
+    if (this.pendingMoves === 0 || this.renderBusy || this.aborted) return;
+    const delta = this.pendingMoves;
+    this.pendingMoves = 0;
     this.applySelectionMove(delta);
   }
 
@@ -7244,6 +7308,7 @@ export class InspectorUI {
       this.el.canvas.width = bitmap.width;
       this.el.canvas.height = bitmap.height;
       ctx.putImageData(new ImageData(rgba, bitmap.width, bitmap.height), 0, 0);
+      this._lastDisplayedAt = performance.now(); // scrub dwell anchors here
       // the alignment view now renders the warp's bilinear field at display resolution —
       // CSS smoothing is what matches it; only the mask view stays a blocky per-cell grid
       // nearest-neighbor once bitmap pixels are magnified: crop-rendered views map the
@@ -7298,13 +7363,11 @@ export class InspectorUI {
     } finally {
       this.renderBusy = false;
       this.el.spinner.hidden = true;
-      let more = this.renderQueue.length > 0;
-      if (this.pendingMoves !== 0) {
-        const delta = this.pendingMoves;
-        this.pendingMoves = 0;
-        // the selection change schedules the next scrub render; hitting the end is a no-op
-        more = this.applySelectionMove(delta) || more;
-      }
+      const more = this.renderQueue.length > 0;
+      // A queued scrub step waits out the just-displayed frame's dwell
+      // (armed here, where _lastDisplayedAt was just stamped) instead of
+      // applying instantly — cold-then-warm scrubs pace evenly.
+      if (this.pendingMoves !== 0 && !more) this._armScrubTimer();
       if (more) this.pumpRenders();
     }
   }

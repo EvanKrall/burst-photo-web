@@ -3521,6 +3521,11 @@ try {
   check('super-res download is a linear-DNG file named for the zoom',
     srLog.downloadName.endsWith('_sr2x_nr13.dng'), srLog.downloadName);
   // the inspector's merged view must develop the linear DNG through flashraw
+  // (wait for the SR render to land — the previous merge's info stays up
+  // while the async develop is in flight)
+  await page.waitForFunction(() =>
+    (window.__inspector?.infoText ?? '').includes('linear RGB — no demosaic needed'),
+  { timeout: 60000 });
   const srView = await page.evaluate(() => window.__inspector.infoText);
   check('super-res merged view renders developed linear RGB',
     srView.includes('linear RGB — no demosaic needed'), srView.slice(0, 110));
@@ -3788,6 +3793,9 @@ try {
     /σ=[\d.]+, a=[\d.e+-]+, b=[\d.e+-]+/.test(lkrLog.noise || ''), lkrLog.noise || '(missing)');
   check('LK-Reloaded download is a linear-DNG file named for the scale',
     lkrLog.downloadName.endsWith('_lkr2x_nr13.dng'), lkrLog.downloadName);
+  await page.waitForFunction(() =>
+    (window.__inspector?.infoText ?? '').includes('linear RGB — no demosaic needed'),
+  { timeout: 60000 });
   const lkrView = await page.evaluate(() => window.__inspector.infoText);
   check('LK-Reloaded merged view renders developed linear RGB',
     lkrView.includes('linear RGB — no demosaic needed'), lkrView.slice(0, 110));

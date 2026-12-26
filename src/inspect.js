@@ -49,6 +49,14 @@ import {
 
 const WORKGROUP = 8;
 
+// Mirror of main.js's constrained-device heuristic (iPhone/iPad/iPod UA, or
+// Macintosh UA with touch points — iPadOS desktop mode): those tabs cannot
+// hold a deep full-res develop cache or neighbour prefetches.
+function isConstrainedBrowser() {
+  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent ?? '') : '';
+  return /iPhone|iPad|iPod/.test(ua) || (ua.includes('Macintosh') && (navigator.maxTouchPoints ?? 0) > 1);
+}
+
 // Cap on the visible-region window (in output px) the super-res diagnostics views
 // recompute at FULL resolution: the merge's per-frame gather is re-run for exactly
 // the visible band and read back at output resolution (num+den = 32 B per output
@@ -674,8 +682,11 @@ export class InspectionSession {
     this._refL0 = null;           // retained pyramid level-0 plane of the reference (manual refinement)
     this._rgbCache = new Map();   // developed RGB photo views, key (view, frame, shift, size)
     this._rgbCacheSize = null;    // display size the cache was built for
-    this._developCache = new Map(); // key -> PROMISE of the full-res developed RGBA (LRU ≤ 3,
-                                    // ~100 MB per entry at 24 MP) — shared by every render size
+    this._developCache = new Map(); // key -> PROMISE of the full-res developed RGBA (~100 MB
+                                    // per entry at 24 MP) — shared by every render size; LRU
+                                    // cap raised on unconstrained devices so the ±10 neighbour
+                                    // prefetch (prefetchPhotoNeighbors) can actually hit
+    this._developCacheCap = isConstrainedBrowser() ? 3 : 24;
 
     // ---- merge-robustness state (the inspector's Robustness view) ----
     // Each algorithm keeps its reference-side intermediates alive on the GPU (built lazily
@@ -2696,14 +2707,16 @@ export class InspectionSession {
    */
   /**
    * Cached full-res developed image (promise of {rgba, width, height}) for a view key.
-   * LRU-bounded: full-res RGBA is ~100 MB per entry at 24 MP, so only the last three
-   * views are kept; failed develops are dropped so the next render can retry.
+   * LRU-bounded (_developCacheCap: 3 on constrained browsers, 24 elsewhere —
+   * full-res RGBA is ~100 MB per entry at 24 MP); failed develops are dropped
+   * so the next render can retry.
    */
   /** Drop the full-res developed-image caches (~100 MB per entry). Called
    *  before a merge so the inspector's cached views don't compete with the
    *  merge's GPU buffers for the tab's memory budget (iOS kills the tab
    *  outright when the GPU process OOMs). Views re-develop lazily after. */
   releaseImageCaches() {
+    this._prefetchGen = (this._prefetchGen ?? 0) + 1; // stop neighbour prefetch chains
     this._developCache?.clear();
     this._rgbCache?.clear();
     // retained reference planes are lazily rebuilt on next use — freeing
@@ -2733,7 +2746,7 @@ export class InspectionSession {
     const promise = Promise.resolve(makeFrame()).then((frame) => developBayer(frame));
     promise.catch(() => this._developCache.delete(key)); // drop failures, keep rejection for the caller
     this._developCache.set(key, promise);
-    while (this._developCache.size > 3) {
+    while (this._developCache.size > this._developCacheCap) {
       const oldest = this._developCache.keys().next().value;
       if (oldest === key) break;
       this._developCache.delete(oldest);
@@ -2764,6 +2777,15 @@ export class InspectionSession {
    * (+ medoid-shift suffix). Sharing `p:<idx>` made Reference replay
    * whichever of Original/Reference was developed first.
    */
+  /** Bounded _rgbCache insert: stepping through a long burst at fit size
+   *  used to accumulate one display bitmap per visited frame for the whole
+   *  session (the cache only cleared on size change). */
+  _rgbCacheSet(key, entry) {
+    this._rgbCache.delete(key);
+    this._rgbCache.set(key, entry);
+    while (this._rgbCache.size > 24) this._rgbCache.delete(this._rgbCache.keys().next().value);
+  }
+
   _photoKey(mode, idx, dx = 0, dy = 0) {
     if (mode === 'warped') return `w:${idx}`;
     if (mode === 'reference') return `r:${this.refIdx}`;
@@ -2792,6 +2814,45 @@ export class InspectionSession {
       return this.framesIn[mode === 'reference' ? this.refIdx : idx];
     });
     return { dev, dx, dy };
+  }
+
+  /**
+   * Warm the develop cache for the ±10 capture neighbours of frame idx in the
+   * given photo mode (Original/Warped), fire-and-forget: stepping through
+   * frames with ↑/↓ (or clicking rows) then hits the cache instead of paying
+   * a full-frame develop (~400 ms) per step. Priority is strict: jobs run
+   * nearest-first (direction of travel first at each distance) with at most
+   * 3 develops in flight, so a foreground render's develop never queues
+   * behind a long tail of far-neighbour prefetches in the worker pool. Each
+   * call bumps a generation — a new selection abandons not-yet-started jobs
+   * from the previous centre (in-flight ones finish into the cache).
+   * photoSource/developSourceCached dedup in-flight keys and the LRU cap
+   * bounds memory. No-op on constrained browsers (3-entry cache —
+   * prefetching there would just churn it) and for non-photo modes.
+   */
+  prefetchPhotoNeighbors(idx, mode, subject = null, dir = 0) {
+    if (mode !== 'original' && mode !== 'warped') return;
+    if (this._developCacheCap <= 3 || this.destroyed) return;
+    const order = this.frameList.map((f) => f.idx);
+    const pos = order.indexOf(idx);
+    if (pos < 0) return;
+    const gen = (this._prefetchGen = (this._prefetchGen ?? 0) + 1);
+    const jobs = [];
+    for (let d = 1; d <= 10; d++) {
+      const ahead = pos + (dir < 0 ? -d : d);
+      const behind = pos - (dir < 0 ? -d : d);
+      if (ahead >= 0 && ahead < order.length) jobs.push(order[ahead]);
+      if (behind >= 0 && behind < order.length) jobs.push(order[behind]);
+    }
+    let next = 0;
+    const worker = async () => {
+      while (gen === this._prefetchGen && !this.destroyed) {
+        const i = next++;
+        if (i >= jobs.length) return;
+        try { await this.photoSource(mode, jobs[i], subject); } catch { /* failures drop from the cache; the real render retries */ }
+      }
+    };
+    for (let w = 0; w < 3; w++) worker();
   }
 
   /**
@@ -2893,8 +2954,28 @@ export class InspectionSession {
     }
     bitmap ??= warpRgbaWindow(dev.rgba, dev.width, dev.height, grid, this._meshGeom(), outW, outH, x0, y0, x1, y1);
     const entry = { bitmap, dx: 0, dy: 0 };
-    if (!crop) this._rgbCache.set(key, entry);
+    if (!crop) this._rgbCacheSet(key, entry);
     return entry;
+  }
+
+  /**
+   * GPU box-downsample of a developed source via warp_rgba_window with an
+   * identity (zero) grid — the kernel mirrors downsampleRGBAWindow's exact
+   * cell partition at integer shifts, so this is bit-identical to the JS
+   * box average without the ~50 ms full-frame JS loop. Null → JS fallback.
+   */
+  async _gpuDownsampledBitmap(dev, outW, outH, x0, y0, x1, y1) {
+    try {
+      const geom = this._meshGeom();
+      const gk = `${geom.gridW}x${geom.gridH}`;
+      if (this._zeroGridKey !== gk) {
+        this._zeroGridKey = gk;
+        this._zeroGrid = new Float32Array(geom.gridW * geom.gridH * 2);
+      }
+      return await this._subpixelWarpedBitmapGPU(dev, this._zeroGrid, outW, outH, x0, y0, x1, y1);
+    } catch {
+      return null;
+    }
   }
 
   async developedPhotoView(mode, idx, outW, outH, subject, crop = null) {
@@ -2927,7 +3008,8 @@ export class InspectionSession {
         const wx0 = Math.round(crop.x * dev.width), wy0 = Math.round(crop.y * dev.height);
         const wx1 = Math.max(wx0 + 1, Math.round((crop.x + crop.w) * dev.width));
         const wy1 = Math.max(wy0 + 1, Math.round((crop.y + crop.h) * dev.height));
-        return { bitmap: downsampleRGBAWindow(dev.rgba, dev.width, dev.height, wx0, wy0, wx1, wy1, outW, outH), dx, dy };
+        const gpuBmp = await this._gpuDownsampledBitmap(dev, outW, outH, wx0, wy0, wx1, wy1);
+        return { bitmap: gpuBmp ?? downsampleRGBAWindow(dev.rgba, dev.width, dev.height, wx0, wy0, wx1, wy1, outW, outH), dx, dy };
       }
       const size = `${outW}x${outH}`;
       if (this._rgbCacheSize !== size) {
@@ -2936,8 +3018,9 @@ export class InspectionSession {
       }
       const hit = this._rgbCache.get(key);
       if (hit) return hit;
-      const entry = { bitmap: downsampleRGBA(dev.rgba, dev.width, dev.height, outW, outH), dx, dy };
-      this._rgbCache.set(key, entry);
+      const gpuBmp = await this._gpuDownsampledBitmap(dev, outW, outH, 0, 0, dev.width, dev.height);
+      const entry = { bitmap: gpuBmp ?? downsampleRGBA(dev.rgba, dev.width, dev.height, outW, outH), dx, dy };
+      this._rgbCacheSet(key, entry);
       return entry;
     } catch (err) {
       console.warn(`RGB develop failed (${mode} frame ${idx}); using the gray view`, err);
@@ -2979,8 +3062,51 @@ export class InspectionSession {
   }
 
   async planeToBayerU16(plane, src) {
-    const f32 = new Float32Array(await this.gpu.readBack(plane.buf, plane.size));
     const white = src.whiteLevel > 0 ? src.whiteLevel : 65535;
+    const mosaic = src.mosaic ?? 2;
+    // GPU convert, packed (convert_to_u16_packed: round + clamp, two samples
+    // per u32 word — the readback is directly a Uint16Array, no host loop).
+    try {
+      const words = Math.ceil(plane.w * plane.h / 2);
+      const outBuf = this.gpu.zeros('bayer-u16-packed', words * 4);
+      try {
+        this.gpu.dispatch('convert_to_u16_packed',
+          [{ buffer: plane.buf }, { buffer: outBuf },
+           { buffer: packUniforms(['i32', 'i32', 'i32'], [plane.w, plane.h, Math.min(white, 65535)]) }],
+          groups(Math.ceil(plane.w / 2), plane.h));
+        const bytes = await this.gpu.readBack(outBuf, words * 4);
+        return new Uint16Array(bytes).subarray(0, plane.w * plane.h);
+      } finally {
+        outBuf.destroy();
+      }
+    } catch (err) {
+      console.warn('packed GPU Bayer u16 convert failed; trying unpacked GPU convert', err);
+    }
+    // GPU convert (the merge pipelines' convert_to_u16 with factor=1 and a
+    // zero black buffer: round(in - 0) + 0 clamped to [0, white] — the old
+    // JS loop's exact semantics without a 24M-iteration main-thread pass;
+    // only the u32->u16 narrowing loop remains). Falls back to the JS loop.
+    try {
+      const blackBuf = this.gpu.storageFromData('bayer-black', new Float32Array(36));
+      const outBuf = this.gpu.zeros('bayer-u16', plane.w * plane.h * 4);
+      try {
+        this.gpu.dispatch('convert_to_u16',
+          [{ buffer: plane.buf }, { buffer: blackBuf }, { buffer: outBuf },
+           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+             [plane.w, plane.h, Math.min(white, 65535), 1, mosaic, 0, 0, plane.w, plane.h]) }],
+          groups(plane.w, plane.h));
+        const u32 = new Uint32Array(await this.gpu.readBack(outBuf, plane.w * plane.h * 4));
+        const u16 = new Uint16Array(plane.w * plane.h);
+        for (let i = 0; i < u16.length; i++) u16[i] = u32[i];
+        return u16;
+      } finally {
+        blackBuf.destroy();
+        outBuf.destroy();
+      }
+    } catch (err) {
+      console.warn('GPU Bayer u16 convert failed; using the CPU loop', err);
+    }
+    const f32 = new Float32Array(await this.gpu.readBack(plane.buf, plane.size));
     const u16 = new Uint16Array(plane.w * plane.h);
     for (let i = 0; i < u16.length; i++) {
       const v = f32[i];

@@ -68,6 +68,7 @@ const FLASHRAW_WORKER_SOURCES = [
 
 let modulePromise = null;
 let workerPoolPromise = null;
+let gpuWorkerPoolPromise = null;
 
 async function loadFlashraw() {
   if (!modulePromise) {
@@ -149,20 +150,56 @@ function getWorkerPool() {
   return workerPoolPromise;
 }
 
-/** Terminate the decode worker pool and forget it (a later decodeRaw
- *  respawns lazily). Each worker's WASM heap stays at its decode
- *  high-water mark for as long as the pool lives; on memory-constrained
- *  devices that retained baseline sits under the whole merge working
- *  set, so the constrained load path disposes the pool once every
- *  frame is decoded and safely in the OPFS cache. */
+/**
+ * Dedicated GPU develop pool: workers load the WebGPU build
+ * (`init: { gpu: true }`, single-threaded binary) and each owns a WebGPU
+ * device. Measured ~3x faster than the tiled CPU develop for a full frame
+ * (49–82 ms vs ~140 ms at 24 MP, host-downloaded rgba8); size 2 bounds the
+ * per-worker device/buffer memory. Resolves null when the GPU build or a
+ * WebGPU adapter is unavailable (capabilities probe) so callers fall back
+ * to the CPU pool / tiled CPU develop.
+ */
+function getGpuWorkerPool() {
+  if (typeof window === 'undefined') return Promise.resolve(null); // Node tests: no WebGPU build probing
+  if (!gpuWorkerPoolPromise) {
+    gpuWorkerPoolPromise = (async () => {
+      try {
+        const { module, url } = await loadFlashrawWorker();
+        const workerUrl = workerEntryUrl(url);
+        const pool = module.createWorkerPool({ size: 2, init: { gpu: true }, ...(workerUrl ? { workerUrl } : {}) });
+        const caps = await pool.getCapabilities();
+        if (caps?.gpu?.available !== true) {
+          pool.terminate?.();
+          return null;
+        }
+        return pool;
+      } catch (err) {
+        console.warn(`[raw.js] GPU develop unavailable (${err.message}); CPU develop paths remain`);
+        return null;
+      }
+    })();
+  }
+  return gpuWorkerPoolPromise;
+}
+
+/** Terminate the decode worker pools and forget them (later calls respawn
+ *  lazily). Each worker's WASM heap stays at its decode high-water mark for
+ *  as long as the pool lives; on memory-constrained devices that retained
+ *  baseline sits under the whole merge working set, so the constrained
+ *  load path disposes the pools once every frame is decoded and safely in
+ *  the OPFS cache. */
 export async function disposeFlashrawWorkers() {
   const pending = workerPoolPromise;
+  const pendingGpu = gpuWorkerPoolPromise;
   workerPoolPromise = null;
-  if (!pending) return;
-  try {
-    const pool = await pending;
-    pool?.terminate?.();
-  } catch { /* pool never came up; nothing to release */ }
+  gpuWorkerPoolPromise = null;
+  for (const p of [pending, pendingGpu]) {
+    if (!p) continue;
+    try {
+      const pool = await p;
+      pool?.terminate?.();
+    } catch { /* pool never came up; nothing to release */ }
+  }
 }
 
 export async function decodeRaw(input, name = 'frame') {
@@ -394,6 +431,19 @@ export async function developBayer(frame, { demosaic = 'bilinear' } = {}) {
   if (frame instanceof Uint8Array || frame instanceof ArrayBuffer) {
     throw new TypeError('developBayer expects a decodeRaw-style frame record — for DNG bytes use developPreview');
   }
+  // Large mosaic frames: when the GPU develop pool is unavailable, tile the
+  // develop across the CPU worker pool (Bayer crops + per-tile temp DNGs)
+  // instead of one full-frame decode. With GPU available the single decode
+  // in developPreview below is faster than the tiled CPU path. Falls back
+  // to the single decode on any failure.
+  if (!frame.linear && frame.width * frame.height >= 4_000_000 && !(await getGpuWorkerPool())) {
+    try {
+      const tiled = await developBayerTiled(frame, demosaic);
+      if (tiled) return tiled;
+    } catch (err) {
+      console.warn(`[raw.js] tiled develop failed (${err.message}); developing in one piece`);
+    }
+  }
   const dng = await writeDNG(frame.data, frame, { thumbnail: null });
   // linear DNGs (pre-demosaicked super-resolution output) need no demosaic —
   // flashraw decodes the 3-channel raw directly; ppg/rcd demosaic are Bayer-only,
@@ -405,7 +455,114 @@ export async function developBayer(frame, { demosaic = 'bilinear' } = {}) {
 // RGBA. This gives the preview the whole development chain — demosaic, white balance,
 // color matrix, sRGB encoding, orientation. `demosaic: 'half-size'` (2×2 block per
 // channel) keeps it fast. Also used by dng_writer.js to develop the embedded thumbnail.
-export async function developPreview(dngBytes, { demosaic = 'half-size' } = {}) {
+/**
+ * Tiled develop for large mosaic frames: partition the frame into a grid of
+ * Bayer crops (each expanded by OVERLAP px of context for demosaic borders),
+ * encode + develop each tile in the worker pool in parallel, and assemble
+ * the cores. Cropping the Bayer data first keeps every temp DNG small, so
+ * workers open a few-MB file instead of re-parsing the full-frame DNG.
+ * Returns null when workers are unavailable; throws on any tile failure so
+ * the caller falls back to a single develop.
+ */
+async function developBayerTiled(frame, demosaic) {
+  const pool = await getWorkerPool();
+  if (!pool) return null;
+  const W = frame.width, H = frame.height;
+  const OVERLAP = 2;
+  const nWorkers = Math.max(1, Math.min(pool.size || 4, 6));
+  const targetTiles = nWorkers * 2;
+  const step = 2 * (frame.mosaic ?? 2);
+  const cols = Math.min(Math.ceil(W / step), Math.max(1, Math.round(Math.sqrt(targetTiles * W / H))));
+  const rows = Math.min(Math.ceil(H / step), Math.max(1, Math.ceil(targetTiles / cols)));
+  const tileW = Math.ceil(W / cols / step) * step;
+  const tileH = Math.ceil(H / rows / step) * step;
+  const jobs = [];
+  for (let ty = 0; ty * tileH < H; ty++) {
+    for (let tx = 0; tx * tileW < W; tx++) {
+      const core = {
+        x0: tx * tileW, y0: ty * tileH,
+        x1: Math.min(W, (tx + 1) * tileW), y1: Math.min(H, (ty + 1) * tileH),
+      };
+      // Expand by OVERLAP rounded up to a whole alignment step: cropBayerFrame
+      // keeps origins/sizes on the 2*mosaic grid, and a margin that is itself
+      // a multiple of step keeps the crop aligned so it reaches the frame's
+      // right/bottom edges exactly instead of trimming short of the core.
+      const marg = Math.ceil(OVERLAP / step) * step;
+      const tf = cropBayerFrame(frame, {
+        x0: core.x0 - marg, y0: core.y0 - marg,
+        x1: core.x1 + marg, y1: core.y1 + marg,
+      }, { minSize: 32 });
+      if (!tf) return null; // degenerate grid (single tile): caller develops singly
+      jobs.push({ core, tf });
+    }
+  }
+  const results = await Promise.all(jobs.map(async ({ core, tf }) => {
+    const dng = await writeDNG(tf.data, tf, { thumbnail: null });
+    const dev = await developPreview(dng, { demosaic, preferGpu: false });
+    return { core, tf, dev };
+  }));
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  for (const { core, tf, dev } of results) {
+    if (dev.width !== tf.width || dev.height !== tf.height) {
+      throw new Error(`tiled develop: tile ${tf.width}x${tf.height} returned ${dev.width}x${dev.height}`);
+    }
+    const ox = tf.cropOrigin.x, oy = tf.cropOrigin.y;
+    const cx0 = Math.max(core.x0, ox), cy0 = Math.max(core.y0, oy);
+    const cx1 = Math.min(core.x1, ox + tf.width), cy1 = Math.min(core.y1, oy + tf.height);
+    if (cx1 - cx0 !== core.x1 - core.x0 || cy1 - cy0 !== core.y1 - core.y0) {
+      throw new Error('tiled develop: crop does not cover its core');
+    }
+    const src = dev.rgba;
+    const cw = cx1 - cx0, ch = cy1 - cy0;
+    for (let row = 0; row < ch; row++) {
+      const srcOff = ((cy0 - oy + row) * tf.width + (cx0 - ox)) * 4;
+      rgba.set(src.subarray(srcOff, srcOff + cw * 4), ((cy0 + row) * W + cx0) * 4);
+    }
+  }
+  return { width: W, height: H, rgba };
+}
+
+export async function developPreview(dngBytes, { demosaic = 'half-size', preferGpu = true } = {}) {
+  // Preferred: the GPU develop pool (WebGPU build, host rgba8 download) —
+  // measured ~3x the tiled CPU develop for a full frame. Then the CPU
+  // worker pool (the same pool burst decoding uses). Any failure falls
+  // through to the next path, ending at main-thread FlashRaw below.
+  // `preferGpu: false` is for the tiled path's per-tile develops.
+  if (preferGpu) {
+    const gpuPool = await getGpuWorkerPool();
+    if (gpuPool) {
+      try {
+        const frame = await gpuPool.decode(dngBytes, {
+          backend: 'gpu',
+          output: 'rgba8',
+          demosaic,
+          whiteBalance: 'as-shot',
+        });
+        return { width: frame.width, height: frame.height, rgba: frame.data };
+      } catch (err) {
+        console.warn(`[raw.js] GPU develop failed (${err.message}); falling back to CPU`);
+      }
+    }
+  }
+  const pool = await getWorkerPool();
+  if (pool) {
+    try {
+      const remote = await pool.open(dngBytes);
+      try {
+        const frame = await remote.decode({
+          backend: 'cpu',
+          output: 'rgba8',
+          demosaic,
+          whiteBalance: 'as-shot',
+        });
+        return { width: frame.width, height: frame.height, rgba: frame.data };
+      } finally {
+        await remote.close();
+      }
+    } catch (err) {
+      console.warn(`[raw.js] worker develop failed (${err.message}); developing on the main thread`);
+    }
+  }
   const { FlashRaw } = await loadFlashraw();
   const raw = await FlashRaw.open(dngBytes);
   try {

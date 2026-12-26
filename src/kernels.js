@@ -1568,6 +1568,28 @@ fn convert_to_u16(@builtin(global_invocation_id) gid3: vec3<u32>) {
     conv_out[y * conv_p.w + x] = u32(out_value);
 }
 
+// Packed twin of convert_to_u16 for the inspector's planeToBayerU16: factor=1,
+// black=0 semantics (round + clamp), but two samples packed per u32 word so
+// the host readback is directly a Uint16Array — no per-sample narrowing loop.
+// Params: w, h, white_level.
+struct ConvPackedParams { w: i32, h: i32, white_level: i32, };
+@group(0) @binding(0) var<storage, read>       packed_in: array<f32>;
+@group(0) @binding(1) var<storage, read_write> packed_out: array<u32>;
+@group(0) @binding(2) var<uniform>             packed_p: ConvPackedParams;
+@compute @workgroup_size(8, 8)
+fn convert_to_u16_packed(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x) * 2;
+    let y = i32(gid3.y);
+    if (x >= packed_p.w || y >= packed_p.h) { return; }
+    let lim = min(packed_p.white_level, i32(UINT16_MAX_VAL));
+    let v0 = u32(clampi(i32(round(packed_in[y * packed_p.w + x])), 0, lim));
+    var v1 = 0u;
+    if (x + 1 < packed_p.w) {
+        v1 = u32(clampi(i32(round(packed_in[y * packed_p.w + x + 1])), 0, lim));
+    }
+    packed_out[(y * packed_p.w + x) / 2] = v0 | (v1 << 16u);
+}
+
 // ================================================================ crop
 // Port of texture.metal:crop_texture (verbatim).
 // Params: in_w, out_w, out_h, pad_left, pad_top

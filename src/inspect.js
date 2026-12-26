@@ -623,7 +623,7 @@ export class InspectionSession {
     this._displayGridPromise = null; // {key, promise<Map<idx, Int32Array>>}
     this._sampledCache = new Map(); // idx -> {align, gen, texels|failed} unrounded refined grids shared by the rounded + float display maps and mesh-pin seeding; per-frame entries survive display invalidations (mesh applies) and only refit when that frame's seed gen bumps (external refinement) or the aligner changes
     this._sampledInflight = null; // in-flight stale-set recompute (serializes concurrent _refinedSampledTexelsMap calls)
-    this.seededSessionAlign = null; // 'pyramid+affineSeed(+GPU)' when the session texels ARE the affine-seeded grids (set by performInspection); plain-pyramid display then recomputes lazily via _pyramidSessionTexelsMap
+    this.seededSessionAlign = null; // 'pyramid+affineSeed(+GPU)' when the session texels ARE the affine-seeded grids (set by performInspection); an affine-first display plan shows them verbatim (_seededSessionIsDisplay), a non-affine-first pyramid plan recomputes plain-pyramid grids lazily via _pyramidSessionTexelsMap
     this._pyramidCache = null; // Promise<Map<idx, Int32Array>> plain-pyramid session grids (lazy, only for seeded sessions switched to a pyramid-family aligner)
     this._pyramidGridBuffers = new Map(); // idx -> GPUBuffer of pyramid display texels (seeded sessions only)
     this._displayTexelsByIdx = null;
@@ -1554,6 +1554,21 @@ export class InspectionSession {
     return [dx * ds, dy * ds];
   }
 
+  /**
+   * True when the display plan's grids ARE the seeded session texels: the
+   * session was loaded affine-seeded (seededSessionAlign) and the selected
+   * plan still runs affine-first (e.g. Fast + "Global affine first"). The
+   * pyramid-family display branches must then serve the session texels
+   * verbatim instead of recomputing the PLAIN pyramid grids — which the
+   * seeded session deliberately never computed (and which fall apart on
+   * the large shifts the affine seed exists to capture). Only a mid-session
+   * switch to a non-affine-first pyramid-family plan wants the lazy plain
+   * pyramid recompute (_pyramidSessionTexelsMap).
+   */
+  _seededSessionIsDisplay() {
+    return !!this.seededSessionAlign && (!this.displayPlan || !!this.displayPlan.affineFirst);
+  }
+
   /** True when the selected display aligner IS the session grid (pyramid
    *  family): its "original alignment" is the mesh-base texels verbatim. */
   _meshOrigIsIntegerAlign() {
@@ -1579,7 +1594,7 @@ export class InspectionSession {
     if (!f || f.isRef) return null;
     for (const cf of this.comparisonFrames()) this.ensureMeshBase(cf.idx);
     if (this._meshOrigIsIntegerAlign()) {
-      if (this.seededSessionAlign) {
+      if (this.seededSessionAlign && !this._seededSessionIsDisplay()) {
         try {
           const pyr = await this._pyramidSessionTexelsMap();
           return pyr.get(idx) ?? f.texels;
@@ -2068,10 +2083,10 @@ export class InspectionSession {
     if (!f || f.isRef) return f?.texels ?? null;
     const align = this.displayPlan?.align;
     // Integer-grid aligners ARE their display grids — no rounding pass.
-    // (Seeded sessions: session texels are the affine-seeded grids, so a
-    // pyramid-family display recomputes the plain pyramid grids lazily.)
+    // (Seeded sessions switched to a non-affine-first pyramid-family plan
+    // recompute the plain pyramid grids lazily; see _seededSessionIsDisplay.)
     if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') {
-      if (this.seededSessionAlign) {
+      if (this.seededSessionAlign && !this._seededSessionIsDisplay()) {
         try {
           const tex = await this._pyramidDisplayTexels(idx, { round: true });
           return tex ?? f.texels;
@@ -2123,7 +2138,7 @@ export class InspectionSession {
     if (!f || f.isRef) return f?.texels ?? null;
     const align = this.displayPlan?.align;
     if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') {
-      if (this.seededSessionAlign) {
+      if (this.seededSessionAlign && !this._seededSessionIsDisplay()) {
         try {
           const tex = await this._pyramidDisplayTexels(idx, { round: false });
           return tex ?? f.texels;
@@ -2163,7 +2178,7 @@ export class InspectionSession {
     if (!f || f.isRef) return this.gridBufferFor(idx);
     const align = this.displayPlan?.align;
     if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') {
-      if (this.seededSessionAlign) {
+      if (this.seededSessionAlign && !this._seededSessionIsDisplay()) {
         let buf = this._pyramidGridBuffers.get(idx);
         if (buf) return buf;
         const texels = await this.displayTexels(idx);

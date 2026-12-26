@@ -267,6 +267,47 @@ for (let i = 0; i < base.length; i += 2) { base[i] = (i / 2) % 7 - 3; base[i + 1
   check('session: clearMeshWarp restores base + drops snapshot', rc.updated > 0 && cleared);
 }
 
+// ---- seeded session display: affine-first pyramid plans show the session
+// texels verbatim; only a non-affine-first switch recomputes plain pyramid --
+{
+  const { InspectionSession } = await import('../src/inspect.js');
+  const { alignmentStats } = await import('../src/viz.js');
+  const sess3 = new InspectionSession({ device: {} }, [{ name: 'ref' }, { name: 'comp' }], 0, {
+    width: geom.frameW, height: geom.frameH, padX: geom.padX, padY: geom.padY,
+    refCropped: null,
+    tileInfo: { w: geom.gridW, h: geom.gridH, tileSize: geom.tileSize, downscale: geom.downscale },
+    alignmentSetup: null, searchDistance: 64,
+  });
+  sess3.addFrame({ idx: 0, name: 'ref', isRef: true, texels: null, stats: null });
+  sess3.addFrame({ idx: 1, name: 'comp', isRef: false, texels: Int32Array.from(base), stats: alignmentStats(base) });
+  sess3.seededSessionAlign = 'pyramid+affineSeedGPU';
+  // Plain-pyramid recompute stand-in: garbage texels + a call counter. The
+  // seeded display paths must never consult it under an affine-first plan.
+  let plainCalls = 0;
+  const garbage = new Float32Array(base.length).fill(999);
+  sess3._pyramidSessionTexelsMap = async () => { plainCalls++; return new Map([[1, garbage]]); };
+  const eqBase = (tex) => !!tex && tex.length === base.length && [...tex].every((v, i) => v === base[i]);
+
+  sess3.setDisplayPlan({ align: 'pyramid', merge: 'spatial-pairwise', affineFirst: true });
+  check('seeded session + affine-first Fast plan: display is the seeded session',
+    sess3._seededSessionIsDisplay() === true);
+  const disp = await sess3.displayTexels(1);
+  const dispF = await sess3.displayFloatTexels(1);
+  const meshOrig = await sess3.meshOriginalAlignTexels(1);
+  check('seeded display texels are the session texels (no plain-pyramid recompute)',
+    eqBase(disp) && plainCalls === 0, `plainCalls=${plainCalls}`);
+  check('seeded float display + mesh-original texels are the session texels',
+    eqBase(dispF) && eqBase(meshOrig) && plainCalls === 0, `plainCalls=${plainCalls}`);
+
+  // Switching the plan to non-affine-first pyramid: the lazy plain-pyramid
+  // recompute is the defined display (existing behavior preserved).
+  sess3.setDisplayPlan({ align: 'pyramid', merge: 'spatial-pairwise', affineFirst: false });
+  const plain = await sess3.displayTexels(1);
+  check('seeded session + non-affine-first pyramid plan recomputes plain pyramid',
+    sess3._seededSessionIsDisplay() === false && plainCalls > 0 && plain?.[0] === 999,
+    `plainCalls=${plainCalls}, plain0=${plain?.[0]}`);
+}
+
 // ---- merge-time refinement override: combined alpha + flow blend ----
 {
   const { InspectionSession } = await import('../src/inspect.js');

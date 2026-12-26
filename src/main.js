@@ -470,6 +470,7 @@ let idleGpu = null; // GPUContext left over from burst detection, reused by the 
 let loadedAlignPick = null;
 let decoding = false; // a dropped burst is currently being decoded
 let processing = false; // the GPU pipeline is currently running
+let inspecting = false; // an alignment inspection is running (no live inspector yet / being rebuilt)
 let inspector = null; // active InspectorUI (alignment inspection session)
 let lastDngBlob = null; // DNG of the last completed merge, for the Download action
 let lastDngName = null;
@@ -947,7 +948,7 @@ async function loadFiles(fileList, { folder = false, carried = null, keepFolder 
     log('Please provide at least 2 RAW files from the same burst (e.g. .dng, .nef, .arw, .cr3).');
     return;
   }
-  if (decoding || processing) {
+  if (decoding || processing || inspecting) {
     log('Still working on the previous burst — wait for it to finish first.');
     return;
   }
@@ -2015,7 +2016,7 @@ function carriedInspectionState() {
 // (freeing its GPU planes), re-align the whole burst against the new reference and
 // rebuild the view with the user's decisions carried over.
 async function redesignateReference(idx, reason = 'reference change') {
-  if (decoding || processing) {
+  if (decoding || processing || inspecting) {
     log('Still working — the reference can only be changed while the burst is idle.');
     return;
   }
@@ -2051,8 +2052,26 @@ let remergePending = null;
 // in the rebuilt view. autoMerge: start merging all frames as soon as alignment
 // finishes ("Inspect alignment first" unchecked) — the view still comes up; the
 // merged result is added to it.
+// The wrapper owns the `inspecting` flag: while an inspection runs and no
+// live inspector exists yet, the action button must stay disabled — a click
+// in that window used to launch a bare merge (returnToInspector =
+// !!inspector = false) concurrently with the inspection, which then hijacked
+// the pane to the minimal merged view when it finished, long after the
+// inspector had appeared. (Once the inspector is created the auto-merge and
+// manual merges may launch; the guards key on `inspecting && !inspector`.)
 async function runInspection(refIdxOverride = null, carried = null, autoMerge = false, state = null) {
-  if (decoding || processing || loadedFrames.length < 2) return;
+  if (decoding || processing || inspecting || loadedFrames.length < 2) return;
+  inspecting = true;
+  updateActionButton();
+  try {
+    await runInspectionInner(refIdxOverride, carried, autoMerge, state);
+  } finally {
+    inspecting = false;
+    updateActionButton();
+  }
+}
+
+async function runInspectionInner(refIdxOverride = null, carried = null, autoMerge = false, state = null) {
   const prepT0 = performance.now();
   // Restart the bar at the inspection-prep slice (a no-op jump for the
   // initial inspection right after decode; a real restart on
@@ -2935,7 +2954,11 @@ async function runMergedRegionUpdate(rect) {
 // defaults to every loaded frame. The reference is the inspection's reference when merging
 // with alignment reuse, otherwise the center frame of the merged list (Burst Photo default).
 async function processBurst(frameIndices = null, { reuse = null, returnToInspector = false, cropRoi = null } = {}) {
-  if (decoding || processing) {
+  // Blocked only while inspecting with NO live inspector: such a merge would
+  // capture returnToInspector=false and hijack the pane to the minimal
+  // merged view. The auto-merge launches from inside runInspection after the
+  // inspector is created, so it passes (inspector non-null).
+  if (decoding || processing || (inspecting && !inspector)) {
     log('Still working — wait for the current operation to finish first.');
     return null;
   }
@@ -3328,7 +3351,9 @@ function updateActionButton() {
   }
   actionBtn.textContent = label;
   actionBtn.dataset.action = action;
-  actionBtn.disabled = decoding || processing
+  // `inspecting && !inspector`: once the inspector exists (alignment done,
+  // AF-area detection still finishing) a merge can safely launch from it.
+  actionBtn.disabled = decoding || processing || (inspecting && !inspector)
     || (action === 'merge' && included < 2)
     || (action === 'download' && !lastDngBlob);
   actionBtn.title = action === 'download'
@@ -3365,7 +3390,7 @@ actionBtn.addEventListener('click', () => {
 // returns to the pane the merge was launched from, to adjust the selection
 // (or download the previous result) before trying again.
 progressRemergeBtn?.addEventListener('click', () => {
-  if (decoding || processing) return;
+  if (decoding || processing || inspecting) return;
   const included = inspector ? inspector.includedFrames().map((f) => f.idx) : null;
   if (included && included.length < 2) {
     log('At least 2 frames must be selected to merge.');

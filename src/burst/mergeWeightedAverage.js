@@ -122,7 +122,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
   const prealigned = options.prealigned
     ?? (align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU' || options.plan?.affineFirst
       ? await computeAffineSeededPyramidGrids(gpu, frames, {
-          tileSize: options.tileSize, searchDistance: options.searchDistance,
+          tileSize: options.tileSize, searchDistance: options.searchDistance, ncc: !!options.pyramidNcc,
           gpuAffine: align === 'pyramid+affineSeedGPU' || !!options.plan?.affineFirst,
         })
       : null);

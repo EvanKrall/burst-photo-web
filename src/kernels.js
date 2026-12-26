@@ -181,7 +181,7 @@ fn upsample_nearest_i32(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // Params: level_w, level_h, n_tiles_x, n_tiles_y, tile_size, downscale, weight_ssd
 struct CueParams {
     level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
-    tile_size: i32, downscale: i32, weight_ssd: i32,
+    tile_size: i32, downscale: i32, weight_ssd: i32, use_ncc: i32,
 };
 @group(0) @binding(0) var<storage, read>       cue_ref:    array<f32>;
 @group(0) @binding(1) var<storage, read>       cue_comp:   array<f32>;
@@ -210,6 +210,10 @@ fn correct_upsampling_error(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let dy0 = cue_p.downscale * vec3<i32>(p0.y, p1.y, p2.y);
 
     var diff = vec3<f32>(0.0, 0.0, 0.0);
+    // NCC sums per candidate (use_ncc; see compute_tile_differences)
+    var sr = vec3<f32>(0.0); var sc = vec3<f32>(0.0);
+    var srr = vec3<f32>(0.0); var scc = vec3<f32>(0.0); var src = vec3<f32>(0.0);
+    var n_in = vec3<f32>(0.0);
     for (var dx1 = 0; dx1 < cue_p.tile_size; dx1++) {
         for (var dy1 = 0; dy1 < cue_p.tile_size; dy1++) {
             let ref_tile_x = x0 + dx1;
@@ -218,9 +222,18 @@ fn correct_upsampling_error(@builtin(global_invocation_id) gid3: vec3<u32>) {
             for (var c = 0; c < 3; c++) {
                 let comp_tile_x = ref_tile_x + dx0[c];
                 let comp_tile_y = ref_tile_y + dy0[c];
+                let in_frame = comp_tile_x >= 0 && comp_tile_y >= 0 &&
+                    comp_tile_x < cue_p.level_w && comp_tile_y < cue_p.level_h;
+                if (cue_p.use_ncc != 0) {
+                    if (in_frame) {
+                        let cv = cue_comp[comp_tile_y * cue_p.level_w + comp_tile_x];
+                        sr[c] += ref_v; sc[c] += cv; srr[c] += ref_v * ref_v;
+                        scc[c] += cv * cv; src[c] += ref_v * cv; n_in[c] += 1.0;
+                    }
+                    continue;
+                }
                 var diff_abs: f32;
-                if (comp_tile_x < 0 || comp_tile_y < 0 ||
-                    comp_tile_x >= cue_p.level_w || comp_tile_y >= cue_p.level_h) {
+                if (!in_frame) {
                     // out of frame: same large penalty as compute_tile_differences
                     diff_abs = abs(ref_v - 2.0 * FLOAT16_MIN_VAL);
                 } else {
@@ -228,6 +241,20 @@ fn correct_upsampling_error(@builtin(global_invocation_id) gid3: vec3<u32>) {
                 }
                 diff[c] += (1.0 - f32(cue_p.weight_ssd)) * diff_abs
                           + f32(cue_p.weight_ssd) * diff_abs * diff_abs;
+            }
+        }
+    }
+    if (cue_p.use_ncc != 0) {
+        let n = f32(cue_p.tile_size * cue_p.tile_size);
+        for (var c = 0; c < 3; c++) {
+            if (n_in[c] > 0.0) {
+                let crr = max(srr[c] - sr[c] * sr[c] / n_in[c], 0.0);
+                let ccc = max(scc[c] - sc[c] * sc[c] / n_in[c], 0.0);
+                let crc = src[c] - sr[c] * sc[c] / n_in[c];
+                diff[c] = max(crr - crc * crc / (ccc + 0.02 * crr + 1e-12), 0.0)
+                        + (n - n_in[c]) / n * crr;
+            } else {
+                diff[c] = 1e30;
             }
         }
     }
@@ -420,6 +447,7 @@ fn correct_upsampling_error_emb(@builtin(global_invocation_id) gid3: vec3<u32>) 
 struct CtdParams {
     level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
     tile_size: i32, search_dist: i32, downscale: i32, weight_ssd: i32,
+    use_ncc: i32,
 };
 @group(0) @binding(0) var<storage, read>       ctd_ref:  array<f32>;
 @group(0) @binding(1) var<storage, read>       ctd_comp: array<f32>;
@@ -446,24 +474,55 @@ fn compute_tile_differences(@builtin(global_invocation_id) gid3: vec3<u32>) {
     dy0 += ctd_p.downscale * prev.y;
 
     var diff = 0.0;
+    // NCC (use_ncc): zero-mean normalized cross-correlation scoring — the
+    // residual sum of squares after the optimal per-tile gain+bias fit,
+    // Srr - Src^2/(Scc + 0.02*Srr). Invariant to per-tile exposure gain/
+    // offset, so a brighter bokeh ball cannot reduce the score by being
+    // compressed to a spot/line the way SSD/L1 allow. The 0.02*Srr term
+    // regularizes the gain (flat comp tiles score ~Srr, the max) and
+    // keeps the cost scale-free. Out-of-frame pixels are excluded from
+    // the sums and charged their share of Srr instead of the sentinel.
+    var sr = 0.0; var sc = 0.0; var srr = 0.0; var scc = 0.0; var src = 0.0;
+    var n_in = 0.0;
     for (var dx1 = 0; dx1 < ctd_p.tile_size; dx1++) {
         for (var dy1 = 0; dy1 < ctd_p.tile_size; dy1++) {
             let ref_tile_x = x0 + dx1;
             let ref_tile_y = y0 + dy1;
             let comp_tile_x = ref_tile_x + dx0;
             let comp_tile_y = ref_tile_y + dy0;
+            let rv = ctd_ref[ref_tile_y * ctd_p.level_w + ref_tile_x];
 
+            if (ctd_p.use_ncc != 0) {
+                if (comp_tile_x >= 0 && comp_tile_y >= 0 &&
+                    comp_tile_x < ctd_p.level_w && comp_tile_y < ctd_p.level_h) {
+                    let cv = ctd_comp[comp_tile_y * ctd_p.level_w + comp_tile_x];
+                    sr += rv; sc += cv; srr += rv * rv; scc += cv * cv; src += rv * cv;
+                    n_in += 1.0;
+                }
+                continue;
+            }
             var diff_abs: f32;
             if (comp_tile_x < 0 || comp_tile_y < 0 ||
                 comp_tile_x >= ctd_p.level_w || comp_tile_y >= ctd_p.level_h) {
                 // out of frame: compare against a large negative value (Metal: 2*FLOAT16_MIN_VAL)
-                diff_abs = abs(ctd_ref[ref_tile_y * ctd_p.level_w + ref_tile_x] - 2.0 * FLOAT16_MIN_VAL);
+                diff_abs = abs(rv - 2.0 * FLOAT16_MIN_VAL);
             } else {
-                diff_abs = abs(ctd_ref[ref_tile_y * ctd_p.level_w + ref_tile_x]
-                             - ctd_comp[comp_tile_y * ctd_p.level_w + comp_tile_x]);
+                diff_abs = abs(rv - ctd_comp[comp_tile_y * ctd_p.level_w + comp_tile_x]);
             }
             diff += (1.0 - f32(ctd_p.weight_ssd)) * diff_abs
                   + f32(ctd_p.weight_ssd) * diff_abs * diff_abs;
+        }
+    }
+    if (ctd_p.use_ncc != 0) {
+        let n = f32(ctd_p.tile_size * ctd_p.tile_size);
+        if (n_in > 0.0) {
+            let crr = max(srr - sr * sr / n_in, 0.0);
+            let ccc = max(scc - sc * sc / n_in, 0.0);
+            let crc = src - sr * sc / n_in;
+            diff = max(crr - crc * crc / (ccc + 0.02 * crr + 1e-12), 0.0)
+                 + (n - n_in) / n * crr;
+        } else {
+            diff = 1e30;
         }
     }
     let n_pos_2d = n_pos_1d * n_pos_1d;
@@ -489,6 +548,7 @@ fn compute_tile_differences(@builtin(global_invocation_id) gid3: vec3<u32>) {
 struct Ctd25Params {
     level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
     tile: i32, search_dist: i32, downscale: i32, weight_ssd: i32,
+    use_ncc: i32,
 };
 @group(0) @binding(0) var<storage, read>       ctd25_ref:  array<f32>;
 @group(0) @binding(1) var<storage, read>       ctd25_comp: array<f32>;
@@ -498,6 +558,8 @@ struct Ctd25Params {
 
 var<workgroup> ctd25_B:   array<f32, 1296>;   // (tile+4)² union, max tile 32
 var<workgroup> ctd25_red: array<f32, 256>;
+var<workgroup> ctd25_red4: array<vec4<f32>, 256>;
+var<workgroup> ctd25_red2: array<vec2<f32>, 256>;
 
 @compute @workgroup_size(16, 16)
 fn compute_tile_differences25(@builtin(local_invocation_id) lid: vec3<u32>,
@@ -548,6 +610,55 @@ fn compute_tile_differences25(@builtin(local_invocation_id) lid: vec3<u32>,
     for (var c = 0; c < 25; c++) {
         let dx = c % 5 - 2;
         let dy = c / 5 - 2;
+        if (P.use_ncc != 0) {
+            // NCC scoring (see compute_tile_differences): per-candidate
+            // sums sr/sc/srr/scc/src over in-frame pixels. The union load
+            // marked out-of-frame slots with the sentinel; detect and
+            // exclude them here.
+            var sums = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            for (var k = 0; k < 4; k++) {
+                var rv = 0.0; var cv = 0.0; var valid = false;
+                if (k == 0 && li < tile && lj < tile) {
+                    rv = r0; cv = ctd25_B[(li + dy + 2) * U + (lj + dx + 2)]; valid = true;
+                } else if (wide && k == 1 && li + 16 < tile && lj < tile) {
+                    rv = r1; cv = ctd25_B[(li + 16 + dy + 2) * U + (lj + dx + 2)]; valid = true;
+                } else if (wide && k == 2 && li < tile && lj + 16 < tile) {
+                    rv = r2; cv = ctd25_B[(li + dy + 2) * U + (lj + 16 + dx + 2)]; valid = true;
+                } else if (wide && k == 3 && li + 16 < tile && lj + 16 < tile) {
+                    rv = r3; cv = ctd25_B[(li + 16 + dy + 2) * U + (lj + 16 + dx + 2)]; valid = true;
+                }
+                if (valid && cv != 2.0 * FLOAT16_MIN_VAL) {
+                    sums[0] += rv; sums[1] += cv; sums[2] += rv * rv;
+                    sums[3] += cv * cv; sums[4] += rv * cv; sums[5] += 1.0;
+                }
+            }
+            ctd25_red4[lix] = vec4<f32>(sums[0], sums[1], sums[2], sums[3]);
+            ctd25_red2[lix] = vec2<f32>(sums[4], sums[5]);
+            workgroupBarrier();
+            for (var stride = 128u; stride >= 1u; stride = stride >> 1u) {
+                if (lix < stride) {
+                    ctd25_red4[lix] = ctd25_red4[lix] + ctd25_red4[lix + stride];
+                    ctd25_red2[lix] = ctd25_red2[lix] + ctd25_red2[lix + stride];
+                }
+                workgroupBarrier();
+            }
+            if (lix == 0u) {
+                let t4 = ctd25_red4[0];
+                let t2 = ctd25_red2[0];
+                let n = f32(tile * tile);
+                var cost = 1e30;
+                if (t2.y > 0.0) {
+                    let crr = max(t4.z - t4.x * t4.x / t2.y, 0.0);
+                    let ccc = max(t4.w - t4.y * t4.y / t2.y, 0.0);
+                    let crc = t2.x - t4.x * t4.y / t2.y;
+                    cost = max(crr - crc * crc / (ccc + 0.02 * crr + 1e-12), 0.0)
+                         + (n - t2.y) / n * crr;
+                }
+                ctd25_diff[(ty * P.n_tiles_x + tx) * 25 + c] = cost;
+            }
+            workgroupBarrier();
+            continue;
+        }
         var contrib = 0.0;
         if (li < tile && lj < tile) {
             let d = abs(r0 - ctd25_B[(li + dy + 2) * U + (lj + dx + 2)]);

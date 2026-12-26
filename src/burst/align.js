@@ -92,7 +92,7 @@ function upsampleNearest(gpu, align, outW, outH) {
 // The returned tile geometry describes the level-0 grid: tiles of `tileSize` level-0 px with
 // 50% overlap, grid pitch = tileSize/2, tile (ix, iy) centered at level-0 (ix+1, iy+1)*tileSize/2
 // (see the warp kernel).
-export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null, seed = null }) {
+export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null, seed = null, ncc = false }) {
   // prebuiltComp: a caller-owned comparison pyramid (the reference trial aligns
   // one comparison frame against many candidates, so its pyramid is built once
   // and shared) — no rebuild here and no internal destruction of its levels.
@@ -211,16 +211,16 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     } else {
       gpu.dispatch('correct_upsampling_error',
         [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUpRaw.buf }, { buffer: prevUp.buf },
-         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-           [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, downscale, useSsd]) }], groups(nTilesX, nTilesY));
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+           [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, downscale, useSsd, ncc ? 1 : 0]) }], groups(nTilesX, nTilesY));
     }
     prevUpRaw.buf.destroy();
 
     tileDiff = new Plane(gpu.zeros('tile-diff', nTilesX * nTilesY * nPos2d * 4), nTilesX * nPos2d, nTilesY);
     const ctdResources = [
       { buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: prevUp.buf }, { buffer: tileDiff.buf },
-      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-        [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, 2, downscale, useSsd]) },
+      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+        [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, 2, downscale, useSsd, ncc ? 1 : 0]) },
     ];
     if (useEmb) {
       gpu.dispatch('compute_tile_differences_emb',
@@ -748,7 +748,7 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, srLkDamping = false, srExposureComp = false, srHighPassAlign = false, srSmoothFlow = false }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, srLkDamping = false, srExposureComp = false, srHighPassAlign = false, srSmoothFlow = false }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
@@ -760,7 +760,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         ? await sampleGlobalAffineGrids(gpu, frames, { tileSize, searchDistance, prealigned, onProgress })
         : (await computeAffineSeededPyramidGrids(gpu, frames, {
             tileSize, searchDistance, onProgress, gpuAffine: align === 'pyramid+affineSeedGPU',
-            edgePrior, slimSamEmb,
+            edgePrior, slimSamEmb, ncc: pyramidNcc,
           }))
           .map((g) => (g ? Float32Array.from(g.texels) : null));
     const mosaic0 = frames[0].mosaic ?? 2;
@@ -1703,7 +1703,7 @@ export async function computeGlobalAffineTransformsGPU(gpu, frames, {
  */
 export async function computeAffineSeededPyramidGrids(gpu, frames, {
   tileSize, searchDistance, onProgress = null, gpuAffine = false,
-  edgePrior = null, slimSamEmb = null,
+  edgePrior = null, slimSamEmb = null, ncc = false,
 } = {}) {
   const mosaic = frames[0].mosaic ?? 2;
   const W = frames[0].width, H = frames[0].height;
@@ -1775,7 +1775,7 @@ export async function computeAffineSeededPyramidGrids(gpu, frames, {
     }
     const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
       nLevels, downscaleFactorArray, tileSizeArray,
-      compBlackMean: meanBlack(frames[f]), skipWarp: true, seed,
+      compBlackMean: meanBlack(frames[f]), skipWarp: true, seed, ncc,
       // Optional pyramid-stage extras (the 'pyramid+edgePrior' /
       // 'pyramid+slimsamEmb' aligners under a global-affine-first plan):
       // scoring at the searched levels (seedLevel down) is unchanged.

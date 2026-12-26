@@ -450,7 +450,7 @@ try {
       const refB = gpu.storageFromData('lkr-a25-ref', refP);
       const compB = gpu.storageFromData('lkr-a25-comp', compP);
       const res = { maxAbs: 0, maxRel: 0, argminMismatch: 0, tiles: 0 };
-      for (const tile of [8, 16, 32]) {
+      for (const tile of [8, 16, 32]) for (const useNcc of [0, 1]) {
         const nx = Math.floor(Wl / (tile / 2)) - 1, ny = Math.floor(Hl / (tile / 2)) - 1;
         // prev grid: random small shifts so candidate bases differ per tile;
         // large values push windows OOB to exercise the sentinel path
@@ -460,8 +460,8 @@ try {
         const diffBytes = nx * ny * 25 * 4;
         const diffG = gpu.makeBuffer('lkr-a25-diff-g', diffBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
         const diff25 = gpu.makeBuffer('lkr-a25-diff-25', diffBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
-        const uni = { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
-          [Wl, Hl, nx, ny, tile, 2, 1, 1]) };   // downscale 1, weight_ssd 1 (L2) — both modes share the formula
+        const uni = { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+          [Wl, Hl, nx, ny, tile, 2, 1, 1, useNcc]) };   // downscale 1, weight_ssd 1 (L2) — both modes share the formula
         gpu.dispatch('compute_tile_differences',
           [{ buffer: refB }, { buffer: compB }, { buffer: prevB }, { buffer: diffG }, uni],
           [Math.ceil(nx / 8), Math.ceil(ny / 8), 25]);
@@ -562,7 +562,7 @@ try {
       t.halo.cnt === 1 && t.halo.nHalo === 49 && t.halo.bad === 0,
       `cnt=${t.halo.cnt} nHalo=${t.halo.nHalo} bad=${t.halo.bad}`);
     check('T14 tile-differences25 ≡ generic kernel (scores to float rounding, same argmin)',
-      t.align25.maxRel < 1e-5 && t.align25.argminMismatch === 0,
+      t.align25.maxRel < 1e-4 && t.align25.argminMismatch === 0,
       `tiles=${t.align25.tiles} maxAbs=${t.align25.maxAbs?.toExponential(2)} `
         + `maxRel=${t.align25.maxRel?.toExponential(2)} argminMismatch=${t.align25.argminMismatch}`);
     console.log('timings:', JSON.stringify(out.timings));

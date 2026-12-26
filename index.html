@@ -693,6 +693,9 @@
         <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment: Levenberg damping of each tile's update toward the pyramid seed, with an absolute μ — low-detail tiles stay near the seed instead of amplifying noise/exposure residuals through an ill-conditioned Hessian.">SR LK damping
           <input type="checkbox" id="srLkDamping" style="accent-color:#4a9eff;">
         </label>
+        <label style="flex-direction:row; align-items:center;" title="Pyramid alignment: score tile candidates by zero-mean normalized cross-correlation (residual after per-tile gain+bias fit) instead of SSD/L1, so per-tile exposure differences cannot pull the integer alignment (e.g. compressing a brighter bokeh ball). Applies to affine-seeded pyramid searches in merges and inspector refined grids.">Pyramid NCC scoring
+          <input type="checkbox" id="pyramidNcc" style="accent-color:#4a9eff;">
+        </label>
         <label style="flex-direction:row; align-items:center;">Inspect alignment first
           <input type="checkbox" id="inspectFirst" style="accent-color:#4a9eff;">
         </label>

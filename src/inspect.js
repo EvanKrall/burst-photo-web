@@ -687,6 +687,7 @@ export class InspectionSession {
                                     // cap raised on unconstrained devices so the ±10 neighbour
                                     // prefetch (prefetchPhotoNeighbors) can actually hit
     this._developCacheCap = isConstrainedBrowser() ? 3 : 24;
+    this._cropBufferPool = new Map(); // length -> Uint16Array[] (cropBayerFrame scratch reuse)
 
     // ---- merge-robustness state (the inspector's Robustness view) ----
     // Each algorithm keeps its reference-side intermediates alive on the GPU (built lazily
@@ -731,6 +732,10 @@ export class InspectionSession {
     this._spatialRef?.refBlurred.buf.destroy();
     this._warpSrcCache?.buf.destroy();
     this._warpSrcCache = null;
+    this._opacityMaskCache?.buf.destroy();
+    this._opacityMaskCache = null;
+    this._dummyMaskBuf?.destroy();
+    this._dummyMaskBuf = null;
     if (this._freqRef) {
       this._freqRef.refRGBA.buf.destroy();
       this._freqRef.rms.buf.destroy();
@@ -2561,10 +2566,32 @@ export class InspectionSession {
     const aligned = await this.alignedPlane(idx);
     const { weight, robustness } = computeSpatialWeight(this.gpu, st, aligned, noiseReduction);
     if (!this.frame(idx).isRef) aligned.buf.destroy();
-    const f32 = new Float32Array(await this.gpu.readBack(weight.buf, weight.size));
     const wW = weight.w, wH = weight.h;
-    weight.buf.destroy();
     const ov = this.robustnessOverrideFor(idx);
+    if (!ov) {
+      // GPU-quantize the full-res weights to packed gray RGBA (the JS
+      // grayMaskBitmap loop over ~24M samples cost ~35 ms/frame).
+      try {
+        const qBuf = this.gpu.zeros('spatial-mask-q', wW * wH * 4);
+        try {
+          this.gpu.dispatch('quantize_f32_gray',
+            [{ buffer: weight.buf }, { buffer: qBuf },
+             { buffer: packUniforms(['i32', 'i32'], [wW, wH]) }],
+            groups(wW, wH));
+          const rgba = new Uint8ClampedArray(await this.gpu.readBack(qBuf, wW * wH * 4));
+          weight.buf.destroy();
+          let sum = 0, n = 0;
+          for (let i = 0; i < wW * wH; i += 16) { sum += rgba[i * 4]; n++; }
+          return { rgba, width: wW, height: wH, kind: 'gray', mean: n ? (sum / n) / 255 : 0, noiseSd: st.noiseSd, robustness, robustEdited: false };
+        } finally {
+          qBuf.destroy();
+        }
+      } catch (err) {
+        console.warn('GPU spatial-mask quantize failed; using CPU conversion', err);
+      }
+    }
+    const f32 = new Float32Array(await this.gpu.readBack(weight.buf, weight.size));
+    weight.buf.destroy();
     applyRobustnessToWeights(f32, ov, wW, wH);
     return { ...InspectionSession.grayMaskBitmap(f32, wW, wH), kind: 'gray', noiseSd: st.noiseSd, robustness, robustEdited: !!ov?.painted };
   }
@@ -2834,7 +2861,7 @@ export class InspectionSession {
       let st = this._srWindowRefCache.get(refKey);
       if (!st) {
         const refFrame = this.framesIn[this.refIdx];
-        const refCrop = cropBayerFrame(refFrame, bbox, { minSize: 32 });
+        const refCrop = cropBayerFrame(refFrame, bbox, { minSize: 32, pool: this._cropBufferPool });
         if (!refCrop) return null;
         // Tile range aligned to the bbox origin: cropped flow tile i must be
         // the global node whose LK window coincides with cropped guide
@@ -2856,6 +2883,7 @@ export class InspectionSession {
           guideBlock: stFull.guideBlock, mosaic: stFull.mosaic, cfa: stFull.cfa,
           noiseReduction, highPassAlign: !!this.srOptions?.srHighPassAlign,
         });
+        this._releaseCropBuffer(refCrop.data); // buildSrMaskRefState copied it to GPU planes
         st.alpha = stFull.alpha; st.beta = stFull.beta; // global fit from the full frame
         st._tileRange = { tx0, ty0 };
         this._srWindowRefCache.set(refKey, st);
@@ -2866,9 +2894,10 @@ export class InspectionSession {
         }
       }
       if (this.destroyed || gen !== this._srRefGen) return null;
-      const compCrop = cropBayerFrame(this.framesIn[idx], bbox, { minSize: 32 });
+      const compCrop = cropBayerFrame(this.framesIn[idx], bbox, { minSize: 32, pool: this._cropBufferPool });
       if (!compCrop) return null;
       const compPadded = await prepareFrame(this.gpu, compCrop, 0, 0);
+      this._releaseCropBuffer(compCrop.data); // prepareFrame copied it to the GPU plane
       if (this.destroyed || gen !== this._srRefGen) { compPadded.buf.destroy(); return null; }
       const blackMean = Math.max(0, compCrop.blackLevel.reduce((x, y) => x + y, 0) / compCrop.blackLevel.length);
       const compL0 = avgPool(this.gpu, compPadded, st.guideBlock, blackMean);
@@ -3185,7 +3214,7 @@ export class InspectionSession {
    * call. Returns null (caller falls back to the CPU warp) when the source
    * bytes can't be viewed as u32 words.
    */
-  async _subpixelWarpedBitmapGPU(dev, grid, outW, outH, x0, y0, x1, y1, geomOverride = null) {
+  async _subpixelWarpedBitmapGPU(dev, grid, outW, outH, x0, y0, x1, y1, geomOverride = null, opacityMask = null) {
     if (!dev?.rgba || !grid) return null;
     if (dev.rgba.byteOffset % 4 !== 0 || dev.rgba.byteLength % 4 !== 0) return null;
     let cache = this._warpSrcCache;
@@ -3197,11 +3226,32 @@ export class InspectionSession {
     const geom = geomOverride ?? this._meshGeom();
     const gridBuf = this.gpu.storageFromData('warp-grid', grid instanceof Float32Array ? grid : Float32Array.from(grid));
     const outBuf = this.gpu.zeros('warp-rgba-out', outW * outH * 4);
+    // Optional robustness-opacity mask ({mask, rx0, ry0, rw, rh} in mask px):
+    // uploaded once per distinct mask object (single-entry cache, like the
+    // source above); a dummy buffer binds when absent.
+    let maskBuf = null, maskW = 0, maskH = 0, mrx0 = 0, mry0 = 0, mrw = 0, mrh = 0;
+    if (opacityMask?.mask?.rgba && opacityMask.mask.rgba.byteOffset % 4 === 0 && opacityMask.mask.rgba.byteLength % 4 === 0) {
+      const m = opacityMask.mask;
+      let mc = this._opacityMaskCache;
+      if (!mc || mc.mask !== m) {
+        mc?.buf.destroy();
+        const words = new Uint32Array(m.rgba.buffer, m.rgba.byteOffset, m.rgba.byteLength / 4);
+        mc = this._opacityMaskCache = { mask: m, buf: this.gpu.storageFromData('opacity-mask', words) };
+      }
+      maskBuf = mc.buf;
+      maskW = m.width; maskH = m.height;
+      mrx0 = opacityMask.rx0; mry0 = opacityMask.ry0; mrw = opacityMask.rw; mrh = opacityMask.rh;
+    } else {
+      this._dummyMaskBuf ??= this.gpu.zeros('opacity-mask-dummy', 16);
+      maskBuf = this._dummyMaskBuf;
+    }
     try {
       this.gpu.dispatch('warp_rgba_window',
         [{ buffer: cache.buf }, { buffer: gridBuf }, { buffer: outBuf },
-         { buffer: packUniforms(Array(14).fill('i32'),
-           [dev.width, dev.height, geom.gridW, geom.gridH, geom.tileSize, geom.downscale, geom.padX | 0, geom.padY | 0, outW, outH, x0, y0, x1, y1]) }],
+         { buffer: packUniforms([...Array(14).fill('i32'), 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32'],
+           [dev.width, dev.height, geom.gridW, geom.gridH, geom.tileSize, geom.downscale, geom.padX | 0, geom.padY | 0, outW, outH, x0, y0, x1, y1,
+            maskW, maskH, maskBuf === this._dummyMaskBuf ? 0 : 1, mrx0, mry0, mrw, mrh]) },
+         { buffer: maskBuf }],
         [Math.ceil(outW / 8), Math.ceil(outH / 8), 1]);
       const bytes = await this.gpu.readBack(outBuf, outW * outH * 4);
       return { rgba: new Uint8ClampedArray(bytes), width: outW, height: outH };
@@ -3273,18 +3323,38 @@ export class InspectionSession {
     }
   }
 
+  /** Return a crop scratch buffer to the pool (bounded total buffers). */
+  _releaseCropBuffer(data) {
+    if (!data || !this._cropBufferPool) return;
+    let total = 0;
+    for (const arr of this._cropBufferPool.values()) total += arr.length;
+    if (total >= 6) return;
+    const arr = this._cropBufferPool.get(data.length) ?? [];
+    arr.push(data);
+    this._cropBufferPool.set(data.length, arr);
+  }
+
   async _cropDevelopSource(idx, rect) {
     const srcFrame = this.framesIn[idx];
     if (!srcFrame?.data) return null;
     const snapped = this._snappedCropRect(rect.x0, rect.y0, rect.x1, rect.y1);
     const key = `c:${idx}:${snapped.x0},${snapped.y0},${snapped.x1},${snapped.y1}`;
-    const tf = cropBayerFrame(srcFrame, snapped, { minSize: 32 });
-    const dev = await this.developSourceCached(key, async () => tf ?? srcFrame);
-    if (dev && !dev.origin) dev.origin = tf ? { x: tf.cropOrigin.x, y: tf.cropOrigin.y } : { x: 0, y: 0 };
-    return dev;
+    // Crop lazily inside makeFrame (only on a cache miss) and return the
+    // scratch buffer to the pool once developBayer has encoded it.
+    let tf = null;
+    try {
+      const dev = await this.developSourceCached(key, async () => {
+        tf = cropBayerFrame(srcFrame, snapped, { minSize: 32, pool: this._cropBufferPool });
+        return tf ?? srcFrame;
+      });
+      if (dev && !dev.origin) dev.origin = tf ? { x: tf.cropOrigin.x, y: tf.cropOrigin.y } : { x: 0, y: 0 };
+      return dev;
+    } finally {
+      if (tf) this._releaseCropBuffer(tf.data);
+    }
   }
 
-  async _subpixelWarpedBitmap(idx, outW, outH, crop) {
+  async _subpixelWarpedBitmap(idx, outW, outH, crop, opacityMask = null) {
     const f = this.frame(idx);
     if (!f) return null;
     const key = this._photoKey('warped', idx);
@@ -3295,7 +3365,10 @@ export class InspectionSession {
         this._rgbCacheSize = size;
       }
       const hit = this._rgbCache.get(key);
-      if (hit) return hit;
+      // Cache hits report opacityApplied=false: a cached bitmap may already
+      // carry GPU-baked alpha, but the JS opacity pass overwrites alpha
+      // from the mask anyway (RGB untouched), so re-applying is safe.
+      if (hit) return { ...hit, opacityApplied: false };
     }
     let dev = null;
     let x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -3356,15 +3429,16 @@ export class InspectionSession {
     if (!grid || !dev?.rgba) return null;
     let bitmap = null;
     try {
-      bitmap = await this._subpixelWarpedBitmapGPU(dev, grid, outW, outH, x0, y0, x1, y1, geomOverride);
+      bitmap = await this._subpixelWarpedBitmapGPU(dev, grid, outW, outH, x0, y0, x1, y1, geomOverride, opacityMask);
     } catch (err) {
       console.warn('GPU subpixel warp failed; using CPU warp', err);
     }
+    const gpuApplied = !!bitmap && !!opacityMask;
     // CPU fallback only makes sense with the full-frame dev + full-frame
     // window geometry; with a crop dev the geom/grid offsets already
     // encode the origin, so adjust the geom the same way.
     bitmap ??= warpRgbaWindow(dev.rgba, dev.width, dev.height, grid, geomOverride ?? this._meshGeom(), outW, outH, x0, y0, x1, y1);
-    const entry = { bitmap, dx: 0, dy: 0 };
+    const entry = { bitmap, dx: 0, dy: 0, opacityApplied: gpuApplied };
     if (!crop) this._rgbCacheSet(key, entry);
     return entry;
   }
@@ -3375,7 +3449,7 @@ export class InspectionSession {
    * cell partition at integer shifts, so this is bit-identical to the JS
    * box average without the ~50 ms full-frame JS loop. Null → JS fallback.
    */
-  async _gpuDownsampledBitmap(dev, outW, outH, x0, y0, x1, y1) {
+  async _gpuDownsampledBitmap(dev, outW, outH, x0, y0, x1, y1, opacityMask = null) {
     try {
       const geom = this._meshGeom();
       const gk = `${geom.gridW}x${geom.gridH}`;
@@ -3383,13 +3457,13 @@ export class InspectionSession {
         this._zeroGridKey = gk;
         this._zeroGrid = new Float32Array(geom.gridW * geom.gridH * 2);
       }
-      return await this._subpixelWarpedBitmapGPU(dev, this._zeroGrid, outW, outH, x0, y0, x1, y1);
+      return await this._subpixelWarpedBitmapGPU(dev, this._zeroGrid, outW, outH, x0, y0, x1, y1, null, opacityMask);
     } catch {
       return null;
     }
   }
 
-  async developedPhotoView(mode, idx, outW, outH, subject, crop = null) {
+  async developedPhotoView(mode, idx, outW, outH, subject, crop = null, opacityMask = null) {
     try {
       if (mode === 'warped') {
         // Display warp: develop the frame once (the Original view's cached
@@ -3403,7 +3477,7 @@ export class InspectionSession {
         // warp (measured mean |Δ| 0.75/255 vs the faithful path, differences
         // at tears/edges only): the faithful warp-then-develop path below
         // remains as the fallback when the subpixel warp is unavailable.
-        const sub = await this._subpixelWarpedBitmap(idx, outW, outH, crop)
+        const sub = await this._subpixelWarpedBitmap(idx, outW, outH, crop, opacityMask)
           .catch((err) => { console.warn('subpixel warped view failed; using mosaic warp', err); return null; });
         if (sub) return sub;
       }
@@ -3421,8 +3495,8 @@ export class InspectionSession {
           const sx0 = Math.max(0, rect.x0 - cdev.origin.x), sy0 = Math.max(0, rect.y0 - cdev.origin.y);
           const sx1 = Math.min(cdev.width, Math.max(sx0 + 1, rect.x1 - cdev.origin.x));
           const sy1 = Math.min(cdev.height, Math.max(sy0 + 1, rect.y1 - cdev.origin.y));
-          const gpuBmp = await this._gpuDownsampledBitmap(cdev, outW, outH, sx0, sy0, sx1, sy1);
-          return { bitmap: gpuBmp ?? downsampleRGBAWindow(cdev.rgba, cdev.width, cdev.height, sx0, sy0, sx1, sy1, outW, outH), dx: 0, dy: 0 };
+          const gpuBmp = await this._gpuDownsampledBitmap(cdev, outW, outH, sx0, sy0, sx1, sy1, opacityMask);
+          return { bitmap: gpuBmp ?? downsampleRGBAWindow(cdev.rgba, cdev.width, cdev.height, sx0, sy0, sx1, sy1, outW, outH), dx: 0, dy: 0, opacityApplied: !!gpuBmp && !!opacityMask };
         }
       }
       // Fit view without a subject shift: serve from the half-size develop
@@ -3439,11 +3513,11 @@ export class InspectionSession {
           this._rgbCacheSize = size;
         }
         const hit = this._rgbCache.get(key);
-        if (hit) return hit;
+        if (hit) return { ...hit, opacityApplied: false };
         const { dev } = await this.photoSourceHalf(srcIdx).catch(() => ({ dev: null }));
         if (dev?.rgba && dev.width >= outW) {
-          const gpuBmp = await this._gpuDownsampledBitmap(dev, outW, outH, 0, 0, dev.width, dev.height);
-          const entry = { bitmap: gpuBmp ?? downsampleRGBA(dev.rgba, dev.width, dev.height, outW, outH), dx: 0, dy: 0 };
+          const gpuBmp = await this._gpuDownsampledBitmap(dev, outW, outH, 0, 0, dev.width, dev.height, opacityMask);
+          const entry = { bitmap: gpuBmp ?? downsampleRGBA(dev.rgba, dev.width, dev.height, outW, outH), dx: 0, dy: 0, opacityApplied: !!gpuBmp && !!opacityMask };
           this._rgbCacheSet(key, entry);
           return entry;
         }
@@ -3460,8 +3534,8 @@ export class InspectionSession {
         const wx0 = Math.round(crop.x * dev.width), wy0 = Math.round(crop.y * dev.height);
         const wx1 = Math.max(wx0 + 1, Math.round((crop.x + crop.w) * dev.width));
         const wy1 = Math.max(wy0 + 1, Math.round((crop.y + crop.h) * dev.height));
-        const gpuBmp = await this._gpuDownsampledBitmap(dev, outW, outH, wx0, wy0, wx1, wy1);
-        return { bitmap: gpuBmp ?? downsampleRGBAWindow(dev.rgba, dev.width, dev.height, wx0, wy0, wx1, wy1, outW, outH), dx, dy };
+        const gpuBmp = await this._gpuDownsampledBitmap(dev, outW, outH, wx0, wy0, wx1, wy1, opacityMask);
+        return { bitmap: gpuBmp ?? downsampleRGBAWindow(dev.rgba, dev.width, dev.height, wx0, wy0, wx1, wy1, outW, outH), dx, dy, opacityApplied: !!gpuBmp && !!opacityMask };
       }
       const size = `${outW}x${outH}`;
       if (this._rgbCacheSize !== size) {
@@ -3469,9 +3543,9 @@ export class InspectionSession {
         this._rgbCacheSize = size;
       }
       const hit = this._rgbCache.get(key);
-      if (hit) return hit;
-      const gpuBmp = await this._gpuDownsampledBitmap(dev, outW, outH, 0, 0, dev.width, dev.height);
-      const entry = { bitmap: gpuBmp ?? downsampleRGBA(dev.rgba, dev.width, dev.height, outW, outH), dx, dy };
+      if (hit) return { ...hit, opacityApplied: false };
+      const gpuBmp = await this._gpuDownsampledBitmap(dev, outW, outH, 0, 0, dev.width, dev.height, opacityMask);
+      const entry = { bitmap: gpuBmp ?? downsampleRGBA(dev.rgba, dev.width, dev.height, outW, outH), dx, dy, opacityApplied: !!gpuBmp && !!opacityMask };
       this._rgbCacheSet(key, entry);
       return entry;
     } catch (err) {
@@ -4212,7 +4286,7 @@ export class InspectionSession {
         // box-averaged to the display size, cached per (frame, view, shift, size).
         // Zoomed-in views pass a normalized `crop`: only the visible region is rendered,
         // at pane resolution, so detail stays 1:1 with the screen at any zoom.
-        const rgb = await this.developedPhotoView(params.mode, idx, params.outWidth, params.outHeight, params.subject, params.crop || null);
+        const rgb = await this.developedPhotoView(params.mode, idx, params.outWidth, params.outHeight, params.subject, params.crop || null, params.opacityMask || null);
         if (rgb) {
           const DEV = 'developed RGB (demosaic, as-shot WB, color matrix, sRGB)';
           const info = params.mode === 'reference'
@@ -4222,7 +4296,7 @@ export class InspectionSession {
               : (params.subject && !f.isRef
                   ? `original frame, shifted by (${rgb.dx}, ${rgb.dy}) l0-px to match the subject medoid · ${DEV}`
                   : `original frame, exposure-equalized · ${DEV}`);
-          return { bitmap: rgb.bitmap, info, crop: params.crop || null };
+          return { bitmap: rgb.bitmap, info, crop: params.crop || null, opacityApplied: !!rgb.opacityApplied };
         }
         // fallback: the original gray tonemap (flashraw unavailable / develop failed)
         let plane, owned, info;

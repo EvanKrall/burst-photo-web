@@ -750,7 +750,7 @@ export function transformOrientationBox(roi, orientation) {
  * smaller than that in either dimension is grown around its centre. Returns
  * null for a rect that covers the whole frame.
  */
-export function cropBayerFrame(frame, rect, { minSize = 96 } = {}) {
+export function cropBayerFrame(frame, rect, { minSize = 96, pool = null } = {}) {
   const m = frame.mosaic ?? 2;
   const W = frame.width, H = frame.height;
   const minW = Math.min(minSize, W), minH = Math.min(minSize, H);
@@ -773,10 +773,18 @@ export function cropBayerFrame(frame, rect, { minSize = 96 } = {}) {
   const w = x1 - x0, h = y1 - y0;
   if (w === W && h === H) return null;
   const src = frame.data;
-  const data = new Uint16Array(w * h);
-  for (let y = 0; y < h; y++) {
-    const row = (y0 + y) * W + x0;
-    data.set(src.subarray(row, row + w), y * w);
+  // Optional caller-supplied buffer pool (Map<length, Uint16Array[]>): the
+  // caller owns releasing the buffer back after use (e.g. after developBayer
+  // has encoded it) — avoids a fresh multi-MB allocation per crop.
+  let data = pool?.get(w * h)?.pop();
+  if (!data || data.length !== w * h) data = new Uint16Array(w * h);
+  if (x0 === 0 && w === W) {
+    data.set(src.subarray(y0 * W, (y0 + h) * W));
+  } else {
+    for (let y = 0; y < h; y++) {
+      const row = (y0 + y) * W + x0;
+      data.set(src.subarray(row, row + w), y * w);
+    }
   }
   return {
     ...frame,

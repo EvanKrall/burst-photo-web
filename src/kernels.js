@@ -1321,11 +1321,18 @@ struct WrParams {
     src_w: i32, src_h: i32, grid_w: i32, grid_h: i32,
     tile_size: i32, downscale: i32, pad_x: i32, pad_y: i32,
     out_w: i32, out_h: i32, win_x0: i32, win_y0: i32, win_x1: i32, win_y1: i32,
+    mask_w: i32, mask_h: i32, has_mask: i32,
+    mrx0: f32, mry0: f32, mrw: f32, mrh: f32,
 };
 @group(0) @binding(0) var<storage, read>       wr_src:  array<u32>;
 @group(0) @binding(1) var<storage, read>       wr_grid: array<vec2<f32>>;
 @group(0) @binding(2) var<storage, read_write> wr_out:  array<u32>;
 @group(0) @binding(3) var<uniform>             wr_p:    WrParams;
+// Optional robustness-opacity mask (packed gray RGBA words, r = weight):
+// sampled bilinearly (in byte units) at the output pixel's reference
+// position within the mask rect [mrx0, mrx0+mrw) x [mry0, mry0+mrh) mask px
+// — the GPU twin of inspector _opacityRgbaWithMask's JS loop.
+@group(0) @binding(4) var<storage, read>       wr_mask: array<u32>;
 
 // Bilinear grid shift (sensor px) at pixel-center coords
 // (cx, cy) = (index coord − 0.5), mirroring viz.js shiftAt.
@@ -1407,6 +1414,23 @@ fn warp_rgba_window(@builtin(global_invocation_id) gid3: vec3<u32>) {
         let b = u32(clamp(samp.z + 0.5, 0.0, 255.0));
         packed |= r | (g << 8u) | (b << 16u);
     }
+    if (wr_p.has_mask > 0) {
+        // Bilinear mask sample at this output pixel's position (center-to-
+        // center mapping into the mask rect, clamped — mirrors the JS
+        // sampleFloatPlane + alpha-write loop in byte units).
+        let mx = clamp(wr_p.mrx0 + ((f32(ox) + 0.5) / f32(wr_p.out_w)) * wr_p.mrw - 0.5, 0.0, f32(wr_p.mask_w - 1));
+        let my = clamp(wr_p.mry0 + ((f32(oy) + 0.5) / f32(wr_p.out_h)) * wr_p.mrh - 0.5, 0.0, f32(wr_p.mask_h - 1));
+        let ix = i32(floor(mx)); let iy = i32(floor(my));
+        let jx = min(wr_p.mask_w - 1, ix + 1); let jy = min(wr_p.mask_h - 1, iy + 1);
+        let fx = mx - f32(ix); let fy = my - f32(iy);
+        let m00 = f32(wr_mask[iy * wr_p.mask_w + ix] & 255u);
+        let m10 = f32(wr_mask[iy * wr_p.mask_w + jx] & 255u);
+        let m01 = f32(wr_mask[jy * wr_p.mask_w + ix] & 255u);
+        let m11 = f32(wr_mask[jy * wr_p.mask_w + jx] & 255u);
+        let mv = mix(mix(m00, m10, fx), mix(m01, m11, fx), fy);
+        let a = u32(clamp(mv + 0.5, 0.0, 255.0));
+        packed = (packed & 0x00ffffffu) | (a << 24u);
+    }
     wr_out[oy * wr_p.out_w + ox] = packed;
 }
 
@@ -1440,6 +1464,21 @@ fn mask_quantize(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let wgt = clamp(mq_in[i].x, 0.0, 1.0);
     let v = u32(floor(wgt * 255.0 + 0.5));
     mq_out[i] = v | (v << 8u) | (v << 16u) | (255u << 24u);
+}
+
+// ========================================================= quantize_f32_gray
+// f32 weight plane -> packed gray RGBA u32 words (spatial-mask readback:
+// replaces grayMaskBitmap's per-sample JS loop over full-res weights).
+struct QfgParams { w: i32, h: i32, };
+@group(0) @binding(0) var<storage, read>       qfg_in: array<f32>;
+@group(0) @binding(1) var<storage, read_write> qfg_out: array<u32>;
+@group(0) @binding(2) var<uniform>             qfg_p: QfgParams;
+@compute @workgroup_size(8, 8)
+fn quantize_f32_gray(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    if (i32(gid3.x) >= qfg_p.w || i32(gid3.y) >= qfg_p.h) { return; }
+    let i = gid3.y * u32(qfg_p.w) + gid3.x;
+    let v = u32(floor(clamp(qfg_in[i], 0.0, 1.0) * 255.0 + 0.5));
+    qfg_out[i] = v | (v << 8u) | (v << 16u) | (255u << 24u);
 }
 
 // ========================================================= color_difference

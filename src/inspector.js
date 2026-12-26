@@ -754,7 +754,7 @@ export class InspectorUI {
     el?.row.scrollIntoView({ block: 'nearest' });
     // Warm the ±10 neighbours' develops (worker pool, fire-and-forget) so
     // stepping with ↑/↓ or clicking rows hits the cache in photo views.
-    this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, this.state.mode, this.currentSubject(), this._lastScrubDir, this._currentCropRectPx(), { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction }, this.state.zoom <= 1 ? this.currentRenderParams().outWidth : 0);
+    this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, this.state.mode, this.currentSubject(), this._lastScrubDir, this._currentCropRectPx(), this.state.transparencyBackdrop === 'ignore' ? null : { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction }, this.state.zoom <= 1 ? this.currentRenderParams().outWidth : 0);
   }
 
   refreshIncluded() {
@@ -1003,6 +1003,10 @@ export class InspectorUI {
       try { localStorage.setItem('bpw.transparencyBackdrop', el.backdrop.value); } catch { /* ignore */ }
       this.refreshToolbar(); // holder backdrop class + menu visibility follow immediately
       this.scheduleRender(); // reference/ignore change the pixels, not just the CSS
+      // Leaving 'ignore' re-enables mask warming for neighbour scrubs.
+      if (el.backdrop.value !== 'ignore') {
+        this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, this.state.mode, this.currentSubject(), this._lastScrubDir, this._currentCropRectPx(), { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction }, this.state.zoom <= 1 ? this.currentRenderParams().outWidth : 0);
+      }
     }, { signal });
     el.viewOverlayKind?.addEventListener('change', () => {
       this.state.overlayKind = el.viewOverlayKind.value;
@@ -2436,7 +2440,7 @@ export class InspectorUI {
     this._updateShiftBadge();
     this.scheduleRender();
     // Entering a photo view: warm the neighbours' develops for that mode.
-    this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, mode, this.currentSubject(), this._lastScrubDir, this._currentCropRectPx(), { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction }, this.state.zoom <= 1 ? this.currentRenderParams().outWidth : 0);
+    this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, mode, this.currentSubject(), this._lastScrubDir, this._currentCropRectPx(), this.state.transparencyBackdrop === 'ignore' ? null : { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction }, this.state.zoom <= 1 ? this.currentRenderParams().outWidth : 0);
     // keep the active tab in view when the tab strip scrolls (narrow screens)
     this.el.modes.querySelector('button.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     // entering the Merged tab flushes a deferred region update: the refinement that
@@ -6998,14 +7002,10 @@ export class InspectorUI {
     if (!m?.rgba || !m.width || !m.height) return bitmap.rgba;
     const { width: w, height: h } = bitmap;
     const mw = m.width, mh = m.height;
-    // Cache the float weights on the (shared, cached) mask object — this ran
-    // a full-mask conversion loop on EVERY render before.
-    if (!m._weightsF32) {
-      const weights = new Float32Array(mw * mh);
-      for (let i = 0; i < weights.length; i++) weights[i] = m.rgba[i * 4] / 255;
-      m._weightsF32 = weights;
-    }
-    const weights = m._weightsF32;
+    // Sample the mask's r bytes directly (bilinear in byte units, alpha =
+    // round(clamped avg)) — avoids materializing a float weights plane
+    // (mw*mh conversion loop + 4-96MB allocation) per mask.
+    const weights = m.rgba; // r byte at [4*i]
     // Sampling rect in MASK-plane fractions: full masks map by frame
     // fractions; windowed masks (m.origin set) map the sensor crop window
     // into the cropped mask's local coordinates.
@@ -7022,17 +7022,24 @@ export class InspectorUI {
       rw = crop.w * mw; rh = crop.h * mh;
     }
     // Fused bilinear sample (sampleFloatPlane math) + alpha write, one pass.
+    // Column sampling params are y-invariant — precompute once per render.
     const rgba = new Uint8ClampedArray(bitmap.rgba);
+    const colX0 = new Int32Array(w), colX1 = new Int32Array(w), colFx = new Float32Array(w);
+    for (let x = 0; x < w; x++) {
+      const sx = Math.min(mw - 1, Math.max(0, rx0 + ((x + 0.5) / w) * rw - 0.5));
+      const x0 = Math.floor(sx);
+      colX0[x] = x0; colX1[x] = Math.min(mw - 1, x0 + 1); colFx[x] = sx - x0;
+    }
     for (let y = 0; y < h; y++) {
       const sy = Math.min(mh - 1, Math.max(0, ry0 + ((y + 0.5) / h) * rh - 0.5));
       const y0 = Math.floor(sy), y1 = Math.min(mh - 1, y0 + 1), fy = sy - y0;
+      const row0 = y0 * mw * 4, row1 = y1 * mw * 4, outRow = y * w;
       for (let x = 0; x < w; x++) {
-        const sx = Math.min(mw - 1, Math.max(0, rx0 + ((x + 0.5) / w) * rw - 0.5));
-        const x0 = Math.floor(sx), x1 = Math.min(mw - 1, x0 + 1), fx = sx - x0;
-        const i00 = y0 * mw + x0, i10 = y0 * mw + x1, i01 = y1 * mw + x0, i11 = y1 * mw + x1;
-        const v = (1 - fy) * ((1 - fx) * weights[i00] + fx * weights[i10])
-          + fy * ((1 - fx) * weights[i01] + fx * weights[i11]);
-        rgba[(y * w + x) * 4 + 3] = Math.round(Math.min(1, Math.max(0, v)) * 255);
+        const fx = colFx[x];
+        const c0 = colX0[x] * 4, c1 = colX1[x] * 4;
+        const v = (1 - fy) * ((1 - fx) * weights[row0 + c0] + fx * weights[row0 + c1])
+          + fy * ((1 - fx) * weights[row1 + c0] + fx * weights[row1 + c1]);
+        rgba[(outRow + x) * 4 + 3] = Math.round(Math.min(255, Math.max(0, v)));
       }
     }
     return rgba;
@@ -7258,15 +7265,33 @@ export class InspectorUI {
     ctx.restore();
   }
 
-  async _applyRobustnessOpacity(bitmap, crop, idx, params = null) {
+  /** Mask-local sampling rect {mask, rx0, ry0, rw, rh} for GPU opacity —
+   *  mirrors _opacityRgbaWithMask's rect math (mask px). */
+  _opacityMaskRect(m, crop) {
+    const mw = m.width, mh = m.height;
+    if (m.origin) {
+      const gb = m.guideBlock || 1;
+      const fw = m.frameW || mw * gb, fh = m.frameH || mh * gb;
+      const sx0 = crop ? crop.x * fw : 0, sy0 = crop ? crop.y * fh : 0;
+      const sw = crop ? crop.w * fw : fw, sh = crop ? crop.h * fh : fh;
+      return { mask: m, rx0: (sx0 - m.origin.x) / gb, ry0: (sy0 - m.origin.y) / gb, rw: sw / gb, rh: sh / gb };
+    }
+    return {
+      mask: m,
+      rx0: crop ? crop.x * mw : 0, ry0: crop ? crop.y * mh : 0,
+      rw: crop ? crop.w * mw : mw, rh: crop ? crop.h * mh : mh,
+    };
+  }
+
+  async _applyRobustnessOpacity(bitmap, crop, idx, params = null, fetchedMask = null) {
     if (this.state.algorithm === 'lkr') return bitmap.rgba;
     const backdrop = this.state.transparencyBackdrop;
     if (backdrop === 'ignore') return bitmap.rgba; // no transparency at all
-    let m = null;
+    let m = fetchedMask;
     try {
       // Zoomed SR: windowed mask (only the visible window's weights are
       // computed) instead of the full-frame mask.
-      if (crop && this.state.algorithm === 'sr') {
+      if (!m && crop && this.state.algorithm === 'sr') {
         const W = this.session.width, H = this.session.height;
         m = await this.session.maskForWindow(idx, {
           x0: Math.round(crop.x * W), y0: Math.round(crop.y * H),
@@ -7294,9 +7319,34 @@ export class InspectorUI {
     this.el.spinner.hidden = false;
     try {
       const s = this.state;
+      // Opacity mask fetched BEFORE the render so photo views can fold it
+      // into their GPU warp/downsample dispatch (backdrop 'reference' keeps
+      // the JS path: its composite mutates a copy, and cached bitmaps must
+      // never be modulated in place). Alignment/Difference renders don't
+      // consume it (their session paths don't take opacityMask) — the JS
+      // pass below applies the same fetched mask.
+      let fetchedMask = null;
+      const opacityMode = OPACITY_MODES.includes(req.params.mode)
+        && this.state.algorithm !== 'lkr' && this.state.transparencyBackdrop !== 'ignore';
+      if (opacityMode) {
+        try {
+          if (req.params.crop && this.state.algorithm === 'sr') {
+            const W = this.session.width, H = this.session.height;
+            const c = req.params.crop;
+            fetchedMask = await this.session.maskForWindow(req.idx, {
+              x0: Math.round(c.x * W), y0: Math.round(c.y * H),
+              x1: Math.round((c.x + c.w) * W), y1: Math.round((c.y + c.h) * H),
+            }, { algorithm: 'sr', noiseReduction: this.state.noiseReduction }).catch(() => null);
+          }
+          fetchedMask ??= await this.session.maskFor(req.idx, { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction });
+        } catch { fetchedMask = null; }
+        if (fetchedMask && this.state.transparencyBackdrop !== 'reference') {
+          req.params = { ...req.params, opacityMask: this._opacityMaskRect(fetchedMask, req.params.crop || null) };
+        }
+      }
       // subject-relative offsets (alignment/Original medoid, Difference subject fit)
       // are computed inside the session from req.params.subject at render time
-      const { bitmap, info, crop } = await this.session.renderFrame(req.idx, req.params);
+      const { bitmap, info, crop, opacityApplied } = await this.session.renderFrame(req.idx, req.params);
       const prevBmp = this.currentBitmap;
       // on a mode switch, capture where the viewport center sits in the current image
       // (normalized 0..1 of the WHOLE image extent) so the same content point can be
@@ -7325,8 +7375,8 @@ export class InspectorUI {
       // (copy, so cached bitmaps keep their alpha). Computed BEFORE resizing
       // the canvas (which clears it), so the previous frame stays up during
       // the async mask fetch.
-      const rgba = OPACITY_MODES.includes(req.params.mode)
-        ? await this._applyRobustnessOpacity(bitmap, crop, req.idx, req.params)
+      const rgba = opacityMode
+        ? (opacityApplied ? bitmap.rgba : await this._applyRobustnessOpacity(bitmap, crop, req.idx, req.params, fetchedMask))
         : bitmap.rgba;
       // Scrub dwell, pipelined: this frame's render already completed ahead;
       // hold the draw (and the canvas resize that clears the previous frame)

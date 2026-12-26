@@ -1284,6 +1284,33 @@ try {
     !!retryChooser && hashReloaded.hash === burstHash && hashReloaded.warps === 1 && hashReloaded.algo === 'sr1',
     JSON.stringify(hashReloaded));
 
+  // State-reopened burst (never merged this session — no Merged tab/DNG):
+  // the loaded state's settings seed the action button baseline, so changing
+  // SR alignment settings flips Merge -> Re-process burst (and back).
+  const stateBaselineBtn = await page.evaluate(() => {
+    const btn = () => document.getElementById('actionBtn').textContent;
+    const setToggle = (id, checked) => {
+      const el = document.getElementById(id);
+      el.checked = checked;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    const out = { before: btn() };
+    for (const id of ['srSmoothFlow', 'pyramidNcc']) {
+      setToggle(id, true);
+      out[id] = btn();
+      setToggle(id, false);
+      out[`${id}Restored`] = btn();
+    }
+    return out;
+  });
+  check('state-reopened burst: SR settings flip Merge <-> Re-process burst',
+    stateBaselineBtn.before.startsWith('Merge ')
+    && stateBaselineBtn.srSmoothFlow === 'Re-process burst'
+    && stateBaselineBtn.srSmoothFlowRestored === stateBaselineBtn.before
+    && stateBaselineBtn.pyramidNcc === 'Re-process burst'
+    && stateBaselineBtn.pyramidNccRestored === stateBaselineBtn.before,
+    JSON.stringify(stateBaselineBtn));
+
   // Dropped folder: the Recently-opened entry must carry the real folder
   // name (the entry walk now tracks names + synthesizes relative paths),
   // not the generic 'Folder' fallback.

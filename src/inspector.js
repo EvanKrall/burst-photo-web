@@ -3546,8 +3546,14 @@ export class InspectorUI {
     });
     const ref = frames.find((f) => f.isRef);
     const settings = {};
+    // Every merge-affecting control (applyStateMergeSettings restores them by
+    // id, and runInspection seeds the action button's baseline from them):
+    // the SR kernel/DCT/depth toggles and compression included — a state
+    // saved without them could not recalculate the same merge later.
     for (const id of ['mergeAlgorithm', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom',
-                      'noiseReduction', 'tileSize', 'searchDistance', 'refMode']) {
+                      'noiseReduction', 'tileSize', 'searchDistance', 'refMode', 'srKernelSize', 'lkrPrior',
+                      'depthEdgePrior', 'srSmoothFlow', 'srSlopeRobustness', 'srSlopeK', 'srHighPassAlign',
+                      'srExposureComp', 'srLkDamping', 'pyramidNcc', 'dngCompression', 'jxlQuality']) {
       const el = document.getElementById(id);
       if (el) settings[id] = el.type === 'checkbox' ? el.checked : el.value;
     }

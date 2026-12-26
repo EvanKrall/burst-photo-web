@@ -2030,8 +2030,9 @@ async function redesignateReference(idx, reason = 'reference change') {
 let inspectionReuse = null;
 
 // Merge settings of the most recent successful merge (frame selection + algorithm +
-// zoom + noise reduction) — the Merged-view region update must reproduce THAT merge,
-// not whatever the selects show when a refinement lands.
+// zoom + noise reduction + tile/search/kernel/DCT/depth/SR-regularization options) —
+// the Merged-view region update must reproduce THAT merge, not whatever the selects
+// show when a refinement lands, and mergedSettingsMismatch compares them vs now.
 let lastMergeContext = null;
 // Sensor-px rect awaiting a background region update of the Merged view (union of the
 // refinements that happened since the last update/merge).
@@ -2416,6 +2417,24 @@ async function runInspection(refIdxOverride = null, carried = null, autoMerge = 
         console.warn('applying saved state failed', err);
         log(`Load state: could not fully restore the saved state (${err.message}).`);
       }
+      // Seed the action button's baseline from the just-loaded settings: this
+      // session has no merged result/DNG to download, but the burst was
+      // processed under the state's settings, so changing any of them (SR
+      // regularization toggles included) must flip Merge -> Re-process burst
+      // instead of looking like a first merge. A real merge (auto-merge below
+      // or the button itself) overwrites this context. capturedSettingsSnapshot's
+      // plan is a JSON string; the mismatch check wants the plan object.
+      {
+        const planNow = planForCurrentSelectionOrNull();
+        lastMergeContext = {
+          ...currentSettingsSnapshot(),
+          plan: planNow,
+          linear: planNow?.output === 'linearRGB',
+          frameIndices: inspector.includedFrames().map((f) => f.idx),
+          cropRoi: null,
+        };
+        updateActionButton();
+      }
     }
     // apply the AF area (if any) as the subject area — by now it has usually finished
     // downloading/running alongside the alignment. On a "Make reference" re-inspection
@@ -2589,7 +2608,8 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // Wronski gather kernel width (UI select; only consumed by sr-gather).
     kernelScale: overrides?.kernelScale ?? Number(document.getElementById('srKernelSize')?.value),
     dctPrior: document.getElementById('lkrPrior').checked,
-    ...srOptionsFromUI(),
+    depthEdgePrior: overrides?.depthEdgePrior ?? document.getElementById('depthEdgePrior')?.checked ?? false,
+    ...srOptionsFromUI(overrides),
     // block-windowed merge (region updates only): same-size buffers, compute
     // dispatched only inside the rect; pixels there are bit-identical to a
     // full merge. Null (user merges) = full frame, exactly as before.
@@ -2622,7 +2642,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   let edgeMap = null;
   if (plan.align === 'pyramid+edgePrior' && !prealigned) {
     edgeMap = frames[0].data ? await computeEdgeMap(frames[0], {
-      useDepth: document.getElementById('depthEdgePrior')?.checked ?? false,
+      useDepth: options.depthEdgePrior,
       onProgress: quiet ? null : (p) => {
         if (p?.stage === 'edge-grid' && p.total > 1) setProgress(stageProgress('alignMerge', 0.02 + 0.08 * clamp01(p.points / p.total)), `semantic edge map… ${p.points}/${p.total}`);
         else if (p?.status === 'progress' && p.progress != null) setProgress(stageProgress('alignMerge', 0.02 + 0.03 * clamp01(p.progress / 100)), `downloading segmentation/depth model… ${Math.round(p.progress)}%`);
@@ -2813,7 +2833,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // pipelines actually received (and the slot order of per-frame diagnostics like
     // lkrDiagnostics/srDiagnostics). The inspector's slot mapping and the LKR/sr
     // views translate capture idx → merge slot with indexOf on this list.
-    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, kernelScale: options.kernelScale, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
+    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, kernelScale: options.kernelScale, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, depthEdgePrior: options.depthEdgePrior, srSmoothFlow: options.srSmoothFlow, pyramidNcc: options.pyramidNcc, srSlopeRobustness: options.srSlopeRobustness, srSlopeK: options.srSlopeK, srHighPassAlign: options.srHighPassAlign, srExposureComp: options.srExposureComp, srLkDamping: options.srLkDamping, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
   };
 }
 
@@ -3171,7 +3191,11 @@ mergedWrap.addEventListener('pointercancel', endMergedPan);
 // ---- the single bottom-right action button ----
 // One button for the whole merge/download flow, its label driven by comparing
 // the current settings + frame selection (+ crop region) against the snapshot
-// of the last completed merge (lastMergeContext + the inspector's inclusion):
+// of the last completed merge (lastMergeContext + the inspector's inclusion).
+// A burst reopened from a saved state has no merge/result this session, so
+// runInspection seeds lastMergeContext from the loaded state's settings as
+// the baseline instead — settings changes then still read "Re-process burst"
+// (there is just no DNG to download until it is clicked):
 //   - matches: "Download DNG" (saves the last merge's DNG)
 //   - settings differ: "Re-process burst"
 //   - not merged yet, or the selected frames/crop differ: "Merge M of N images"
@@ -3215,6 +3239,7 @@ function currentSettingsSnapshot() {
     tileSize: Number(document.getElementById('tileSize').value),
     searchDistance: Number(document.getElementById('searchDistance').value),
     dctPrior: document.getElementById('lkrPrior').checked,
+    depthEdgePrior: document.getElementById('depthEdgePrior')?.checked ?? false,
     ...srOptionsFromUI(),
     compression: linearCompression(),
     jxlQuality: linearCompression() === 'jxl' ? jxlQualitySetting() : null,
@@ -3233,7 +3258,29 @@ function mergedSettingsMismatch() {
   if (ctx.tileSize !== undefined && ctx.tileSize !== cur.tileSize) return true;
   if (ctx.kernelScale !== undefined && ctx.kernelScale !== cur.kernelScale) return true;
   if (ctx.searchDistance !== undefined && ctx.searchDistance !== cur.searchDistance) return true;
-  if (ctx.algorithm === 'lkr' && ctx.dctPrior !== undefined && ctx.dctPrior !== cur.dctPrior) return true;
+  if ((ctx.algorithm === 'lkr' || ctx.plan?.merge === 'lkr-hqs') && ctx.dctPrior !== undefined && ctx.dctPrior !== cur.dctPrior) return true;
+  // SR alignment/robustness regularization (srOptionsFromUI snapshot): only
+  // the plans whose alignment/trust stages consume them can stale the merge —
+  // the LK-refinement toggles feed sr-gather / weighted-average merges and the
+  // refined-grid aligners, the slope pair feeds the SR trust, and NCC scoring
+  // feeds affine-seeded / refined pyramid searches. Toggling any of them under
+  // such a plan must flip Download -> Re-process burst (the handlers already
+  // call updateActionButton; without this comparison the button never flips).
+  {
+    const mergeOp = ctx.plan?.merge;
+    const refinedAligner = ['pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal', 'pyramid+globalAffine'].includes(ctx.plan?.align);
+    const lkTogglesUsed = !ctx.plan || mergeOp === 'sr-gather' || mergeOp === 'weighted-average' || refinedAligner;
+    const slopeTrustUsed = !ctx.plan || mergeOp === 'sr-gather' || mergeOp === 'weighted-average';
+    const nccUsed = !ctx.plan || !!ctx.plan.affineFirst || mergeOp === 'weighted-average' || refinedAligner;
+    if (lkTogglesUsed && ['srSmoothFlow', 'srHighPassAlign', 'srExposureComp', 'srLkDamping'].some((k) => ctx[k] !== undefined && ctx[k] !== cur[k])) return true;
+    if (slopeTrustUsed && ctx.srSlopeRobustness !== undefined && ctx.srSlopeRobustness !== cur.srSlopeRobustness) return true;
+    // the slope k only matters while slope robustness is on (either side)
+    if (slopeTrustUsed && (ctx.srSlopeRobustness || cur.srSlopeRobustness) && ctx.srSlopeK !== undefined && ctx.srSlopeK !== cur.srSlopeK) return true;
+    if (nccUsed && ctx.pyramidNcc !== undefined && ctx.pyramidNcc !== cur.pyramidNcc) return true;
+  }
+  // Depth-vs-SlimSAM edge source: only the edge-prior aligner consumes it
+  // (its handler also re-inspects live, which drops the merged result).
+  if (ctx.plan?.align === 'pyramid+edgePrior' && ctx.depthEdgePrior !== undefined && ctx.depthEdgePrior !== cur.depthEdgePrior) return true;
   if (ctx.linear && ctx.compression !== undefined
     && (ctx.compression !== cur.compression
       || (ctx.compression === 'jxl' && (ctx.jxlQuality ?? 1) !== (cur.jxlQuality ?? 1)))) return true; // linear-DNG compression or JPEG XL quality toggled since the merge (absent jxlQuality = the pre-preset ×1 default; Bayer output is always uncompressed)
@@ -3259,11 +3306,16 @@ function updateActionButton() {
   const included = inspector ? inspector.includedFrames().length : loadedFrames.length;
   const total = loadedFrames.length;
   const hasMerged = !!inspector?.mergedResult && !!lastMergeContext;
+  // Also true for the seeded baseline of a state-reopened burst (no merged
+  // result/DNG this session): a settings mismatch there reads "Re-process
+  // burst" even though there is nothing to download yet. mergedSettingsMismatch
+  // is false without a context, so this stays false for never-merged bursts.
+  const settingsMismatch = mergedSettingsMismatch();
   let label, action;
-  if (hasMerged && !mergedSettingsMismatch() && !mergedSelectionMismatch()) {
+  if (hasMerged && !settingsMismatch && !mergedSelectionMismatch()) {
     label = 'Download DNG';
     action = 'download';
-  } else if (hasMerged && mergedSettingsMismatch()) {
+  } else if (settingsMismatch) {
     label = 'Re-process burst';
     action = 'merge';
   } else {
@@ -3277,7 +3329,7 @@ function updateActionButton() {
     || (action === 'download' && !lastDngBlob);
   actionBtn.title = action === 'download'
     ? 'Download the merged DNG (settings and selected images match the last merge)'
-    : hasMerged && mergedSettingsMismatch()
+    : settingsMismatch
       ? 'Settings have changed since the last merge — re-run it with the current settings'
       : included < 2
         ? 'Select at least 2 images to merge'
@@ -3427,17 +3479,21 @@ function loadSettings() {
   }
 }
 
-// SR alignment regularization toggles (settings checkboxes -> merge options)
-function srOptionsFromUI() {
+// SR alignment regularization toggles (settings checkboxes -> merge options).
+// `overrides` (a previous merge's context, for region-update re-merges) wins
+// per key: those re-merges must reproduce the last merge's settings, not
+// whatever the toggles show now.
+function srOptionsFromUI(overrides = null) {
   const on = (id) => document.getElementById(id)?.checked ?? false;
+  const pick = (key, id) => overrides?.[key] !== undefined ? overrides[key] : on(id);
   return {
-    srSmoothFlow: on('srSmoothFlow'),
-    pyramidNcc: on('pyramidNcc'),
-    srSlopeRobustness: on('srSlopeRobustness'),
-    srSlopeK: Number(document.getElementById('srSlopeK')?.value ?? 0.1),
-    srHighPassAlign: on('srHighPassAlign'),
-    srExposureComp: on('srExposureComp'),
-    srLkDamping: on('srLkDamping'),
+    srSmoothFlow: pick('srSmoothFlow', 'srSmoothFlow'),
+    pyramidNcc: pick('pyramidNcc', 'pyramidNcc'),
+    srSlopeRobustness: pick('srSlopeRobustness', 'srSlopeRobustness'),
+    srSlopeK: overrides?.srSlopeK !== undefined ? overrides.srSlopeK : Number(document.getElementById('srSlopeK')?.value ?? 0.1),
+    srHighPassAlign: pick('srHighPassAlign', 'srHighPassAlign'),
+    srExposureComp: pick('srExposureComp', 'srExposureComp'),
+    srLkDamping: pick('srLkDamping', 'srLkDamping'),
   };
 }
 
@@ -3553,6 +3609,7 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
 // (same reference) so the view reflects the newly selected source.
 document.getElementById('depthEdgePrior')?.addEventListener('change', () => {
   saveSettings();
+  updateActionButton(); // an edge-prior merge stales when the edge source changes
   if (inspector && loadedFrames.length >= 2
     && effectiveAligner() === 'pyramid+edgePrior') {
     void redesignateReference(inspector.session.refIdx, 'depth-edge prior toggled');
@@ -3602,7 +3659,10 @@ const syncSlopeKLabel = () => {
   const lab = document.getElementById('srSlopeKVal');
   if (el && lab) lab.textContent = Number(el.value).toFixed(2);
 };
-document.getElementById('srSlopeK')?.addEventListener('input', syncSlopeKLabel);
+document.getElementById('srSlopeK')?.addEventListener('input', () => {
+  syncSlopeKLabel();
+  updateActionButton(); // flip to Re-process live while dragging (change commits the inspector context)
+});
 syncSlopeKLabel();
 
 // SR regularization toggles: persist, stale-mark the merge, and refresh the

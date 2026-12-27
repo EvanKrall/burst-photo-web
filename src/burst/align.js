@@ -92,7 +92,7 @@ function upsampleNearest(gpu, align, outW, outH) {
 // The returned tile geometry describes the level-0 grid: tiles of `tileSize` level-0 px with
 // 50% overlap, grid pitch = tileSize/2, tile (ix, iy) centered at level-0 (ix+1, iy+1)*tileSize/2
 // (see the warp kernel).
-export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null, seed = null, ncc = false }) {
+export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null, seed = null, ncc = false, captureStages = false }) {
   // prebuiltComp: a caller-owned comparison pyramid (the reference trial aligns
   // one comparison frame against many candidates, so its pyramid is built once
   // and shared) — no rebuild here and no internal destruction of its levels.
@@ -138,6 +138,14 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     ? Math.max(0, Math.floor(slimSamEmb.levels ?? 3))
     : 0;
   const isEmbLevel = (i) => embLevels > 0 && i > 0 && (nLevels - 1 - i) < embLevels;
+
+  // Optional per-level stage capture (inspector Alignment stage slider):
+  // when on, the corrected-upsample and candidate-pick grid buffers of each
+  // level are RETAINED (not destroyed) and returned in alignment.stages for
+  // the caller to read back after the search (readbackAlignmentStages).
+  // The plain coarsest level's corrected grid is just upsampled zeros — not
+  // recorded. No extra GPU work either way; off (default) is bit-identical.
+  const stages = captureStages ? [] : null;
 
   let tileDiff = null;
   for (let i = startLevel; i >= 0; i--) {
@@ -214,6 +222,12 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
          { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
            [compLayer.w, compLayer.h, nTilesX, nTilesY, tile, downscale, useSsd, ncc ? 1 : 0]) }], groups(nTilesX, nTilesY));
     }
+    // unitCum = cumulative downscale of the pixels these texels are
+    // expressed in. Corrected texels are the PARENT level's vectors copied
+    // verbatim by the upsampler (rescaled only later, inside
+    // compute_tile_differences) — except at a seed level, where the parent
+    // IS this level (downscale factor 1 there).
+    if (captureStages && (seed || i !== startLevel)) stages.push({ kind: 'corrected', level: i, buf: prevUp.buf, w: nTilesX, h: nTilesY, unitCum: (seed && i === startLevel) ? cumDownscales[i] : cumDownscales[i + 1] });
     prevUpRaw.buf.destroy();
 
     tileDiff = new Plane(gpu.zeros('tile-diff', nTilesX * nTilesY * nPos2d * 4), nTilesX * nPos2d, nTilesY);
@@ -257,9 +271,13 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     hwBuf?.destroy(); vwBuf?.destroy();
     embRefBuf?.destroy(); embCompBuf?.destroy();
 
-    if (prevAlign !== curAlign) prevAlign.buf.destroy();
+    // with capture on, a captured pick buffer stays alive for readback
+    // (it is this level's stage entry, destroyed by the caller afterwards)
+    const prevCaptured = captureStages && stages.some((s) => s.buf === prevAlign.buf);
+    if (prevAlign !== curAlign && !prevCaptured) prevAlign.buf.destroy();
+    if (captureStages) stages.push({ kind: 'pick', level: i, buf: curAlign.buf, w: nTilesX, h: nTilesY, unitCum: cumDownscales[i] });
     prevAlign = curAlign;
-    prevUp.buf.destroy();
+    if (!captureStages || !stages.some((s) => s.buf === prevUp.buf)) prevUp.buf.destroy();
     tileDiff.buf.destroy();
   }
 
@@ -290,8 +308,30 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
       h: nTilesY,
       tileSize: tileSizeArray[0],
       downscale: downscaleFactorArray[0],
+      // captureStages only: [{kind:'corrected'|'pick', level, buf, w, h}] in
+      // coarse→fine order; the last pick's buf IS alignment.buf (destroy it
+      // once, via the stages). Caller owns all stage buffers.
+      ...(captureStages ? { stages } : {}),
     },
   };
+}
+
+/**
+ * Read back (and destroy) the stage buffers captured by alignTextureEx
+ * (captureStages) — sequential readbacks after the search, so only the
+ * first drains the queue. Returns {texels (the final level-0 pick,
+ * Int32Array), stages: [{kind, level, w, h, texels:Int32Array}]} with
+ * texels in each stage's own level pixels. Consumes alignment.buf (the
+ * final pick stage) — do not destroy it separately afterwards.
+ */
+export async function readbackAlignmentStages(gpu, alignment) {
+  const stages = [];
+  for (const s of alignment.stages ?? []) {
+    const texels = new Int32Array(await gpu.readBack(s.buf, s.w * s.h * 8));
+    stages.push({ kind: s.kind, level: s.level, w: s.w, h: s.h, texels, unitCum: s.unitCum });
+  }
+  for (const s of alignment.stages ?? []) s.buf.destroy();
+  return { texels: stages[stages.length - 1]?.texels ?? null, stages };
 }
 
 /**
@@ -554,7 +594,7 @@ export function texelsToFloatFlow(gpu, texels, w, h, lkRatio, label = 'sr-grid')
 // and lkRef. Returns the refined flow plane.
 //
 export function refineFlowLK(gpu, lkRef, compL0, flow, {
-  lkTile, lkRatio, iterations = 3, label = 'sr-lk',
+  lkTile, lkRatio, iterations = 3, label = 'sr-lk', stagesOut = null,
 } = {}) {
   const { refL0, refGrad, hess } = lkRef;
   const compPlane = compL0;
@@ -566,7 +606,11 @@ export function refineFlowLK(gpu, lkRef, compL0, flow, {
        { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
          [refL0.w, refL0.h, flow.w, flow.h, lkTile, lkRatio]) }],
       groups(flow.w, flow.h));
-    flow.buf.destroy(); // safe after submit — keep only the latest ping alive
+    // stagesOut (inspector Alignment stage slider): retain each iteration's
+    // output buffer for the caller to read back — the last entry's buf IS
+    // the returned flow (destroy it once, through the stages).
+    if (stagesOut) stagesOut.push({ buf: next.buf, w: next.w, h: next.h });
+    if (!stagesOut?.some((s) => s.buf === flow.buf)) flow.buf.destroy(); // safe after submit — keep only the latest ping alive
     flow = next;
   }
   return flow;
@@ -610,7 +654,7 @@ export async function blendFlowPlaneTowardSeed(gpu, flow, seedTexels, alphaGrid,
 // Float32Array texels (level-0 units). If `preparedPadded` is supplied the
 // caller keeps owning it; otherwise the frame is prepared (and the padded
 // plane destroyed) here. (Extracted from alignMergeLkr's refineGrid closure.)
-export async function refineGridSubpixel(gpu, tex, { frame, refL0, downscale, tileSize0, nTilesX, nTilesY, padX, padY, huber, preparedPadded = null }) {
+export async function refineGridSubpixel(gpu, tex, { frame, refL0, downscale, tileSize0, nTilesX, nTilesY, padX, padY, huber, preparedPadded = null, stagesOut = null }) {
   const w = nTilesX, h = nTilesY;
   const median3 = (v) => v.sort((a, b) => a - b)[4];
   // The lk_grid_refine seed is vec2<i32>: float seeds (mesh-warped grids)
@@ -642,13 +686,28 @@ export async function refineGridSubpixel(gpu, tex, { frame, refL0, downscale, ti
   if (ownCp) cp.buf.destroy();
   const gridBuf = gpu.storageFromData('lkr-grid-int', med);
   const out = new Plane(gpu.zeros('lkr-grid-sp', nTilesX * nTilesY * 8), nTilesX, nTilesY, 'vec2f');
+  // per-iteration stage capture (inspector Alignment stage slider): the
+  // kernel records each GN iteration's flow when stage_iters > 0
+  const GN_ITERS = 3;
+  const stageBuf = gpu.zeros('lkr-grid-stages', stagesOut ? GN_ITERS * nTilesX * nTilesY * 8 : 16);
   gpu.dispatch('lk_grid_refine',
     [{ buffer: refL0.buf }, { buffer: compL0.buf }, { buffer: gridBuf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
-       [refL0.w, refL0.h, nTilesX, nTilesY, tileSize0, 3, huber]) }],
+     { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'i32'],
+       [refL0.w, refL0.h, nTilesX, nTilesY, tileSize0, GN_ITERS, huber, stagesOut ? GN_ITERS : 0]) },
+     { buffer: stageBuf }],
     [nTilesX, nTilesY, 1]);
   const f = new Float32Array(await gpu.readBack(out.buf, nTilesX * nTilesY * 8));
   out.buf.destroy();
+  if (stagesOut) {
+    const all = new Float32Array(await gpu.readBack(stageBuf, GN_ITERS * nTilesX * nTilesY * 8));
+    for (let it = 0; it < GN_ITERS; it++) {
+      stagesOut.push({
+        texels: all.slice(it * nTilesX * nTilesY * 2, (it + 1) * nTilesX * nTilesY * 2),
+        w: nTilesX, h: nTilesY,
+      });
+    }
+  }
+  stageBuf.destroy();
   compL0.buf.destroy();
   gridBuf.destroy();
   return f;
@@ -695,21 +754,31 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
     // input is NOT an affine seed (that would defeat the aligner) — it
     // only feeds the mesh blend.
-    const sampled = align === 'pyramid+affineLocal'
-      ? await sampleAffineLocalGrids(gpu, frames, { tileSize, searchDistance, prealigned, onProgress })
-      : align === 'pyramid+globalAffine'
-        ? await sampleGlobalAffineGrids(gpu, frames, { tileSize, searchDistance, prealigned, onProgress })
-        : (await computeAffineSeededPyramidGrids(gpu, frames, {
-            tileSize, searchDistance, onProgress, gpuAffine: align === 'pyramid+affineSeedGPU',
-            edgePrior, slimSamEmb, ncc: pyramidNcc,
-          }))
-          .map((g) => (g ? Float32Array.from(g.texels) : null));
+    // captureStages (inspector Alignment stage slider): each returned grid
+    // gains `stages` — the sampled affine/local fit (pre-blend), or for the
+    // affineSeed aligners the seeded compute's full stage chain (affine
+    // seed + pyramid levels). Pyramid stages proper come from the
+    // inspection session's captured stages (see there).
+    let sampled;
+    let seededStages = null;
+    if (align === 'pyramid+affineLocal') {
+      sampled = await sampleAffineLocalGrids(gpu, frames, { tileSize, searchDistance, prealigned, onProgress });
+    } else if (align === 'pyramid+globalAffine') {
+      sampled = await sampleGlobalAffineGrids(gpu, frames, { tileSize, searchDistance, prealigned, onProgress });
+    } else {
+      const sg = await computeAffineSeededPyramidGrids(gpu, frames, {
+        tileSize, searchDistance, onProgress, gpuAffine: align === 'pyramid+affineSeedGPU',
+        edgePrior, slimSamEmb, ncc: pyramidNcc, captureStages,
+      });
+      if (captureStages) seededStages = sg.map((g) => g?.stages ?? null);
+      sampled = sg.map((g) => (g ? Float32Array.from(g.texels) : null));
+    }
     const mosaic0 = frames[0].mosaic ?? 2;
     const st = deriveAlignmentSetup(frames[0].width, frames[0].height, tileSize, searchDistance, mosaic0);
     const gg = alignmentGridGeometry(
@@ -723,7 +792,10 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       const blend = (prealigned?.[f]?.texels && meshAlphaGrid?.length === tex.length / 2)
         ? blendFlowArrayTowardSeed(Float32Array.from(tex), prealigned[f].texels, meshAlphaGrid, 1)
         : tex;
-      return { texels: floatGrids ? Float32Array.from(blend) : Int32Array.from(blend, (v) => Math.round(v)), w: gg.nTilesX, h: gg.nTilesY };
+      const refineStages = captureStages
+        ? (seededStages ? seededStages[f] : [{ kind: align, w: gg.nTilesX, h: gg.nTilesY, texels: Float32Array.from(tex) }])
+        : null;
+      return { texels: floatGrids ? Float32Array.from(blend) : Int32Array.from(blend, (v) => Math.round(v)), w: gg.nTilesX, h: gg.nTilesY, ...(refineStages ? { stages: refineStages } : {}) };
     });
   }
   if (align !== 'pyramid+srLK' && align !== 'pyramid+gnRefine') {
@@ -776,16 +848,32 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       alignment.buf.destroy();
     }
     let rounded;
+    let refineStages = null;
     if (align === 'pyramid+srLK') {
       const flow0 = texelsToFloatFlow(gpu, texInt, nTilesX, nTilesY, lkRatio, `round-grid-${f}`);
       compPadded ??= await prepareFrame(gpu, comp, padX, padY);
       const compL0 = avgPool(gpu, compPadded, guideBlock, meanBlack(comp));
+      const lkStages = captureStages ? [] : null;
       const flow = refineFlowLK(gpu, lkRef, compL0, flow0,
-        { lkTile, lkRatio, label: `round-lk-${f}` });
+        { lkTile, lkRatio, label: `round-lk-${f}`, ...(lkStages ? { stagesOut: lkStages } : {}) });
       compL0.buf.destroy();
       compPadded.buf.destroy();
-      const tex = new Float32Array(await gpu.readBack(flow.buf, nTilesX * nTilesY * 8));
-      flow.buf.destroy();
+      // captureStages: read back the retained iteration buffers (the last
+      // one IS flow.buf — destroyed once through the stages, not again)
+      let tex;
+      if (lkStages) {
+        const rawStages = [];
+        for (const s of lkStages) rawStages.push(new Float32Array(await gpu.readBack(s.buf, s.w * s.h * 8)));
+        for (const s of lkStages) s.buf.destroy();
+        tex = rawStages[rawStages.length - 1];
+        refineStages = rawStages.map((raw, it) => ({
+          kind: 'srLK', iter: it + 1, w: nTilesX, h: nTilesY,
+          texels: Float32Array.from(raw, (v) => v / lkRatio),
+        }));
+      } else {
+        tex = new Float32Array(await gpu.readBack(flow.buf, nTilesX * nTilesY * 8));
+        flow.buf.destroy();
+      }
       // Mesh override: inside the mask the seed (mesh) flow wins over the
       // LK refinement (texInt is the prealigned seed in LK px via lkRatio).
       if (meshAlphaGrid?.length === nTilesX * nTilesY) blendFlowArrayTowardSeed(tex, texInt, meshAlphaGrid, lkRatio);
@@ -795,16 +883,20 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         ? Float32Array.from(tex, (v) => v / lkRatio)
         : Int32Array.from(tex, (v) => Math.round(v / lkRatio));
     } else {
+      const gnStages = captureStages ? [] : null;
       const floatTex = await refineGridSubpixel(gpu, texInt, {
         frame: comp, refL0: refPyramid[0], downscale: downscale0,
         tileSize0: tileSizeArray[0], nTilesX, nTilesY, padX, padY, huber,
-        preparedPadded: compPadded,
+        preparedPadded: compPadded, ...(gnStages ? { stagesOut: gnStages } : {}),
       });
+      if (gnStages) {
+        refineStages = gnStages.map((s, it) => ({ kind: 'gnRefine', iter: it + 1, w: s.w, h: s.h, texels: s.texels }));
+      }
       compPadded?.buf.destroy();
       if (meshAlphaGrid?.length === nTilesX * nTilesY) blendFlowArrayTowardSeed(floatTex, texInt, meshAlphaGrid, 1);
       rounded = floatGrids ? Float32Array.from(floatTex) : Int32Array.from(floatTex, (v) => Math.round(v));
     }
-    grids[f] = { texels: rounded, w: nTilesX, h: nTilesY };
+    grids[f] = { texels: rounded, w: nTilesX, h: nTilesY, ...(refineStages ? { stages: refineStages } : {}) };
   }
 
   for (const p of refPyramid) p.buf.destroy();
@@ -1647,7 +1739,7 @@ export async function computeGlobalAffineTransformsGPU(gpu, frames, {
  */
 export async function computeAffineSeededPyramidGrids(gpu, frames, {
   tileSize, searchDistance, onProgress = null, gpuAffine = false,
-  edgePrior = null, slimSamEmb = null, ncc = false,
+  edgePrior = null, slimSamEmb = null, ncc = false, captureStages = false,
 } = {}) {
   const mosaic = frames[0].mosaic ?? 2;
   const W = frames[0].width, H = frames[0].height;
@@ -1719,7 +1811,7 @@ export async function computeAffineSeededPyramidGrids(gpu, frames, {
     }
     const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
       nLevels, downscaleFactorArray, tileSizeArray,
-      compBlackMean: meanBlack(frames[f]), skipWarp: true, seed, ncc,
+      compBlackMean: meanBlack(frames[f]), skipWarp: true, seed, ncc, captureStages,
       // Optional pyramid-stage extras (the 'pyramid+edgePrior' /
       // 'pyramid+slimsamEmb' aligners under a global-affine-first plan):
       // scoring at the searched levels (seedLevel down) is unchanged.
@@ -1729,10 +1821,26 @@ export async function computeAffineSeededPyramidGrids(gpu, frames, {
         embeddingFrame: { frameW: W, frameH: H, padX, padY },
       } : {}),
     });
-    const texels = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
-    alignment.buf.destroy();
+    let texels;
+    let stages = null;
+    if (captureStages) {
+      // stage 0 = the global-affine seed grid itself (host-side texels,
+      // retained verbatim — zero extra cost), then the pyramid levels
+      const rb = await readbackAlignmentStages(gpu, alignment);
+      texels = rb.texels;
+      stages = [
+        ...(seed ? [{ kind: 'affine', level: seedLevel, w: seed.w, h: seed.h, texels: seed.texels, unitCum: seedCum }] : []),
+        ...rb.stages,
+      ];
+    } else {
+      texels = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
+      alignment.buf.destroy();
+    }
     compPadded.buf.destroy();
-    grids[f] = { texels, w: nTilesX, h: nTilesY };
+    grids[f] = {
+      texels, w: nTilesX, h: nTilesY,
+      ...(stages ? { stages, affine: (t && !t.seedFallback) ? t.affine : undefined } : {}),
+    };
     onProgress?.({ stage: 'affine-seeded-align', frame: nComp + f, total: 2 * nComp });
   }
   for (const p of refPyramid) p.buf.destroy();

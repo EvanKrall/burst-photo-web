@@ -23,7 +23,7 @@ import {
   placeF32, convertToRGBA,
 } from './merge_frequency.js';
 import { ROBUSTNESS as SR_ROBUSTNESS, buildSrReferenceDiagnostics, srMergeDispatch, srGuideBlock, SR_AREA_MIN, SR_AREA_MAX, srHfPlane, srHfBoxPlane, srHfParamsOf } from './merge_superres.js';
-import { buildLKGradHess, intGridPlaneToFloatFlow, refineFlowLK, computeRoundedRefinedGrids, computeAffineSeededPyramidGrids } from './burst/align.js';
+import { buildLKGradHess, intGridPlaneToFloatFlow, refineFlowLK, computeRoundedRefinedGrids, computeAffineSeededPyramidGrids, readbackAlignmentStages } from './burst/align.js';
 import {
   buildSpatialRefState, computeSpatialWeight, buildFrequencyMaskState,
   computeFrequencyMismatch, frequencyMismatchWeight, buildSrMaskRefState, computeSrTrust, srRobustTFromNR,
@@ -527,7 +527,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
     const tSeed = performance.now();
     const orderedIdx = [refIdx, ...frames.map((_, i) => i).filter((i) => i !== refIdx)];
     const grids = await computeAffineSeededPyramidGrids(gpu, orderedIdx.map((i) => frames[i]), {
-      tileSize, searchDistance, gpuAffine: !!seededSession.gpu, onProgress, ncc: pyramidNcc,
+      tileSize, searchDistance, gpuAffine: !!seededSession.gpu, onProgress, ncc: pyramidNcc, captureStages: true,
       // Edge-prior / SlimSAM-embedding scoring at the searched levels when
       // those providers resolved (affine-first + those aligners).
       ...(edgePrior ? { edgePrior } : {}),
@@ -547,23 +547,15 @@ export async function performInspection(gpu, frames, options, onProgress) {
       const g = seededGrids.get(i);
       session.tileInfo.w = g.w;
       session.tileInfo.h = g.h;
-      session.addFrame({ idx: i, name: frames[i].name, isRef: false, texels: g.texels, stats: alignmentStats(g.texels) });
+      session.addFrame({ idx: i, name: frames[i].name, isRef: false, texels: g.texels, stats: alignmentStats(g.texels), stages: g.stages ?? null });
       perFrameMs.push(seededMs / Math.max(1, frames.length - 1));
       alignedCount += 1;
       continue;
     }
-    const pre = (edgePrior || slimFields) ? null : precomputedGrids.get(i); // trial grids are plain-pyramid; never reuse under a prior
-    if (pre) {
-      // trial probe of the winning candidate: the grid is bit-identical to what
-      // the search below would compute (same setup, same inputs) — reuse it.
-      session.tileInfo.w = pre.w;
-      session.tileInfo.h = pre.h;
-      session.addFrame({ idx: i, name: frames[i].name, isRef: false, texels: pre.texels, stats: alignmentStats(pre.texels) });
-      perFrameMs.push(pre.ms);
-      alignedCount += 1;
-      onProgress?.({ stage: 'align', frame: alignedCount, total: frames.length - 1, ms: pre.ms });
-      continue;
-    }
+    // NOTE: trial-probe grids are NOT reused here any more (they were
+    // bit-identical): the main pass captures the per-level alignment stages
+    // (inspector Alignment stage slider), which the trial searches don't
+    // record. Cost: one extra pyramid search per frame in trial-ref modes.
     onProgress?.({ stage: 'align', frame: i, total: frames.length });
     const t0 = performance.now();
     const compPadded = await prepareFrame(gpu, frames[i], padX, padY);
@@ -572,6 +564,7 @@ export async function performInspection(gpu, frames, options, onProgress) {
       compBlackMean: blackMean(frames[i]),
       skipWarp: true, ncc: pyramidNcc,   // warped views render on demand from the grid — the
                       // upfront full-frame warp here was destroyed unread
+      captureStages: true,
       edgePrior,
       ...(slimFields ? {
         slimSamEmb: { refField: slimFields[refIdx], compField: slimFields[i], levels: slimLevels },
@@ -580,11 +573,10 @@ export async function performInspection(gpu, frames, options, onProgress) {
     });
     session.tileInfo.w = alignment.w;
     session.tileInfo.h = alignment.h;
-    const texels = new Int32Array(await gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
-    alignment.buf.destroy();
+    const { texels, stages } = await readbackAlignmentStages(gpu, alignment);
     compPadded.buf.destroy();
     warped?.buf?.destroy();
-    session.addFrame({ idx: i, name: frames[i].name, isRef: false, texels, stats: alignmentStats(texels) });
+    session.addFrame({ idx: i, name: frames[i].name, isRef: false, texels, stats: alignmentStats(texels), stages });
     perFrameMs.push(performance.now() - t0); // readBack resolves only after the GPU finished
     alignedCount += 1;
     onProgress?.({ stage: 'align', frame: alignedCount, total: frames.length - 1, ms: perFrameMs[perFrameMs.length - 1] });
@@ -633,6 +625,7 @@ export class InspectionSession {
     this._sampledInflight = null; // in-flight stale-set recompute (serializes concurrent _refinedSampledTexelsMap calls)
     this.seededSessionAlign = null; // 'pyramid+affineSeed(+GPU)' when the session texels ARE the affine-seeded grids (set by performInspection); an affine-first display plan shows them verbatim (_seededSessionIsDisplay), a non-affine-first pyramid plan recomputes plain-pyramid grids lazily via _pyramidSessionTexelsMap
     this._pyramidCache = null; // Promise<Map<idx, Int32Array>> plain-pyramid session grids (lazy, only for seeded sessions switched to a pyramid-family aligner)
+    this._pyramidStagesCache = new Map(); // idx -> captured pyramid stages for those lazy grids (Alignment stage slider)
     this._pyramidGridBuffers = new Map(); // idx -> GPUBuffer of pyramid display texels (seeded sessions only)
     this._displayTexelsByIdx = null;
     this._displayGridBuffers = new Map(); // idx -> GPUBuffer (rounded grids)
@@ -1867,6 +1860,7 @@ export class InspectionSession {
       this.maskCache.clear();
       this._clearWindowMaskCaches();
       this._pyramidCache = null;
+      this._pyramidStagesCache.clear();
       this._srRefGen++;
       if (this._srRef) {
         for (const p of [this._srRef.refL0, this._srRef.refL0Raw, this._srRef.refGrad, this._srRef.hess,
@@ -1942,12 +1936,12 @@ export class InspectionSession {
           const { alignment } = alignTextureEx(this.gpu, refPyramid, compPadded, {
             nLevels, downscaleFactorArray, tileSizeArray,
             compBlackMean: blackLevelMean(this.framesIn[f.idx]), skipWarp: true,
-            ncc: !!this.srOptions?.pyramidNcc,
+            ncc: !!this.srOptions?.pyramidNcc, captureStages: true,
           });
-          const texels = new Int32Array(await this.gpu.readBack(alignment.buf, alignment.w * alignment.h * 8));
-          alignment.buf.destroy();
+          const { texels, stages } = await readbackAlignmentStages(this.gpu, alignment);
           compPadded.buf.destroy();
           map.set(f.idx, texels);
+          this._pyramidStagesCache.set(f.idx, stages);
         }
       } finally {
         for (const p of refPyramid) p.buf.destroy();
@@ -1955,7 +1949,10 @@ export class InspectionSession {
       return map;
     })();
     this._pyramidCache = promise;
-    promise.catch(() => { if (this._pyramidCache === promise) this._pyramidCache = null; });
+    promise.catch(() => {
+      if (this._pyramidCache === promise) this._pyramidCache = null;
+      this._pyramidStagesCache.clear();
+    });
     return promise;
   }
 
@@ -2034,11 +2031,12 @@ export class InspectionSession {
       const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
         align, tileSize: this.tileInfo.tileSize,
         searchDistance: this.searchDistance, prealigned: orderedPre, floatGrids: true, onProgress, ...(this.srOptions ?? {}),
+        captureStages: true, // Alignment stage slider: refinement-chain stages ride along in the cache entry
       });
       orderedIdx.forEach((idx, k) => {
         if (idx === this.refIdx) return;
         if (grids[k]) {
-          this._sampledCache.set(idx, { align, gen: gens.get(idx), texels: Float32Array.from(grids[k].texels) });
+          this._sampledCache.set(idx, { align, gen: gens.get(idx), texels: Float32Array.from(grids[k].texels), stages: grids[k].stages ?? null });
         } else {
           this._sampledCache.set(idx, { align, gen: gens.get(idx), failed: true });
         }
@@ -2191,6 +2189,106 @@ export class InspectionSession {
     return this._displayFloatTexelsByIdx?.get(idx) ?? f.texels;
   }
 
+  // ---------------------------------------------------------- alignment stages
+  // Per-phase alignment grids for the Alignment tab's stage slider, in
+  // execution order: [global affine] → per pyramid level (upsampled+
+  // corrected, then candidate pick) → refinement iterations (srLK / GN /
+  // sampled affine fit). Stages are the PRE-refinement, PRE-mesh originals
+  // captured during inspection / the refined display compute (native
+  // resolution, host arrays, ~1.3× one final grid per frame); the slider's
+  // last position is the current display alignment (mesh applied), which
+  // is NOT part of this list. Empty when nothing was captured (e.g. a
+  // hand-built session) — the slider then offers only the final position.
+
+  /** Ordered stage descriptors for a frame under the current display plan
+   *  (synchronous peek; refined stages appear once the refined compute has
+   *  populated the sampled cache). Each entry gains `label` and
+   *  `scaleToL0` (multiplier from the stage's native texel units to
+   *  level-0 px) on first sight. */
+  stageListFor(idx) {
+    const f = this.frame(idx);
+    if (!f || f.isRef) return [];
+    const align = this.displayPlan?.align ?? null;
+    const refineEntry = this._sampledCache.get(idx);
+    const refineStages = (refineEntry && !refineEntry.failed && refineEntry.align === align
+      && refineEntry.gen === (f.seedGen ?? 0)) ? (refineEntry.stages ?? null) : null;
+    let base = null;
+    if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') {
+      base = (this.seededSessionAlign && !this._seededSessionIsDisplay())
+        ? (this._pyramidStagesCache.get(idx) ?? null)
+        : (f.stages ?? null);
+    } else {
+      base = f.stages ?? null;
+    }
+    // A seeded-compute stage chain (starts with the affine seed) describes
+    // the whole alignment for its aligner — it replaces the session base.
+    const list = refineStages?.some((s) => s.kind === 'affine')
+      ? refineStages
+      : [...(base ?? []), ...(refineStages ?? [])];
+    for (const s of list) {
+      if (s.label === undefined) s.label = InspectionSession._stageLabel(s);
+      if (s.scaleToL0 === undefined) s.scaleToL0 = this._stageScaleToL0(s);
+    }
+    return list;
+  }
+
+  static _stageLabel(s) {
+    switch (s.kind) {
+      case 'affine': return 'global affine';
+      case 'corrected': return `pyramid level ${s.level} · upsampled+corrected`;
+      case 'pick': return `pyramid level ${s.level} · candidates`;
+      case 'srLK': return `LK iteration ${s.iter}`;
+      case 'gnRefine': return `GN iteration ${s.iter}`;
+      case 'pyramid+affineLocal': return 'affine/local fit';
+      case 'pyramid+globalAffine': return 'global affine fit';
+      default: return String(s.kind ?? 'stage');
+    }
+  }
+
+  /** Multiplier from a stage's native texel units to level-0 px. Captured
+   *  pyramid stages carry `unitCum` — the cumulative downscale of the
+   *  pixels their texels are expressed in. This matters for 'corrected'
+   *  stages: the upsampler copies parent-level vectors verbatim, so those
+   *  texels are in PARENT-level px (unitCum of level+1), not this level's —
+   *  scaling them as this level's px would halve their displayed magnitude
+   *  (visible as a brightness dip at every corrected stop). Refined stages
+   *  are already level-0 units. */
+  _stageScaleToL0(s) {
+    const ds = this.alignmentSetup?.downscaleFactorArray;
+    if (!ds) return 1;
+    if (s.unitCum != null) return s.unitCum / ds[0];
+    if (s.kind !== 'affine' && s.kind !== 'corrected' && s.kind !== 'pick') return 1;
+    if (s.level == null || s.level < 0 || s.level >= ds.length) return 1;
+    // untagged fallback: corrected stages are parent-level units
+    const li = s.kind === 'corrected' ? Math.min(s.level + 1, ds.length - 1) : s.level;
+    let cum = 1;
+    for (let i = 0; i <= li; i++) cum *= ds[i];
+    return cum / ds[0];
+  }
+
+  /** Level-0-sized Float32 texels for one stage (nearest-upsampled from
+   *  its native grid, scaled to level-0 px), cached on the stage object. */
+  stageDisplayTexels(idx, stageIdx) {
+    const s = this.stageListFor(idx)[stageIdx];
+    if (!s) return null;
+    if (s._l0) return s._l0;
+    const tw = this.tileInfo.w, th = this.tileInfo.h;
+    if (!tw || !th || !s.w || !s.h) return null;
+    const out = new Float32Array(tw * th * 2);
+    const scale = s.scaleToL0 ?? 1;
+    for (let y = 0; y < th; y++) {
+      const sy = Math.min(s.h - 1, Math.floor((y + 0.5) * s.h / th));
+      for (let x = 0; x < tw; x++) {
+        const sx = Math.min(s.w - 1, Math.floor((x + 0.5) * s.w / tw));
+        const so = (sy * s.w + sx) * 2, oo = (y * tw + x) * 2;
+        out[oo] = s.texels[so] * scale;
+        out[oo + 1] = s.texels[so + 1] * scale;
+      }
+    }
+    s._l0 = out;
+    return out;
+  }
+
   /** Synchronous peek for thumbnails: rounded texels once computed, else seed. */
   displayTexelsCached(idx) {
     const f = this.frame(idx);
@@ -2246,7 +2344,7 @@ export class InspectionSession {
    * port of InspectionSession.aligned_texture(for:). The caller owns the returned plane
    * (the reference frame returns the retained refCropped, which must NOT be destroyed).
    */
-  async alignedPlane(idx) {
+  async alignedPlane(idx, gridTexels = null) {
     const f = this.frame(idx);
     if (f.isRef) return this.refCropped;
     const compPadded = await prepareFrame(this.gpu, this.framesIn[idx], this.padX, this.padY);
@@ -2257,8 +2355,19 @@ export class InspectionSession {
       Math.floor((this.height + 2 * this.padY) / (this.tileInfo.downscale ?? 2)),
       this.alignmentSetup?.downscaleFactorArray ?? [this.tileInfo.downscale ?? 2, 2],
       [this.tileInfo.tileSize, this.tileInfo.tileSize]);
-    const out = warpPlane(this.gpu, compPadded,
-      new Plane(await this.displayGridBufferFor(idx), this.tileInfo.w, this.tileInfo.h), geometry);
+    // gridTexels (Alignment stage slider, Warped tab): warp by that phase's
+    // captured grid (rounded for the integer mosaic warp kernels) instead
+    // of the final display grid
+    let stageBuf = null;
+    let gridPlane;
+    if (gridTexels) {
+      stageBuf = this.gpu.storageFromData('align-stage-grid', roundTexels(gridTexels));
+      gridPlane = new Plane(stageBuf, this.tileInfo.w, this.tileInfo.h);
+    } else {
+      gridPlane = new Plane(await this.displayGridBufferFor(idx), this.tileInfo.w, this.tileInfo.h);
+    }
+    const out = warpPlane(this.gpu, compPadded, gridPlane, geometry);
+    stageBuf?.destroy();
     const aligned = crop(this.gpu, out, this.padX, this.padY);
     compPadded.buf.destroy();
     out.buf.destroy();
@@ -3059,13 +3168,13 @@ export class InspectionSession {
     while (this._rgbCache.size > 24) this._rgbCache.delete(this._rgbCache.keys().next().value);
   }
 
-  _photoKey(mode, idx, dx = 0, dy = 0) {
-    if (mode === 'warped') return `w:${idx}`;
+  _photoKey(mode, idx, dx = 0, dy = 0, stageIdx = null) {
+    if (mode === 'warped') return stageIdx != null ? `w:${idx}:s${stageIdx}` : `w:${idx}`;
     if (mode === 'reference') return `r:${this.refIdx}`;
     return `p:${idx}` + (dx || dy ? `:${dx},${dy}` : '');
   }
 
-  async photoSource(mode, idx, subject) {
+  async photoSource(mode, idx, subject, stageIdx = null) {
     if (mode === 'merged') {
       const m = this.mergedResult;
       if (!m) return null;
@@ -3079,9 +3188,9 @@ export class InspectionSession {
       // when mesh warps are active — see medoidReferenceTexels)
       [dx, dy] = this.subjectMedoidShift(idx, subject, await this.medoidReferenceTexels(idx));
     }
-    const key = this._photoKey(mode, idx, dx, dy);
+    const key = this._photoKey(mode, idx, dx, dy, stageIdx);
     const dev = await this.developSourceCached(key, async () => {
-      if (mode === 'warped') return this.warpedBayerU16(idx);
+      if (mode === 'warped') return this.warpedBayerU16(idx, stageIdx != null ? this.stageDisplayTexels(idx, stageIdx) : null);
       if (dx || dy) return this.shiftedBayerU16(idx, dx, dy);
       // Reference (and unshifted Original of the reference frame — same content)
       return this.framesIn[mode === 'reference' ? this.refIdx : idx];
@@ -3181,7 +3290,7 @@ export class InspectionSession {
    * copy (~100MB putImageData/drawImage) blocked the main thread for hundreds
    * of ms right at pinch start — a ~fit-size memcpy is ~10ms.
    */
-  cachedFitBitmap(mode, idx, subject) {
+  cachedFitBitmap(mode, idx, subject, stageIdx = null) {
     if (mode === 'merged') {
       const c = this._mergedCache;
       return c && c.for === this.mergedResult ? c.bitmap : null;
@@ -3192,7 +3301,7 @@ export class InspectionSession {
     if (mode === 'original' && subject && !f.isRef) {
       [dx, dy] = this.subjectMedoidShift(idx, subject, this.medoidReferenceTexelsCached(idx) ?? f.texels);
     }
-    const key = this._photoKey(mode, idx, dx, dy);
+    const key = this._photoKey(mode, idx, dx, dy, stageIdx);
     return this._rgbCache.get(key)?.bitmap ?? null;
   }
 
@@ -3295,9 +3404,9 @@ export class InspectionSession {
    * global affine) the developed window must cover where those samples
    * actually land, not just the reference-visible window.
    */
-  async _warpExpandedRect(idx, rect) {
+  async _warpExpandedRect(idx, rect, gridOverride = null) {
     try {
-      const grid = await this.displayFloatTexels(idx);
+      const grid = gridOverride ?? await this.displayFloatTexels(idx);
       if (!grid) return rect;
       const geom = this._meshGeom();
       const half = geom.tileSize / 2;
@@ -3356,10 +3465,13 @@ export class InspectionSession {
     }
   }
 
-  async _subpixelWarpedBitmap(idx, outW, outH, crop, opacityMask = null) {
+  async _subpixelWarpedBitmap(idx, outW, outH, crop, opacityMask = null, stageIdx = null) {
     const f = this.frame(idx);
     if (!f) return null;
-    const key = this._photoKey('warped', idx);
+    const key = this._photoKey('warped', idx, 0, 0, stageIdx);
+    // Alignment stage slider: warp by the captured phase grid when one is
+    // selected (null → the final display grid, as before)
+    const stageGrid = stageIdx != null ? this.stageDisplayTexels(idx, stageIdx) : null;
     const size = `${outW}x${outH}`;
     if (!crop) {
       if (this._rgbCacheSize !== size) {
@@ -3385,7 +3497,7 @@ export class InspectionSession {
       };
       // Warp sampling reads source at refPos + shift — develop the
       // displacement-expanded bbox, not just the visible window.
-      const expRect = await this._warpExpandedRect(idx, rect);
+      const expRect = await this._warpExpandedRect(idx, rect, stageGrid);
       const cdev = await this._cropDevelopSource(idx, expRect).catch(() => null);
       if (cdev?.rgba) {
         dev = cdev;
@@ -3427,7 +3539,7 @@ export class InspectionSession {
         y1 = Math.max(y0 + 1, Math.round((crop.y + crop.h) * dev.height));
       }
     }
-    const grid = await this.displayFloatTexels(idx);
+    const grid = stageGrid ?? await this.displayFloatTexels(idx);
     if (!grid || !dev?.rgba) return null;
     let bitmap = null;
     try {
@@ -3472,8 +3584,8 @@ export class InspectionSession {
    * _hfDisplayTransform). The raw paths are untouched and cached bitmaps
    * are never mutated (the transform works on a clone).
    */
-  async developedPhotoView(mode, idx, outW, outH, subject, crop = null, opacityMask = null, hfDisplay = 'normal') {
-    const rgb = await this._developedPhotoViewRaw(mode, idx, outW, outH, subject, crop, opacityMask);
+  async developedPhotoView(mode, idx, outW, outH, subject, crop = null, opacityMask = null, hfDisplay = 'normal', stageIdx = null) {
+    const rgb = await this._developedPhotoViewRaw(mode, idx, outW, outH, subject, crop, opacityMask, stageIdx);
     if (!rgb?.bitmap || !hfDisplay || hfDisplay === 'normal'
       || (mode !== 'warped' && mode !== 'reference') || !this.srOptions?.srHfMerge) return rgb;
     try {
@@ -3576,7 +3688,7 @@ export class InspectionSession {
     return { rgba: out, width: w, height: h };
   }
 
-  async _developedPhotoViewRaw(mode, idx, outW, outH, subject, crop = null, opacityMask = null) {
+  async _developedPhotoViewRaw(mode, idx, outW, outH, subject, crop = null, opacityMask = null, stageIdx = null) {
     try {
       if (mode === 'warped') {
         // Display warp: develop the frame once (the Original view's cached
@@ -3590,7 +3702,7 @@ export class InspectionSession {
         // warp (measured mean |Δ| 0.75/255 vs the faithful path, differences
         // at tears/edges only): the faithful warp-then-develop path below
         // remains as the fallback when the subpixel warp is unavailable.
-        const sub = await this._subpixelWarpedBitmap(idx, outW, outH, crop, opacityMask)
+        const sub = await this._subpixelWarpedBitmap(idx, outW, outH, crop, opacityMask, stageIdx)
           .catch((err) => { console.warn('subpixel warped view failed; using mosaic warp', err); return null; });
         if (sub) return sub;
       }
@@ -3637,7 +3749,7 @@ export class InspectionSession {
       }
       // develop source (cached, full resolution); the expensive part stays identical for
       // full-frame and crop renders
-      const { dev, dx, dy } = await this.photoSource(mode, idx, subject);
+      const { dev, dx, dy } = await this.photoSource(mode, idx, subject, stageIdx);
       const f = this.frame(idx);
       const key = this._photoKey(mode, idx, dx, dy);
       if (crop) {
@@ -3672,8 +3784,8 @@ export class InspectionSession {
    * (black is only subtracted at the final convert_to_u16), so the plane holds original
    * sensor values — a clamp to [0, whiteLevel] reconstructs a developable frame.
    */
-  async warpedBayerU16(idx) {
-    const plane = await this.alignedPlane(idx);
+  async warpedBayerU16(idx, gridTexels = null) {
+    const plane = await this.alignedPlane(idx, gridTexels);
     const owned = !this.frame(idx).isRef; // the reference frame's plane is the retained ref plane
     const data = await this.planeToBayerU16(plane, this.framesIn[idx]);
     if (owned) plane.buf.destroy();
@@ -4332,7 +4444,13 @@ export class InspectionSession {
         // hue = shift direction, brightness = magnitude (the reference's zero grid is black)
         const ti = this.tileInfo;
         const halfTile = ti.downscale === 2 ? ti.tileSize : ti.downscale * ti.tileSize;
-        const dispTexels = f.isRef ? null : await this.displayFloatTexels(idx);
+        // Alignment stage slider: an intermediate stage shows the raw
+        // captured grid for that phase (pre-refinement, pre-mesh); the
+        // final slider position (stageIdx null) is today's display path.
+        const stageTexels = (!f.isRef && params.stageIdx != null)
+          ? this.stageDisplayTexels(idx, params.stageIdx) : null;
+        const stageDesc = stageTexels ? this.stageListFor(idx)[params.stageIdx] : null;
+        const dispTexels = stageTexels ?? (f.isRef ? null : await this.displayFloatTexels(idx));
         const gridBuf = f.isRef
           ? this.gpu.zeros('align-field-grid', ti.w * ti.h * 8)  // zero grid → uniform black
           // float texels (vec2<f32> kernel): mesh/refined gradients stay
@@ -4342,7 +4460,7 @@ export class InspectionSession {
         // subject-relative display: subtract the subject medoid shift (computed on the
         // same display texels being rendered); explicit offsets remain as a legacy path
         let offsetX = params.offsetX || 0, offsetY = params.offsetY || 0;
-        if (params.subject && !f.isRef) {
+        if (params.subject && !f.isRef && !stageTexels) {
           [offsetX, offsetY] = this.subjectMedoidShift(idx, params.subject, await this.medoidReferenceTexels(idx));
         }
         const outW = params.outWidth, outH = params.outHeight;
@@ -4362,7 +4480,8 @@ export class InspectionSession {
         }
         let info = `alignment colors saturate at ${params.alignmentScale} level-0 px (${params.alignmentScale * ti.downscale} sensor px), shared by all frames · hue = direction, brightness = magnitude`;
         info += ' · bilinearly interpolated per pixel, exactly like the warp';
-        if (params.subject) info += ' · RELATIVE to subject medoid';
+        if (stageDesc) info += ` · stage: ${stageDesc.label} (pre-refinement${params.subject ? ', not subject-relative' : ''})`;
+        else if (params.subject) info += ' · RELATIVE to subject medoid';
         return { bitmap: { rgba: rgbaFromPackedU32(packed), width: outW, height: outH }, info };
       }
 
@@ -4424,13 +4543,16 @@ export class InspectionSession {
         // box-averaged to the display size, cached per (frame, view, shift, size).
         // Zoomed-in views pass a normalized `crop`: only the visible region is rendered,
         // at pane resolution, so detail stays 1:1 with the screen at any zoom.
-        const rgb = await this.developedPhotoView(params.mode, idx, params.outWidth, params.outHeight, params.subject, params.crop || null, params.opacityMask || null, params.hfDisplay || 'normal');
+        const stageTexels = (params.mode === 'warped' && params.stageIdx != null && !f.isRef)
+          ? this.stageDisplayTexels(idx, params.stageIdx) : null;
+        const stageLabel = stageTexels ? this.stageListFor(idx)[params.stageIdx]?.label : null;
+        const rgb = await this.developedPhotoView(params.mode, idx, params.outWidth, params.outHeight, params.subject, params.crop || null, params.opacityMask || null, params.hfDisplay || 'normal', params.stageIdx ?? null);
         if (rgb) {
           const DEV = 'developed RGB (demosaic, as-shot WB, color matrix, sRGB)';
           const info = params.mode === 'reference'
             ? `reference frame · ${DEV}`
             : params.mode === 'warped'
-              ? `warped candidate frame · ${DEV}`
+              ? `warped candidate frame${stageLabel ? ` · stage: ${stageLabel} (pre-refinement)` : ''} · ${DEV}`
               : (params.subject && !f.isRef
                   ? `original frame, shifted by (${rgb.dx}, ${rgb.dy}) l0-px to match the subject medoid · ${DEV}`
                   : `original frame, exposure-equalized · ${DEV}`);
@@ -4442,8 +4564,8 @@ export class InspectionSession {
           plane = this.refCropped; owned = false;
           info = 'reference frame';
         } else if (params.mode === 'warped') {
-          plane = await this.alignedPlane(idx); owned = !this.frame(idx).isRef;
-          info = 'warped candidate frame';
+          plane = await this.alignedPlane(idx, stageTexels); owned = !this.frame(idx).isRef;
+          info = `warped candidate frame${stageLabel ? ` · stage: ${stageLabel} (pre-refinement)` : ''}`;
         } else {
           const fSel = this.frame(idx);
           if (fSel.isRef) {

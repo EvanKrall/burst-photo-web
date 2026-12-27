@@ -313,6 +313,12 @@
       flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 6px;
     }
     #inspViewSettingsPopover input[type="range"] { flex: 1; min-width: 0; width: auto; }
+    /* stage slider: the stage NAME sits on its own line below the track —
+       inline, its changing width resized the flex-1 slider mid-drag and
+       made the thumb jump between stops */
+    #inspStageCtl { flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 2px; }
+    #inspStageCtl .insp-stage-row { display: flex; align-items: center; gap: 0.45rem; }
+    #inspStageLabel { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     #inspRoiColor, #inspMaskColor { font-size: 0.75rem; }
     #inspBackdrop, #inspOverlayKind { background: #222a33; color: #d8dde4; border: 1px solid #3a4149; border-radius: 6px; padding: 0.2rem 0.4rem; font-size: 0.78rem; }
     #inspMain { flex: 1; display: flex; min-height: 0; position: relative; }
@@ -982,6 +988,13 @@
           </div>
           <button id="inspViewSettingsBtn" aria-label="View settings" aria-expanded="false" title="View settings: this tab's display options, transparency backdrop and reference overlay"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
           <div id="inspViewSettingsPopover" hidden>
+            <span class="insp-ctl" id="inspStageCtl" hidden title="Show the alignment after each phase (global affine if used, each pyramid level, then LK/GN refinement iterations) instead of only the final grid. The last stop (final) is the current displayed alignment with mesh warps/refinements applied; earlier stops are the raw captured grids. Shared by the Alignment and Warped tabs (the Warped tab warps by the selected phase's grid).">
+              <span class="insp-stage-row">
+                <span>stage</span>
+                <input type="range" id="inspStage" min="0" max="0" step="1" value="0">
+              </span>
+              <span id="inspStageLabel">final</span>
+            </span>
             <span class="insp-ctl" id="inspAlignControls" hidden>
               <label class="insp-ctl">shared scale
                 <input type="checkbox" id="inspAlignShared" checked>

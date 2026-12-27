@@ -456,6 +456,115 @@ try {
       && jacPreMerge.off.label === 'Merge 4 of 4 images' && jacPreMerge.off.action === 'merge',
     JSON.stringify(jacPreMerge));
   check('stats text names the selected frame (stats bar UI removed, text kept internally)', /frame 0/.test(insp.stats), insp.stats.slice(0, 60));
+  // Alignment stage slider: on a comparison frame it offers global-affine /
+  // pyramid-level / refinement stages; an intermediate stop renders that
+  // phase's grid (info line names it), the last stop is the final display.
+  await page.evaluate(() => document.querySelectorAll('.insp-row')[1].click());
+  await settle();
+  const stageUi = await page.evaluate(() => {
+    const slider = document.getElementById('inspStage');
+    const sumCanvas = () => {
+      const c = document.getElementById('inspCanvas');
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      let s = 0;
+      for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2];
+      return s;
+    };
+    const before = {
+      ctlHidden: document.getElementById('inspStageCtl').hidden,
+      max: Number(slider.max), label: document.getElementById('inspStageLabel').textContent,
+      finalSum: sumCanvas(),
+    };
+    slider.value = '0';
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+    return before;
+  });
+  await settle();
+  const stageShown = await page.evaluate(() => {
+    const c = document.getElementById('inspCanvas');
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    let s = 0;
+    for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2];
+    return {
+      label: document.getElementById('inspStageLabel').textContent,
+      info: window.__inspector.infoText, sum: s,
+    };
+  });
+  await page.evaluate(() => {
+    const slider = document.getElementById('inspStage');
+    slider.value = slider.max;
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await settle();
+  const stageRestored = await page.evaluate(() => {
+    const c = document.getElementById('inspCanvas');
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    let s = 0;
+    for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2];
+    return { label: document.getElementById('inspStageLabel').textContent, sum: s };
+  });
+  check('alignment stage slider: stages offered, stage 0 renders its phase, final stop restores display',
+    stageUi.ctlHidden === false && stageUi.max === 3 && stageUi.label === 'final'
+      && stageShown.label === 'pyramid level 1 · candidates'
+      && stageShown.info.includes('stage: pyramid level 1')
+      && stageShown.sum !== stageUi.finalSum
+      // restored ≈ the original final render (not bit-exact: the late-arriving
+      // subject medoid can shift the final Alignment render by a fraction)
+      && stageRestored.label === 'final'
+      && Math.abs(stageRestored.sum - stageUi.finalSum) < 0.02 * stageUi.finalSum,
+    JSON.stringify({ stageUi, stageShown, stageRestored }));
+  // Warped tab shares the setting: slider visible there too, a stage stop
+  // warps by that phase's grid, and Alignment sees the restored final.
+  await page.evaluate(() => document.querySelector('[data-mode="warped"]').click());
+  await settle();
+  const warpedUi = await page.evaluate(() => {
+    const c = document.getElementById('inspCanvas');
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    let s = 0;
+    for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2];
+    return {
+      ctlHidden: document.getElementById('inspStageCtl').hidden,
+      label: document.getElementById('inspStageLabel').textContent,
+      info: window.__inspector.infoText, finalSum: s,
+    };
+  });
+  await page.evaluate(() => {
+    const slider = document.getElementById('inspStage');
+    slider.value = '0';
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await settle();
+  const warpedStage = await page.evaluate(() => {
+    const c = document.getElementById('inspCanvas');
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    let s = 0;
+    for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2];
+    return {
+      label: document.getElementById('inspStageLabel').textContent,
+      info: window.__inspector.infoText, sum: s,
+    };
+  });
+  await page.evaluate(() => {
+    const slider = document.getElementById('inspStage');
+    slider.value = slider.max;
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await settle();
+  await page.evaluate(() => document.querySelector('[data-mode="alignment"]').click());
+  await settle();
+  const sharedBack = await page.evaluate(() => ({
+    label: document.getElementById('inspStageLabel').textContent,
+    mode: window.__inspector.state.mode,
+  }));
+  check('stage slider in Warped tab: shares the setting, warps by the stage grid',
+    warpedUi.ctlHidden === false && warpedUi.label === 'final'
+      && warpedStage.label === 'pyramid level 1 · candidates'
+      && warpedStage.info.includes('stage: pyramid level 1')
+      && warpedStage.sum !== warpedUi.finalSum
+      && sharedBack.mode === 'alignment' && sharedBack.label === 'final',
+    JSON.stringify({ warpedUi, warpedStage, sharedBack }));
+  await page.evaluate(() => document.querySelectorAll('.insp-row')[0].click());
+  await settle();
   const uiChrome = await page.evaluate(() => ({
     statsBarGone: document.getElementById('inspStatsBar') === null,
     afIcon: document.getElementById('inspSetAfRoi')?.querySelector('svg') !== null,

@@ -181,6 +181,9 @@ export class InspectorUI {
       pane: $('inspectorPane'),
       modes: $('inspModes'),
       alignControls: $('inspAlignControls'),
+      stageCtl: $('inspStageCtl'),
+      stageSlider: $('inspStage'),
+      stageLabel: $('inspStageLabel'),
       alignShared: $('inspAlignShared'),
       alignScaleCtl: $('inspAlignScaleCtl'),
       alignScaleLabel: $('inspAlignScaleLabel'),
@@ -303,6 +306,7 @@ export class InspectorUI {
       noiseReduction: 13, // noise-reduction setting the spatial/frequency masks depend on
       alignShared: true,
       alignManualScale: 32,
+      alignStage: null, // Alignment stage slider: null = final displayed alignment; n = intermediate phase n (see session.stageListFor)
       diffShared: true,
       diffGain: 4.0,
       srDiagGamma: false, // SR diagnostic planes render linear by default; γ lifts holes but flattens magnitudes
@@ -986,6 +990,13 @@ export class InspectorUI {
     el.alignScale.addEventListener('input', () => {
       this.state.alignManualScale = Number(el.alignScale.value);
       this.refreshToolbar();
+      this.scheduleRender();
+    }, { signal });
+    el.stageSlider?.addEventListener('input', () => {
+      const max = Number(el.stageSlider.max);
+      const v = Number(el.stageSlider.value);
+      this.state.alignStage = v >= max ? null : v; // last stop = final displayed alignment
+      this._syncStageSlider();
       this.scheduleRender();
     }, { signal });
     el.matchExposure.addEventListener('change', () => {
@@ -1878,7 +1889,8 @@ export class InspectorUI {
       };
       if (this._renderedCrop) {
         const subject = this.currentRenderParams().subject;
-        const bitmap = this.session.cachedFitBitmap(this.state.mode, this.state.selectedIdx, subject);
+        const bitmap = this.session.cachedFitBitmap(this.state.mode, this.state.selectedIdx, subject,
+          this.state.mode === 'warped' ? this.state.alignStage : null);
         if (bitmap) {
           const pc = el.previewCanvas;
           const full = this.fullCssSize();
@@ -5909,11 +5921,35 @@ export class InspectorUI {
 
   // ------------------------------------------------------------------ toolbar
 
+  /** Alignment stage slider sync: visible in the Alignment and Warped tabs
+   *  for a comparison frame (one shared `alignStage` setting drives both —
+   *  the Warped tab warps by the selected phase's grid); range/labels from
+   *  the session's captured stages (last stop = the final displayed
+   *  alignment). Re-synced after renders (refreshStatsText) so refined-plan
+   *  stages appear once computed. The selected stage index itself persists
+   *  across frames/modes (clamped). */
+  _syncStageSlider() {
+    const el = this.el;
+    if (!el.stageCtl || !el.stageSlider) return;
+    const f = this.session.frame?.(this.state.selectedIdx);
+    const show = (this.state.mode === 'alignment' || this.state.mode === 'warped') && !!f && !f.isRef;
+    el.stageCtl.hidden = !show;
+    if (!show) return;
+    const stages = this.session.stageListFor?.(this.state.selectedIdx) ?? [];
+    const max = stages.length; // slider stops 0..max, where max = final display
+    el.stageSlider.max = String(max);
+    el.stageSlider.disabled = max === 0;
+    const cur = this.state.alignStage == null ? max : Math.min(this.state.alignStage, max);
+    if (Number(el.stageSlider.value) !== cur) el.stageSlider.value = String(cur);
+    el.stageLabel.textContent = cur >= max ? 'final' : stages[cur].label;
+  }
+
   refreshToolbar() {
     const el = this.el;
     const mode = this.state.mode;
     for (const b of el.modes.querySelectorAll('button')) b.classList.toggle('active', b.dataset.mode === mode);
     el.alignControls.hidden = !MODE_IS_ALIGNMENT(mode);
+    this._syncStageSlider();
     el.diffControls.hidden = mode !== 'difference';
     el.srControls.hidden = !(SR_MODES.includes(mode) && mode !== 'srflow');
     el.alignScaleCtl.hidden = this.state.alignShared;
@@ -6969,6 +7005,9 @@ export class InspectorUI {
     }
     return {
       mode: s.mode,
+      // Alignment stage slider (null = final displayed alignment); the
+      // Alignment and Warped tabs both consume it (shared setting)
+      stageIdx: (s.mode === 'alignment' || s.mode === 'warped') ? s.alignStage : null,
       alignmentScale: s.alignShared ? this.session.alignmentScale : Math.max(Math.round(s.alignManualScale), 1),
       subject: this.currentSubject(),
       // the mask view computes the selected merge algorithm's robustness weights
@@ -7691,6 +7730,7 @@ export class InspectorUI {
   // also maintains the Make-reference button state.
 
   refreshStatsText() {
+    this._syncStageSlider(); // stage list may have grown (refined compute finished during the render)
     this._syncRunButton(); // Refine selection greys out without a selection / while running
     this._syncMeshInfo(); // pin count/mask label follows the selected frame + subject
     const s = this.state;

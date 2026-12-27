@@ -2028,6 +2028,79 @@ try {
       }
     }
 
+    // ---- T26: alignment stage capture (inspector Alignment stage slider) ----
+    // Plain pyramid stages ride on the inspection session's frame entries;
+    // the affine-seeded compute adds the global-affine seed as stage 0;
+    // computeRoundedRefinedGrids(captureStages) records each srLK / GN
+    // refinement iteration. The final stage must reproduce the final grid
+    // bit-exactly (capture must not perturb the search).
+    const t26 = {};
+    {
+      const { computeRoundedRefinedGrids, computeAffineSeededPyramidGrids } = await import('/src/burst/align.js');
+      const eqArr = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]);
+      const frames26 = [mkFrameI(), mkFrameI(4, 2)];
+      const sess26 = await performInspection(gpu, frames26,
+        { tileSize: 16, searchDistance: 32, refIdx: 0 }, null);
+      const f26 = sess26.frame(1);
+      // 128px @ tile16/search32 -> 2 levels: pick@1, corrected@0, pick@0
+      // (the plain coarsest corrected grid is upsampled zeros — skipped)
+      t26.pyramidStages = (f26.stages ?? []).map((s) => `${s.kind}@${s.level}`);
+      t26.lastIsFinal = eqArr(f26.stages?.[f26.stages.length - 1]?.texels, f26.texels);
+      t26.listLabels = sess26.stageListFor(1).map((s) => s.label);
+      // Display scaling: 'corrected' texels are PARENT-level px (copied
+      // verbatim by the upsampler) — displayed at level-0 scale they must
+      // match the neighbouring pick stages' medians, not sit at half.
+      {
+        const dispOf = (kindLevel) => {
+          const li = sess26.stageListFor(1).findIndex((s) => `${s.kind}@${s.level}` === kindLevel);
+          return li >= 0 ? sess26.stageDisplayTexels(1, li) : null;
+        };
+        const medVec = (arr) => {
+          if (!arr) return [NaN, NaN];
+          const xs = [], ys = [];
+          for (let i = 0; i < arr.length; i += 2) { xs.push(arr[i]); ys.push(arr[i + 1]); }
+          xs.sort((a, b) => a - b); ys.sort((a, b) => a - b);
+          return [xs[xs.length >> 1], ys[ys.length >> 1]];
+        };
+        t26.pick1Median = medVec(dispOf('pick@1'));
+        t26.corrected0Median = medVec(dispOf('corrected@0'));
+        t26.finalMedian = medVec(dispOf('pick@0'));
+      }
+      const rFin = await sess26.renderFrame(1, { mode: 'alignment', alignmentScale: sess26.alignmentScale, outWidth: 128, outHeight: 128 });
+      const rStg = await sess26.renderFrame(1, { mode: 'alignment', alignmentScale: sess26.alignmentScale, outWidth: 128, outHeight: 128, stageIdx: 0 });
+      const sumPx = (b) => { let s = 0; for (let i = 0; i < b.rgba.length; i++) s += b.rgba[i]; return s; };
+      t26.stageInfo = rStg.info;
+      t26.stageRendersDiffer = sumPx(rStg.bitmap) !== sumPx(rFin.bitmap);
+      // Warped tab honors the same stageIdx: warp by the stage grid.
+      const rWFin = await sess26.renderFrame(1, { mode: 'warped', alignmentScale: sess26.alignmentScale, outWidth: 128, outHeight: 128 });
+      const rWStg = await sess26.renderFrame(1, { mode: 'warped', alignmentScale: sess26.alignmentScale, outWidth: 128, outHeight: 128, stageIdx: 0 });
+      t26.warpedStageInfo = rWStg.info;
+      t26.warpedStageDiffers = sumPx(rWStg.bitmap) !== sumPx(rWFin.bitmap);
+      const pre26 = frames26.map((_, i) => i === 0 ? null
+        : { texels: f26.texels, w: sess26.tileInfo.w, h: sess26.tileInfo.h });
+      sess26.destroy();
+
+      const seeded26 = await computeAffineSeededPyramidGrids(gpu, frames26,
+        { tileSize: 16, searchDistance: 32, captureStages: true });
+      t26.seededKinds = (seeded26[1].stages ?? []).map((s) => (s.level != null ? `${s.kind}@${s.level}` : s.kind));
+      t26.seededLastIsFinal = eqArr(seeded26[1].stages?.[seeded26[1].stages.length - 1]?.texels, seeded26[1].texels);
+
+      for (const [key, align] of [['sr', 'pyramid+srLK'], ['gn', 'pyramid+gnRefine']]) {
+        const grids = await computeRoundedRefinedGrids(gpu, frames26, {
+          align, tileSize: 16, searchDistance: 32, prealigned: pre26, floatGrids: true, captureStages: true,
+        });
+        const sts = grids[1]?.stages ?? [];
+        let maxDelta = Infinity;
+        const last = sts[sts.length - 1]?.texels;
+        if (last && grids[1]) {
+          maxDelta = 0;
+          for (let i = 0; i < last.length; i++) maxDelta = Math.max(maxDelta, Math.abs(last[i] - grids[1].texels[i]));
+        }
+        t26[`${key}Stages`] = sts.map((s) => `${s.kind}${s.iter}`);
+        t26[`${key}LastDelta`] = maxDelta;
+      }
+    }
+
     // ---- T25: SlimSAM-embedding coarse levels (pyramid+slimsamEmb core) ----
     // Synthetic 256x256 burst (3 pyramid levels at tile 32 / search 32); the
     // comp frame is the ref shifted by (16, 8) sensor px = (8, 4) level-0 px.
@@ -2392,6 +2465,7 @@ try {
       t23,
       t24,
       t25,
+      t26,
     };
   });
 
@@ -2804,6 +2878,34 @@ try {
         && out.t22.af8Center > 70 && out.t22.af8Center < 190 && out.t22.af8Right > out.t22.af8Center + 40,
         `left=${out.t22.af8Left} center=${out.t22.af8Center} right=${out.t22.af8Right}`);
       console.log('T22 details:', JSON.stringify(out.t22));
+    }
+    if (out.t26) {
+      check('T26 stages: plain pyramid captures pick/corrected per level, last = final grid bit-exactly',
+        JSON.stringify(out.t26.pyramidStages) === JSON.stringify(['pick@1', 'corrected@0', 'pick@0'])
+          && out.t26.lastIsFinal === true
+          && out.t26.listLabels.length === 3,
+        JSON.stringify(out.t26.pyramidStages));
+      check('T26 stages: corrected stage displays at parent-unit scale (median matches pick@1, not half)',
+        Math.abs(out.t26.corrected0Median[0] - out.t26.pick1Median[0]) <= 0.6
+          && Math.abs(out.t26.corrected0Median[1] - out.t26.pick1Median[1]) <= 0.6
+          && Math.abs(out.t26.corrected0Median[0] - out.t26.finalMedian[0]) <= 0.6,
+        `corrected0=${JSON.stringify(out.t26.corrected0Median)} pick1=${JSON.stringify(out.t26.pick1Median)} final=${JSON.stringify(out.t26.finalMedian)}`);
+      check('T26 stages: stage-0 render differs from final and names the stage',
+        out.t26.stageRendersDiffer === true && /stage: pyramid level 1/.test(out.t26.stageInfo ?? ''),
+        out.t26.stageInfo);
+      check('T26 stages: Warped tab warps by the stage grid (differs from final, names the stage)',
+        out.t26.warpedStageDiffers === true && /stage: pyramid level 1/.test(out.t26.warpedStageInfo ?? ''),
+        out.t26.warpedStageInfo);
+      check('T26 stages: affine-seeded capture leads with corrected/pick chain (affine seed when fit passes), last = final',
+        out.t26.seededLastIsFinal === true && out.t26.seededKinds.length >= 4
+          && out.t26.seededKinds[out.t26.seededKinds.length - 1] === 'pick@0',
+        JSON.stringify(out.t26.seededKinds));
+      check('T26 stages: srLK + gnRefine record 3 iterations each, last = final float grid',
+        JSON.stringify(out.t26.srStages) === JSON.stringify(['srLK1', 'srLK2', 'srLK3'])
+          && JSON.stringify(out.t26.gnStages) === JSON.stringify(['gnRefine1', 'gnRefine2', 'gnRefine3'])
+          && out.t26.srLastDelta < 1e-3 && out.t26.gnLastDelta < 1e-3,
+        `sr=${JSON.stringify(out.t26.srStages)} gn=${JSON.stringify(out.t26.gnStages)} d=${out.t26.srLastDelta}/${out.t26.gnLastDelta}`);
+      console.log('T26 details:', JSON.stringify(out.t26));
     }
     if (out.t23) {
       check('T23 robustness blend (scalar): GPU matches CPU blend bit-exactly',

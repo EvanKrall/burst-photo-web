@@ -957,15 +957,18 @@ fn refine_tile_alignment(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // rejected frames. Comparison taps clamp to the plane; the refined flow is
 // clamped to ±3 texels from the integer seed (a GN divergence must not
 // invent motion the pyramid never saw).
-// Params: level_w, level_h, n_tiles_x, n_tiles_y, tile_size, iters, huber
+// Params: level_w, level_h, n_tiles_x, n_tiles_y, tile_size, iters, huber,
+// stage_iters (0 = don't record per-iteration flows into lgr_stages, which
+// then holds iters × n_tiles vec2<f32> — inspector Alignment stage slider)
 struct LgrParams {
     level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32,
-    tile_size: i32, iters: i32, huber: f32,
+    tile_size: i32, iters: i32, huber: f32, stage_iters: i32,
 };
 @group(0) @binding(0) var<storage, read>       lgr_ref:  array<f32>;
 @group(0) @binding(1) var<storage, read>       lgr_comp: array<f32>;
 @group(0) @binding(2) var<storage, read>       lgr_grid: array<vec2<i32>>;
 @group(0) @binding(3) var<storage, read_write> lgr_out:  array<vec2<f32>>;
+@group(0) @binding(5) var<storage, read_write> lgr_stages:  array<f32>;
 @group(0) @binding(4) var<uniform>             lgr_p:    LgrParams;
 
 // Bilinear tap of a pyramid plane at continuous level-0 coords: (value, gx, gy)
@@ -994,6 +997,10 @@ fn lk_grid_refine(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let y0 = ty * lgr_p.tile_size / 2;
     let seed = lgr_grid[ty * lgr_p.n_tiles_x + tx];
     var f = vec2<f32>(seed);
+    // final flows (and recorded per-iteration stages) never stray >3 texels
+    // from the pyramid's integer answer
+    let lo3 = vec2<f32>(seed) - vec2<f32>(3.0);
+    let hi3 = vec2<f32>(seed) + vec2<f32>(3.0);
 
     for (var it = 0; it < lgr_p.iters; it++) {
         var a00 = 0.0; var a01 = 0.0; var a11 = 0.0;
@@ -1019,11 +1026,16 @@ fn lk_grid_refine(@builtin(global_invocation_id) gid3: vec3<u32>) {
         var delta = vec2<f32>(-(a11 * b0 - a01 * b1) / det, -(a00 * b1 - a01 * b0) / det);
         delta = clamp(delta, vec2<f32>(-1.0), vec2<f32>(1.0));
         f = f + delta;
+        if (lgr_p.stage_iters > 0) {
+            let sf = clamp(f, lo3, hi3);
+            let si = (u32(it) * u32(lgr_p.n_tiles_x * lgr_p.n_tiles_y)
+                + u32(ty * lgr_p.n_tiles_x + tx)) * 2u;
+            lgr_stages[si] = sf.x;
+            lgr_stages[si + 1u] = sf.y;
+        }
     }
     // never stray more than 3 texels from the pyramid's integer answer
-    let lo = vec2<f32>(seed) - vec2<f32>(3.0);
-    let hi = vec2<f32>(seed) + vec2<f32>(3.0);
-    lgr_out[ty * lgr_p.n_tiles_x + tx] = clamp(f, lo, hi);
+    lgr_out[ty * lgr_p.n_tiles_x + tx] = clamp(f, lo3, hi3);
 }
 
 // ============================================================== warp_bayer

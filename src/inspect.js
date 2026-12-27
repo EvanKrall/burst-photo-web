@@ -22,7 +22,7 @@ import {
   TILE_MERGE, ITERATION_SHIFTS, deriveFrequencySetup,
   placeF32, convertToRGBA,
 } from './merge_frequency.js';
-import { ROBUSTNESS as SR_ROBUSTNESS, buildSrReferenceDiagnostics, srMergeDispatch, srGuideBlock } from './merge_superres.js';
+import { ROBUSTNESS as SR_ROBUSTNESS, buildSrReferenceDiagnostics, srMergeDispatch, srGuideBlock, SR_AREA_MIN, SR_AREA_MAX, srHfPlane, srHfBoxPlane, srHfParamsOf } from './merge_superres.js';
 import { buildLKGradHess, intGridPlaneToFloatFlow, refineFlowLK, computeRoundedRefinedGrids, computeAffineSeededPyramidGrids } from './burst/align.js';
 import {
   buildSpatialRefState, computeSpatialWeight, buildFrequencyMaskState,
@@ -1848,7 +1848,11 @@ export class InspectionSession {
    * aligner changed (callers then refresh warped-derived caches).
    */
   /** SR alignment regularization toggles (settings): display grids and
-   *  the SR mask state depend on them, so changing any invalidates both. */
+   *  the SR mask state depend on them, so changing any invalidates both.
+   *  srDisableJacobian and the srHf* settings are deliberately absent: they
+   *  change neither the grids nor the mask (only the last merge's gather,
+   *  replayed in the hi-res diagnostics from the merge's retained bounds /
+   *  HF params). */
   setSrOptions(srOptions) {
     const next = srOptions ?? {};
     const changed = ['srSmoothFlow', 'srSlopeRobustness', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc']
@@ -2834,13 +2838,19 @@ export class InspectionSession {
     const f = this.frame(idx);
     if (!f || f.isRef || !this.framesIn[idx]?.data || this.robustnessOverrideFor(idx)?.painted) return null;
     const stFull = await this._superresRefState(noiseReduction);
-    const MARGIN = 256;
-    // Expand by the local displacement range first: comp sampling at
-    // ref+flow must land inside the cropped comp/ref planes.
+    // Margin must exceed the LK/trust locality radius: ~2 tiles normally,
+    // but smoothFlow's 2x16 diffusion steps at node pitch reach ~512px+
+    // (measured: 256px margin leaks ~2 levels mean diff into the interior).
+    const MARGIN = this.srOptions?.srSmoothFlow ? 768 : 256;
+    // Bbox = UNION of the display window (where weights are needed) and its
+    // displacement-translated image (where comp samples land during the
+    // trust compute), ± margin. Using only the translated rect left the
+    // window strip opposite the shift direction without mask weights —
+    // the kernel clamped to the edge column, smearing streaks there.
     const exp = await this._warpExpandedRect(idx, rectSensor);
     const bbox = this._snapMaskRect({
-      x0: exp.x0 - MARGIN, y0: exp.y0 - MARGIN,
-      x1: exp.x1 + MARGIN, y1: exp.y1 + MARGIN,
+      x0: Math.min(rectSensor.x0, exp.x0) - MARGIN, y0: Math.min(rectSensor.y0, exp.y0) - MARGIN,
+      x1: Math.max(rectSensor.x1, exp.x1) + MARGIN, y1: Math.max(rectSensor.y1, exp.y1) + MARGIN,
     }, stFull);
     const bw = bbox.x1 - bbox.x0, bh = bbox.y1 - bbox.y0;
     if (bw >= this.width * 0.9 || bh >= this.height * 0.9) return null; // whole frame: use maskFor
@@ -3463,7 +3473,118 @@ export class InspectionSession {
     }
   }
 
-  async developedPhotoView(mode, idx, outW, outH, subject, crop = null, opacityMask = null) {
+  /**
+   * Developed photo view with the optional SR HF display modes applied
+   * (hfDisplay: 'normal' | 'hf-grey' | 'hf-reflf' | 'lf'; only meaningful
+   * in Warped/Reference while the SR HF merge setting is on — see
+   * _hfDisplayTransform). The raw paths are untouched and cached bitmaps
+   * are never mutated (the transform works on a clone).
+   */
+  async developedPhotoView(mode, idx, outW, outH, subject, crop = null, opacityMask = null, hfDisplay = 'normal') {
+    const rgb = await this._developedPhotoViewRaw(mode, idx, outW, outH, subject, crop, opacityMask);
+    if (!rgb?.bitmap || !hfDisplay || hfDisplay === 'normal'
+      || (mode !== 'warped' && mode !== 'reference') || !this.srOptions?.srHfMerge) return rgb;
+    try {
+      const bitmap = await this._hfDisplayTransform(rgb.bitmap, mode, idx, outW, outH, crop, hfDisplay);
+      return bitmap ? { ...rgb, bitmap } : rgb;
+    } catch (err) {
+      console.warn('HF display transform failed; showing normal view', err);
+      return rgb;
+    }
+  }
+
+  /** Separable box blur (horizontal + vertical prefix-sum passes,
+   *  edge-renormalized windows) of Float32 RGB planes (3 channels). */
+  _boxBlurPlanes(src, w, h, rx, ry) {
+    const tmp = new Float32Array(w * h * 3);
+    const out = new Float32Array(w * h * 3);
+    const prefix = new Float32Array(Math.max(w, h) + 1);
+    for (let y = 0; y < h; y++) {
+      for (let c = 0; c < 3; c++) {
+        prefix[0] = 0;
+        for (let x = 0; x < w; x++) prefix[x + 1] = prefix[x] + src[(y * w + x) * 3 + c];
+        for (let x = 0; x < w; x++) {
+          const lo = Math.max(0, x - rx), hi = Math.min(w - 1, x + rx);
+          tmp[(y * w + x) * 3 + c] = (prefix[hi + 1] - prefix[lo]) / (hi - lo + 1);
+        }
+      }
+    }
+    for (let c = 0; c < 3; c++) {
+      for (let x = 0; x < w; x++) {
+        prefix[0] = 0;
+        for (let y = 0; y < h; y++) prefix[y + 1] = prefix[y] + tmp[(y * w + x) * 3 + c];
+        for (let y = 0; y < h; y++) {
+          const lo = Math.max(0, y - ry), hi = Math.min(h - 1, y + ry);
+          out[(y * w + x) * 3 + c] = (prefix[hi + 1] - prefix[lo]) / (hi - lo + 1);
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Separable Gaussian blur of an RGBA bitmap → Float32 RGB planes. The 2D
+   * Gaussian factors into horizontal × vertical 1D Gaussians; instead of
+   * O(r)-tap passes per axis we use the classic 3-box-pass approximation
+   * (same total variance σ² = 3·((2r+1)²−1)/12 per axis), which stays
+   * O(W·H) at any radius — matching the merge kernel's Gaussian shape far
+   * better than a single box pass.
+   */
+  _gaussianBlurRgba(rgba, w, h, sigmaX, sigmaY) {
+    let planes = new Float32Array(w * h * 3);
+    for (let i = 0; i < w * h; i++) {
+      planes[i * 3] = rgba[i * 4];
+      planes[i * 3 + 1] = rgba[i * 4 + 1];
+      planes[i * 3 + 2] = rgba[i * 4 + 2];
+    }
+    const boxR = (s) => Math.max(0, Math.round((Math.sqrt(4 * s * s + 1) - 1) / 2));
+    const rx = boxR(sigmaX), ry = boxR(sigmaY);
+    if (rx === 0 && ry === 0) return planes;
+    for (let k = 0; k < 3; k++) planes = this._boxBlurPlanes(planes, w, h, rx, ry);
+    return planes;
+  }
+
+  /**
+   * HF display modes for Warped/Reference (display space, mirroring the HF
+   * merge's structure): blur radius from the merge's srHfBlur radius mapped
+   * to this bitmap's scale; 'lf' = blurred bitmap, 'hf-grey' = 128 + 2·HF,
+   * 'hf-reflf' = HF(bitmap) + blurred(reference bitmap at the same
+   * geometry) — for the Reference tab itself that recombines to the normal
+   * bitmap exactly. Works on a clone; alpha untouched.
+   */
+  async _hfDisplayTransform(bitmap, mode, idx, outW, outH, crop, hfDisplay) {
+    const { rgba, width: w, height: h } = bitmap;
+    if (!rgba || !w || !h) return null;
+    const radiusSensor = Math.min(32, Math.max(1, Number(this.srOptions?.srHfBlur ?? 4) || 4));
+    const scaleX = outW / (crop ? crop.w * this.width : this.width);
+    const scaleY = outH / (crop ? crop.h * this.height : this.height);
+    // merge kernel sigma = radius/2 (sensor px), mapped to display px
+    const sigmaX = Math.max(0.5, (radiusSensor / 2) * scaleX);
+    const sigmaY = Math.max(0.5, (radiusSensor / 2) * scaleY);
+    const blur = this._gaussianBlurRgba(rgba, w, h, sigmaX, sigmaY);
+    let blurRef = null;
+    if (hfDisplay === 'hf-reflf' && mode === 'warped') {
+      const refRgb = await this._developedPhotoViewRaw('reference', this.refIdx, outW, outH, null, crop, null);
+      if (!refRgb?.bitmap) return null;
+      blurRef = this._gaussianBlurRgba(refRgb.bitmap.rgba, w, h, sigmaX, sigmaY);
+    }
+    const out = rgba.slice();
+    for (let i = 0; i < w * h; i++) {
+      for (let c = 0; c < 3; c++) {
+        const o = i * 4 + c;
+        const hf = rgba[o] - blur[i * 3 + c];
+        let v;
+        if (hfDisplay === 'lf') v = blur[i * 3 + c];
+        else if (hfDisplay === 'hf-grey') v = 128 + 2 * hf;
+        else if (hfDisplay === 'hf-reflf') v = (blurRef ? blurRef[i * 3 + c] : blur[i * 3 + c]) + hf;
+        else v = rgba[o];
+        out[o] = Math.min(255, Math.max(0, Math.round(v)));
+      }
+    }
+    return { rgba: out, width: w, height: h };
+  }
+
+  async _developedPhotoViewRaw(mode, idx, outW, outH, subject, crop = null, opacityMask = null) {
     try {
       if (mode === 'warped') {
         // Display warp: develop the frame once (the Original view's cached
@@ -3705,7 +3826,7 @@ export class InspectionSession {
     const guideBlock = st.guideBlock ?? srGuideBlock(mosaic);
     const isRef = slot === 0;
     const compPadded = await prepareFrame(gpu, this.framesIn[idx], st.padX, st.padY);
-    let grid, rob;
+    let grid, rob, hfPlane = null;
     try {
       if (isRef) {
         // zero grid → identity flow, wrapped for srMergeDispatch's `.buf` access
@@ -3719,16 +3840,40 @@ export class InspectionSession {
           throw new Error(`flow grid ${fl ? `${fl.w}×${fl.h}` : 'missing'} does not match the session tile grid ${st.nTilesX}×${st.nTilesY}`);
         }
         grid = { buf: gpu.storageFromData('sr-hr-grid', fl.texels) };
-        rob = computeSrTrust(gpu, st, compPadded, grid, { W: st.W, H: st.H, mosaic, cfa });
+        // the slope pair is replayed from the merge context
+        const mc = this.mergedResult.mergeContext ?? {};
+        rob = computeSrTrust(gpu, st, compPadded, grid, { W: st.W, H: st.H, mosaic, cfa,
+          slopeRobustness: !!mc.srSlopeRobustness, slopeK: mc.srSlopeK ?? 0.1 });
+      }
+      // replay the HF-only gather plane the merge used (retained params in
+      // the diagnostics; fall back to the merge context's settings)
+      const hfParams = this.mergedResult.srDiagnostics?.hf
+        ?? (this.mergedResult.mergeContext?.srHfMerge
+          ? srHfParamsOf(this.mergedResult.mergeContext) : null);
+      if (hfParams) {
+        const hfBase = {
+          W: st.W, H: st.H, padX: st.padX, padY: st.padY, mosaic, cfa,
+          nTilesX: st.nTilesX, nTilesY: st.nTilesY, tileSensor: st.tileSensor,
+          guideBlock, radius: hfParams.radius, sigma: hfParams.sigma, when: hfParams.when,
+        };
+        hfPlane = (hfParams.kernel === 'box' && hfParams.when === 'before')
+          ? srHfBoxPlane(gpu, compPadded, hfBase)
+          : srHfPlane(gpu, compPadded, grid, hfBase);
       }
       const bandW = wx1 - wx0, bandH = wy1 - wy0;
       const num = new Plane(gpu.zeros('sr-hr-num', bandW * bandH * 16), bandW, bandH);
       const den = new Plane(gpu.zeros('sr-hr-den', bandW * bandH * 16), bandW, bandH);
-      srMergeDispatch(gpu, compPadded, grid, st.omega, rob, num, den, {
+      // replay the Jacobian bounds the merge actually used (retained in the
+      // diagnostics; fall back to the merge context's toggle, then defaults)
+      const diagArea = this.mergedResult.srDiagnostics;
+      const mcArea = this.mergedResult.mergeContext ?? {};
+      const areaMin = diagArea?.areaMin ?? (mcArea.srDisableJacobian ? 1 : SR_AREA_MIN);
+      const areaMax = diagArea?.areaMax ?? (mcArea.srDisableJacobian ? 1 : SR_AREA_MAX);
+      srMergeDispatch(gpu, hfPlane ?? compPadded, grid, st.omega, rob, num, den, {
         W: st.W, H: st.H, padX: st.padX, padY: st.padY, outW: st.outW, zoom: st.zoom,
         nTilesX: st.nTilesX, nTilesY: st.nTilesY, tileSensor: st.tileSensor, downscale: guideBlock,
         guideW: gw, guideH: gh, isRef: isRef ? 1 : 0, mosaic, guideBlock, cfa, radius: st.radius,
-        x0: wx0, x1: wx1,
+        x0: wx0, x1: wx1, areaMin, areaMax,
       }, { y0: wy0, y1: wy1 });
       const numF = new Float32Array(await gpu.readBack(num.buf, bandW * bandH * 16));
       const denF = new Float32Array(await gpu.readBack(den.buf, bandW * bandH * 16));
@@ -3738,6 +3883,7 @@ export class InspectionSession {
     } finally {
       compPadded.buf.destroy();
       if (grid) grid.buf.destroy();
+      if (hfPlane) hfPlane.buf.destroy();
       if (!isRef && rob) rob.buf.destroy();
     }
   }
@@ -4286,7 +4432,7 @@ export class InspectionSession {
         // box-averaged to the display size, cached per (frame, view, shift, size).
         // Zoomed-in views pass a normalized `crop`: only the visible region is rendered,
         // at pane resolution, so detail stays 1:1 with the screen at any zoom.
-        const rgb = await this.developedPhotoView(params.mode, idx, params.outWidth, params.outHeight, params.subject, params.crop || null, params.opacityMask || null);
+        const rgb = await this.developedPhotoView(params.mode, idx, params.outWidth, params.outHeight, params.subject, params.crop || null, params.opacityMask || null, params.hfDisplay || 'normal');
         if (rgb) {
           const DEV = 'developed RGB (demosaic, as-shot WB, color matrix, sRGB)';
           const info = params.mode === 'reference'

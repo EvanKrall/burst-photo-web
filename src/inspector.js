@@ -194,6 +194,8 @@ export class InspectorUI {
       srGamma: $('inspSrGamma'),
       backdropCtl: $('inspBackdropCtl'),
       backdrop: $('inspBackdrop'),
+      hfDisplayCtl: $('inspHfDisplayCtl'),
+      hfDisplay: $('inspHfDisplay'),
       viewOverlayCtl: $('inspOverlayCtl'),
       viewOverlayKind: $('inspOverlayKind'),
       viewOverlayStrengthCtl: $('inspOverlayStrengthCtl'),
@@ -322,6 +324,12 @@ export class InspectorUI {
           return Number.isFinite(v) ? clamp(v, 0, 1) : 0.5;
         } catch { return 0.5; }
       })(), // view overlay blend strength 0..1 (persisted)
+      hfDisplayMode: (() => {
+        try {
+          const v = localStorage.getItem('bpw.hfDisplayMode');
+          return ['normal', 'hf-grey', 'hf-reflf', 'lf'].includes(v) ? v : 'normal';
+        } catch { return 'normal'; }
+      })(), // Warped/Reference HF display mode (shared by both tabs; persisted)
       debugViews: !!debugViews, // gate the Contribution/Weights/Σ Weights tabs (settings checkbox)
       scrollToZoom: !!scrollToZoom, // plain wheel zooms the image (settings checkbox); pinch always does
       matchExposure: true,
@@ -1007,6 +1015,11 @@ export class InspectorUI {
       if (el.backdrop.value !== 'ignore') {
         this.session?.prefetchPhotoNeighbors?.(this.state.selectedIdx, this.state.mode, this.currentSubject(), this._lastScrubDir, this._currentCropRectPx(), { algorithm: this.state.algorithm, noiseReduction: this.state.noiseReduction }, this.state.zoom <= 1 ? this.currentRenderParams().outWidth : 0);
       }
+    }, { signal });
+    el.hfDisplay?.addEventListener('change', () => {
+      this.state.hfDisplayMode = el.hfDisplay.value;
+      try { localStorage.setItem('bpw.hfDisplayMode', el.hfDisplay.value); } catch { /* ignore */ }
+      this.scheduleRender();
     }, { signal });
     el.viewOverlayKind?.addEventListener('change', () => {
       this.state.overlayKind = el.viewOverlayKind.value;
@@ -2461,6 +2474,7 @@ export class InspectorUI {
    */
   setMergeContext({ algorithm, noiseReduction, plan, srOptions }) {
     if (srOptions !== undefined) this.session?.setSrOptions?.(srOptions);
+    this.refreshToolbar(); // HF-display row visibility follows srHfMerge
     if (noiseReduction !== undefined) this.state.noiseReduction = noiseReduction;
     // plan === null means the current UI selection is an invalid combination
     // (planForCurrentSelectionOrNull): keep the last valid algorithm/plan —
@@ -3586,7 +3600,7 @@ export class InspectorUI {
     for (const id of ['mergeAlgorithm', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom',
                       'noiseReduction', 'tileSize', 'searchDistance', 'refMode', 'srKernelSize', 'lkrPrior',
                       'depthEdgePrior', 'srSmoothFlow', 'srSlopeRobustness', 'srSlopeK', 'srHighPassAlign',
-                      'srExposureComp', 'srLkDamping', 'pyramidNcc', 'dngCompression', 'jxlQuality']) {
+                      'srExposureComp', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'srLkDamping', 'pyramidNcc', 'dngCompression', 'jxlQuality']) {
       const el = document.getElementById(id);
       if (el) settings[id] = el.type === 'checkbox' ? el.checked : el.value;
     }
@@ -5936,6 +5950,13 @@ export class InspectorUI {
       if (el.backdropCtl) el.backdropCtl.hidden = !inOpacity;
       if (el.backdrop && el.backdrop.value !== bd) el.backdrop.value = bd;
     }
+    // HF display menu: Warped/Reference only, and only while the SR HF-only
+    // merge setting is on (the two tabs share state.hfDisplayMode)
+    {
+      const hfVisible = (mode === 'warped' || mode === 'reference') && !!this.session?.srOptions?.srHfMerge;
+      if (el.hfDisplayCtl) el.hfDisplayCtl.hidden = !hfVisible;
+      if (el.hfDisplay && el.hfDisplay.value !== this.state.hfDisplayMode) el.hfDisplay.value = this.state.hfDisplayMode;
+    }
     // view overlay menu: only in the overlay tabs; the strength slider only
     // while an overlay layer is actually selected
     {
@@ -6959,6 +6980,9 @@ export class InspectorUI {
       matchExposure: s.matchExposure,
       // SR diagnostic planes: linear by default, γ 1/2.2 when the gear-popover toggle is on
       linear: !s.srDiagGamma,
+      // Warped/Reference HF display mode (shared setting; inspect.js applies
+      // it only while the SR HF merge setting is on)
+      hfDisplay: s.hfDisplayMode,
       outWidth,
       outHeight,
       crop,

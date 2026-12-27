@@ -52,7 +52,16 @@
 //            Tuning/experiment knobs: gatherRadius (1 = paper's 3×3 Bayer
 //            gather; 2 = 5×5 as in the CUDA reference), kernelScale (multiplies
 //            both kernel widths, overriding noiseReduction), debug (Ω and mask
-//            readbacks).
+//            readbacks), srDisableJacobian (pin the
+//            gather's Jacobian area factor to 1 instead of
+//            clamp(det(I+∇flow), SR_AREA_MIN, SR_AREA_MAX)), srHfMerge
+//            (gather the same-colour high-frequency planes instead of raw —
+//            srHfBlur = blur radius in sensor px with sigma = radius/2,
+//            srHfWhen = 'before' (blur in frame coords) | 'after' (blur in
+//            warped/reference coords via the local Jacobian); sr_finalize
+//            encodes the signed HF signal around a white/2 pedestal at
+//            SR_HF_FINALIZE_GAIN× so it survives clamping + the DNG writer's
+//            black subtraction instead of landing as pure black).
 //
 // returns { width: round(W·zoom), height: round(H·zoom), pixels: Uint16Array (interleaved
 //          RGB), timings, zoom, noise: {alpha, beta, snr}, kernelParams,
@@ -209,6 +218,105 @@ export function srMergeDispatch(gpu, plane, grid, omega, rob, num, den, p, strip
         p.mosaic, p.guideBlock ?? p.mosaic, 0, 0, 0, ...Array.from({ length: 36 }, (_, i) => p.cfa[i % p.cfa.length] | 0),
         p.radius, p.x0, p.x1, p.areaMin ?? SR_AREA_MIN, p.areaMax ?? SR_AREA_MAX, p.yPhase ?? 0, 0, 0]) }],
     groups(p.x1 - p.x0, strip.y1 - strip.y0));
+}
+
+/**
+ * Same-colour high-frequency plane of a padded frame (sr_hf_plane): every
+ * photosite minus the Gaussian-weighted average of its same-colour
+ * neighbours (radius/sigma in sensor px). `when` = 'before' measures
+ * neighbour offsets in this frame's coordinates; 'after' measures them in
+ * warped (reference) space through the local Jacobian of `flow` (the
+ * reference frame's zero grid makes the two identical there). Returns an
+ * owned plane with the input's padded layout — sr_merge gathers it exactly
+ * like a raw plane. Exported for the inspector's diagnostics recompute.
+ */
+export function srHfPlane(gpu, plane, flow, { W, H, padX, padY, mosaic, cfa, nTilesX, nTilesY, tileSensor, guideBlock, radius, sigma, when, lf = false }) {
+  const out = new Plane(gpu.zeros('sr-hf', plane.w * plane.h * 4), plane.w, plane.h);
+  gpu.dispatch('sr_hf_plane',
+    [{ buffer: plane.buf }, { buffer: flow.buf }, { buffer: out.buf },
+     { buffer: packUniforms(
+       [...Array(12).fill('i32'), 'f32', ...Array(3).fill('i32'), ...Array(36).fill('i32')],
+       [W, H, padX, padY, mosaic, nTilesX, nTilesY, tileSensor, guideBlock,
+        Math.max(1, Math.round(radius)), when === 'after' ? 1 : 0, lf ? 1 : 0, sigma,
+        0, 0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]) }],
+    groups(W, H));
+  return out;
+}
+
+// HF finalize encoding (sr_finalize): output = clamp(white/2 + GAIN*hf).
+// The pedestal keeps the signed HF signal representable in u16 and alive
+// through the linear DNG writer's uniform-black subtraction (which would
+// otherwise subtract highlights' pedestal and wipe small HF positives to
+// exactly 0 — observed as an all-black hf-only DNG). The gain makes typical
+// photosite-scale HF (tens of counts) visible against the pedestal.
+export const SR_HF_FINALIZE_GAIN = 4;
+
+/**
+ * Multi-box HF/LF plane (srHfKernel='box', before-warp timing): three
+ * separable same-colour box passes (sr_hf_box, ping-ponged) compose a
+ * Gaussian-approximating kernel with variance matched to `sigma` at
+ * O(b) taps/pass instead of the direct Gaussian's (2·radius+1)² — the
+ * affordable path at large radii (e.g. sigma 16 for the r32 setting, where
+ * direct taps explode). Masking by colour on every pass keeps colours
+ * separate without materializing demosaiced planes (LF is only ever
+ * sampled at photosites of its own colour). Returns
+ * the HF plane (input − blurred, via sr_highpass) or, with lf=true, the
+ * blurred (LF) plane itself. Caller owns the returned plane.
+ */
+export function srHfBoxPlane(gpu, plane, { W, H, padX, padY, mosaic, cfa, sigma, lf = false }) {
+  // Variance-match in sublattice steps: same-colour sites along an axis are
+  // `mosaic` px apart (Bayer), so one box pass over k steps has variance
+  // mosaic²·((2k+1)²−1)/12; three passes give sigma². (At the minimum
+  // k=1 the achieved sigma overshoots small targets — inherent quantization.)
+  const stepK = Math.max(1, Math.round((Math.sqrt(4 * (sigma / mosaic) ** 2 + 1) - 1) / 2));
+  const b = stepK * mosaic;
+  let scratchA = new Plane(gpu.zeros('sr-hf-box-a', plane.w * plane.h * 4), plane.w, plane.h);
+  let scratchB = new Plane(gpu.zeros('sr-hf-box-b', plane.w * plane.h * 4), plane.w, plane.h);
+  const pass = (src, dst, axis) => gpu.dispatch('sr_hf_box',
+    [{ buffer: src.buf }, { buffer: dst.buf },
+     { buffer: packUniforms(
+       [...Array(7).fill('i32'), 'i32', ...Array(36).fill('i32')],
+       [W, H, padX, padY, mosaic, axis, b, 0,
+        ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]) }],
+    groups(W, H));
+  // fixed ping-pong: each iteration blur cur -> scratchA (horizontal) ->
+  // scratchB (vertical); scratchB then holds this iteration's LF estimate
+  // and is the source of the next
+  let cur = plane;
+  for (let k = 0; k < 3; k++) {
+    pass(cur, scratchA, 0);
+    pass(scratchA, scratchB, 1);
+    cur = scratchB;
+  }
+  if (lf) {
+    scratchA.buf.destroy();
+    return cur;
+  }
+  const out = new Plane(gpu.zeros('sr-hf-box-out', plane.w * plane.h * 4), plane.w, plane.h);
+  gpu.dispatch('sr_highpass',
+    [{ buffer: plane.buf }, { buffer: cur.buf }, { buffer: out.buf },
+     { buffer: packUniforms(['i32', 'i32'], [plane.w, plane.h]) }],
+    groups(plane.w, plane.h));
+  cur.buf.destroy();
+  scratchA.buf.destroy();
+  return out;
+}
+
+/** Effective HF-merge settings for a merge entry point (shared parsing). */
+export function srHfParamsOf(options) {
+  const radius = Math.min(32, Math.max(1, Math.round(Number(options?.srHfBlur ?? 4)) || 4));
+  return {
+    enabled: !!options?.srHfMerge,
+    radius,
+    sigma: radius / 2,
+    when: options?.srHfWhen === 'after' ? 'after' : 'before',
+    // 'box' = 3-pass separable same-colour box approximation (before-warp
+    // timing only; after-warp falls back to the direct Gaussian kernel)
+    kernel: options?.srHfKernel === 'box' ? 'box' : 'gaussian',
+    // full-spectrum recombination: add the reference's blurred (LF) plane
+    // back in sr_finalize (pedestal encoding only when this is off)
+    recombine: !!options?.srHfRecombine,
+  };
 }
 
 /**
@@ -432,20 +540,51 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     radius: options.gatherRadius ?? GATHER_RADIUS,
     x0: 0, x1: outW,
     yPhase: options._yPhase ?? 0, // striped bands only (sensor px)
+    // Jacobian (local input-area) factor bounds: disabling pins both to 1,
+    // so sr_merge's clamp(det, 1, 1) ≡ 1 — compressed/folded tiles keep full
+    // gather weight instead of being downweighted (see SR_AREA_* above).
+    areaMin: options.srDisableJacobian ? 1 : SR_AREA_MIN,
+    areaMax: options.srDisableJacobian ? 1 : SR_AREA_MAX,
   };
+  // HF-only merge: same-colour high-frequency planes gathered instead of raw
+  // (null when disabled). Robustness/guide stay on the raw frames either way.
+  const hf = srHfParamsOf(options);
+  const makeHfPlane = (padded, flowPlane, lfOnly = false) => {
+    if (!hf.enabled) return null;
+    const base = { W, H, padX, padY, mosaic, cfa, nTilesX, nTilesY, tileSensor, guideBlock, radius: hf.radius, sigma: hf.sigma, when: hf.when, lf: lfOnly };
+    return (hf.kernel === 'box' && hf.when === 'before')
+      ? srHfBoxPlane(gpu, padded, base)
+      : srHfPlane(gpu, padded, flowPlane, base);
+  };
+  const hfRefPlane = makeHfPlane(refPadded, zeroGrid);
+  // Recombined HF merges add the reference's blurred (LF) plane back in
+  // sr_finalize and skip the pedestal encoding (gain 1 / offset 0 there);
+  // HF-only merges keep the pedestal encoding so signed detail survives.
+  const lfRefPlane = (hf.enabled && hf.recombine) ? makeHfPlane(refPadded, zeroGrid, true) : null;
+  const finGain = hf.enabled && !hf.recombine ? SR_HF_FINALIZE_GAIN : 1;
+  const finOffset = hf.enabled && !hf.recombine ? white * 0.5 : 0;
+  const dispatchFinalize = (numP, denP, outP, y0, y1) => gpu.dispatch('sr_finalize',
+    [{ buffer: numP.buf }, { buffer: denP.buf }, { buffer: outP.buf },
+     { buffer: packUniforms(
+       ['i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', ...Array(2).fill('i32'), ...Array(36).fill('i32')],
+       [outW, y0, y1, white, finGain, finOffset,
+        lfRefPlane ? 1 : 0, mosaic, W, H, padX, padY, zoom, mergeCommon.yPhase,
+        0, 0, ...Array.from({ length: 36 }, (_, i) => cfa[i % cfa.length] | 0)]) },
+     { buffer: lfRefPlane ? lfRefPlane.buf : (gpu._srLfDummyBuf ??= gpu.zeros('sr-lf-dummy', 16)) }],
+    groups(outW, y1 - y0));
 
   // reference frame joins with flow 0 and full confidence (paper: R̂ = 1)
   {
     const tFrame = performance.now();
     for (const strip of strips) {
-      srMergeDispatch(gpu, refPadded, zeroGrid, omega, zeroGrid, strip.num, strip.den,
+      srMergeDispatch(gpu, hfRefPlane ?? refPadded, zeroGrid, omega, zeroGrid, strip.num, strip.den,
         { ...mergeCommon, isRef: 1 }, strip);
     }
     await device.queue.onSubmittedWorkDone();
     if (!options._stripInner) await collectSrDiag();   // slot 0: the reference's own contribution/weights
     onProgress?.({ stage: 'merge-ref', frame: 1, total: nImages, timings: { prepareMs: 0, alignMs: 0, mergeMs: performance.now() - tFrame, totalMs: performance.now() - tFrame } });
   }
-  if (!options._stripInner) refPadded.buf.destroy(); // strip-inner: kept for the strip-major gather phase below
+  if (!options._stripInner) { refPadded.buf.destroy(); hfRefPlane?.buf.destroy(); } // strip-inner: kept for the strip-major gather phase below
 
   // ---- comparison frames: subpixel align (LK), robustness, gather-merge ------
   const flows = [];
@@ -521,10 +660,14 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
       streamRobByFrame.set(f, robU8);
     }
 
+    // HF-only: gather this frame's same-colour HF plane instead of raw
+    // (strip-inner recomputes it per strip in the strip-major phase below)
+    const hfPlane = options._stripInner ? null : makeHfPlane(compPadded, flow);
+
     // gather-merge into the strip accumulators (strip-inner: deferred to the
     // strip-major phase below — `strips` is empty there)
     for (const strip of strips) {
-      srMergeDispatch(gpu, compPadded, flow, omega, robEroded, strip.num, strip.den,
+      srMergeDispatch(gpu, hfPlane ?? compPadded, flow, omega, robEroded, strip.num, strip.den,
         { ...mergeCommon, isRef: 0 }, strip);
     }
     // snapshot this frame's merge accumulators (before the next frame adds to them)
@@ -534,6 +677,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     flows.push({ texels, w: nTilesX, h: nTilesY, initial: initialTexels });
     if (options.debug) flows[f - 1].rob = new Float32Array(await gpu.readBack(robEroded.buf, gw * gh * 16));
     flow.buf.destroy();
+    hfPlane?.buf.destroy();
     compPadded.buf.destroy();
     robEroded.buf.destroy();
     await device.queue.onSubmittedWorkDone();
@@ -560,7 +704,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
       const num = new Plane(gpu.zeros(`sr-num-${range.y0}`, (range.y1 - range.y0) * outW * 16), outW, range.y1 - range.y0);
       const den = new Plane(gpu.zeros(`sr-den-${range.y0}`, (range.y1 - range.y0) * outW * 16), outW, range.y1 - range.y0);
       const strip = { y0: range.y0, y1: range.y1, num, den };
-      srMergeDispatch(gpu, refPadded, zeroGrid, omega, zeroGrid, num, den, { ...mergeCommon, isRef: 1 }, strip);
+      srMergeDispatch(gpu, hfRefPlane ?? refPadded, zeroGrid, omega, zeroGrid, num, den, { ...mergeCommon, isRef: 1 }, strip);
       for (let f = 1; f < nImages; f++) {
         const compPadded2 = await prepareFrame(gpu, frames[f], padX, padY);
         const flowPlane = new Plane(gpu.storageFromData(`sr-grid-${f}`, flows[f - 1].texels), nTilesX, nTilesY, 'vec2f');
@@ -568,16 +712,15 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
         const robF32 = new Float32Array(robU8.length);
         for (let i = 0; i < robU8.length; i++) robF32[i] = robU8[i] / 255;
         const robPlane = new Plane(gpu.storageFromData(`sr-rob-${f}`, robF32), gw, gh, 'vec4f');
-        srMergeDispatch(gpu, compPadded2, flowPlane, omega, robPlane, num, den, { ...mergeCommon, isRef: 0 }, strip);
+        const hfPlane2 = makeHfPlane(compPadded2, flowPlane);
+        srMergeDispatch(gpu, hfPlane2 ?? compPadded2, flowPlane, omega, robPlane, num, den, { ...mergeCommon, isRef: 0 }, strip);
         compPadded2.buf.destroy();
         flowPlane.buf.destroy();
         robPlane.buf.destroy();
+        hfPlane2?.buf.destroy();
       }
       const out = new Plane(gpu.zeros(`sr-out-${range.y0}`, (range.y1 - range.y0) * outW * 12), outW, range.y1 - range.y0);
-      gpu.dispatch('sr_finalize',
-        [{ buffer: num.buf }, { buffer: den.buf }, { buffer: out.buf },
-         { buffer: packUniforms(['i32', 'i32', 'i32', 'f32'], [outW, range.y0, range.y1, white]) }],
-        groups(outW, range.y1 - range.y0));
+      dispatchFinalize(num, den, out, range.y0, range.y1);
       const raw = await gpu.readBack(out.buf, (range.y1 - range.y0) * outW * 12);
       out.buf.destroy();
       const u32 = new Uint32Array(raw);
@@ -587,13 +730,11 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
       await device.queue.onSubmittedWorkDone();
     }
     refPadded.buf.destroy();
+    hfRefPlane?.buf.destroy();
   } else {
     for (const strip of strips) {
       const out = new Plane(gpu.zeros(`sr-out-${strip.y0}`, (strip.y1 - strip.y0) * outW * 12), outW, strip.y1 - strip.y0);
-      gpu.dispatch('sr_finalize',
-        [{ buffer: strip.num.buf }, { buffer: strip.den.buf }, { buffer: out.buf },
-         { buffer: packUniforms(['i32', 'i32', 'i32', 'f32'], [outW, strip.y0, strip.y1, white]) }],
-        groups(outW, strip.y1 - strip.y0));
+      dispatchFinalize(strip.num, strip.den, out, strip.y0, strip.y1);
       const raw = await gpu.readBack(out.buf, (strip.y1 - strip.y0) * outW * 12);
       out.buf.destroy();
       const u32 = new Uint32Array(raw);
@@ -603,6 +744,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
       strip.den.buf.destroy();
     }
   }
+  lfRefPlane?.buf.destroy();
   zeroGrid.buf.destroy();
   refL0.buf.destroy(); // was leaked per call (one guide-res plane; ~3.9 MB × 32 bands in strip mode)
   if (lkRefPlane !== refL0) lkRefPlane.buf.destroy();
@@ -630,6 +772,13 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
         // frameIndex − 1) — the full-resolution diagnostics recompute reuses them so
         // its accumulators match the merge's exactly
         flows: flows.map(({ texels, w, h }) => ({ texels, w, h })),
+        // Jacobian area bounds the gather used (1, 1 when disabled) — the
+        // hi-res recompute replays them instead of the current defaults
+        areaMin: mergeCommon.areaMin,
+        areaMax: mergeCommon.areaMax,
+        // HF-only gather settings (null when off) — the hi-res recompute
+        // rebuilds the same HF planes from the retained flows
+        hf: hf.enabled ? { radius: hf.radius, sigma: hf.sigma, when: hf.when, recombine: hf.recombine, kernel: hf.kernel } : null,
       }
     : undefined;
   return {

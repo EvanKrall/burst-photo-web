@@ -1001,10 +1001,11 @@ for the point-by-point list).
 | `sr_grid_i32_to_f32` | integer alignment grid → float grid (LK input) |
 | `sr_lk` | one Lucas-Kanade iteration per tile (subpixel alignment, §3.2) |
 | `sr_motion_s` | motion prior M over 3×3 tiles → robustness scale s (eq. 7-8) |
+| `sr_hf_plane` / `sr_hf_box` | optional HF-only merge planes: photosite minus its same-CFA-colour Gaussian blur (or the blur itself, LF mode, for recombination; "after warp" measures offsets in warped space via the local Jacobian inverse), or the 3-pass separable same-colour box approximation for large radii |
 | `sr_robust` | monochrome robustness R = s·exp(−d²/σ²) − t; d² = channel-summed squared color distance (eq. 5-6) |
 | `sr_erode` | 5×5 min erosion of the robustness mask (eq. 9) |
 | `sr_merge` | gather-merge: 9 nearest Bayer samples, exp(−½dᵀΩ⁻¹d)·R̂ weights |
-| `sr_finalize` | per-channel normalization → 16-bit RGB |
+| `sr_finalize` | per-channel normalization → 16-bit RGB (HF merges: pedestal/gain encoding, or LF+HF recombination when adding the blurred reference back) |
 
 Alignment reuses the existing pyramid block matcher, then refines each tile
 by 3 LK iterations on the level-0 planes (the paper's registration recipe).

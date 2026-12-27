@@ -3433,6 +3433,161 @@ fn sr_sample_v4(img: ptr<storage, array<vec4<f32>>, read>, w: i32, h: i32, u: f3
     return mix(mix(a, b, fx), mix(c, d, fx), fy);
 }
 
+// -------------------------------------------------------------- sr_hf_plane
+// High-frequency-only photosite plane for the optional HF SR merge
+// (srHfMerge): out[p] = in[p] - (same-colour blurred average around p), the
+// average taken over nearby photosites OF THE SAME CFA COLOUR ONLY (a red
+// photosite is compared to nearby red photosites, never to green/blue —
+// mixing colours would leak the mosaic into the HF signal). Kernel weights
+// are Gaussian over the neighbour offset with sigma (sensor px), truncated
+// at ±radius sensor px and renormalized over in-frame same-colour taps.
+// when=0 ("before warp"): offsets measured in the frame's own coordinates.
+// when=1 ("after warp"): offsets measured in warped (reference) space via
+// the local warp Jacobian at p's reference position (fixed-point inverted
+// through the flow grid, then J = I + grad(flow) inverted per tap) — an
+// isotropic blur in warped space, which for a pure translation (J = I, and
+// the reference frame in both modes) reduces exactly to "before". The
+// output plane has the input's padded dims/layout, so sr_merge gathers it
+// exactly like a raw plane (HF values may be negative; sr_finalize encodes
+// them around a pedestal — see there). out_mode=1 instead writes the blurred
+// (LF) plane itself — the exact complement used to recombine the full
+// spectrum after an HF merge (LF + HF = input, per photosite).
+// Params: w, h (UNPADDED frame dims), pad_x, pad_y, mosaic, n_tiles_x,
+//         n_tiles_y, tile_s, downscale (= guideBlock), radius, when,
+//         out_mode (0=HF, 1=LF), sigma, cfa[36]
+struct HfParams {
+    w: i32, h: i32, pad_x: i32, pad_y: i32, mosaic: i32,
+    n_tiles_x: i32, n_tiles_y: i32, tile_s: i32, downscale: i32,
+    radius: i32, when: i32, out_mode: i32, sigma: f32,
+    cfa: array<vec4<i32>, 9>,
+};
+@group(0) @binding(0) var<storage, read>       hf_in:   array<f32>;
+@group(0) @binding(1) var<storage, read>       hf_flow: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> hf_out:  array<f32>;
+@group(0) @binding(3) var<uniform>             hf_p:    HfParams;
+
+fn hf_cfa_color(x: i32, y: i32) -> i32 {
+    let idx = (y % hf_p.mosaic) * hf_p.mosaic + (x % hf_p.mosaic);
+    let c4 = hf_p.cfa[idx >> 2];
+    return c4[idx & 3];
+}
+
+@compute @workgroup_size(8, 8)
+fn sr_hf_plane(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= hf_p.w || y >= hf_p.h) { return; }  // exact-dispatch guard
+    let wp = hf_p.w + 2 * hf_p.pad_x;
+    let v = hf_in[(y + hf_p.pad_y) * wp + (x + hf_p.pad_x)];
+    let c0 = hf_cfa_color(x, y);
+    // local warp Jacobian inverse (after-warp mode only): reference position
+    // of this photosite by two fixed-point iterations through the flow grid
+    // (x_ref = x - F(x_ref)), then J = I + grad F at x_ref from the grid
+    // corner derivative (same math as sr_merge's area factor, inverted).
+    var j00 = 1.0; var j01 = 0.0; var j10 = 0.0; var j11 = 1.0;
+    if (hf_p.when == 1) {
+        let ts = f32(hf_p.tile_s);
+        var rx = f32(x);
+        var ry = f32(y);
+        for (var it = 0; it < 2; it++) {
+            let f = sr_grid_lookup(&hf_flow, hf_p.n_tiles_x, hf_p.n_tiles_y, ts,
+                rx + f32(hf_p.pad_x), ry + f32(hf_p.pad_y)) * f32(hf_p.downscale);
+            rx = f32(x) - f.x;
+            ry = f32(y) - f.y;
+        }
+        let u = (rx + f32(hf_p.pad_x) + 0.5) / ts - 1.0;
+        let vv = (ry + f32(hf_p.pad_y) + 0.5) / ts - 1.0;
+        let x0g = clampi(i32(floor(u)), 0, hf_p.n_tiles_x - 1);
+        let y0g = clampi(i32(floor(vv)), 0, hf_p.n_tiles_y - 1);
+        let x1g = clampi(x0g + 1, 0, hf_p.n_tiles_x - 1);
+        let y1g = clampi(y0g + 1, 0, hf_p.n_tiles_y - 1);
+        let gu = clamp(u - f32(x0g), 0.0, 1.0);
+        let gv = clamp(vv - f32(y0g), 0.0, 1.0);
+        let a = hf_flow[y0g * hf_p.n_tiles_x + x0g];
+        let b = hf_flow[y0g * hf_p.n_tiles_x + x1g];
+        let c = hf_flow[y1g * hf_p.n_tiles_x + x0g];
+        let d = hf_flow[y1g * hf_p.n_tiles_x + x1g];
+        let dFdu = mix(b - a, d - c, gv) * f32(hf_p.downscale) / ts;
+        let dFdv = mix(c - a, d - b, gu) * f32(hf_p.downscale) / ts;
+        let m00 = 1.0 + dFdu.x; let m01 = dFdv.x;
+        let m10 = dFdu.y; let m11 = 1.0 + dFdv.y;
+        let det = m00 * m11 - m01 * m10;
+        if (abs(det) > 1e-9) {
+            j00 = m11 / det; j01 = -m01 / det;
+            j10 = -m10 / det; j11 = m00 / det;
+        }
+    }
+    var sum = 0.0;
+    var wsum = 0.0;
+    let inv2s2 = 1.0 / (2.0 * hf_p.sigma * hf_p.sigma);
+    for (var dy = -hf_p.radius; dy <= hf_p.radius; dy++) {
+        for (var dx = -hf_p.radius; dx <= hf_p.radius; dx++) {
+            let qx = x + dx;
+            let qy = y + dy;
+            if (qx < 0 || qy < 0 || qx >= hf_p.w || qy >= hf_p.h) { continue; }
+            if (hf_cfa_color(qx, qy) != c0) { continue; }
+            let ox = j00 * f32(dx) + j01 * f32(dy);
+            let oy = j10 * f32(dx) + j11 * f32(dy);
+            let wgt = exp(-(ox * ox + oy * oy) * inv2s2);
+            sum += wgt * hf_in[(qy + hf_p.pad_y) * wp + (qx + hf_p.pad_x)];
+            wsum += wgt;
+        }
+    }
+    var blurred = v;
+    if (wsum > 0.0) { blurred = sum / wsum; }
+    hf_out[(y + hf_p.pad_y) * wp + (x + hf_p.pad_x)] = select(v - blurred, blurred, hf_p.out_mode == 1);
+}
+
+// -------------------------------------------------------------- sr_hf_box
+// One separable same-colour BOX pass for the multi-box HF/LF separation
+// (srHfKernel='box'): out[p] = mean of in[q] over photosites q on p's
+// row (axis=0) or column (axis=1) within ±halfwidth whose CFA colour equals
+// p's. Masking by colour on every pass keeps colours separate through all
+// passes (a plain mosaic box blur would leak colours); three horizontal +
+// three vertical passes (host-chained, ping-ponging) compose a separable
+// same-colour kernel approximating a Gaussian (B-spline: box³ per axis) at
+// O(halfwidth) taps per pass instead of the direct Gaussian's
+// (2·radius+1)² — the only way large radii stay affordable. LF+HF = input
+// still holds per photosite by construction (host subtracts via
+// sr_highpass). Before-warp timing only: the metric is this frame's own
+// coordinates (the after-warp Jacobian metric has no separable form here;
+// the host falls back to the direct sr_hf_plane for that mode).
+// Params: w, h (unpadded), pad_x, pad_y, mosaic, axis, halfwidth, cfa[36]
+struct HfbParams {
+    w: i32, h: i32, pad_x: i32, pad_y: i32, mosaic: i32,
+    axis: i32, halfwidth: i32,
+    cfa: array<vec4<i32>, 9>,
+};
+@group(0) @binding(0) var<storage, read>       hfb_in:  array<f32>;
+@group(0) @binding(1) var<storage, read_write> hfb_out: array<f32>;
+@group(0) @binding(2) var<uniform>             hfb_p:   HfbParams;
+
+fn hfb_cfa_color(x: i32, y: i32) -> i32 {
+    let idx = (y % hfb_p.mosaic) * hfb_p.mosaic + (x % hfb_p.mosaic);
+    let c4 = hfb_p.cfa[idx >> 2];
+    return c4[idx & 3];
+}
+
+@compute @workgroup_size(8, 8)
+fn sr_hf_box(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let x = i32(gid3.x);
+    let y = i32(gid3.y);
+    if (x >= hfb_p.w || y >= hfb_p.h) { return; }  // exact-dispatch guard
+    let wp = hfb_p.w + 2 * hfb_p.pad_x;
+    let c0 = hfb_cfa_color(x, y);
+    var sum = 0.0;
+    var cnt = 0.0;
+    for (var t = -hfb_p.halfwidth; t <= hfb_p.halfwidth; t++) {
+        let qx = select(x + t, x, hfb_p.axis == 1);
+        let qy = select(y, y + t, hfb_p.axis == 1);
+        if (qx < 0 || qy < 0 || qx >= hfb_p.w || qy >= hfb_p.h) { continue; }
+        if (hfb_cfa_color(qx, qy) != c0) { continue; }
+        sum += hfb_in[(qy + hfb_p.pad_y) * wp + (qx + hfb_p.pad_x)];
+        cnt += 1.0;
+    }
+    hfb_out[(y + hfb_p.pad_y) * wp + (x + hfb_p.pad_x)] = select(0.0, sum / cnt, cnt > 0.0);
+}
+
 // ---------------------------------------------------------------- sr_robust
 // Monochrome robustness mask on the guide grid (paper eq. 5-9 + fig. 11's
 // single mask, matching the numba reference exactly): d² = Σ_c (ref mean −
@@ -3743,12 +3898,30 @@ fn sr_diag(@builtin(global_invocation_id) gid3: vec3<u32>) {
 // units. The per-channel black pedestal is RETAINED (like the Bayer merges and
 // convert_to_u16) — the linear DNG carries it as BlackLevel, so developing the
 // file subtracts it exactly once. Output: one u32 per RGB sample.
-// Params: out_w, strip_y0, strip_y1, white
-struct FnParams { out_w: i32, strip_y0: i32, strip_y1: i32, white: f32, };
+// HF-only merges (hf_gain != 1 or hf_offset != 0) instead encode the signed
+// HF signal around a pedestal: clamp(hf_offset + hf_gain * rgb) — without
+// this the negative lobes clamp to 0 here and the DNG writer's black-level
+// subtraction would then wipe the small positive lobes to exactly black.
+// With lf_enable (recombined HF merges), fn_lf holds the reference's
+// same-colour blurred (LF) mosaic plane and the encoded value additionally
+// ADDS the LF sampled at the output pixel (per-channel gather of nearby
+// photosites, Gaussian sigma 1.5 sensor px — the LF plane is smooth, so
+// this sampling is not the critical path); host passes gain 1 / offset 0 in
+// that mode, giving the true full-spectrum recombination LF + HF.
+// Params: out_w, strip_y0, strip_y1, white, hf_gain, hf_offset, lf_enable,
+//         mosaic, lf_w, lf_h (unpadded LF dims), pad_x, pad_y, zoom,
+//         y_phase, cfa[36]
+struct FnParams {
+    out_w: i32, strip_y0: i32, strip_y1: i32, white: f32, hf_gain: f32, hf_offset: f32,
+    lf_enable: i32, mosaic: i32, lf_w: i32, lf_h: i32, pad_x: i32, pad_y: i32,
+    zoom: f32, y_phase: f32,
+    cfa: array<vec4<i32>, 9>,
+};
 @group(0) @binding(0) var<storage, read>       fn_num:  array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read>       fn_den:  array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> fn_out:  array<u32>;
 @group(0) @binding(3) var<uniform>             fn_p:    FnParams;
+@group(0) @binding(4) var<storage, read>       fn_lf:   array<f32>;
 
 @compute @workgroup_size(8, 8)
 fn sr_finalize(@builtin(global_invocation_id) gid3: vec3<u32>) {
@@ -3760,7 +3933,39 @@ fn sr_finalize(@builtin(global_invocation_id) gid3: vec3<u32>) {
     // narrow detail kernels can make every matching sample weigh ~1e-7 (the
     // reference frame's contribution is included, so den is only ever exactly 0
     // when every weight underflowed; then rgb = 0 and the black clamp catches it)
-    let rgb = fn_num[oi].xyz / max(fn_den[oi].xyz, vec3<f32>(1e-20));
+    var rgb = fn_num[oi].xyz / max(fn_den[oi].xyz, vec3<f32>(1e-20)) * fn_p.hf_gain + fn_p.hf_offset;
+    if (fn_p.lf_enable != 0) {
+        // LF (blurred reference) at this output pixel: per-channel Gaussian
+        // gather of nearby LF photosites (radius 2 sensor px, sigma 1.5)
+        let sx = (f32(ox) + 0.5) / fn_p.zoom - 0.5;
+        let sy = (f32(oy) + 0.5) / fn_p.zoom - 0.5 + fn_p.y_phase;
+        let wp = fn_p.lf_w + 2 * fn_p.pad_x;
+        let ci = i32(floor(sy));
+        let cj = i32(floor(sx));
+        var lsum = array<f32, 3>(0.0, 0.0, 0.0);
+        var lwsum = array<f32, 3>(0.0, 0.0, 0.0);
+        for (var di = -2; di <= 2; di++) {
+            for (var dj = -2; dj <= 2; dj++) {
+                let iy = ci + di;
+                let ix = cj + dj;
+                if (iy < 0 || iy >= fn_p.lf_h || ix < 0 || ix >= fn_p.lf_w) { continue; }
+                let cell = (iy % fn_p.mosaic) * fn_p.mosaic + (ix % fn_p.mosaic);
+                let cfa4 = fn_p.cfa[cell >> 2];
+                let ch = cfa4[cell & 3];
+                let dx = f32(ix) + 0.5 - sx;
+                let dy = f32(iy) + 0.5 - sy;
+                let wgt = exp(-(dx * dx + dy * dy) * 0.222222);
+                let v = fn_lf[(iy + fn_p.pad_y) * wp + (ix + fn_p.pad_x)];
+                lsum[ch] += wgt * v;
+                lwsum[ch] += wgt;
+            }
+        }
+        let lf = vec3<f32>(
+            select(0.0, lsum[0] / lwsum[0], lwsum[0] > 0.0),
+            select(0.0, lsum[1] / lwsum[1], lwsum[1] > 0.0),
+            select(0.0, lsum[2] / lwsum[2], lwsum[2] > 0.0));
+        rgb += lf;
+    }
     let lim = i32(min(fn_p.white, UINT16_MAX_VAL));
     let o = oi * 3;
     fn_out[o + 0] = u32(clampi(i32(round(rgb.x)), 0, lim));

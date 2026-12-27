@@ -683,6 +683,26 @@
             <option value="32">Large</option>
           </select>
         </label>
+        <!--
+          ADDING A SETTING HERE? Read this first (agents keep getting this wrong):
+          A control alone does nothing. Wire it end-to-end in src/main.js:
+          1. Persist: add the id to SETTING_IDS (loadSettings restores by id), and
+             make its 'change' handler call saveSettings() + updateActionButton().
+          2. Thread it: add it to srOptionsFromUI() (plus any snapshot list in
+             src/inspector.js), then into the merge options the pipelines consume.
+          3. STALE BUTTON (the step everyone forgets): store the value in the
+             mergeContext built in computeMergedPayload(), include it via
+             currentSettingsSnapshot(), and compare it in mergedSettingsMismatch()
+             (gated to the plans that actually consume it). Without this the
+             bottom-right button stays on "Download DNG" after the user changes
+             the setting post-merge, silently downloading a stale result; with
+             it, updateActionButton() flips it to "Re-process burst" (and back
+             to "Download DNG" when the setting is restored).
+          4. Inspector parity: forward via inspector.setMergeContext({srOptions});
+             if it affects display grids or the SR mask, also add it to the
+             InspectionSession.setSrOptions() invalidation list in src/inspect.js.
+          5. Test: extend the toggle stale-marking check in test/e2e.inspector.mjs.
+        -->
         <label id="lkrPriorWrap" style="flex-direction:row; align-items:center;" title="LK-Reloaded only: the repo's non-learned sliding-DCT prior (empirical-Wiener shrinkage in luma/chroma, Hann overlap-add), scheduled on alternating HQS iterations with the 10σ → 1σ noise schedule. It trades detail for spatial denoising — strongest where the robust weights are low. Off = pure data-term reconstruction (the desktop CLI default, sharpest).">LK-Reloaded DCT prior
           <input type="checkbox" id="lkrPrior" style="accent-color:#4a9eff;">
         </label>
@@ -699,6 +719,36 @@
         </label>
         <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment with a per-tile photometric gain+bias fit (gain clamped 0.8–1.25) before each residual: a region brighter in this frame than the reference is explained by exposure, not by compressing it toward a line. The tile grid makes this a low-frequency exposure field (vignette, slow brightness changes).">SR exposure compensation
           <input type="checkbox" id="srExposureComp" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res gather: disable the Jacobian (local input-area) correction — the gather weights are normally scaled by clamp(det(I+∇flow), 0.05, 1), so tiles where the warp compresses content (det &lt; 1, and folds) are downweighted (stretch is never upweighted). Checking this pins the factor to 1 everywhere: compressed/folded tiles keep full weight. A/B against the tile-striped bright-background artifact.">Disable SR Jacobian (area) correction
+          <input type="checkbox" id="srDisableJacobian" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res merge on high-frequency information only: each frame contributes photosite value minus the Gaussian-weighted average of nearby photosites OF THE SAME COLOUR (e.g. a red photosite minus nearby red photosites), instead of the raw value. The output is the HF image itself (negative lobes clamp to black). Robustness/alignment still run on the raw frames.">SR high-frequency-only merge
+          <input type="checkbox" id="srHfMerge" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Same-colour blur kernel for the HF-only merge: radius in sensor px (Gaussian sigma = radius/2, truncated at the radius). Larger = wider blur = only finer detail survives.">HF blur kernel
+          <select id="srHfBlur">
+            <option value="2">Extra small (r2)</option>
+            <option value="4" selected>Small (r4)</option>
+            <option value="8">Medium (r8)</option>
+            <option value="16">Large (r16)</option>
+            <option value="32">Extra large (r32)</option>
+          </select>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="HF blur kernel: Gaussian (direct same-colour taps — exact truncated Gaussian, best at small radii) or 3-box (three separable same-colour box passes approximating the Gaussian at O(radius) cost — use for large radii, e.g. very noisy bursts whose colour noise needs a wide LF average; before-warp timing only, after-warp falls back to Gaussian).">HF blur kernel
+          <select id="srHfKernel">
+            <option value="gaussian" selected>Gaussian (direct)</option>
+            <option value="box">3-box (fast, large radius)</option>
+          </select>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="HF blur timing: 'Before warp' measures same-colour neighbourhoods in each frame's own coordinates, then warps the HF values. 'After warp' measures neighbourhoods in warped (reference) space via the local warp Jacobian — an isotropic blur after alignment, which stretches/compresses with the warp.">HF blur timing
+          <select id="srHfWhen">
+            <option value="before" selected>Before warp</option>
+            <option value="after">After warp</option>
+          </select>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="HF-only merge: add the reference's same-colour blurred (low-frequency) plane back to the merged HF signal, giving the full frequency spectrum (LF from the single reference frame, HF from the burst merge). Unchecked keeps the HF signal alone, encoded around a mid-grey pedestal.">Add blurred reference back
+          <input type="checkbox" id="srHfRecombine" checked style="accent-color:#4a9eff;">
         </label>
         <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment: Levenberg damping of each tile's update toward the pyramid seed, with an absolute μ — low-detail tiles stay near the seed instead of amplifying noise/exposure residuals through an ill-conditioned Hessian.">SR LK damping
           <input type="checkbox" id="srLkDamping" style="accent-color:#4a9eff;">
@@ -945,6 +995,14 @@
                 <option value="black">black</option>
                 <option value="grid" selected>grid</option>
                 <option value="ignore">ignore transparency</option>
+              </select>
+            </label>
+            <label class="insp-ctl" id="inspHfDisplayCtl" hidden title="SR HF-only merge display (Warped/Reference share this setting; shown only while the SR HF merge setting is on): normal = the developed frame as usual; HF + grey = same-colour high-frequency detail of this frame on a mid-grey background; HF + ref LF = this frame's HF detail added to the reference's blurred (low-frequency) image — the recombined full-spectrum view; LF = only the blurred frame. Display-space approximation at the merge's blur radius.">HF display
+              <select id="inspHfDisplay">
+                <option value="normal" selected>normal</option>
+                <option value="hf-grey">HF + grey</option>
+                <option value="hf-reflf">HF + ref LF</option>
+                <option value="lf">LF</option>
               </select>
             </label>
             <label class="insp-ctl" id="inspOverlayCtl" hidden title="Overlay a reference-derived layer on this view: the reference frame itself, its luma edges (Sobel edge detection as an opacity mask over the reference image), its high-frequency detail (reference minus a 2px Gaussian-blurred copy; alpha = residual magnitude, flat areas transparent), or the semantic edge map behind the edge prior (SlimSAM/depth boundaries of the reference frame — computed on demand when the session aligned without the prior)">overlay

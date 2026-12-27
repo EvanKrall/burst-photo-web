@@ -962,8 +962,13 @@ try {
         ['slope', { srSlopeRobustness: true }],
         ['highpass', { srHighPassAlign: true }],
         ['exposure', { srExposureComp: true }],
+        ['no-jacobian', { srDisableJacobian: true }],
+        ['hf-before', { srHfMerge: true, srHfBlur: '4', srHfWhen: 'before' }],
+        ['hf-after', { srHfMerge: true, srHfBlur: '4', srHfWhen: 'after' }],
+        ['hf-recombine', { srHfMerge: true, srHfBlur: '4', srHfWhen: 'after', srHfRecombine: true }],
+        ['hf-box-large', { srHfMerge: true, srHfBlur: '32', srHfKernel: 'box', srHfWhen: 'before', srHfRecombine: true }],
         ['damping', { srLkDamping: true }],
-        ['all', { srSmoothFlow: true, srSlopeRobustness: true, srHighPassAlign: true, srExposureComp: true, srLkDamping: true }],
+        ['all', { srSmoothFlow: true, srSlopeRobustness: true, srHighPassAlign: true, srExposureComp: true, srDisableJacobian: true, srHfMerge: true, srHfWhen: 'after', srLkDamping: true }],
       ]) {
         const r = await alignMergeSuperres(gpu, framesS, { ...srOpts, ...extra }, null);
         let bad = 0;
@@ -1076,11 +1081,11 @@ try {
         const p = { W, H, padX: 0, padY: 0, outW: OUT, zoom: 2, nTilesX: 2, nTilesY: 2,
           tileSensor: 16, downscale: 6, guideW: 16, guideH: 16, isRef: 0, mosaic: 2,
           cfa, radius: 1, x0: 0, x1: OUT };
-        const runCase = async (corners) => {
+        const runCase = async (corners, extra = {}) => {
           const grid = { buf: gpu.storageFromData('t15m-grid', corners) };
           const num = new Plane(gpu.zeros('t15m-num', OUT * OUT * 16), OUT, OUT);
           const den = new Plane(gpu.zeros('t15m-den', OUT * OUT * 16), OUT, OUT);
-          srMergeDispatch(gpu, plane, grid, omega, rob, num, den, p, { y0: 0, y1: OUT });
+          srMergeDispatch(gpu, plane, grid, omega, rob, num, den, { ...p, ...extra }, { y0: 0, y1: OUT });
           const denF = new Float32Array(await gpu.readBack(den.buf, OUT * OUT * 16));
           num.buf.destroy(); den.buf.destroy(); grid.buf.destroy();
           return denF;
@@ -1092,6 +1097,11 @@ try {
         const denB = await runCase(mk(0, 0, -2, 0, 0, 0, -2, 0));    // sensor ∂Fx/∂sx = −0.75 → area 0.25
         const denC = await runCase(mk(0, 0, -8, 0, 0, 0, -8, 0));    // det = −2 → clamped to min
         const denD = await runCase(mk(0, 0, 2, 0, 0, 0, 2, 0));      // det = 1.75 → clamped to SR_AREA_MAX (1)
+        // disabled correction (srDisableJacobian): bounds pinned to 1 → the
+        // compress/fold ramps keep full weight (area ≡ 1, like uniform flow)
+        const noArea = { areaMin: 1, areaMax: 1 };
+        const denNoJacB = await runCase(mk(0, 0, -2, 0, 0, 0, -2, 0), noArea);
+        const denNoJacC = await runCase(mk(0, 0, -8, 0, 0, 0, -8, 0), noArea);
         // independent JS gather (R channel: cfa sites at (even,even); Ω = 0.0625·I → z = 8·d²)
         const ref = (coef, area) => {
           const out = new Float32Array(OUT * OUT);
@@ -1125,6 +1135,8 @@ try {
           compress: +maxRel(denB, ref(-2, 0.25)).toFixed(6),
           folded: +maxRel(denC, ref(-8, SR_AREA_MIN)).toFixed(6),
           stretch: +maxRel(denD, ref(2, SR_AREA_MAX)).toFixed(6),
+          disabledCompress: +maxRel(denNoJacB, ref(-2, 1)).toFixed(6),
+          disabledFolded: +maxRel(denNoJacC, ref(-8, 1)).toFixed(6),
           areaMin: SR_AREA_MIN,
           areaMax: SR_AREA_MAX,
         };
@@ -1203,6 +1215,125 @@ try {
         t15.padFlow = { robAtCenter: +robAtCenter.toFixed(4), mergedR: +mergedR.toFixed(4) };
       } catch (err) {
         t15.padFlow = { error: String(err && err.stack || err).slice(0, 300) };
+      }
+
+      // T15o: Jacobian toggle diagnostics bounds retained in srDiagnostics
+      // (default (0.05, 1), pinned (1, 1) when srDisableJacobian is on) — the
+      // inspector's hi-res recompute replays these.
+      try {
+        const rJacOn = await alignMergeSuperres(gpu, [refS, mkFrame()], srOpts, null);
+        const rJacOff = await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, srDisableJacobian: true }, null);
+        t15.jacDiag = {
+          on: { min: rJacOn.srDiagnostics?.areaMin ?? null, max: rJacOn.srDiagnostics?.areaMax ?? null },
+          off: { min: rJacOff.srDiagnostics?.areaMin ?? null, max: rJacOff.srDiagnostics?.areaMax ?? null },
+        };
+      } catch (err) {
+        t15.jacDiag = { error: String(err && err.stack || err).slice(0, 300) };
+      }
+
+      // T15p: HF-only SR merge (srHfMerge). Direct sr_hf_plane check: impulses
+      // on a red site (4,4) and a green site (5,4) — the red site's HF must be
+      // reduced by its same-colour blur (impulse in its own average, sparse
+      // red taps → blurred 619, HF ≈381), the green site's less so (denser
+      // same-colour taps → blurred 324, HF ≈676; crucially the RED impulse
+      // does not leak into the green blur), and a neighbouring red site must
+      // go negative. With zero flow, before/after warp modes are identical.
+      // Then full merges in both modes must be finite, differ from the raw
+      // merge, and record their HF params.
+      try {
+        const { srHfPlane, srHfBoxPlane } = await import('/src/merge_superres.js');
+        const HW = 16;
+        const arr = new Float32Array(HW * HW);
+        arr[4 * HW + 4] = 1000; // R site (RGGB cell 0)
+        arr[4 * HW + 5] = 1000; // G site (cell 1)
+        const inPlane = { buf: gpu.storageFromData('t15p-in', arr), w: HW, h: HW };
+        const flowBuf = gpu.storageFromData('t15p-flow', new Float32Array(2 * 2 * 2));
+        const hfParams = { W: HW, H: HW, padX: 0, padY: 0, mosaic: 2, cfa: [0, 1, 1, 2], nTilesX: 2, nTilesY: 2, tileSensor: 16, guideBlock: 2, radius: 2, sigma: 1 };
+        const outB = srHfPlane(gpu, inPlane, { buf: flowBuf }, { ...hfParams, when: 'before' });
+        const hfB = new Float32Array(await gpu.readBack(outB.buf, HW * HW * 4));
+        outB.buf.destroy();
+        const outA = srHfPlane(gpu, inPlane, { buf: flowBuf }, { ...hfParams, when: 'after' });
+        const hfA = new Float32Array(await gpu.readBack(outA.buf, HW * HW * 4));
+        outA.buf.destroy();
+        const outL = srHfPlane(gpu, inPlane, { buf: flowBuf }, { ...hfParams, when: 'before', lf: true });
+        const lfB = new Float32Array(await gpu.readBack(outL.buf, HW * HW * 4));
+        outL.buf.destroy();
+        inPlane.buf.destroy(); flowBuf.destroy();
+        let baDiff = 0;
+        for (let i = 0; i < hfB.length; i++) baDiff = Math.max(baDiff, Math.abs(hfB[i] - hfA[i]));
+        const rHfB = await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, srHfMerge: true, srHfBlur: '4', srHfWhen: 'before' }, null);
+        const rHfA = await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, srHfMerge: true, srHfBlur: '4', srHfWhen: 'after' }, null);
+        const rHfR = await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, srHfMerge: true, srHfBlur: '4', srHfWhen: 'after', srHfRecombine: true }, null);
+        // 3-box path at sigma 1 (box halfwidth 2 sensor px = 1 sublattice step):
+        // kernel per axis [1,3,6,7,6,3,1]/27 over same-colour sites step 2
+        const inBox = { buf: gpu.storageFromData('t15p-inbox', arr), w: HW, h: HW };
+        const outBox = srHfBoxPlane(gpu, inBox, { ...hfParams, sigma: 1 });
+        const hfBox = new Float32Array(await gpu.readBack(outBox.buf, HW * HW * 4));
+        outBox.buf.destroy();
+        const outBoxLf = srHfBoxPlane(gpu, inBox, { ...hfParams, sigma: 1, lf: true });
+        const lfBox = new Float32Array(await gpu.readBack(outBoxLf.buf, HW * HW * 4));
+        outBoxLf.buf.destroy();
+        inBox.buf.destroy();
+        const rHfBox = await alignMergeSuperres(gpu, [refS, mkFrame()], { ...srOpts, srHfMerge: true, srHfBlur: '32', srHfKernel: 'box', srHfWhen: 'before', srHfRecombine: true }, null);
+        let bad = 0, maxDiffRaw = 0, hfSum = 0, recSum = 0, rawSum = 0, boxRecSum = 0;
+        for (let i = 0; i < rHfB.pixels.length; i++) {
+          if (!Number.isFinite(rHfB.pixels[i]) || !Number.isFinite(rHfA.pixels[i]) || !Number.isFinite(rHfR.pixels[i]) || !Number.isFinite(rHfBox.pixels[i])) bad++;
+          hfSum += rHfB.pixels[i];
+          recSum += rHfR.pixels[i];
+          boxRecSum += rHfBox.pixels[i];
+          rawSum += rs1.pixels[i];
+          maxDiffRaw = Math.max(maxDiffRaw, Math.abs(rHfB.pixels[i] - rs1.pixels[i]));
+        }
+        t15.hf = {
+          hfRed: +hfB[4 * HW + 4].toFixed(1),
+          hfGreen: +hfB[4 * HW + 5].toFixed(1),
+          hfRedNeighbour: +hfB[4 * HW + 2].toFixed(1),
+          beforeAfterZeroFlowDiff: +baDiff.toFixed(4),
+          nonFinite: bad,
+          maxDiffRaw,
+          hfMean: +(hfSum / rHfB.pixels.length).toFixed(1), // white 1023: pedestal 511.5
+          lfRed: +lfB[4 * HW + 4].toFixed(1), // LF+HF at the red impulse = input 1000
+          recMean: +(recSum / rHfR.pixels.length).toFixed(1),
+          rawMean: +(rawSum / rs1.pixels.length).toFixed(1),
+          diagBefore: rHfB.srDiagnostics?.hf ?? null,
+          diagAfter: rHfA.srDiagnostics?.hf ?? null,
+          diagOff: rs1.srDiagnostics?.hf ?? null,
+          hfBoxRed: +hfBox[4 * HW + 4].toFixed(1),
+          lfBoxRed: +lfBox[4 * HW + 4].toFixed(1),
+          hfBoxMax: +Math.max(...hfBox).toFixed(1),
+          hfBoxRedNeighbour: +hfBox[4 * HW + 2].toFixed(1),
+          boxRecMean: +(boxRecSum / rHfBox.pixels.length).toFixed(1),
+          diagBox: rHfBox.srDiagnostics?.hf ?? null,
+        };
+        // HF display modes (InspectorSession.renderFrame hfDisplay param):
+        // warped view with srHfMerge on — 'lf' preserves the mean, 'hf-grey'
+        // centres on 128, 'hf-reflf' differs from the normal warped view
+        sessionS.setSrOptions({ srHfMerge: true, srHfBlur: '4' });
+        const chanMean = (bmp) => {
+          const m = [0, 0, 0]; let n = 0;
+          for (let i = 0; i < bmp.rgba.length; i += 4) { m[0] += bmp.rgba[i]; m[1] += bmp.rgba[i + 1]; m[2] += bmp.rgba[i + 2]; n++; }
+          return m.map((v) => v / n);
+        };
+        const dispMeans = {};
+        let reflfDiff = 0;
+        const bmpNormal = (await sessionS.renderFrame(1, { mode: 'warped', outWidth: 64, outHeight: 64, hfDisplay: 'normal' })).bitmap;
+        dispMeans.normal = chanMean(bmpNormal);
+        for (const dm of ['lf', 'hf-grey', 'hf-reflf']) {
+          const bmp = (await sessionS.renderFrame(1, { mode: 'warped', outWidth: 64, outHeight: 64, hfDisplay: dm })).bitmap;
+          dispMeans[dm] = chanMean(bmp);
+          if (dm === 'hf-reflf') {
+            for (let i = 0; i < bmp.rgba.length; i++) reflfDiff = Math.max(reflfDiff, Math.abs(bmp.rgba[i] - bmpNormal.rgba[i]));
+          }
+        }
+        t15.hfDisplay = {
+          normal: dispMeans.normal.map((v) => +v.toFixed(1)),
+          lf: dispMeans.lf.map((v) => +v.toFixed(1)),
+          grey: dispMeans['hf-grey'].map((v) => +v.toFixed(1)),
+          reflf: dispMeans['hf-reflf'].map((v) => +v.toFixed(1)),
+          reflfDiff,
+        };
+      } catch (err) {
+        t15.hf = { error: String(err && err.stack || err).slice(0, 400) };
       }
       sessionS.destroy();
     }
@@ -2441,11 +2572,41 @@ try {
         JSON.stringify(r));
     }
     check('T15m gather area (Jacobian) factor (downscale 6): den == independent JS gather × clamped area (uniform / compress×0.25 / folded→min / stretch→max=1)',
-      out.t15.area && !out.t15.area.error && out.t15.area.uniform < 2e-3 && out.t15.area.compress < 2e-3 && out.t15.area.folded < 2e-3 && out.t15.area.stretch < 2e-3 && out.t15.area.areaMax === 1,
+      out.t15.area && !out.t15.area.error && out.t15.area.uniform < 2e-3 && out.t15.area.compress < 2e-3 && out.t15.area.folded < 2e-3 && out.t15.area.stretch < 2e-3 && out.t15.area.areaMax === 1
+        && out.t15.area.disabledCompress < 2e-3 && out.t15.area.disabledFolded < 2e-3,
       JSON.stringify(out.t15.area));
     check('T15n padded flow-grid lookup (padX/padY = 16): sr_robust + sr_merge read tile (1,1) at unpadded center (16,16)',
       out.t15.padFlow && !out.t15.padFlow.error && out.t15.padFlow.robAtCenter > 0.85 && Math.abs(out.t15.padFlow.mergedR - 118) < 0.05,
       JSON.stringify(out.t15.padFlow));
+    check('T15o Jacobian diagnostics bounds retained (default (0.05,1), disabled (1,1))',
+      out.t15.jacDiag && !out.t15.jacDiag.error
+        && out.t15.jacDiag.on.min === 0.05 && out.t15.jacDiag.on.max === 1
+        && out.t15.jacDiag.off.min === 1 && out.t15.jacDiag.off.max === 1,
+      JSON.stringify(out.t15.jacDiag));
+    check('T15p HF-only SR merge: same-colour blur (red impulse reduced most, green less, red neighbour negative), before=after at zero flow, both modes finite + recorded',
+      out.t15.hf && !out.t15.hf.error && out.t15.hf.nonFinite === 0
+        && out.t15.hf.hfRed > 300 && out.t15.hf.hfRed < 460
+        && out.t15.hf.hfGreen > 600 && out.t15.hf.hfGreen < 750 && out.t15.hf.hfGreen > out.t15.hf.hfRed + 200
+        && out.t15.hf.hfRedNeighbour < -40
+        && out.t15.hf.beforeAfterZeroFlowDiff === 0
+        && out.t15.hf.maxDiffRaw > 10
+        && out.t15.hf.hfMean > 470 && out.t15.hf.hfMean < 550
+        && Math.abs(out.t15.hf.lfRed + out.t15.hf.hfRed - 1000) < 2
+        && Math.abs(out.t15.hf.recMean - out.t15.hf.rawMean) < 25
+        && out.t15.hf.hfBoxRed > 850 && out.t15.hf.hfBoxRedNeighbour < -30
+        && out.t15.hf.lfBoxRed > 30 && out.t15.hf.lfBoxRed < 120 && Math.abs(out.t15.hf.lfBoxRed + out.t15.hf.hfBoxRed - 1000) < 2
+        && Math.abs(out.t15.hf.boxRecMean - out.t15.hf.rawMean) < 25
+        && out.t15.hf.diagBox?.kernel === 'box' && out.t15.hf.diagBox?.radius === 32 && out.t15.hf.diagBox?.recombine === true
+        && out.t15.hf.diagBefore?.when === 'before' && out.t15.hf.diagBefore?.radius === 4 && out.t15.hf.diagBefore?.sigma === 2
+        && out.t15.hf.diagAfter?.when === 'after'
+        && out.t15.hf.diagOff === null,
+      JSON.stringify(out.t15.hf));
+    check('T15p HF display modes (warped): LF preserves mean, HF+grey centres ~128, HF+refLF differs from normal',
+      out.t15.hfDisplay && !out.t15.hfDisplay.error
+        && out.t15.hfDisplay.lf.every((v, i) => Math.abs(v - out.t15.hfDisplay.normal[i]) < 12)
+        && out.t15.hfDisplay.grey.every((v) => v > 118 && v < 138)
+        && out.t15.hfDisplay.reflfDiff > 1,
+      JSON.stringify(out.t15.hfDisplay));
     console.log('T15 details:', JSON.stringify(out.t15, (k, v) => typeof v === 'number' ? +v.toFixed(4) : v));
 
     // ---- LK-Reloaded merge (T16) ----

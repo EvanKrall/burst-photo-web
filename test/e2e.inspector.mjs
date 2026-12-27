@@ -411,6 +411,25 @@ try {
   check('default mode is Alignment', insp.activeMode === 'alignment', insp.activeMode);
   check('merge enabled for all frames', !insp.actionDisabled && insp.actionLabel === 'Merge 4 of 4 images',
     `${insp.actionLabel} — ${insp.mergeText}`);
+  // the Jacobian toggle before any merge: the button must stay in its
+  // "Merge X of Y images" (merge-action) state in both positions — there is
+  // no last merge for it to stale
+  const jacPreMerge = await page.evaluate(() => {
+    const btn = document.getElementById('actionBtn');
+    const el = document.getElementById('srDisableJacobian');
+    const snap = () => ({ label: btn.textContent, action: btn.dataset.action });
+    const before = snap();
+    el.checked = true; el.dispatchEvent(new Event('change', { bubbles: true }));
+    const on = snap();
+    el.checked = false; el.dispatchEvent(new Event('change', { bubbles: true }));
+    const off = snap();
+    return { before, on, off };
+  });
+  check('Jacobian toggle pre-merge keeps "Merge 4 of 4 images" (merge action)',
+    jacPreMerge.before.label === 'Merge 4 of 4 images' && jacPreMerge.before.action === 'merge'
+      && jacPreMerge.on.label === 'Merge 4 of 4 images' && jacPreMerge.on.action === 'merge'
+      && jacPreMerge.off.label === 'Merge 4 of 4 images' && jacPreMerge.off.action === 'merge',
+    JSON.stringify(jacPreMerge));
   check('stats text names the selected frame (stats bar UI removed, text kept internally)', /frame 0/.test(insp.stats), insp.stats.slice(0, 60));
   const uiChrome = await page.evaluate(() => ({
     statsBarGone: document.getElementById('inspStatsBar') === null,
@@ -3546,7 +3565,7 @@ try {
       el.dispatchEvent(new Event('change', { bubbles: true }));
     };
     const out = { before: btn() };
-    for (const id of ['srSmoothFlow', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc', 'srSlopeRobustness']) {
+    for (const id of ['srSmoothFlow', 'srHighPassAlign', 'srExposureComp', 'srDisableJacobian', 'srHfMerge', 'srLkDamping', 'pyramidNcc', 'srSlopeRobustness']) {
       setToggle(id, true);
       out[id] = btn();
       setToggle(id, false);
@@ -3563,14 +3582,112 @@ try {
     k.dispatchEvent(new Event('change', { bubbles: true }));
     setToggle('srSlopeRobustness', false);
     out.slopePairRestored = btn();
+    // HF blur kernel/timing are inert while HF merge is off (like slope k):
+    // changing them alone must NOT stale the merge; with HF on they are part
+    // of the snapshotted settings — restoring all three returns to Download
+    const hb = document.getElementById('srHfBlur'), hw = document.getElementById('srHfWhen');
+    hb.value = '8'; hb.dispatchEvent(new Event('change', { bubbles: true }));
+    out.hfBlurInert = btn();
+    hb.value = '4'; hb.dispatchEvent(new Event('change', { bubbles: true }));
+    setToggle('srHfMerge', true);
+    out.hfOn = btn();
+    hb.value = '8'; hb.dispatchEvent(new Event('change', { bubbles: true }));
+    out.hfBlurChanged = btn();
+    hb.value = '4'; hb.dispatchEvent(new Event('change', { bubbles: true }));
+    hw.value = 'after'; hw.dispatchEvent(new Event('change', { bubbles: true }));
+    out.hfWhenChanged = btn();
+    hw.value = 'before'; hw.dispatchEvent(new Event('change', { bubbles: true }));
+    setToggle('srHfMerge', false);
+    out.hfRestored = btn();
+    // recombine toggle: inert while HF is off (even though the merge ran
+    // with it checked), part of the settings while HF is on
+    setToggle('srHfRecombine', false);
+    out.recInert = btn();
+    setToggle('srHfMerge', true);
+    out.recHfOn = btn();
+    setToggle('srHfRecombine', true);
+    out.recToggled = btn();
+    setToggle('srHfMerge', false);
+    setToggle('srHfRecombine', true);
+    out.recRestored = btn();
+    // kernel select: likewise inert while HF is off, part of the settings
+    // while HF is on
+    const hk = document.getElementById('srHfKernel');
+    hk.value = 'box'; hk.dispatchEvent(new Event('change', { bubbles: true }));
+    out.kInert = btn();
+    setToggle('srHfMerge', true);
+    out.kHfOn = btn();
+    hk.value = 'gaussian'; hk.dispatchEvent(new Event('change', { bubbles: true }));
+    out.kToggled = btn();
+    setToggle('srHfMerge', false);
+    out.kRestored = btn();
     return out;
   });
   check('SR alignment settings flip Download DNG <-> Re-process burst',
     srDirty.before === 'Download DNG'
-    && ['srSmoothFlow', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc', 'srSlopeRobustness']
+    && ['srSmoothFlow', 'srHighPassAlign', 'srExposureComp', 'srDisableJacobian', 'srHfMerge', 'srLkDamping', 'pyramidNcc', 'srSlopeRobustness']
       .every((id) => srDirty[id] === 'Re-process burst' && srDirty[`${id}Restored`] === 'Download DNG')
-    && srDirty.slopePair === 'Re-process burst' && srDirty.slopePairRestored === 'Download DNG',
+    && srDirty.slopePair === 'Re-process burst' && srDirty.slopePairRestored === 'Download DNG'
+    && srDirty.hfBlurInert === 'Download DNG'
+    && srDirty.hfOn === 'Re-process burst' && srDirty.hfBlurChanged === 'Re-process burst'
+    && srDirty.hfWhenChanged === 'Re-process burst' && srDirty.hfRestored === 'Download DNG'
+    && srDirty.recInert === 'Download DNG' && srDirty.recHfOn === 'Re-process burst'
+    && srDirty.recToggled === 'Re-process burst' && srDirty.recRestored === 'Download DNG'
+    && srDirty.kInert === 'Download DNG' && srDirty.kHfOn === 'Re-process burst'
+    && srDirty.kToggled === 'Re-process burst' && srDirty.kRestored === 'Download DNG',
     JSON.stringify(srDirty));
+  // dedicated Jacobian check incl. the button's action: checking it after an
+  // SR merge must flip Download (download action) -> Re-process burst
+  // (merge action), and unchecking must restore Download
+  const jacPostMerge = await page.evaluate(() => {
+    const btn = document.getElementById('actionBtn');
+    const el = document.getElementById('srDisableJacobian');
+    const snap = () => ({ label: btn.textContent, action: btn.dataset.action });
+    const before = snap();
+    el.checked = true; el.dispatchEvent(new Event('change', { bubbles: true }));
+    const on = snap();
+    el.checked = false; el.dispatchEvent(new Event('change', { bubbles: true }));
+    const off = snap();
+    return { before, on, off };
+  });
+  check('Jacobian toggle post-merge flips Download DNG <-> Re-process burst (action follows)',
+    jacPostMerge.before.label === 'Download DNG' && jacPostMerge.before.action === 'download'
+      && jacPostMerge.on.label === 'Re-process burst' && jacPostMerge.on.action === 'merge'
+      && jacPostMerge.off.label === 'Download DNG' && jacPostMerge.off.action === 'download',
+    JSON.stringify(jacPostMerge));
+
+  // HF display menu (gear popover): visible in Warped + Reference only while
+  // the SR HF merge setting is on, and ONE shared setting across both tabs
+  const hfDisplayMenu = await page.evaluate(() => {
+    const $ = (id) => document.getElementById(id);
+    const setHf = (on) => {
+      const el = $('srHfMerge');
+      el.checked = on;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    const clickMode = (m) => document.querySelector(`#inspModes button[data-mode="${m}"]`)?.click();
+    setHf(true);
+    clickMode('warped');
+    const warpedVisible = !$('inspHfDisplayCtl').hidden;
+    const sel = $('inspHfDisplay');
+    sel.value = 'lf';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    clickMode('reference');
+    const refVisible = !$('inspHfDisplayCtl').hidden;
+    const refValue = sel.value; // shared setting: still 'lf' in the Reference tab
+    sel.value = 'normal';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    setHf(false);
+    clickMode('warped');
+    const hiddenWhenOff = $('inspHfDisplayCtl').hidden;
+    clickMode('reference');
+    const hiddenWhenOffRef = $('inspHfDisplayCtl').hidden;
+    return { warpedVisible, refVisible, refValue, hiddenWhenOff, hiddenWhenOffRef };
+  });
+  check('HF display menu: visible in Warped+Reference with HF merge on, shared value, hidden when off',
+    hfDisplayMenu.warpedVisible && hfDisplayMenu.refVisible && hfDisplayMenu.refValue === 'lf'
+      && hfDisplayMenu.hiddenWhenOff && hfDisplayMenu.hiddenWhenOffRef,
+    JSON.stringify(hfDisplayMenu));
 
   // the super-res merge's per-frame diagnostics: Contribution / Weights / Σ Weights
   // are DEBUG views — gated behind the "Enable debug views" settings checkbox

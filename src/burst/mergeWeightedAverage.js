@@ -95,12 +95,11 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
       padX, padY, nTilesX, nTilesY, lkTile, tileSensor,
       downscale: downscaleFactorArray[0], guideBlock, mosaic, cfa,
       noiseReduction: options.noiseReduction,
-      highPassAlign: !!options.srHighPassAlign,
-    });
+      });
     lkRef = srRef; // carries refL0/refGrad/hess
   } else if (floatAlign) {
     const refL0 = avgPool(gpu, refPadded, lkScale, frameBlackMean(frames[0]));
-    lkRef = { refL0, ...buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile, highPassAlign: !!options.srHighPassAlign }) };
+    lkRef = { refL0, ...buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile }) };
   }
 
   const num = new Plane(gpu.zeros('wa-num', W * H * 4), W, H);
@@ -152,8 +151,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
       const compL0 = avgPool(gpu, compPadded, lkScale, frameBlackMean(comp));
       let refined = refineFlowLK(gpu, lkRef, compL0, gridFloat,
         { lkTile, lkRatio, label: `wa-lk-${f}`,
-          lkDamping: !!options.srLkDamping, exposureComp: !!options.srExposureComp,
-          highPassAlign: !!options.srHighPassAlign, smoothFlow: !!options.srSmoothFlow,
+          lkDamping: !!options.srLkDamping, smoothFlow: !!options.srSmoothFlow,
           white: frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 16383 });
       compL0.buf.destroy();
       // Mesh-warp override: keep the seed flow inside the mask (see merge_superres).

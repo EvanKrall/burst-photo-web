@@ -714,12 +714,6 @@
           <input type="range" id="srSlopeK" min="0.02" max="1" step="0.01" value="0.1" style="width:90px; accent-color:#4a9eff;">
           <span id="srSlopeKVal">0.10</span>
         </label>
-        <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment on high-pass planes (image minus binomial blur): low-frequency brightness structure — bokeh balls, vignette, slow illumination drift — cannot pull the alignment; only edges and texture constrain it.">SR high-pass alignment
-          <input type="checkbox" id="srHighPassAlign" style="accent-color:#4a9eff;">
-        </label>
-        <label style="flex-direction:row; align-items:center;" title="Super-res / LK alignment with a per-tile photometric gain+bias fit (gain clamped 0.8–1.25) before each residual: a region brighter in this frame than the reference is explained by exposure, not by compressing it toward a line. The tile grid makes this a low-frequency exposure field (vignette, slow brightness changes).">SR exposure compensation
-          <input type="checkbox" id="srExposureComp" style="accent-color:#4a9eff;">
-        </label>
         <label style="flex-direction:row; align-items:center;" title="Super-res gather: disable the Jacobian (local input-area) correction — the gather weights are normally scaled by clamp(det(I+∇flow), 0.05, 1), so tiles where the warp compresses content (det &lt; 1, and folds) are downweighted (stretch is never upweighted). Checking this pins the factor to 1 everywhere: compressed/folded tiles keep full weight. A/B against the tile-striped bright-background artifact.">Disable SR Jacobian (area) correction
           <input type="checkbox" id="srDisableJacobian" style="accent-color:#4a9eff;">
         </label>

@@ -253,8 +253,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             searchDistance: options.searchDistance ?? 64,
             prealigned: options.prealigned ?? null,
             meshAlphaGrid: options.meshAlphaGrid ?? null,
-            srLkDamping: !!options.srLkDamping, srExposureComp: !!options.srExposureComp,
-            srHighPassAlign: !!options.srHighPassAlign, srSmoothFlow: !!options.srSmoothFlow,
+            srLkDamping: !!options.srLkDamping, srSmoothFlow: !!options.srSmoothFlow,
             pyramidNcc: !!options.pyramidNcc,
           }),
         };
@@ -280,8 +279,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             searchDistance: options.searchDistance ?? 64,
             prealigned: options.prealigned ?? null,
             meshAlphaGrid: options.meshAlphaGrid ?? null,
-            srLkDamping: !!options.srLkDamping, srExposureComp: !!options.srExposureComp,
-            srHighPassAlign: !!options.srHighPassAlign, srSmoothFlow: !!options.srSmoothFlow,
+            srLkDamping: !!options.srLkDamping, srSmoothFlow: !!options.srSmoothFlow,
             pyramidNcc: !!options.pyramidNcc,
           }),
         };
@@ -303,8 +301,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             searchDistance: options.searchDistance ?? 64,
             prealigned: options.prealigned ?? null,
             meshAlphaGrid: options.meshAlphaGrid ?? null,
-            srLkDamping: !!options.srLkDamping, srExposureComp: !!options.srExposureComp,
-            srHighPassAlign: !!options.srHighPassAlign, srSmoothFlow: !!options.srSmoothFlow,
+            srLkDamping: !!options.srLkDamping, srSmoothFlow: !!options.srSmoothFlow,
             pyramidNcc: !!options.pyramidNcc,
           }),
         };

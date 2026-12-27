@@ -502,29 +502,11 @@ export function localFieldSeed(tex, A, { nTilesX, nTilesY, halfTile, downscale, 
 // flow plane consume it (and destroy intermediates), callers keep owning
 // planes they pass by reference (compL0, gridsInt planes).
 
-// High-pass version of an LK plane (plane − binomial blur, kernel 8):
-// low-frequency brightness structure (bokeh, vignette, illumination
-// drift) is removed so LK alignment is constrained by edges/texture
-// only. Returns an owned plane; caller destroys it.
-export function highPassPlane(gpu, plane, label = 'sr-hp') {
-  const blurred = blurPlane(gpu, plane, 8, 1);
-  const out = new Plane(gpu.zeros(label, plane.w * plane.h * 4), plane.w, plane.h);
-  gpu.dispatch('sr_highpass',
-    [{ buffer: plane.buf }, { buffer: blurred.buf }, { buffer: out.buf },
-     { buffer: packUniforms(['i32', 'i32'], [plane.w, plane.h]) }],
-    groups(plane.w, plane.h));
-  blurred.buf.destroy();
-  return out;
-}
-
 // Reference gradients + per-tile LK Hessian for the SR refinement, from the
-// reference's LK plane (refL0). Returns owned planes {refGrad, hess} plus
-// the plane the LK residual must be computed against (`refL0` — the
-// high-pass plane when options.highPassAlign, else the input plane,
-// which the caller still owns; a returned high-pass plane is owned by
-// the caller of this function and must be destroyed with refGrad/hess).
-export function buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile, highPassAlign = false }) {
-  const lkRefPlane = highPassAlign ? highPassPlane(gpu, refL0, 'sr-ref-hp') : refL0;
+// reference's LK plane (refL0). Returns owned planes {refGrad, hess}; the
+// residual plane is the caller's own refL0.
+export function buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile }) {
+  const lkRefPlane = refL0;
   const refGrad = new Plane(gpu.zeros('sr-ref-grad', refL0.w * refL0.h * 16), refL0.w, refL0.h, 'vec4f');
   gpu.dispatch('sr_grad',
     [{ buffer: lkRefPlane.buf }, { buffer: refGrad.buf },
@@ -536,7 +518,7 @@ export function buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile, highPass
      { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32'],
        [refL0.w, refL0.h, nTilesX, nTilesY, lkTile]) }],
     groups(nTilesX, nTilesY));
-  return { refGrad, hess, refL0: lkRefPlane, highPassAlign: !!highPassAlign };
+  return { refGrad, hess, refL0: lkRefPlane };
 }
 
 // Integer alignment grid plane (vec2<i32>, level-0 px) -> float flow plane
@@ -575,20 +557,17 @@ export function texelsToFloatFlow(gpu, texels, w, h, lkRatio, label = 'sr-grid')
 //  * lkDamping: Levenberg damping toward the seed with absolute μ =
 //    (0.002·white)²·lkTile² — low-detail tiles (tiny Hessian) stay near
 //    the pyramid seed instead of amplifying noise/exposure residuals.
-//  * exposureComp: per-tile gain+bias photometric fit inside sr_lk.
-//  * highPassAlign: comp plane high-passed to match a high-pass lkRef
-//    (buildLKGradHess must be called with the same option).
 //  * smoothFlow: confidence-weighted diffusion of the refined grid
 //    (sr_flow_smooth), 16 steps at max alpha 0.45, before and after LK.
 // `white` scales the damping/confidence μ; callers pass the frame white
 // level (default 16383, 14-bit).
 export function refineFlowLK(gpu, lkRef, compL0, flow, {
   lkTile, lkRatio, iterations = 3, label = 'sr-lk',
-  lkDamping = false, exposureComp = false, highPassAlign = false,
+  lkDamping = false,
   smoothFlow = false, white = 16383,
 } = {}) {
   const { refL0, refGrad, hess } = lkRef;
-  const compPlane = highPassAlign ? highPassPlane(gpu, compL0, `${label}-comp-hp`) : compL0;
+  const compPlane = compL0;
   const dampMu = lkDamping ? (0.002 * white) ** 2 * lkTile * lkTile : 0;
   // Smoothness prior, applied to the SEED as well as the refined grid:
   // the integer pyramid seed is where most background wander originates
@@ -614,13 +593,12 @@ export function refineFlowLK(gpu, lkRef, compL0, flow, {
     gpu.dispatch('sr_lk',
       [{ buffer: refL0.buf }, { buffer: compPlane.buf }, { buffer: refGrad.buf }, { buffer: hess.buf },
        { buffer: flow.buf }, { buffer: next.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'i32'],
-         [refL0.w, refL0.h, flow.w, flow.h, lkTile, lkRatio, dampMu, exposureComp ? 1 : 0]) }],
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
+         [refL0.w, refL0.h, flow.w, flow.h, lkTile, lkRatio, dampMu]) }],
       groups(flow.w, flow.h));
     flow.buf.destroy(); // safe after submit — keep only the latest ping alive
     flow = next;
   }
-  if (compPlane !== compL0) compPlane.buf.destroy();
   if (smoothFlow) flow = smoothPass(flow, 'smooth');
   return flow;
 }
@@ -748,7 +726,7 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, srLkDamping = false, srExposureComp = false, srHighPassAlign = false, srSmoothFlow = false }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, srLkDamping = false, srSmoothFlow = false }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
@@ -803,7 +781,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   let lkRef = null;
   if (align === 'pyramid+srLK') {
     const refL0 = avgPool(gpu, refPadded, guideBlock, meanBlack(frames[0]));
-    lkRef = { refL0, ...buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile, highPassAlign: !!srHighPassAlign }) };
+    lkRef = { refL0, ...buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile }) };
   }
   refPadded.buf.destroy();
 
@@ -835,8 +813,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       const compL0 = avgPool(gpu, compPadded, guideBlock, meanBlack(comp));
       const flow = refineFlowLK(gpu, lkRef, compL0, flow0,
         { lkTile, lkRatio, label: `round-lk-${f}`,
-          lkDamping: !!srLkDamping, exposureComp: !!srExposureComp,
-          highPassAlign: !!srHighPassAlign, smoothFlow: !!srSmoothFlow,
+          lkDamping: !!srLkDamping, smoothFlow: !!srSmoothFlow,
           white: frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 16383 });
       compL0.buf.destroy();
       compPadded.buf.destroy();

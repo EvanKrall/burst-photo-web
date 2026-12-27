@@ -1855,7 +1855,7 @@ export class InspectionSession {
    *  HF params). */
   setSrOptions(srOptions) {
     const next = srOptions ?? {};
-    const changed = ['srSmoothFlow', 'srSlopeRobustness', 'srHighPassAlign', 'srExposureComp', 'srLkDamping', 'pyramidNcc']
+    const changed = ['srSmoothFlow', 'srSlopeRobustness', 'srLkDamping', 'pyramidNcc']
       .some((k) => !!next[k] !== !!this.srOptions?.[k])
       || (next.srSlopeK ?? 0.1) !== (this.srOptions?.srSlopeK ?? 0.1);
     this.srOptions = next;
@@ -2672,7 +2672,6 @@ export class InspectionSession {
     const built = await buildSrMaskRefState(this.gpu, ref, {
       padX: this.padX, padY: this.padY, nTilesX, nTilesY, lkTile, tileSensor, downscale, guideBlock, mosaic, cfa,
       noiseReduction,
-      highPassAlign: !!this.srOptions?.srHighPassAlign,
     });
     if (this.destroyed || gen !== this._srRefGen) {
       for (const p of [built.refL0, built.refL0Raw, built.refGrad, built.hess,
@@ -2703,8 +2702,7 @@ export class InspectionSession {
       st.downscale / st.guideBlock, 'sr-grid');
     flow = refineFlowLK(this.gpu, st, compL0, flow,
       { lkTile: st.lkTile, lkRatio: st.downscale / st.guideBlock,
-        lkDamping: !!this.srOptions?.srLkDamping, exposureComp: !!this.srOptions?.srExposureComp,
-        highPassAlign: !!this.srOptions?.srHighPassAlign, smoothFlow: !!this.srOptions?.srSmoothFlow,
+        lkDamping: !!this.srOptions?.srLkDamping, smoothFlow: !!this.srOptions?.srSmoothFlow,
         white: st.white });
     compL0.buf.destroy();
 
@@ -2854,7 +2852,7 @@ export class InspectionSession {
     }, stFull);
     const bw = bbox.x1 - bbox.x0, bh = bbox.y1 - bbox.y0;
     if (bw >= this.width * 0.9 || bh >= this.height * 0.9) return null; // whole frame: use maskFor
-    const flags = [this.srOptions?.srSmoothFlow, this.srOptions?.srHighPassAlign, this.srOptions?.srExposureComp,
+    const flags = [this.srOptions?.srSmoothFlow,
       this.srOptions?.srLkDamping, this.srOptions?.srSlopeRobustness, this.srOptions?.srSlopeK ?? 0.1]
       .map((v) => (v ? 1 : 0)).join('');
     const key = `wm:${idx}:${bbox.x0},${bbox.y0},${bbox.x1},${bbox.y1}:${noiseReduction}:${flags}`;
@@ -2891,7 +2889,7 @@ export class InspectionSession {
           nTilesX: tx1 - tx0 + 1, nTilesY: ty1 - ty0 + 1,
           lkTile: stFull.lkTile, tileSensor: stFull.tileSensor, downscale: stFull.downscale,
           guideBlock: stFull.guideBlock, mosaic: stFull.mosaic, cfa: stFull.cfa,
-          noiseReduction, highPassAlign: !!this.srOptions?.srHighPassAlign,
+          noiseReduction,
         });
         this._releaseCropBuffer(refCrop.data); // buildSrMaskRefState copied it to GPU planes
         st.alpha = stFull.alpha; st.beta = stFull.beta; // global fit from the full frame
@@ -2925,8 +2923,7 @@ export class InspectionSession {
       gridBuf.destroy();
       flow = refineFlowLK(this.gpu, st, compL0, flow,
         { lkTile: st.lkTile, lkRatio: st.downscale / st.guideBlock,
-          lkDamping: !!this.srOptions?.srLkDamping, exposureComp: !!this.srOptions?.srExposureComp,
-          highPassAlign: !!this.srOptions?.srHighPassAlign, smoothFlow: !!this.srOptions?.srSmoothFlow,
+          lkDamping: !!this.srOptions?.srLkDamping, smoothFlow: !!this.srOptions?.srSmoothFlow,
           white: st.white });
       compL0.buf.destroy();
       const robEroded = computeSrTrust(this.gpu, st, compPadded, flow,

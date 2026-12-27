@@ -54,8 +54,6 @@
       "srSmoothFlow": false,
       "srSlopeRobustness": false,
       "srSlopeK": "0.1",
-      "srHighPassAlign": false,
-      "srExposureComp": false,
       "srDisableJacobian": false,
       "srLkDamping": false,
       "pyramidNcc": false,

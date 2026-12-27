@@ -3065,7 +3065,7 @@ fn reduce_artifacts_tile_border(@builtin(global_invocation_id) gid3: vec3<u32>) 
 // correction range matches the old level-0 clamp: ±6 sensor px on X-Trans);
 // flow += Δ.
 // Params: w, h (LK-plane dims), n_tiles_x, n_tiles_y, tile (LK-plane px)
-struct LkParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, clamp_px: f32, damp_mu: f32, exp_comp: i32, };
+struct LkParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, clamp_px: f32, damp_mu: f32, };
 @group(0) @binding(0) var<storage, read>       lk_ref:      array<f32>;
 @group(0) @binding(1) var<storage, read>       lk_mov:      array<f32>;
 @group(0) @binding(2) var<storage, read>       lk_grad:     array<vec4<f32>>;
@@ -3099,27 +3099,6 @@ fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let h = lk_hess[tile_idx];
     let x0 = tx * (tile / 2);
     let y0 = ty * (tile / 2);
-    // per-tile exposure fit: ref ≈ gain·warped + bias (least squares)
-    var gain = 1.0;
-    var bias = 0.0;
-    if (lk_p.exp_comp != 0) {
-        var sw = 0.0; var sr = 0.0; var sww = 0.0; var swr = 0.0;
-        for (var dy = 0; dy < tile; dy++) {
-            for (var dx = 0; dx < tile; dx++) {
-                let px = x0 + dx;
-                let py = y0 + dy;
-                let warped = lk_sample(&lk_mov, lk_p.w, lk_p.h, f32(px) + flow.x, f32(py) + flow.y);
-                let r = lk_ref[py * lk_p.w + px];
-                sw += warped; sr += r; sww += warped * warped; swr += warped * r;
-            }
-        }
-        let n = f32(tile * tile);
-        let var_w = sww - sw * sw / n;
-        if (var_w > 1e-6) {
-            gain = clamp((swr - sw * sr / n) / var_w, 0.8, 1.25);
-            bias = (sr - gain * sw) / n;
-        }
-    }
     var bx = 0.0;
     var by = 0.0;
     for (var dy = 0; dy < tile; dy++) {
@@ -3127,21 +3106,20 @@ fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
             let px = x0 + dx;
             let py = y0 + dy;
             let warped = lk_sample(&lk_mov, lk_p.w, lk_p.h, f32(px) + flow.x, f32(py) + flow.y);
-            let res = lk_ref[py * lk_p.w + px] - (gain * warped + bias);
+            let res = lk_ref[py * lk_p.w + px] - warped;
             let g = lk_grad[py * lk_p.w + px];
             bx += g.x * res;
             by += g.y * res;
         }
     }
-    // Δ solves (gain²H + μI)Δ = gain·b; with gain=1, μ=0 this is the
-    // original H⁻¹b (the +1e-6 guard keeps flat tiles bounded, Δ clamped
-    // to ±clamp_px plane px per iteration)
-    let hxx = gain * gain * h.x + lk_p.damp_mu;
-    let hyy = gain * gain * h.z + lk_p.damp_mu;
-    let hxy = gain * gain * h.y;
+    // Δ solves (H + μI)Δ = b (the +1e-6 guard keeps flat tiles bounded,
+    // Δ clamped to ±clamp_px plane px per iteration)
+    let hxx = h.x + lk_p.damp_mu;
+    let hyy = h.z + lk_p.damp_mu;
+    let hxy = h.y;
     let det = hxx * hyy - hxy * hxy + 1e-6;
-    let ddx = clamp(gain * (hyy * bx - hxy * by) / det, -lk_p.clamp_px, lk_p.clamp_px);
-    let ddy = clamp(gain * (hxx * by - hxy * bx) / det, -lk_p.clamp_px, lk_p.clamp_px);
+    let ddx = clamp((hyy * bx - hxy * by) / det, -lk_p.clamp_px, lk_p.clamp_px);
+    let ddy = clamp((hxx * by - hxy * bx) / det, -lk_p.clamp_px, lk_p.clamp_px);
     lk_flow_out[tile_idx] = flow + vec2<f32>(ddx, ddy);
 }
 

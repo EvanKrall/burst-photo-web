@@ -448,7 +448,7 @@ export async function buildSrKernelCovariance(gpu, refPadded, refGuide,
 // inspector keeps cached; the merge builds the same pieces plus Omega).
 // Returns owned planes {refL0, refGrad, hess, refMeans, refVars} plus scalars.
 export async function buildSrMaskRefState(gpu, refFrame,
-  { padX, padY, nTilesX, nTilesY, lkTile, tileSensor, downscale, guideBlock, mosaic, cfa, noiseReduction = 13, highPassAlign = false }) {
+  { padX, padY, nTilesX, nTilesY, lkTile, tileSensor, downscale, guideBlock, mosaic, cfa, noiseReduction = 13 }) {
   const W = refFrame.width, H = refFrame.height;
   const white = refFrame.whiteLevel > 0 ? refFrame.whiteLevel : 65535;
   const blackMean = Math.max(0, refFrame.blackLevel.reduce((x, y) => x + y, 0) / refFrame.blackLevel.length);
@@ -460,7 +460,7 @@ export async function buildSrMaskRefState(gpu, refFrame,
   const { alpha, beta } = await fitSrNoiseModel(gpu, refGuide, white);
   const { refMeans, refVars } = buildSrRefStats(gpu, refGuide);
   refGuide.buf.destroy();
-  const { refGrad, hess, refL0: lkRefPlane } = buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile, highPassAlign });
+  const { refGrad, hess, refL0: lkRefPlane } = buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile });
   refPadded.buf.destroy();
   return {
     refL0: lkRefPlane, refL0Raw: refL0, refGrad, hess, refMeans, refVars, alpha, beta, white, gw, gh,

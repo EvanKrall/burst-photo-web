@@ -253,7 +253,6 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             searchDistance: options.searchDistance ?? 64,
             prealigned: options.prealigned ?? null,
             meshAlphaGrid: options.meshAlphaGrid ?? null,
-            srLkDamping: !!options.srLkDamping,
             pyramidNcc: !!options.pyramidNcc,
           }),
         };
@@ -279,7 +278,6 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             searchDistance: options.searchDistance ?? 64,
             prealigned: options.prealigned ?? null,
             meshAlphaGrid: options.meshAlphaGrid ?? null,
-            srLkDamping: !!options.srLkDamping,
             pyramidNcc: !!options.pyramidNcc,
           }),
         };
@@ -301,7 +299,6 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             searchDistance: options.searchDistance ?? 64,
             prealigned: options.prealigned ?? null,
             meshAlphaGrid: options.meshAlphaGrid ?? null,
-            srLkDamping: !!options.srLkDamping,
             pyramidNcc: !!options.pyramidNcc,
           }),
         };

@@ -54,7 +54,6 @@
       "srSlopeRobustness": false,
       "srSlopeK": "0.1",
       "srDisableJacobian": false,
-      "srLkDamping": false,
       "pyramidNcc": false,
       "lkrPrior": false,
       "depthEdgePrior": false

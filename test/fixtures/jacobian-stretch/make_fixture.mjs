@@ -95,7 +95,7 @@ const state = {
       noiseReduction: '13', tileSize: '32', searchDistance: '128', refMode: 'center', srKernelSize: '1',
       inspectFirst: true,
       srSlopeRobustness: false, srSlopeK: '0.1', srDisableJacobian: false,
-      srLkDamping: false, pyramidNcc: false, lkrPrior: false, depthEdgePrior: false,
+      pyramidNcc: false, lkrPrior: false, depthEdgePrior: false,
     },
   },
   displayAlign: 'pyramid+srLK',

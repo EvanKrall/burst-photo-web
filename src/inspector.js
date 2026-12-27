@@ -3599,7 +3599,7 @@ export class InspectorUI {
     // saved without them could not recalculate the same merge later.
     for (const id of ['mergeAlgorithm', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom',
                       'noiseReduction', 'tileSize', 'searchDistance', 'refMode', 'srKernelSize', 'lkrPrior',
-                      'depthEdgePrior', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'srLkDamping', 'pyramidNcc', 'dngCompression', 'jxlQuality']) {
+                      'depthEdgePrior', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'dngCompression', 'jxlQuality']) {
       const el = document.getElementById(id);
       if (el) settings[id] = el.type === 'checkbox' ? el.checked : el.value;
     }

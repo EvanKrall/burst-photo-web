@@ -3065,7 +3065,7 @@ fn reduce_artifacts_tile_border(@builtin(global_invocation_id) gid3: vec3<u32>) 
 // correction range matches the old level-0 clamp: ±6 sensor px on X-Trans);
 // flow += Δ.
 // Params: w, h (LK-plane dims), n_tiles_x, n_tiles_y, tile (LK-plane px)
-struct LkParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, clamp_px: f32, damp_mu: f32, };
+struct LkParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, clamp_px: f32, };
 @group(0) @binding(0) var<storage, read>       lk_ref:      array<f32>;
 @group(0) @binding(1) var<storage, read>       lk_mov:      array<f32>;
 @group(0) @binding(2) var<storage, read>       lk_grad:     array<vec4<f32>>;
@@ -3112,10 +3112,10 @@ fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
             by += g.y * res;
         }
     }
-    // Δ solves (H + μI)Δ = b (the +1e-6 guard keeps flat tiles bounded,
+    // Δ solves H·Δ = b (the +1e-6 guard keeps flat tiles bounded,
     // Δ clamped to ±clamp_px plane px per iteration)
-    let hxx = h.x + lk_p.damp_mu;
-    let hyy = h.z + lk_p.damp_mu;
+    let hxx = h.x;
+    let hyy = h.z;
     let hxy = h.y;
     let det = hxx * hyy - hxy * hxy + 1e-6;
     let ddx = clamp((hyy * bx - hxy * by) / det, -lk_p.clamp_px, lk_p.clamp_px);

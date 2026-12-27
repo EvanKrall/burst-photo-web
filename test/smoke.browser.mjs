@@ -964,8 +964,7 @@ try {
         ['hf-after', { srHfMerge: true, srHfBlur: '4', srHfWhen: 'after' }],
         ['hf-recombine', { srHfMerge: true, srHfBlur: '4', srHfWhen: 'after', srHfRecombine: true }],
         ['hf-box-large', { srHfMerge: true, srHfBlur: '32', srHfKernel: 'box', srHfWhen: 'before', srHfRecombine: true }],
-        ['damping', { srLkDamping: true }],
-        ['all', { srSlopeRobustness: true, srDisableJacobian: true, srHfMerge: true, srHfWhen: 'after', srLkDamping: true }],
+        ['all', { srSlopeRobustness: true, srDisableJacobian: true, srHfMerge: true, srHfWhen: 'after' }],
       ]) {
         const r = await alignMergeSuperres(gpu, framesS, { ...srOpts, ...extra }, null);
         let bad = 0;

@@ -553,27 +553,18 @@ export function texelsToFloatFlow(gpu, texels, w, h, lkRatio, label = 'sr-grid')
 // the reference LK state. Consumes `flow` (destroyed); caller owns compL0
 // and lkRef. Returns the refined flow plane.
 //
-// Optional regularization (settings toggle, default off):
-//  * lkDamping: Levenberg damping toward the seed with absolute μ =
-//    (0.002·white)²·lkTile² — low-detail tiles (tiny Hessian) stay near
-//    the pyramid seed instead of amplifying noise/exposure residuals.
-// `white` scales the damping μ; callers pass the frame white
-// level (default 16383, 14-bit).
 export function refineFlowLK(gpu, lkRef, compL0, flow, {
   lkTile, lkRatio, iterations = 3, label = 'sr-lk',
-  lkDamping = false,
-  white = 16383,
 } = {}) {
   const { refL0, refGrad, hess } = lkRef;
   const compPlane = compL0;
-  const dampMu = lkDamping ? (0.002 * white) ** 2 * lkTile * lkTile : 0;
   for (let it = 0; it < iterations; it++) {
     const next = new Plane(gpu.zeros(`${label}-${it}`, flow.w * flow.h * 8), flow.w, flow.h, 'vec2f');
     gpu.dispatch('sr_lk',
       [{ buffer: refL0.buf }, { buffer: compPlane.buf }, { buffer: refGrad.buf }, { buffer: hess.buf },
        { buffer: flow.buf }, { buffer: next.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
-         [refL0.w, refL0.h, flow.w, flow.h, lkTile, lkRatio, dampMu]) }],
+       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
+         [refL0.w, refL0.h, flow.w, flow.h, lkTile, lkRatio]) }],
       groups(flow.w, flow.h));
     flow.buf.destroy(); // safe after submit — keep only the latest ping alive
     flow = next;
@@ -704,7 +695,7 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, srLkDamping = false }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
@@ -790,9 +781,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       compPadded ??= await prepareFrame(gpu, comp, padX, padY);
       const compL0 = avgPool(gpu, compPadded, guideBlock, meanBlack(comp));
       const flow = refineFlowLK(gpu, lkRef, compL0, flow0,
-        { lkTile, lkRatio, label: `round-lk-${f}`,
-          lkDamping: !!srLkDamping,
-          white: frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 16383 });
+        { lkTile, lkRatio, label: `round-lk-${f}` });
       compL0.buf.destroy();
       compPadded.buf.destroy();
       const tex = new Float32Array(await gpu.readBack(flow.buf, nTilesX * nTilesY * 8));

@@ -1295,7 +1295,7 @@ try {
       el.dispatchEvent(new Event('change', { bubbles: true }));
     };
     const out = { before: btn() };
-    for (const id of ['srLkDamping', 'pyramidNcc']) {
+    for (const id of ['srSlopeRobustness', 'pyramidNcc']) {
       setToggle(id, true);
       out[id] = btn();
       setToggle(id, false);
@@ -1305,8 +1305,8 @@ try {
   });
   check('state-reopened burst: SR settings flip Merge <-> Re-process burst',
     stateBaselineBtn.before.startsWith('Merge ')
-    && stateBaselineBtn.srLkDamping === 'Re-process burst'
-    && stateBaselineBtn.srLkDampingRestored === stateBaselineBtn.before
+    && stateBaselineBtn.srSlopeRobustness === 'Re-process burst'
+    && stateBaselineBtn.srSlopeRobustnessRestored === stateBaselineBtn.before
     && stateBaselineBtn.pyramidNcc === 'Re-process burst'
     && stateBaselineBtn.pyramidNccRestored === stateBaselineBtn.before,
     JSON.stringify(stateBaselineBtn));

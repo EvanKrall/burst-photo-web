@@ -151,8 +151,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
       const compL0 = avgPool(gpu, compPadded, lkScale, frameBlackMean(comp));
       let refined = refineFlowLK(gpu, lkRef, compL0, gridFloat,
         { lkTile, lkRatio, label: `wa-lk-${f}`,
-          lkDamping: !!options.srLkDamping,
-          white: frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 16383 });
+          });
       compL0.buf.destroy();
       // Mesh-warp override: keep the seed flow inside the mask (see merge_superres).
       if (seedTexels && options.meshAlphaGrid?.length === nTilesX * nTilesY) {

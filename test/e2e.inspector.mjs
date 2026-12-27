@@ -379,6 +379,26 @@ try {
     && seededHq.align === 'pyramid' && seededHq.trust === 'freqMismatch'
     && seededHq.merge === 'freq-wiener' && seededHq.zoom === '1',
     JSON.stringify({ seededSr, seededHq }));
+  // Pyramid NCC scoring stales the merge under every plan (incl. this Fast
+  // plain-pyramid one): toggling it flips Download -> Re-process burst, and
+  // restoring it flips back.
+  const nccFlip = await page.evaluate(() => {
+    const b = document.getElementById('actionBtn');
+    const el = document.getElementById('pyramidNcc');
+    const snap = () => ({ label: b.textContent, action: b.dataset.action });
+    const before = snap();
+    el.checked = !el.checked;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    const on = snap();
+    el.checked = !el.checked;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return { before, on, restored: snap() };
+  });
+  check('Pyramid NCC toggle flips Re-process burst <-> Download DNG (Fast plan)',
+    nccFlip.before.label === 'Download DNG'
+      && nccFlip.on.label === 'Re-process burst' && nccFlip.on.action === 'merge'
+      && nccFlip.restored.label === 'Download DNG' && nccFlip.restored.action === 'download',
+    JSON.stringify(nccFlip));
   await page.evaluate(() => {
     const el = document.getElementById('noiseReduction');
     el.value = '8';

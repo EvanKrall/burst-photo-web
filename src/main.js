@@ -3284,17 +3284,15 @@ function mergedSettingsMismatch() {
   // SR alignment/robustness regularization (srOptionsFromUI snapshot): only
   // the plans whose alignment/trust stages consume them can stale the merge —
   // the LK-refinement toggles feed sr-gather / weighted-average merges and the
-  // refined-grid aligners, the slope pair feeds the SR trust, and NCC scoring
-  // feeds affine-seeded / refined pyramid searches. Toggling any of them under
-  // such a plan must flip Download -> Re-process burst (the handlers already
-  // call updateActionButton; without this comparison the button never flips).
+  // refined-grid aligners, and the slope pair feeds the SR trust. Toggling
+  // any of them under such a plan must flip Download -> Re-process burst (the
+  // handlers already call updateActionButton; without this comparison the
+  // button never flips).
   {
     const mergeOp = ctx.plan?.merge;
-    const refinedAligner = ['pyramid+srLK', 'pyramid+gnRefine', 'pyramid+affineLocal', 'pyramid+globalAffine'].includes(ctx.plan?.align);
     const slopeTrustUsed = !ctx.plan || mergeOp === 'sr-gather' || mergeOp === 'weighted-average';
     // the Jacobian area factor lives only in the SR gather
     const jacobianUsed = !ctx.plan || mergeOp === 'sr-gather';
-    const nccUsed = !ctx.plan || !!ctx.plan.affineFirst || mergeOp === 'weighted-average' || refinedAligner;
     // ?? false: a context recorded before this toggle existed ran WITH the
     // correction (disable = false), so checking the box still stales it
     if (jacobianUsed && (ctx.srDisableJacobian ?? false) !== cur.srDisableJacobian) return true;
@@ -3308,7 +3306,14 @@ function mergedSettingsMismatch() {
     if (slopeTrustUsed && ctx.srSlopeRobustness !== undefined && ctx.srSlopeRobustness !== cur.srSlopeRobustness) return true;
     // the slope k only matters while slope robustness is on (either side)
     if (slopeTrustUsed && (ctx.srSlopeRobustness || cur.srSlopeRobustness) && ctx.srSlopeK !== undefined && ctx.srSlopeK !== cur.srSlopeK) return true;
-    if (nccUsed && ctx.pyramidNcc !== undefined && ctx.pyramidNcc !== cur.pyramidNcc) return true;
+    // NCC scoring stales the merge under EVERY plan (unlike the toggles
+    // above): pyramid searches across plans consume it — the inspection
+    // grids a merge reuses (the reuse gate drops them on a mismatch, so a
+    // re-merge aligns from scratch with the new scoring), fresh plain
+    // pyramid alignment, affine-seeded/refined searches, and the
+    // SR/LKR/weighted-average pipelines. (Absent = a context recorded
+    // before this toggle existed, run with NCC off: treat as match.)
+    if (ctx.pyramidNcc !== undefined && ctx.pyramidNcc !== cur.pyramidNcc) return true;
   }
   // Depth-vs-SlimSAM edge source: only the edge-prior aligner consumes it
   // (its handler also re-inspects live, which drops the merged result).

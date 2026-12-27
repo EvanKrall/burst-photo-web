@@ -379,7 +379,12 @@ try {
     && seededHq.align === 'pyramid' && seededHq.trust === 'freqMismatch'
     && seededHq.merge === 'freq-wiener' && seededHq.zoom === '1',
     JSON.stringify({ seededSr, seededHq }));
-  await page.select('#noiseReduction', '8');
+  await page.evaluate(() => {
+    const el = document.getElementById('noiseReduction');
+    el.value = '8';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
   const dirtyAction = await page.evaluate(() => {
     const b = document.getElementById('actionBtn');
     return { label: b.textContent, action: b.dataset.action, disabled: b.disabled };
@@ -1890,6 +1895,7 @@ try {
   await settle();
   const selBefore = await page.evaluate(() => window.__inspector.state.selectedIdx);
   const hadEdgeBefore = await page.evaluate(() => !!window.__inspector.session.edgeMap);
+  const depthVisibleBefore = await page.evaluate(() => !document.getElementById('depthEdgePriorWrap').hidden);
   await page.evaluate(() => {
     window.__edgeMapForFrame = async () => ({
       edge: new Float32Array(64).fill(0), width: 8, height: 8, sources: { sam: true, depth: false },
@@ -1901,10 +1907,14 @@ try {
   });
   await page.waitForFunction(() => !!window.__inspector?.session?.edgeMap, { timeout: 60000 });
   const hasEdgeAfter = await page.evaluate(() => !!window.__inspector.session.edgeMap);
+  const depthVisibleAfter = await page.evaluate(() => !document.getElementById('depthEdgePriorWrap').hidden);
   const selAfterToggle = await page.evaluate(() => window.__inspector.state.selectedIdx);
   check('edge-prior toggle re-inspects and the session carries the edge map',
     hadEdgeBefore === false && hasEdgeAfter === true && selAfterToggle === selBefore,
     `hadEdgeBefore=${hadEdgeBefore} hasEdgeAfter=${hasEdgeAfter} selBefore=${selBefore} selAfter=${selAfterToggle}`);
+  check('Depth-edge prior checkbox is shown only for the edge-prior aligner',
+    depthVisibleBefore === false && depthVisibleAfter === true,
+    `before=${depthVisibleBefore} after=${depthVisibleAfter}`);
   // zoom, viewport center and tab survive the re-inspection (toggle back)
   await page.evaluate(() => {
     const insp = window.__inspector;
@@ -3666,7 +3676,11 @@ try {
       el.dispatchEvent(new Event('change', { bubbles: true }));
     };
     const clickMode = (m) => document.querySelector(`#inspModes button[data-mode="${m}"]`)?.click();
+    const wrapIds = ['srHfBlurWrap', 'srHfKernelWrap', 'srHfWhenWrap', 'srHfRecombineWrap'];
+    const wrapsVisible = () => wrapIds.every((id) => !$(id).hidden);
+    const wrapsHidden = () => wrapIds.every((id) => $(id).hidden);
     setHf(true);
+    const wrapsOn = wrapsVisible();
     clickMode('warped');
     const warpedVisible = !$('inspHfDisplayCtl').hidden;
     const sel = $('inspHfDisplay');
@@ -3682,11 +3696,13 @@ try {
     const hiddenWhenOff = $('inspHfDisplayCtl').hidden;
     clickMode('reference');
     const hiddenWhenOffRef = $('inspHfDisplayCtl').hidden;
-    return { warpedVisible, refVisible, refValue, hiddenWhenOff, hiddenWhenOffRef };
+    const wrapsOff = wrapsHidden();
+    return { warpedVisible, refVisible, refValue, hiddenWhenOff, hiddenWhenOffRef, wrapsOn, wrapsOff };
   });
   check('HF display menu: visible in Warped+Reference with HF merge on, shared value, hidden when off',
     hfDisplayMenu.warpedVisible && hfDisplayMenu.refVisible && hfDisplayMenu.refValue === 'lf'
-      && hfDisplayMenu.hiddenWhenOff && hfDisplayMenu.hiddenWhenOffRef,
+      && hfDisplayMenu.hiddenWhenOff && hfDisplayMenu.hiddenWhenOffRef
+      && hfDisplayMenu.wrapsOn && hfDisplayMenu.wrapsOff,
     JSON.stringify(hfDisplayMenu));
 
   // the super-res merge's per-frame diagnostics: Contribution / Weights / Σ Weights
@@ -3985,7 +4001,8 @@ try {
   await page.select('#planMerge', 'weighted-average');
   await page.select('#planZoom', '1');
   const customVis = await page.evaluate(() => ({
-    controlsHidden: document.getElementById('planControls').hidden,
+    // the custom-plan selects live in per-section .planControl wrappers
+    controlsHidden: [...document.querySelectorAll('.planControl')].every((el) => el.hidden),
     dctPriorHidden: document.getElementById('lkrPriorWrap').hidden,
   }));
   check('custom plan controls appear for Custom (advanced) and DCT prior stays hidden',
@@ -3995,7 +4012,7 @@ try {
   const planFit = await page.evaluate(() => {
     const panel = document.getElementById('panel');
     const controlsRect = panel.querySelector('.controls').getBoundingClientRect();
-    const selects = [...document.querySelectorAll('#planControls select')].map((s) => {
+    const selects = [...document.querySelectorAll('.planControl select')].map((s) => {
       const r = s.getBoundingClientRect();
       return { id: s.id, right: r.right, scrollWidth: s.scrollWidth, clientWidth: s.clientWidth };
     });
@@ -4616,7 +4633,7 @@ try {
       document.querySelector('.run-row')?.textContent.includes('a_ref.dng'),
       { timeout: 10000 });
     check('folder: sort by time restores chronological order', true);
-    // minimum-frames slider: 3 hides both 2-frame bursts, 6 hides everything,
+    // minimum-frames number input: 3 hides both 2-frame bursts, 6 hides everything,
     // back to 2 restores all three (no rescan)
     const setMinFrames = async (v) => page.evaluate((val) => {
       const el = document.getElementById('burstMinFrames');
@@ -4628,10 +4645,10 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('.run-row').length === 1, { timeout: 10000 });
     const minInfo = await page.evaluate(() => ({
       summary: document.getElementById('runsSummary').textContent,
-      label: document.getElementById('burstMinFramesVal').textContent,
+      label: document.getElementById('burstMinFrames').value,
       first: document.querySelector('.run-row')?.textContent ?? '',
     }));
-    check('folder: minimum-frames slider filters shorter bursts live',
+    check('folder: minimum-frames input filters shorter bursts live',
       /1 of 3 candidate bursts with at least 3 frames/.test(minInfo.summary)
       && minInfo.label === '3' && /Burst 1/.test(minInfo.first),
       JSON.stringify(minInfo));
@@ -4789,6 +4806,7 @@ try {
     await page.evaluate(() => {
       const sel = document.getElementById('noiseReduction');
       sel.value = sel.value === '8' ? '4' : '8';
+      sel.dispatchEvent(new Event('input', { bubbles: true }));
       sel.dispatchEvent(new Event('change', { bubbles: true }));
     });
     await settle();
@@ -4838,6 +4856,7 @@ try {
     await page.evaluate(() => {
       const sel = document.getElementById('noiseReduction');
       sel.value = sel.value === '8' ? '4' : '8';
+      sel.dispatchEvent(new Event('input', { bubbles: true }));
       sel.dispatchEvent(new Event('change', { bubbles: true }));
     });
     await page.click('#progressRemerge');

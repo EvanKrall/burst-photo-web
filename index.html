@@ -143,12 +143,18 @@
     }
     .controls label { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.8rem; color: #8a929c; min-width: 0; max-width: 100%; }
     .controls select { max-width: 100%; box-sizing: border-box; }
+    /* settings sections (Alignment / Robustness / Merge / Inspector /
+       Download / Burst detection): stacked groups with a heading each */
+    .settings-section { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 0.75rem; }
+    .settings-section h3 { margin: 0; font-size: 1rem; font-weight: 600; color: #d8dde4; }
+    /* Burst gap + Minimum frames share one row (both number inputs fit) */
+    .burst-row { display: flex; flex-direction: row; gap: 1rem; align-items: flex-start; }
     /* the custom-plan menus: full width of the controls box (never wider),
        with slightly smaller text so the long provenance labels still fit;
        the native dropdown popup shows the full option text regardless */
-    #planControls { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 1rem; }
-    #planControls label { width: 100%; }
-    #planControls select { width: 100%; font-size: 0.8rem; padding-left: 0.55rem; padding-right: 0.55rem; }
+    .planControl { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 1rem; }
+    .planControl label { width: 100%; }
+    .planControl select { width: 100%; font-size: 0.8rem; padding-left: 0.55rem; padding-right: 0.55rem; }
     select, button {
       background: #222a33; color: #d8dde4; border: 1px solid #3a4149;
       border-radius: 8px; padding: 0.4rem 0.8rem; font-size: 0.9rem;
@@ -286,7 +292,9 @@
        toolbar is identical in every tab — mode-dependent rows appearing /
        wrapping to a second line used to shift the image when flipping
        e.g. Warped <-> Reference */
-    #inspViewSettingsBtn { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; flex: none; }
+    /* right-justified in the toolbar, above where its popover appears
+       (the popover anchors to the toolbar's right edge) */
+    #inspViewSettingsBtn { font-size: 0.75rem; padding: 0.2rem 0.6rem; cursor: pointer; flex: none; margin-left: auto; }
     #inspViewSettingsBtn svg { display: block; }
     #inspViewSettingsPopover {
       position: absolute; top: calc(100% + 6px); right: 0.75rem; z-index: 30;
@@ -547,7 +555,7 @@
       #app.panel-collapsed #panel { margin-top: -1rem; }
       /* 16px menus: iOS Safari zooms the page on <select> focus below that */
       select { font-size: 1rem; }
-      #planControls select { font-size: 1rem; }
+      .planControl select { font-size: 1rem; }
       /* a taller log on mobile: the panel scrolls internally, and long
          progress/crash logs are unreadable in the 180px desktop box.
          flex:none matters — as a shrinkable flex item the log collapses
@@ -596,93 +604,6 @@
       </div>
 
       <div class="controls">
-        <label>Merge algorithm
-          <select id="mergeAlgorithm">
-            <option value="fast" selected>Fast (spatial)</option>
-            <option value="hq">Higher quality (frequency)</option>
-            <option value="sr1">Super-res 1× (RGB)</option>
-            <option value="sr1.4">Super-res 1.4× (RGB)</option>
-            <option value="sr1.5">Super-res 1.5× (RGB)</option>
-            <option value="sr2">Super-res 2× (RGB)</option>
-            <option value="custom">Custom (advanced)…</option>
-          </select>
-        </label>
-        <label style="flex-direction:row; align-items:center;" title="Fit one global affine per frame first, then run the selected aligner's pyramid stage as an affine-seeded residual search instead of the plain coarse-to-fine search. Applies to every alignment provider (for edge-prior/SlimSAM-embedding, their scoring still applies at the searched levels) and to the presets. Switching it re-inspects the burst; the inspector log records the seeded alignment.">Global affine first
-          <input type="checkbox" id="planAffineFirst" style="accent-color:#4a9eff;">
-        </label>
-        <div id="planControls" hidden>
-          <label>Alignment
-            <select id="planAlign" title="Alignment provider for Custom plans. “Pyramid + semantic edge prior” runs the pyramid search with SlimSAM boundary-continuity weights (and depth edges when enabled below) — switching to/from it re-aligns the inspection immediately; the log records whether the edge map was computed.">
-              <option value="pyramid" selected>Pyramid grid (spatial)</option>
-              <option value="pyramid+edgePrior">Pyramid + semantic edge prior (SlimSAM)</option>
-              <option value="pyramid+slimsamEmb">Pyramid + SlimSAM embedding (coarse levels)</option>
-              <option value="pyramid+srLK">Pyramid + SR Lucas-Kanade (super-res)</option>
-              <option value="pyramid+gnRefine">Pyramid + grid refine (LK-Reloaded)</option>
-              <option value="pyramid+affineLocal">Pyramid → affine/local seed (LK-Reloaded)</option>
-              <option value="pyramid+globalAffine">Pyramid → global affine (single transform)</option>
-            </select>
-          </label>
-          <label>Trust (robustness)
-            <select id="planTrust">
-              <option value="spatial" selected>Spatial (spatial)</option>
-              <option value="freqMismatch">Frequency mismatch (frequency)</option>
-              <option value="srRhat">Wronski R̂ (super-res)</option>
-              <option value="lkrIterative">LK-Reloaded iterative (LK-Reloaded)</option>
-              <option value="none">None (custom)</option>
-            </select>
-          </label>
-          <label>Merge
-            <select id="planMerge">
-              <option value="weighted-average" selected>Weighted average (custom)</option>
-              <option value="spatial-pairwise">Spatial pairwise (spatial)</option>
-              <option value="freq-wiener">Frequency Wiener (frequency)</option>
-              <option value="sr-gather">Wronski gather (super-res)</option>
-              <option value="lkr-hqs">LK-Reloaded HQS (LK-Reloaded)</option>
-            </select>
-          </label>
-          <label>Zoom
-            <select id="planZoom">
-              <option value="1" selected>1×</option>
-              <option value="1.4">1.4×</option>
-              <option value="1.5">1.5×</option>
-              <option value="2">2×</option>
-              <option value="3">3×</option>
-            </select>
-          </label>
-        </div>
-        <label>Noise reduction
-          <select id="noiseReduction">
-            <option>0</option><option>4</option><option>8</option><option>12</option>
-            <option selected>13</option><option>16</option><option>20</option><option>23</option>
-          </select>
-        </label>
-        <label id="srKernelWrap" hidden style="flex-direction:row; align-items:center;" title="Wronski super-resolution merge-kernel width (gather phase only): narrower kernels keep detail (near-neighbor demosaic at the smallest), wider kernels average more samples (more denoising, softer/paintbrushy textures). Independent of Noise reduction, which scales the SR robust weights instead. Values are kernel σ scale factors relative to the published widths (1×).">SR kernel size
-          <select id="srKernelSize">
-            <option value="0.4064" selected>Extra small</option>
-            <option value="0.5359">Small</option>
-            <option value="0.7071">Medium</option>
-            <option value="0.9330">Large</option>
-            <option value="1">Paper widths (1×)</option>
-            <option value="1.2311">XL</option>
-            <option value="1.6245">2XL</option>
-            <option value="2">Max (2×)</option>
-          </select>
-        </label>
-        <label>Tile size
-          <select id="tileSize">
-            <option value="8">Extra small</option>
-            <option value="16">Small</option>
-            <option value="32" selected>Medium</option>
-            <option value="64">Large</option>
-          </select>
-        </label>
-        <label>Search distance
-          <select id="searchDistance">
-            <option value="128">Small</option>
-            <option value="64" selected>Medium</option>
-            <option value="32">Large</option>
-          </select>
-        </label>
         <!--
           ADDING A SETTING HERE? Read this first (agents keep getting this wrong):
           A control alone does nothing. Wire it end-to-end in src/main.js:
@@ -703,56 +624,42 @@
              InspectionSession.setSrOptions() invalidation list in src/inspect.js.
           5. Test: extend the toggle stale-marking check in test/e2e.inspector.mjs.
         -->
-        <label id="lkrPriorWrap" style="flex-direction:row; align-items:center;" title="LK-Reloaded only: the repo's non-learned sliding-DCT prior (empirical-Wiener shrinkage in luma/chroma, Hann overlap-add), scheduled on alternating HQS iterations with the 10σ → 1σ noise schedule. It trades detail for spatial denoising — strongest where the robust weights are low. Off = pure data-term reconstruction (the desktop CLI default, sharpest).">LK-Reloaded DCT prior
-          <input type="checkbox" id="lkrPrior" style="accent-color:#4a9eff;">
-        </label>
-        <label style="flex-direction:row; align-items:center;" title="Super-res robustness: multiply each pixel's robustness weight by exp(−(slope/k)²) where slope is |∇flow| (sensor px per sensor px) and k is the slider. Areas where the warp itself compresses/stretches content into lines are rejected even when their color distance looks fine. Smaller k rejects more (0.1 is aggressive; 0.25–0.5 keeps subject boundaries).">SR slope robustness
-          <input type="checkbox" id="srSlopeRobustness" style="accent-color:#4a9eff;">
-          <input type="range" id="srSlopeK" min="0.02" max="1" step="0.01" value="0.1" style="width:90px; accent-color:#4a9eff;">
-          <span id="srSlopeKVal">0.10</span>
-        </label>
-        <label style="flex-direction:row; align-items:center;" title="Super-res gather: disable the Jacobian (local input-area) correction — the gather weights are normally scaled by clamp(det(I+∇flow), 0.05, 1), so tiles where the warp compresses content (det &lt; 1, and folds) are downweighted (stretch is never upweighted). Checking this pins the factor to 1 everywhere: compressed/folded tiles keep full weight. A/B against the tile-striped bright-background artifact.">Disable SR Jacobian (area) correction
-          <input type="checkbox" id="srDisableJacobian" style="accent-color:#4a9eff;">
-        </label>
-        <label style="flex-direction:row; align-items:center;" title="Super-res merge on high-frequency information only: each frame contributes photosite value minus the Gaussian-weighted average of nearby photosites OF THE SAME COLOUR (e.g. a red photosite minus nearby red photosites), instead of the raw value. The output is the HF image itself (negative lobes clamp to black). Robustness/alignment still run on the raw frames.">SR high-frequency-only merge
-          <input type="checkbox" id="srHfMerge" style="accent-color:#4a9eff;">
-        </label>
-        <label style="flex-direction:row; align-items:center;" title="Same-colour blur kernel for the HF-only merge: radius in sensor px (Gaussian sigma = radius/2, truncated at the radius). Larger = wider blur = only finer detail survives.">HF blur kernel
-          <select id="srHfBlur">
-            <option value="2">Extra small (r2)</option>
-            <option value="4" selected>Small (r4)</option>
-            <option value="8">Medium (r8)</option>
-            <option value="16">Large (r16)</option>
-            <option value="32">Extra large (r32)</option>
+        <label>Merge algorithm
+          <select id="mergeAlgorithm">
+            <option value="fast" selected>Fast (spatial)</option>
+            <option value="hq">Higher quality (frequency)</option>
+            <option value="sr1">Super-res 1× (RGB)</option>
+            <option value="sr1.4">Super-res 1.4× (RGB)</option>
+            <option value="sr1.5">Super-res 1.5× (RGB)</option>
+            <option value="sr2">Super-res 2× (RGB)</option>
+            <option value="custom">Custom (advanced)…</option>
           </select>
         </label>
-        <label style="flex-direction:row; align-items:center;" title="HF blur kernel: Gaussian (direct same-colour taps — exact truncated Gaussian, best at small radii) or 3-box (three separable same-colour box passes approximating the Gaussian at O(radius) cost — use for large radii, e.g. very noisy bursts whose colour noise needs a wide LF average; before-warp timing only, after-warp falls back to Gaussian).">HF blur kernel
-          <select id="srHfKernel">
-            <option value="gaussian" selected>Gaussian (direct)</option>
-            <option value="box">3-box (fast, large radius)</option>
+<section class="settings-section">
+        <h3>Alignment</h3>
+        <label style="flex-direction:row; align-items:center;" title="Fit one global affine per frame first, then run the selected aligner's pyramid stage as an affine-seeded residual search instead of the plain coarse-to-fine search. Applies to every alignment provider (for edge-prior/SlimSAM-embedding, their scoring still applies at the searched levels) and to the presets. Switching it re-inspects the burst; the inspector log records the seeded alignment.">Global affine first
+          <input type="checkbox" id="planAffineFirst" style="accent-color:#4a9eff;">
+        </label>
+        <label>Tile size
+          <select id="tileSize">
+            <option value="8">Extra small</option>
+            <option value="16">Small</option>
+            <option value="32" selected>Medium</option>
+            <option value="64">Large</option>
           </select>
         </label>
-        <label style="flex-direction:row; align-items:center;" title="HF blur timing: 'Before warp' measures same-colour neighbourhoods in each frame's own coordinates, then warps the HF values. 'After warp' measures neighbourhoods in warped (reference) space via the local warp Jacobian — an isotropic blur after alignment, which stretches/compresses with the warp.">HF blur timing
-          <select id="srHfWhen">
-            <option value="before" selected>Before warp</option>
-            <option value="after">After warp</option>
+        <label>Search distance
+          <select id="searchDistance">
+            <option value="128">Small</option>
+            <option value="64" selected>Medium</option>
+            <option value="32">Large</option>
           </select>
-        </label>
-        <label style="flex-direction:row; align-items:center;" title="HF-only merge: add the reference's same-colour blurred (low-frequency) plane back to the merged HF signal, giving the full frequency spectrum (LF from the single reference frame, HF from the burst merge). Unchecked keeps the HF signal alone, encoded around a mid-grey pedestal.">Add blurred reference back
-          <input type="checkbox" id="srHfRecombine" checked style="accent-color:#4a9eff;">
         </label>
         <label style="flex-direction:row; align-items:center;" title="Pyramid alignment: score tile candidates by zero-mean normalized cross-correlation (residual after per-tile gain+bias fit) instead of SSD/L1, so per-tile exposure differences cannot pull the integer alignment (e.g. compressing a brighter bokeh ball). Applies to affine-seeded pyramid searches in merges and inspector refined grids.">Pyramid NCC scoring
           <input type="checkbox" id="pyramidNcc" style="accent-color:#4a9eff;">
         </label>
-        <label style="flex-direction:row; align-items:center;">Inspect alignment first
-          <input type="checkbox" id="inspectFirst" style="accent-color:#4a9eff;">
-        </label>
-        <label title="Folder input: two photos whose capture times differ by more than this are never grouped into one burst (bridged pairs use the largest adjacent gap). Default 1 second. Only applies when the files carry capture-time metadata.">Burst gap (s)
-          <input id="burstGap" type="number" min="0.1" step="0.1" value="1">
-        </label>
-        <label title="Folder input: only show detected bursts spanning at least this many frames (bridged frames included). Detection itself always finds pairs, so lowering the slider brings shorter bursts back without rescanning.">Minimum burst frames
-          <input id="burstMinFrames" type="range" min="2" max="10" step="1" value="2" style="width:150px;">
-          <span id="burstMinFramesVal">2</span>
+        <label id="depthEdgePriorWrap" hidden style="flex-direction:row; align-items:center;" title="Use ONLY Depth Anything v3 depth-gradient edges — instead of the SlimSAM edge map — for the “Pyramid + semantic edge prior” aligner (and the refinement pairwise weights): motion smoothing stops at depth discontinuities. Downloads the DA3-Small ONNX weights (~29 MB, Apache-2.0) from Hugging Face on first use and caches them; runs on the reference frame only. If depth is unavailable the aligner falls back to the plain pyramid (SlimSAM is not computed in this mode).">Depth-edge prior (Depth Anything v3)
+          <input type="checkbox" id="depthEdgePrior" style="accent-color:#4a9eff;">
         </label>
         <label title="Which frame every other frame of the burst is aligned to — the choice steers the whole merge. “Center frame” is Burst Photo's default. “Sharpest frame” ranks frames by structure-tensor gradient energy (λmin) on sampled patches at the alignment pyramid's base resolution, paired patch-by-patch across the burst and normalized for brightness flicker; the sharpest wins outright (ties go to the center). When the camera's AF area is in the maker notes (or a subject mask was segmented), the ranking runs inside the subject area instead, since focus is depth-dependent — a sharp reference gives the tile matcher firm minima, a blurry one causes 1–2 px tile flips. “Best alignment (trial)” crops every frame to the bounding box of the automatically-selected subject (AF point / SlimSAM mask, expanded to tile boundaries), trial-aligns every other frame against each candidate with the merge's own pyramid search, and picks the candidate with the lowest total alignment residual — sharp on the subject AND central in the burst's pose. Applies to the next loaded burst; “Make reference” in the inspector overrides any time.">Reference frame
           <select id="refMode">
@@ -761,6 +668,129 @@
             <option value="align">Best alignment (trial)</option>
           </select>
         </label>
+        <div class="planControl" hidden>
+        <label>Alignment
+            <select id="planAlign" title="Alignment provider for Custom plans. “Pyramid + semantic edge prior” runs the pyramid search with SlimSAM boundary-continuity weights (and depth edges when enabled below) — switching to/from it re-aligns the inspection immediately; the log records whether the edge map was computed.">
+              <option value="pyramid" selected>Pyramid grid (spatial)</option>
+              <option value="pyramid+edgePrior">Pyramid + semantic edge prior (SlimSAM)</option>
+              <option value="pyramid+slimsamEmb">Pyramid + SlimSAM embedding (coarse levels)</option>
+              <option value="pyramid+srLK">Pyramid + SR Lucas-Kanade (super-res)</option>
+              <option value="pyramid+gnRefine">Pyramid + grid refine (LK-Reloaded)</option>
+              <option value="pyramid+affineLocal">Pyramid → affine/local seed (LK-Reloaded)</option>
+              <option value="pyramid+globalAffine">Pyramid → global affine (single transform)</option>
+            </select>
+          </label>
+        </div>
+        </section>
+        <section class="settings-section">
+        <h3>Robustness</h3>
+        <label style="flex-direction:row; align-items:center;">Noise reduction
+          <input type="range" id="noiseReduction" min="0" max="23" step="1" value="13" style="width:120px; accent-color:#4a9eff;">
+          <span id="noiseReductionVal">13</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res robustness: multiply each pixel's robustness weight by exp(−(slope/k)²) where slope is |∇flow| (sensor px per sensor px) and k is the slider. Areas where the warp itself compresses/stretches content into lines are rejected even when their color distance looks fine. Smaller k rejects more (0.1 is aggressive; 0.25–0.5 keeps subject boundaries).">SR slope robustness
+          <input type="checkbox" id="srSlopeRobustness" style="accent-color:#4a9eff;">
+          <input type="range" id="srSlopeK" min="0.02" max="1" step="0.01" value="0.1" style="width:90px; accent-color:#4a9eff;">
+          <span id="srSlopeKVal">0.10</span>
+        </label>
+        <div class="planControl" hidden>
+        <label>Trust (robustness)
+            <select id="planTrust">
+              <option value="spatial" selected>Spatial (spatial)</option>
+              <option value="freqMismatch">Frequency mismatch (frequency)</option>
+              <option value="srRhat">Wronski R̂ (super-res)</option>
+              <option value="lkrIterative">LK-Reloaded iterative (LK-Reloaded)</option>
+              <option value="none">None (custom)</option>
+            </select>
+          </label>
+        </div>
+        </section>
+        <section class="settings-section">
+        <h3>Merge</h3>
+        
+        <label id="srKernelWrap" hidden style="flex-direction:row; align-items:center;" title="Wronski super-resolution merge-kernel width (gather phase only): narrower kernels keep detail (near-neighbor demosaic at the smallest), wider kernels average more samples (more denoising, softer/paintbrushy textures). Independent of Noise reduction, which scales the SR robust weights instead. Values are kernel σ scale factors relative to the published widths (1×).">SR kernel size
+          <select id="srKernelSize">
+            <option value="0.4064" selected>Extra small</option>
+            <option value="0.5359">Small</option>
+            <option value="0.7071">Medium</option>
+            <option value="0.9330">Large</option>
+            <option value="1">Paper widths (1×)</option>
+            <option value="1.2311">XL</option>
+            <option value="1.6245">2XL</option>
+            <option value="2">Max (2×)</option>
+          </select>
+        </label>
+        <label id="lkrPriorWrap" style="flex-direction:row; align-items:center;" title="LK-Reloaded only: the repo's non-learned sliding-DCT prior (empirical-Wiener shrinkage in luma/chroma, Hann overlap-add), scheduled on alternating HQS iterations with the 10σ → 1σ noise schedule. It trades detail for spatial denoising — strongest where the robust weights are low. Off = pure data-term reconstruction (the desktop CLI default, sharpest).">LK-Reloaded DCT prior
+          <input type="checkbox" id="lkrPrior" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res gather: disable the Jacobian (local input-area) correction — the gather weights are normally scaled by clamp(det(I+∇flow), 0.05, 1), so tiles where the warp compresses content (det &lt; 1, and folds) are downweighted (stretch is never upweighted). Checking this pins the factor to 1 everywhere: compressed/folded tiles keep full weight. A/B against the tile-striped bright-background artifact.">Disable SR Jacobian (area) correction
+          <input type="checkbox" id="srDisableJacobian" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Super-res merge on high-frequency information only: each frame contributes photosite value minus the Gaussian-weighted average of nearby photosites OF THE SAME COLOUR (e.g. a red photosite minus nearby red photosites), instead of the raw value. The output is the HF image itself (negative lobes clamp to black). Robustness/alignment still run on the raw frames.">SR high-frequency-only merge
+          <input type="checkbox" id="srHfMerge" style="accent-color:#4a9eff;">
+        </label>
+        <label id="srHfBlurWrap" hidden style="flex-direction:row; align-items:center;" title="Same-colour blur kernel for the HF-only merge: radius in sensor px (Gaussian sigma = radius/2, truncated at the radius). Larger = wider blur = only finer detail survives.">HF blur kernel
+          <select id="srHfBlur">
+            <option value="2">Extra small (r2)</option>
+            <option value="4" selected>Small (r4)</option>
+            <option value="8">Medium (r8)</option>
+            <option value="16">Large (r16)</option>
+            <option value="32">Extra large (r32)</option>
+          </select>
+        </label>
+        <label id="srHfKernelWrap" hidden style="flex-direction:row; align-items:center;" title="HF blur kernel: Gaussian (direct same-colour taps — exact truncated Gaussian, best at small radii) or 3-box (three separable same-colour box passes approximating the Gaussian at O(radius) cost — use for large radii, e.g. very noisy bursts whose colour noise needs a wide LF average; before-warp timing only, after-warp falls back to Gaussian).">HF blur kernel
+          <select id="srHfKernel">
+            <option value="gaussian" selected>Gaussian (direct)</option>
+            <option value="box">3-box (fast, large radius)</option>
+          </select>
+        </label>
+        <label id="srHfWhenWrap" hidden style="flex-direction:row; align-items:center;" title="HF blur timing: 'Before warp' measures same-colour neighbourhoods in each frame's own coordinates, then warps the HF values. 'After warp' measures neighbourhoods in warped (reference) space via the local warp Jacobian — an isotropic blur after alignment, which stretches/compresses with the warp.">HF blur timing
+          <select id="srHfWhen">
+            <option value="before" selected>Before warp</option>
+            <option value="after">After warp</option>
+          </select>
+        </label>
+        <label id="srHfRecombineWrap" hidden style="flex-direction:row; align-items:center;" title="HF-only merge: add the reference's same-colour blurred (low-frequency) plane back to the merged HF signal, giving the full frequency spectrum (LF from the single reference frame, HF from the burst merge). Unchecked keeps the HF signal alone, encoded around a mid-grey pedestal.">Add blurred reference back
+          <input type="checkbox" id="srHfRecombine" checked style="accent-color:#4a9eff;">
+        </label>
+        <div class="planControl" hidden>
+        <label>Merge
+            <select id="planMerge">
+              <option value="weighted-average" selected>Weighted average (custom)</option>
+              <option value="spatial-pairwise">Spatial pairwise (spatial)</option>
+              <option value="freq-wiener">Frequency Wiener (frequency)</option>
+              <option value="sr-gather">Wronski gather (super-res)</option>
+              <option value="lkr-hqs">LK-Reloaded HQS (LK-Reloaded)</option>
+            </select>
+          </label>
+        <label>Zoom
+            <select id="planZoom">
+              <option value="1" selected>1×</option>
+              <option value="1.4">1.4×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2×</option>
+              <option value="3">3×</option>
+            </select>
+          </label>
+        </div>
+        </section>
+        <section class="settings-section">
+        <h3>Inspector</h3>
+        <label style="flex-direction:row; align-items:center;">Inspect alignment first
+          <input type="checkbox" id="inspectFirst" style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Segment the subject at the autofocus point with SlimSAM (in-browser, ~14 MB model downloaded once from Hugging Face and cached): the mask becomes the default subject area (diff/align scores run inside it) and the reference selection uses it — “Sharpest frame” ranks sharpness over patches inside the mask instead of a fixed AF box, “Best alignment (trial)” crops the trial to the mask's bounding box. Falls back to the AF box if segmentation is unavailable. Runs whenever this is checked and the frame carries an AF area/point, independent of the reference mode.">Segment subject (SlimSAM)
+          <input type="checkbox" id="segmentSubject" checked style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Mouse wheel over the image zooms it. Uncheck to let the wheel scroll instead (pan the zoomed image / scroll the page); trackpad pinch-to-zoom always zooms either way.">Scroll wheel zooms
+          <input type="checkbox" id="scrollToZoom" checked style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Show the diagnostic tabs in the inspector: the Super-res merge tabs (Contribution, Weights, Σ Weights — Super-res merges only) and the Edge prior tab (the SlimSAM/depth edge map behind the edge-prior aligner). Hidden by default to keep the tab bar focused.">Enable debug views
+          <input type="checkbox" id="debugViews" style="accent-color:#4a9eff;">
+        </label>
+        </section>
+        <section class="settings-section">
+        <h3>Download</h3>
         <label style="flex-direction:row; align-items:center;" title="Save the merged DNG to your Downloads folder as soon as the merge finishes. Your browser may ask permission for automatic downloads.">Auto-download when done
           <input type="checkbox" id="autoDownload" checked style="accent-color:#4a9eff;">
         </label>
@@ -780,18 +810,18 @@
             <option value="0.125">Maximum</option>
           </select>
         </label>
-        <label style="flex-direction:row; align-items:center;" title="Segment the subject at the autofocus point with SlimSAM (in-browser, ~14 MB model downloaded once from Hugging Face and cached): the mask becomes the default subject area (diff/align scores run inside it) and the reference selection uses it — “Sharpest frame” ranks sharpness over patches inside the mask instead of a fixed AF box, “Best alignment (trial)” crops the trial to the mask's bounding box. Falls back to the AF box if segmentation is unavailable. Runs whenever this is checked and the frame carries an AF area/point, independent of the reference mode.">Segment subject (SlimSAM)
-          <input type="checkbox" id="segmentSubject" checked style="accent-color:#4a9eff;">
+        </section>
+        <section class="settings-section">
+        <h3>Burst detection</h3>
+        <div class="burst-row">
+        <label title="Folder input: two photos whose capture times differ by more than this are never grouped into one burst (bridged pairs use the largest adjacent gap). Default 1 second. Only applies when the files carry capture-time metadata.">Burst gap (s)
+          <input id="burstGap" type="number" min="0.1" step="0.1" value="1">
         </label>
-        <label style="flex-direction:row; align-items:center;" title="Use ONLY Depth Anything v3 depth-gradient edges — instead of the SlimSAM edge map — for the “Pyramid + semantic edge prior” aligner (and the refinement pairwise weights): motion smoothing stops at depth discontinuities. Downloads the DA3-Small ONNX weights (~29 MB, Apache-2.0) from Hugging Face on first use and caches them; runs on the reference frame only. If depth is unavailable the aligner falls back to the plain pyramid (SlimSAM is not computed in this mode).">Depth-edge prior (Depth Anything v3)
-          <input type="checkbox" id="depthEdgePrior" style="accent-color:#4a9eff;">
+        <label title="Folder input: only show detected bursts spanning at least this many frames (bridged frames included). Detection itself always finds pairs, so lowering the minimum brings shorter bursts back without rescanning.">Minimum frames
+          <input id="burstMinFrames" type="number" min="2" max="10" step="1" value="2">
         </label>
-        <label style="flex-direction:row; align-items:center;" title="Mouse wheel over the image zooms it. Uncheck to let the wheel scroll instead (pan the zoomed image / scroll the page); trackpad pinch-to-zoom always zooms either way.">Scroll wheel zooms
-          <input type="checkbox" id="scrollToZoom" checked style="accent-color:#4a9eff;">
-        </label>
-        <label style="flex-direction:row; align-items:center;" title="Show the diagnostic tabs in the inspector: the Super-res merge tabs (Contribution, Weights, Σ Weights — Super-res merges only) and the Edge prior tab (the SlimSAM/depth edge map behind the edge-prior aligner). Hidden by default to keep the tab bar focused.">Enable debug views
-          <input type="checkbox" id="debugViews" style="accent-color:#4a9eff;">
-        </label>
+        </div>
+        </section>
       </div>
 
       <h2>Log:</h2>

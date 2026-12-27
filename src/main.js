@@ -55,19 +55,14 @@ const runPreviewNext = document.getElementById('runPreviewNext');
 const backToRuns = document.getElementById('backToRuns');
 const burstGapInput = document.getElementById('burstGap');
 const burstMinFramesInput = document.getElementById('burstMinFrames');
-const burstMinFramesVal = document.getElementById('burstMinFramesVal');
 
 /** Shortest burst span (frames, bridged included) the runs pane shows: the
- *  Minimum burst frames slider, clamped to its 2–10 range (default 2). A
+ *  Minimum burst frames number input, clamped to its 2–10 range (default 2). A
  *  display filter over the detected runs — detection itself always finds
- *  pairs, so moving the slider never needs a rescan. */
+ *  pairs, so changing it never needs a rescan. */
 function burstMinFramesValue() {
   const v = Math.round(Number(burstMinFramesInput?.value));
   return Number.isFinite(v) ? Math.min(10, Math.max(2, v)) : 2;
-}
-
-function updateBurstMinFramesLabel() {
-  if (burstMinFramesVal) burstMinFramesVal.textContent = String(burstMinFramesValue());
 }
 
 // Bursts-table sort state (header clicks; persisted). dir: 1 ascending, -1
@@ -1972,10 +1967,10 @@ runsTable?.querySelector('.runs-head')?.addEventListener('click', (e) => {
   try { localStorage.setItem('bpw.runsTableSort', JSON.stringify(sort)); } catch { /* ignore */ }
   renderRuns();
 });
-// The slider label follows the thumb live; the runs list re-filters on
-// release (change), and the value persists either way.
-burstMinFramesInput?.addEventListener('input', updateBurstMinFramesLabel);
+// The runs list re-filters on commit (change); the typed value is clamped
+// back into the 2–10 range on commit and persisted either way.
 burstMinFramesInput?.addEventListener('change', () => {
+  if (burstMinFramesInput) burstMinFramesInput.value = String(burstMinFramesValue());
   saveSettings();
   if (folderRuns.length || detectionInProgress) renderRuns();
 });
@@ -3558,11 +3553,22 @@ function saveSettings() {
 
 /** The LK-Reloaded DCT-prior checkbox only exists for LK-Reloaded merges;
  *  likewise the SR kernel-size select only exists for Wronski gather merges
- *  (the sr preset, or a Custom plan whose merge is sr-gather). */
+ *  (the sr preset, or a Custom plan whose merge is sr-gather), the
+ *  Depth-edge prior checkbox only exists for the pyramid+edgePrior aligner,
+ *  and the HF blur/kernel/timing/recombine controls only exist while the
+ *  SR high-frequency-only merge is checked. */
 function updateLkrPriorVisibility() {
   const sel = document.getElementById('mergeAlgorithm')?.value;
-  const planControls = document.getElementById('planControls');
-  if (planControls) planControls.hidden = sel !== 'custom';
+  // the custom-plan selects are split across the Alignment/Robustness/Merge
+  // sections (one .planControl wrapper each) — show/hide them together
+  for (const pc of document.querySelectorAll('.planControl')) pc.hidden = sel !== 'custom';
+  const depthEdgePriorWrap = document.getElementById('depthEdgePriorWrap');
+  if (depthEdgePriorWrap) depthEdgePriorWrap.hidden = effectiveAligner() !== 'pyramid+edgePrior';
+  const hfOn = !!document.getElementById('srHfMerge')?.checked;
+  for (const id of ['srHfBlurWrap', 'srHfKernelWrap', 'srHfWhenWrap', 'srHfRecombineWrap']) {
+    const wrap = document.getElementById(id);
+    if (wrap) wrap.hidden = !hfOn;
+  }
   const isLkr = sel === 'custom'
     ? document.getElementById('planMerge')?.value === 'lkr-hqs'
     : algorithmSetting().algorithm === 'lkr';
@@ -3602,7 +3608,6 @@ function seedCustomSelectsFromPreset(value) {
   set('planMerge', plan.merge);
   set('planZoom', plan.zoom);
 }
-updateBurstMinFramesLabel(); // in case a saved slider value was restored
 updateLkrPriorVisibility(); // in case a saved LK-Reloaded algorithm was restored
 updateJxlQualityVisibility(); // in case a saved Lossy compression was restored
 for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorithm', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'srKernelSize']) {
@@ -3699,6 +3704,17 @@ for (const el of [inspectFirst, autoDownload]) {
 document.getElementById('refMode')?.addEventListener('change', saveSettings);
 document.getElementById('segmentSubject')?.addEventListener('change', saveSettings);
 
+const syncNoiseReductionLabel = () => {
+  const el = document.getElementById('noiseReduction');
+  const lab = document.getElementById('noiseReductionVal');
+  if (el && lab) lab.textContent = String(Math.round(Number(el.value) || 0));
+};
+document.getElementById('noiseReduction')?.addEventListener('input', () => {
+  syncNoiseReductionLabel();
+  updateActionButton(); // flip to Re-process live while dragging (change commits the inspector context)
+});
+syncNoiseReductionLabel();
+
 const syncSlopeKLabel = () => {
   const el = document.getElementById('srSlopeK');
   const lab = document.getElementById('srSlopeKVal');
@@ -3716,6 +3732,7 @@ for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMer
   document.getElementById(id)?.addEventListener('change', () => {
     saveSettings();
     updateActionButton();
+    updateLkrPriorVisibility(); // HF sub-controls follow srHfMerge
     if (inspector) {
       const algo = algorithmSetting();
       inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForCurrentSelectionOrNull(), srOptions: srOptionsFromUI() });

@@ -1,0 +1,151 @@
+// CPU checks for probabilistic LK (src/burst/probLK.js): IEKF over
+// resolution levels (Wang & Micheli, arXiv:2611.39873) adapted per-tile.
+// Key properties: textured tiles recover known shift; flat/noisy tiles
+// stay near the (smoothed) prior instead of chasing noise; aperture
+// tiles update only the normal component.
+
+let failures = 0;
+function check(name, cond, detail = '') {
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? ' — ' + detail : ''}`);
+  if (!cond) failures++;
+}
+
+const { probLKRefine } = await import('../src/burst/probLK.js');
+
+// Deterministic RNG.
+let rngState = 123456789;
+function rand() {
+  rngState = (rngState * 1103515245 + 12345) & 0x7fffffff;
+  return rngState / 0x7fffffff;
+}
+function gauss() { return (rand() + rand() + rand() - 1.5) * 0.8165; }
+
+// Multi-octave value noise texture, sampled analytically so comp can be
+// an exact shifted version.
+function texture(x, y) {
+  return 0.5
+    + 0.16 * Math.sin(x * 0.031 + y * 0.017)
+    + 0.12 * Math.sin(x * -0.011 + y * 0.043 + 1.7)
+    + 0.08 * Math.sin((x + y) * 0.071 + 0.6)
+    + 0.05 * Math.sin(x * 0.13 - y * 0.09 + 3.1);
+}
+
+const W = 256, H = 192, TILE = 32;
+const nTilesX = W / (TILE / 2) - 1, nTilesY = H / (TILE / 2) - 1;
+
+function makeLevels(refFn, compFn) {
+  // levels coarse -> fine, scales 0.25 / 0.5 / 1, tile halves per level
+  // (floored like deriveAlignmentSetup).
+  const levels = [];
+  for (const scale of [0.25, 0.5, 1]) {
+    const w = Math.round(W * scale), h = Math.round(H * scale);
+    const ref = new Float32Array(w * h), comp = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      ref[y * w + x] = refFn(x / scale, y / scale);
+      comp[y * w + x] = compFn(x / scale, y / scale);
+    }
+    levels.push({ ref, comp, w, h, scale, tile: Math.max(8, TILE * scale) });
+  }
+  return levels;
+}
+
+function seedAll(dx, dy) {
+  const s = new Float32Array(nTilesX * nTilesY * 2);
+  for (let i = 0; i < nTilesX * nTilesY; i++) { s[i * 2] = dx; s[i * 2 + 1] = dy; }
+  return s;
+}
+function flowStats(flow, pred) {
+  let n = 0, meanErr = 0, varSum = 0;
+  const vals = [];
+  for (let ty = 0; ty < nTilesY; ty++) for (let tx = 0; tx < nTilesX; tx++) {
+    if (!pred(tx, ty)) continue;
+    const o = (ty * nTilesX + tx) * 2;
+    vals.push([flow[o], flow[o + 1]]);
+  }
+  const mx = vals.reduce((a, v) => a + v[0], 0) / vals.length;
+  const my = vals.reduce((a, v) => a + v[1], 0) / vals.length;
+  for (const [x, y] of vals) varSum += (x - mx) ** 2 + (y - my) ** 2;
+  return { mx, my, std: Math.sqrt(varSum / vals.length), n: vals.length };
+}
+const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTilesY - 2;
+
+// 1. Textured everywhere, true shift (3.2, -1.7), seed at (2, -1):
+// data should pull flow to truth.
+{
+  const levels = makeLevels(
+    (x, y) => texture(x, y),
+    (x, y) => texture(x - 3.2, y + 1.7));
+  const { flow, cov } = probLKRefine(levels, seedAll(2, -1),
+    { nTilesX, nTilesY, sigma: 0.01 });
+  const st = flowStats(flow, interior);
+  const err = Math.hypot(st.mx - 3.2, st.my + 1.7);
+  check('textured: recovers known shift', err < 0.35,
+    `mean=(${st.mx.toFixed(2)},${st.my.toFixed(2)}) err=${err.toFixed(3)}px`);
+  check('textured: posterior cov small', cov[(5 * nTilesX + 5) * 3] < 1,
+    `cxx=${cov[(5 * nTilesX + 5) * 3].toFixed(3)}`);
+}
+
+// 2. Flat + noise right half, textured left half. Seed nonsense in the
+// flat half (random +-20px, like pyramid block matching winning on
+// noise). Prior smoothing + IEKF should leave flat tiles near the
+// textured side's flow, with far lower variance than the seed.
+{
+  const noiseSigma = 0.01;
+  const levels = makeLevels(
+    (x, y) => (x < W / 2 ? texture(x, y) : 0.3 + gauss() * noiseSigma),
+    (x, y) => (x - 3 < W / 2 ? texture(x - 3, y + 1) : 0.3 + gauss() * noiseSigma));
+  const seed = seedAll(3, -1);
+  for (let ty = 0; ty < nTilesY; ty++) for (let tx = 0; tx < nTilesX; tx++) {
+    if (tx * (TILE / 2) > W / 2) {
+      const o = (ty * nTilesX + tx) * 2;
+      seed[o] = (rand() - 0.5) * 40;
+      seed[o + 1] = (rand() - 0.5) * 40;
+    }
+  }
+  const seedStats = flowStats(seed, (tx, ty) => interior(tx, ty) && tx * 16 > W / 2 + 32);
+  const { flow, cov } = probLKRefine(levels, seed,
+    { nTilesX, nTilesY, sigma: noiseSigma * 1.5 });
+  const flat = flowStats(flow, (tx, ty) => interior(tx, ty) && tx * 16 > W / 2 + 32);
+  check('flat/noisy: flow variance collapses vs nonsense seed',
+    flat.std < seedStats.std * 0.25,
+    `seed std=${seedStats.std.toFixed(1)}px -> probLK std=${flat.std.toFixed(2)}px`);
+  check('flat/noisy: mean near textured-side flow',
+    Math.hypot(flat.mx - 3, flat.my + 1) < 2.5,
+    `mean=(${flat.mx.toFixed(2)},${flat.my.toFixed(2)})`);
+  const flatTile = (5 * nTilesX + (nTilesX - 4)) * 3;
+  const texTile = (5 * nTilesX + 4) * 3;
+  check('flat/noisy: posterior cov larger than textured',
+    cov[flatTile] > cov[texTile] * 4,
+    `flat cxx=${cov[flatTile].toFixed(2)} textured cxx=${cov[texTile].toFixed(3)}`);
+}
+
+// 3. Aperture: vertical stripes (gradient only in x), true shift
+// (2.5, 4) — y is unobservable. x should update to truth, y stay at
+// prior seed.
+{
+  const levels = makeLevels(
+    (x, y) => 0.5 + 0.2 * Math.sin(x * 0.09),
+    (x, y) => 0.5 + 0.2 * Math.sin((x - 2.5) * 0.09));
+  const { flow } = probLKRefine(levels, seedAll(1.5, 0.5),
+    { nTilesX, nTilesY, sigma: 0.005 });
+  const st = flowStats(flow, interior);
+  check('aperture: normal (x) component recovers', Math.abs(st.mx - 2.5) < 0.4,
+    `mx=${st.mx.toFixed(2)}`);
+  check('aperture: tangential (y) stays at prior', Math.abs(st.my - 0.5) < 0.4,
+    `my=${st.my.toFixed(2)} (true 4, unobservable)`);
+}
+
+// 4. Pure flat, zero seed, noise only: flow stays ~0 (no noise chasing).
+{
+  const levels = makeLevels(
+    () => 0.4 + gauss() * 0.01,
+    () => 0.4 + gauss() * 0.01);
+  const { flow } = probLKRefine(levels, seedAll(0, 0),
+    { nTilesX, nTilesY, sigma: 0.015 });
+  const st = flowStats(flow, interior);
+  check('flat/noise only: flow stays near zero', st.std < 0.5 && Math.hypot(st.mx, st.my) < 0.5,
+    `mean=(${st.mx.toFixed(2)},${st.my.toFixed(2)}) std=${st.std.toFixed(2)}`);
+}
+
+console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');
+process.exit(failures ? 1 : 0);

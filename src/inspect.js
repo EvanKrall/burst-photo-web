@@ -2239,6 +2239,7 @@ export class InspectionSession {
       case 'pick': return `pyramid level ${s.level} · candidates`;
       case 'srLK': return `LK iteration ${s.iter}`;
       case 'gnRefine': return `GN iteration ${s.iter}`;
+      case 'probLK': return `probabilistic LK level ${s.level}`;
       case 'pyramid+affineLocal': return 'affine/local fit';
       case 'pyramid+globalAffine': return 'global affine fit';
       default: return String(s.kind ?? 'stage');

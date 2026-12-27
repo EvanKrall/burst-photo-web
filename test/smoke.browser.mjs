@@ -1805,6 +1805,8 @@ try {
         affineToSpatial: makePlan({ align: 'pyramid+affineLocal', trust: 'spatial', merge: 'spatial-pairwise' }),
         affineToFreq: makePlan({ align: 'pyramid+affineLocal', trust: 'freqMismatch', merge: 'freq-wiener' }),
         affineToWeighted: makePlan({ align: 'pyramid+affineLocal', trust: 'spatial', merge: 'weighted-average' }),
+        probLKToSpatial: makePlan({ align: 'pyramid+probLK', trust: 'spatial', merge: 'spatial-pairwise' }),
+        probLKToWeighted: makePlan({ align: 'pyramid+probLK', trust: 'spatial', merge: 'weighted-average' }),
       };
       for (const [name, plan] of Object.entries(combos)) {
         const idRes = await mergeBurst(gpu, [ref, mkFrame()], plan, opts, null);

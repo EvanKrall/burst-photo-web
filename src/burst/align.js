@@ -10,6 +10,7 @@ import { Plane, groups, prepareFrame, avgPool, blurPlane } from './planes.js';
 import { fitAffine, noiseSigma } from '../lkr_host.js';
 import { alignmentGridGeometry, deriveAlignmentSetup, affineSeedLevel, srGuideBlock, frameCfa, black3 } from './setup.js';
 import { tileEdgeWeights, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
+import { probLKRefine, PROB_LK_MAX_LEVEL } from './probLK.js';
 import { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE, solveLinear } from './globalAffine.js';
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
@@ -798,7 +799,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       return { texels: floatGrids ? Float32Array.from(blend) : Int32Array.from(blend, (v) => Math.round(v)), w: gg.nTilesX, h: gg.nTilesY, ...(refineStages ? { stages: refineStages } : {}) };
     });
   }
-  if (align !== 'pyramid+srLK' && align !== 'pyramid+gnRefine') {
+  if (align !== 'pyramid+srLK' && align !== 'pyramid+gnRefine' && align !== 'pyramid+probLK') {
     throw new Error(`computeRoundedRefinedGrids: unsupported aligner '${align}'`);
   }
   const mosaic = frames[0].mosaic ?? 2;
@@ -826,7 +827,25 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   }
   refPadded.buf.destroy();
 
-  const huber = align === 'pyramid+gnRefine' ? gridRefineHuber(frames[0]) : 0.01;
+  const huber = align === 'pyramid+gnRefine' || align === 'pyramid+probLK' ? gridRefineHuber(frames[0]) : 0.01;
+  // probLK: read back the guide pyramid planes once (normalized), the CPU
+  // IEKF core (probLK.js) refines each frame coarse -> fine. Sigma is the
+  // residual std in normalized units (huber = 4*sigma by construction).
+  let probRefLevels = null;
+  if (align === 'pyramid+probLK') {
+    const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
+    const norm = Math.max(1, white - meanBlack(frames[0]));
+    probRefLevels = [];
+    const maxLevel = Math.min(nLevels - 1, PROB_LK_MAX_LEVEL);
+    for (let l = maxLevel; l >= 0; l--) {
+      const plane = refPyramid[l];
+      const raw = new Float32Array(await gpu.readBack(plane.buf, plane.w * plane.h * 4));
+      for (let i = 0; i < raw.length; i++) raw[i] /= norm;
+      let scale = 1;
+      for (let i = 1; i <= l; i++) scale /= downscaleFactorArray[i];
+      probRefLevels.push({ ref: raw, w: plane.w, h: plane.h, scale, tile: tileSizeArray[l], level: l });
+    }
+  }
 
   const grids = new Array(frames.length).fill(null);
   for (let f = 1; f < frames.length; f++) {
@@ -882,6 +901,29 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       rounded = floatGrids
         ? Float32Array.from(tex, (v) => v / lkRatio)
         : Int32Array.from(tex, (v) => Math.round(v / lkRatio));
+    } else if (align === 'pyramid+probLK') {
+      compPadded ??= await prepareFrame(gpu, comp, padX, padY);
+      const compPyramid = buildPyramid(gpu, compPadded, downscaleFactorArray, meanBlack(comp));
+      compPadded.buf.destroy(); compPadded = null;
+      const white = comp.whiteLevel > 0 ? comp.whiteLevel : 65535;
+      const norm = Math.max(1, white - meanBlack(comp));
+      const levels = [];
+      for (const rl of probRefLevels) {
+        const plane = compPyramid[rl.level];
+        const raw = new Float32Array(await gpu.readBack(plane.buf, plane.w * plane.h * 4));
+        for (let i = 0; i < raw.length; i++) raw[i] /= norm;
+        levels.push({ ...rl, comp: raw });
+      }
+      for (const plane of compPyramid) plane.buf.destroy();
+      const seed = Float32Array.from(texInt);
+      const { flow } = probLKRefine(levels, seed, {
+        nTilesX, nTilesY, sigma: Math.max(huber / 4, 1e-4),
+      });
+      if (captureStages) {
+        refineStages = [{ kind: 'probLK', level: 0, w: nTilesX, h: nTilesY, texels: Float32Array.from(flow) }];
+      }
+      if (meshAlphaGrid?.length === nTilesX * nTilesY) blendFlowArrayTowardSeed(flow, texInt, meshAlphaGrid, 1);
+      rounded = floatGrids ? Float32Array.from(flow) : Int32Array.from(flow, (v) => Math.round(v));
     } else {
       const gnStages = captureStages ? [] : null;
       const floatTex = await refineGridSubpixel(gpu, texInt, {

@@ -1,0 +1,325 @@
+// Probabilistic pyramidal Lucas-Kanade (PLK), adapted from Wang & Micheli,
+// "Probabilistic Pyramidal Optical Flow via Iterated Extended Kalman
+// Filtering over Image Resolutions" (arXiv:2611.39873).
+//
+// The paper reinterprets pyramidal LK recursion as an iterated extended
+// Kalman filter over resolution levels: each flow state carries a 2x2
+// covariance; the coarse-level posterior propagates to the finer level as
+// the prior (inflated by isotropic process noise omega*I), and the
+// measurement update runs in information form
+//
+//   Y_post = Y_prior + H^T R^-1 H,   y_post = y_prior + H^T R^-1 z
+//
+// where H rows are image gradients (brightness-constancy linearization)
+// and z the pseudomeasurement. Where the image has no detail, H ~ 0, the
+// measurement contributes ~nothing, and the posterior defaults to the
+// prior instead of chasing noise — exactly the failure mode of plain
+// pyramid block matching in dark / out-of-focus areas, where any shift
+// scores equally and noise picks a nonsense winner. The aperture case
+// falls out of the 2x2 geometry: the normal component (large Hessian
+// eigenvalue) updates from data, the tangential component stays prior.
+//
+// Adaptations to this repo (deviations from the paper, deliberate):
+//  * State is per alignment TILE (the repo's grid), not per pixel, and is
+//    expressed in level-0 px at every level (the paper rescales by 2 per
+//    level; keeping one unit makes process noise level-independent).
+//  * The pyramid block-matching / affine-first seed supplies the initial
+//    prior MEAN, after confidence-weighted smoothing (below), so large
+//    motion capture stays with the existing search; PLK is the
+//    coarse-to-fine refinement that decides how much of that seed the
+//    data actually supports. Levels run coarse -> fine over the guide
+//    pyramid, capped at PROB_LK_MAX_LEVEL (the seed already carries
+//    larger-scale motion; deeper levels' huge windows mostly re-litigate
+//    it).
+//  * Measurement noise R is anchored to the sensor noise model instead
+//    of the paper's pure residual heuristic (their eq. 64, sigma_R =
+//    max(|residual|^gamma, 1e-6), is scale-free and would make a dark
+//    noisy tile's tiny residuals look like strong evidence). Here
+//    R = sigma^2 * (1 + (|residual| / (k*sigma))^2): sigma is the
+//    expected residual std from the noise fit, and the quadratic term
+//    is the paper's gamma=2 outlier rejection, softened to Huber-like
+//    form so valid-but-imperfect measurements are downweighted, not
+//    discarded. sigma must be in the same normalized intensity units
+//    as the planes passed in.
+//  * Prior-mean smoothing: the seed in low-detail tiles is itself the
+//    nonsense we want to remove, so before the first level the seed is
+//    diffused with per-tile confidence from the finest level's Hessian
+//    trace (conf = trace / (trace + trace0)). Well-constrained tiles
+//    barely move; flat tiles inherit their neighbors. The IEKF update
+//    then lets data pull tiles back wherever detail supports it.
+//
+// Pure CPU, no GPU imports: unit-testable in Node (test/prob_lk.mjs).
+// The GPU wrapper lives in align.js (computeRoundedRefinedGrids): it
+// reads back the guide pyramid planes (already built for the search)
+// and runs this per comparison frame. Tile grids are ~24k tiles at
+// full res; window sampling is strided to ~16x16 samples/tile/level,
+// so a frame is a few million sample visits — tens of ms, no new
+// kernel, and the covariance logic stays auditable. A GPU kernel is
+// the obvious follow-up if profiling ever shows this hot.
+
+// Process noise variance added to the prior covariance at each level
+// transition, level-0 px^2. Larger = distrust the coarser level / seed
+// more, let finer data move flow further. 1.0 => 1 level-0 px std of
+// "the finer level may legitimately disagree by this much".
+export const PROB_LK_PROCESS_NOISE = 0.25;
+// Initial prior variance (level-0 px^2) around the smoothed seed at the
+// coarsest PLK level. 4 => 2px std: textured tiles can move several px
+// from the seed on data alone; flat tiles stay at the smoothed seed.
+export const PROB_LK_PRIOR_VAR = 4.0;
+// Residual-adaptive measurement noise knee, in multiples of sigma.
+export const PROB_LK_RESIDUAL_K = 3.0;
+// Coarsest pyramid level PLK refines at (level 0 = finest guide plane).
+export const PROB_LK_MAX_LEVEL = 3;
+// IEKF relinearization iterations per level.
+export const PROB_LK_ITERS = 2;
+// Target window samples per axis per tile (stride adapts to tile size).
+export const PROB_LK_WINDOW_SAMPLES = 16;
+// Hessian-trace scale for seed-smoothing confidence, in normalized
+// intensity^2 per sample: a tile whose mean squared gradient is this
+// is half-trusted as a seed anchor. ~ (0.01)^2: gradients of 1% of
+// white per level-0 px.
+export const PROB_LK_CONF_TRACE0 = 1e-4;
+
+function sampleBilinear(img, w, h, x, y) {
+  const x0 = Math.min(w - 1, Math.max(0, Math.floor(x)));
+  const y0 = Math.min(h - 1, Math.max(0, Math.floor(y)));
+  const x1 = Math.min(w - 1, x0 + 1);
+  const y1 = Math.min(h - 1, y0 + 1);
+  const fx = Math.min(1, Math.max(0, x - x0));
+  const fy = Math.min(1, Math.max(0, y - y0));
+  const a = img[y0 * w + x0], b = img[y0 * w + x1];
+  const c = img[y1 * w + x0], d = img[y1 * w + x1];
+  return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+}
+
+// Central-difference gradients of a plane, same dims.
+function gradients(img, w, h) {
+  const gx = new Float32Array(w * h);
+  const gy = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const yu = Math.max(0, y - 1) * w, yd = Math.min(h - 1, y + 1) * w, yc = y * w;
+    for (let x = 0; x < w; x++) {
+      const xl = Math.max(0, x - 1), xr = Math.min(w - 1, x + 1);
+      gx[yc + x] = (img[yc + xr] - img[yc + xl]) / (xr - xl);
+      gy[yc + x] = (img[yd + x] - img[yu + x]) / ((yd - yu) / w);
+    }
+  }
+  return { gx, gy };
+}
+
+/**
+ * Confidence-weighted diffusion of a seed flow field: tiles with low
+ * confidence blend toward their neighbors; confident tiles anchor.
+ * `flow` Float32Array(nTiles*2) mutated copy returned; `conf` in [0,1].
+ */
+export function smoothSeedFlow(flow, conf, nTilesX, nTilesY, iterations = 256) {
+  let cur = Float32Array.from(flow);
+  let next = new Float32Array(cur.length);
+  for (let it = 0; it < iterations; it++) {
+    for (let ty = 0; ty < nTilesY; ty++) {
+      for (let tx = 0; tx < nTilesX; tx++) {
+        const i = ty * nTilesX + tx, o = i * 2;
+        const alpha = 0.45 * (1 - conf[i]);
+        if (alpha <= 0) { next[o] = cur[o]; next[o + 1] = cur[o + 1]; continue; }
+        let sx = 0, sy = 0, n = 0;
+        if (tx > 0) { sx += cur[o - 2]; sy += cur[o - 1]; n++; }
+        if (tx < nTilesX - 1) { sx += cur[o + 2]; sy += cur[o + 3]; n++; }
+        if (ty > 0) { sx += cur[o - nTilesX * 2]; sy += cur[o - nTilesX * 2 + 1]; n++; }
+        if (ty < nTilesY - 1) { sx += cur[o + nTilesX * 2]; sy += cur[o + nTilesX * 2 + 1]; n++; }
+        next[o] = cur[o] + alpha * (sx / n - cur[o]);
+        next[o + 1] = cur[o + 1] + alpha * (sy / n - cur[o + 1]);
+      }
+    }
+    [cur, next] = [next, cur];
+  }
+  return cur;
+}
+
+/**
+ * Probabilistic LK refinement of one frame's tile flow.
+ *
+ * levels: coarse-to-fine array of { ref, comp, w, h, scale, tile } —
+ *   ref/comp: Float32Array planes in normalized intensity (same units
+ *     as `sigma`), padded guide-pyramid planes;
+ *   scale: level px per level-0 px (level 0 => 1, next => 0.5, ...);
+ *   tile: window size in level px (tileSizeArray[level]).
+ * seedFlow: Float32Array(nTilesX*nTilesY*2), level-0 px.
+ * sigma: expected brightness-constancy residual std (normalized units).
+ *
+ * Returns { flow, cov } — flow Float32Array level-0 px; cov
+ * Float32Array(nTiles*3) posterior covariance [cxx, cxy, cyy] in
+ * level-0 px^2 (the paper's uncertainty output; currently diagnostic).
+ */
+export function probLKRefine(levels, seedFlow, {
+  nTilesX, nTilesY, sigma,
+  processNoise = PROB_LK_PROCESS_NOISE,
+  priorVar = PROB_LK_PRIOR_VAR,
+  residualK = PROB_LK_RESIDUAL_K,
+  iterations = PROB_LK_ITERS,
+  windowSamples = PROB_LK_WINDOW_SAMPLES,
+  confTrace0 = PROB_LK_CONF_TRACE0,
+  smoothSeed = true,
+} = {}) {
+  const nTiles = nTilesX * nTilesY;
+  const sig = Math.max(sigma, 1e-6);
+  const finest = levels[levels.length - 1];
+
+  // Per-level reference gradients (paper averages ref/comp gradients,
+  // eq. 60; reference-only matches sr_lk and halves the work — the
+  // residual-adaptive R absorbs the asymmetry).
+  const levelGrads = levels.map((lv) => gradients(lv.ref, lv.w, lv.h));
+
+  // Seed confidence from finest-level Hessian trace per tile.
+  let priorMean = Float32Array.from(seedFlow);
+  if (smoothSeed) {
+    const conf = new Float32Array(nTiles);
+    const { gx, gy } = levelGrads[levelGrads.length - 1];
+    const tile = finest.tile, pitch = tile / 2;
+    const stride = Math.max(1, Math.round(tile / windowSamples));
+    for (let ty = 0; ty < nTilesY; ty++) {
+      for (let tx = 0; tx < nTilesX; tx++) {
+        let trace = 0, n = 0;
+        const x0 = tx * pitch, y0 = ty * pitch;
+        for (let y = y0; y < y0 + tile; y += stride) {
+          const yy = Math.min(finest.h - 1, Math.max(0, Math.round(y)));
+          for (let x = x0; x < x0 + tile; x += stride) {
+            const xx = Math.min(finest.w - 1, Math.max(0, Math.round(x)));
+            const i = yy * finest.w + xx;
+            trace += gx[i] * gx[i] + gy[i] * gy[i];
+            n++;
+          }
+        }
+        // Debias: pure-noise gradients have E|g|^2 = sigma^2/2 (central
+        // differences of plane noise with residual std sigma); without
+        // this, dark noisy tiles look "textured" to the confidence.
+        const meanTrace = Math.max(0, (n ? trace / n : 0) - sig * sig / 2);
+        conf[ty * nTilesX + tx] = meanTrace / (meanTrace + confTrace0);
+      }
+    }
+    priorMean = smoothSeedFlow(priorMean, conf, nTilesX, nTilesY);
+  }
+
+  // State: mean + covariance per tile. Prior at coarsest level.
+  let mean = priorMean;
+  const cov = new Float32Array(nTiles * 3);
+  for (let i = 0; i < nTiles; i++) { cov[i * 3] = priorVar; cov[i * 3 + 2] = priorVar; }
+
+  for (let li = 0; li < levels.length; li++) {
+    const lv = levels[li];
+    const { gx, gy } = levelGrads[li];
+    if (li > 0) {
+      // Transition: prior mean = coarser posterior; covariance inflated
+      // by process noise omega*I (paper eq. 54, in level-0 units).
+      for (let i = 0; i < nTiles; i++) {
+        cov[i * 3] += processNoise;
+        cov[i * 3 + 2] += processNoise;
+      }
+    }
+    const prior = Float32Array.from(mean);
+    const priorCov = Float32Array.from(cov);
+    const pitch = lv.tile / 2;
+    const stride = Math.max(1, Math.round(lv.tile / windowSamples));
+    const s = lv.scale;
+
+    for (let iter = 0; iter < iterations; iter++) {
+      for (let ty = 0; ty < nTilesY; ty++) {
+        for (let tx = 0; tx < nTilesX; tx++) {
+          const i = ty * nTilesX + tx, o = i * 2;
+          const fx = mean[o], fy = mean[o + 1];
+          // Information accumulation: Y = Y_prior + sum H^T R^-1 H,
+          // y = y_prior + sum H^T R^-1 z, with pseudomeasurement
+          // z = residual + H * f_current (paper eq. 63/70/71), i.e.
+          // equivalently solve for delta = f - f_current:
+          //   (Y_prior + A) delta = b - Y_prior (f_current - prior)
+          // A = sum w g g^T, b = sum w g * residual, w = 1/R,
+          // g = d residual / d flow (level-0 px) = -grad * scale...
+          // sign: residual = ref - comp(x + f); d residual/df =
+          // -grad_comp * s. Using ref gradients as the derivative
+          // approx (as sr_lk), the GN step is +H^-1 sum grad*residual
+          // with H = sum grad grad^T s^2. Keep that convention.
+          let axx = 0, axy = 0, ayy = 0, bx = 0, by = 0, noiseInfo = 0;
+          const x0 = tx * pitch, y0 = ty * pitch;
+          for (let y = y0; y < y0 + lv.tile; y += stride) {
+            for (let x = x0; x < x0 + lv.tile; x += stride) {
+              const xi = Math.min(lv.w - 1, Math.max(0, Math.round(x)));
+              const yi = Math.min(lv.h - 1, Math.max(0, Math.round(y)));
+              const idx = yi * lv.w + xi;
+              const warped = sampleBilinear(lv.comp, lv.w, lv.h,
+                x + fx * s, y + fy * s);
+              const res = lv.ref[idx] - warped;
+              const rNorm = res / (residualK * sig);
+              const wgt = 1 / (sig * sig * (1 + rNorm * rNorm));
+              const gxv = gx[idx] * s, gyv = gy[idx] * s;
+              axx += wgt * gxv * gxv;
+              axy += wgt * gxv * gyv;
+              ayy += wgt * gyv * gyv;
+              // Noise debias (see seed confidence): E[g g^T] for pure
+              // plane noise is (sigma^2/4) I per axis in level-0 units
+              // (gradient scaled by s). Subtracting it keeps noise-only
+              // tiles from accumulating spurious information — without
+              // this, H^T R^-1 H in a dark flat tile rivals real detail
+              // and the posterior chases noise exactly like plain LK.
+              noiseInfo += wgt * sig * sig * 0.25 * s * s;
+              bx += wgt * gxv * res;
+              by += wgt * gyv * res;
+            }
+          }
+          // Errors-in-variables correction: gradients are noisy too.
+          // A_raw includes expected noise information noiseInfo*I, and
+          // b's noise is consistent with A_raw, not with the signal
+          // part — so shrink both in A_raw's eigenbasis: eigenvalue
+          // lambda -> max(lambda - noiseInfo, 0), and b's component
+          // along that eigenvector by the same ratio. Flat noisy tile:
+          // both eigenvalues ~ noiseInfo, A_eff ~ 0, b_shrunk ~ 0,
+          // posterior = prior. Textured: lambda >> noiseInfo, ordinary
+          // LK. Aperture: normal eigenvalue survives, tangential dies.
+          {
+            const tr = axx + ayy, df = axx - ayy;
+            const disc = Math.sqrt(df * df + 4 * axy * axy);
+            const l1 = (tr + disc) / 2, l2 = Math.max((tr - disc) / 2, 0);
+            // eigenvector for l1
+            let vx = axy, vy = l1 - axx;
+            if (Math.abs(vx) + Math.abs(vy) < 1e-12) { vx = 1; vy = 0; }
+            const vn = Math.hypot(vx, vy); vx /= vn; vy /= vn;
+            const e1 = Math.max(l1 - noiseInfo, 0), e2 = Math.max(l2 - noiseInfo, 0);
+            const b1 = vx * bx + vy * by;          // along v
+            const b2 = -vy * bx + vx * by;         // along v-perp
+            const s1 = l1 > 1e-12 ? e1 / l1 : 0;
+            const s2 = l2 > 1e-12 ? e2 / l2 : 0;
+            bx = vx * s1 * b1 - vy * s2 * b2;
+            by = vy * s1 * b1 + vx * s2 * b2;
+            axx = e1 * vx * vx + e2 * vy * vy;
+            ayy = e1 * vy * vy + e2 * vx * vx;
+            axy = (e1 - e2) * vx * vy;
+          }
+          // Prior precision Y_prior = P_prior^-1.
+          const pxx = priorCov[i * 3], pxy = priorCov[i * 3 + 1], pyy = priorCov[i * 3 + 2];
+          const pdet = Math.max(pxx * pyy - pxy * pxy, 1e-12);
+          const yxx = pyy / pdet, yxy = -pxy / pdet, yyy = pxx / pdet;
+          const mxx = yxx + axx, mxy = yxy + axy, myy = yyy + ayy;
+          const dxPrior = fx - prior[o], dyPrior = fy - prior[o + 1];
+          const rx = bx - (yxx * dxPrior + yxy * dyPrior);
+          const ry = by - (yxy * dxPrior + yyy * dyPrior);
+          const det = Math.max(mxx * myy - mxy * mxy, 1e-12);
+          let ddx = (myy * rx - mxy * ry) / det;
+          let ddy = (mxx * ry - mxy * rx) / det;
+          // Clamp per-iteration step (level-0 px) like sr_lk's clamp:
+          // IEKF relinearization handles the rest; wild steps mean the
+          // linearization broke, not that flow really jumps.
+          const clampPx = 4 / Math.max(s, 0.125);
+          ddx = Math.min(clampPx, Math.max(-clampPx, ddx));
+          ddy = Math.min(clampPx, Math.max(-clampPx, ddy));
+          mean[o] = fx + ddx;
+          mean[o + 1] = fy + ddy;
+          if (iter === iterations - 1) {
+            // Posterior covariance = Y_post^-1.
+            cov[i * 3] = myy / det;
+            cov[i * 3 + 1] = -mxy / det;
+            cov[i * 3 + 2] = mxx / det;
+          }
+        }
+      }
+    }
+  }
+  return { flow: mean, cov };
+}

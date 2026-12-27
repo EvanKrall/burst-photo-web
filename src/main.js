@@ -2856,7 +2856,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // pipelines actually received (and the slot order of per-frame diagnostics like
     // lkrDiagnostics/srDiagnostics). The inspector's slot mapping and the LKR/sr
     // views translate capture idx → merge slot with indexOf on this list.
-    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, kernelScale: options.kernelScale, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, depthEdgePrior: options.depthEdgePrior, srSmoothFlow: options.srSmoothFlow, pyramidNcc: options.pyramidNcc, srSlopeRobustness: options.srSlopeRobustness, srSlopeK: options.srSlopeK, srDisableJacobian: options.srDisableJacobian, srHfMerge: options.srHfMerge, srHfBlur: options.srHfBlur, srHfKernel: options.srHfKernel, srHfWhen: options.srHfWhen, srHfRecombine: options.srHfRecombine, srLkDamping: options.srLkDamping, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
+    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, kernelScale: options.kernelScale, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, depthEdgePrior: options.depthEdgePrior, pyramidNcc: options.pyramidNcc, srSlopeRobustness: options.srSlopeRobustness, srSlopeK: options.srSlopeK, srDisableJacobian: options.srDisableJacobian, srHfMerge: options.srHfMerge, srHfBlur: options.srHfBlur, srHfKernel: options.srHfKernel, srHfWhen: options.srHfWhen, srHfRecombine: options.srHfRecombine, srLkDamping: options.srLkDamping, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
   };
 }
 
@@ -3301,7 +3301,7 @@ function mergedSettingsMismatch() {
     // the Jacobian area factor lives only in the SR gather
     const jacobianUsed = !ctx.plan || mergeOp === 'sr-gather';
     const nccUsed = !ctx.plan || !!ctx.plan.affineFirst || mergeOp === 'weighted-average' || refinedAligner;
-    if (lkTogglesUsed && ['srSmoothFlow', 'srLkDamping'].some((k) => ctx[k] !== undefined && ctx[k] !== cur[k])) return true;
+    if (lkTogglesUsed && ['srLkDamping'].some((k) => ctx[k] !== undefined && ctx[k] !== cur[k])) return true;
     // ?? false: a context recorded before this toggle existed ran WITH the
     // correction (disable = false), so checking the box still stales it
     if (jacobianUsed && (ctx.srDisableJacobian ?? false) !== cur.srDisableJacobian) return true;
@@ -3488,7 +3488,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // (stored in mergeContext) or the bottom-right button never flips from
 // "Download DNG" to "Re-process burst" when the setting changes post-merge.
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSmoothFlow', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'srLkDamping', 'pyramidNcc'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'srLkDamping', 'pyramidNcc'];
 
 function loadSettings() {
   let saved;
@@ -3532,7 +3532,6 @@ function srOptionsFromUI(overrides = null) {
   const on = (id) => document.getElementById(id)?.checked ?? false;
   const pick = (key, id) => overrides?.[key] !== undefined ? overrides[key] : on(id);
   return {
-    srSmoothFlow: pick('srSmoothFlow', 'srSmoothFlow'),
     pyramidNcc: pick('pyramidNcc', 'pyramidNcc'),
     srSlopeRobustness: pick('srSlopeRobustness', 'srSlopeRobustness'),
     srSlopeK: overrides?.srSlopeK !== undefined ? overrides.srSlopeK : Number(document.getElementById('srSlopeK')?.value ?? 0.1),
@@ -3716,7 +3715,7 @@ syncSlopeKLabel();
 
 // SR regularization toggles: persist, stale-mark the merge, and refresh the
 // inspector's display alignment / robustness mask live.
-for (const id of ['srSmoothFlow', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'srLkDamping', 'pyramidNcc']) {
+for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'srLkDamping', 'pyramidNcc']) {
   document.getElementById(id)?.addEventListener('change', () => {
     saveSettings();
     updateActionButton();

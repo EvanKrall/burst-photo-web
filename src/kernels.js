@@ -3290,39 +3290,6 @@ fn ga_normal(@builtin(global_invocation_id) gid3: vec3<u32>,
     }
 }
 
-// ---------------------------------------------------------- sr_flow_smooth
-// One confidence-weighted diffusion step of the LK flow grid (smoothness
-// prior): each tile blends toward its 4-neighbor mean with weight
-// alpha = strength · conf_mu/(conf_mu + trace(H)) — low-detail tiles
-// (small Hessian trace, where LK is noise/exposure-driven) smooth most,
-// well-constrained tiles barely move, so real motion boundaries backed
-// by image structure survive while background wander is diffused away.
-// Host iterates this (diffusion length ~sqrt(iterations·alpha) tiles).
-// Params: n_tiles_x, n_tiles_y, strength (max alpha), conf_mu (DN²)
-struct FsParams { n_tiles_x: i32, n_tiles_y: i32, strength: f32, conf_mu: f32, };
-@group(0) @binding(0) var<storage, read>       fs_flow_in:  array<vec2<f32>>;
-@group(0) @binding(1) var<storage, read>       fs_hess:     array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> fs_flow_out: array<vec2<f32>>;
-@group(0) @binding(3) var<uniform>             fs_p:        FsParams;
-
-@compute @workgroup_size(8, 8)
-fn sr_flow_smooth(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let tx = i32(gid3.x);
-    let ty = i32(gid3.y);
-    if (tx >= fs_p.n_tiles_x || ty >= fs_p.n_tiles_y) { return; }
-    let idx = ty * fs_p.n_tiles_x + tx;
-    let xl = clampi(tx - 1, 0, fs_p.n_tiles_x - 1);
-    let xr = clampi(tx + 1, 0, fs_p.n_tiles_x - 1);
-    let yu = clampi(ty - 1, 0, fs_p.n_tiles_y - 1);
-    let yd = clampi(ty + 1, 0, fs_p.n_tiles_y - 1);
-    let mean = 0.25 * (fs_flow_in[ty * fs_p.n_tiles_x + xl] + fs_flow_in[ty * fs_p.n_tiles_x + xr]
-                     + fs_flow_in[yu * fs_p.n_tiles_x + tx] + fs_flow_in[yd * fs_p.n_tiles_x + tx]);
-    let h = fs_hess[idx];
-    let trace = h.x + h.z;
-    let alpha = fs_p.strength * fs_p.conf_mu / (fs_p.conf_mu + trace);
-    fs_flow_out[idx] = mix(fs_flow_in[idx], mean, alpha);
-}
-
 // ----------------------------------------------------------- sr_highpass
 // out = in − blurred (host supplies the blurred plane): the high-pass
 // alignment plane. LK on high-pass content cannot be pulled by

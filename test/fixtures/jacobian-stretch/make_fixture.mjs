@@ -94,7 +94,7 @@ const state = {
       planAlign: 'pyramid', planAffineFirst: false, planTrust: 'srRhat', planMerge: 'sr-gather', planZoom: '2',
       noiseReduction: '13', tileSize: '32', searchDistance: '128', refMode: 'center', srKernelSize: '1',
       inspectFirst: true,
-      srSmoothFlow: false, srSlopeRobustness: false, srSlopeK: '0.1', srDisableJacobian: false,
+      srSlopeRobustness: false, srSlopeK: '0.1', srDisableJacobian: false,
       srLkDamping: false, pyramidNcc: false, lkrPrior: false, depthEdgePrior: false,
     },
   },

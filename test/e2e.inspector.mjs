@@ -3565,7 +3565,7 @@ try {
       el.dispatchEvent(new Event('change', { bubbles: true }));
     };
     const out = { before: btn() };
-    for (const id of ['srSmoothFlow', 'srDisableJacobian', 'srHfMerge', 'srLkDamping', 'pyramidNcc', 'srSlopeRobustness']) {
+    for (const id of ['srDisableJacobian', 'srHfMerge', 'srLkDamping', 'pyramidNcc', 'srSlopeRobustness']) {
       setToggle(id, true);
       out[id] = btn();
       setToggle(id, false);
@@ -3625,7 +3625,7 @@ try {
   });
   check('SR alignment settings flip Download DNG <-> Re-process burst',
     srDirty.before === 'Download DNG'
-    && ['srSmoothFlow', 'srDisableJacobian', 'srHfMerge', 'srLkDamping', 'pyramidNcc', 'srSlopeRobustness']
+    && ['srDisableJacobian', 'srHfMerge', 'srLkDamping', 'pyramidNcc', 'srSlopeRobustness']
       .every((id) => srDirty[id] === 'Re-process burst' && srDirty[`${id}Restored`] === 'Download DNG')
     && srDirty.slopePair === 'Re-process burst' && srDirty.slopePairRestored === 'Download DNG'
     && srDirty.hfBlurInert === 'Download DNG'

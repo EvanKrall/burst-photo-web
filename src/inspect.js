@@ -1855,7 +1855,7 @@ export class InspectionSession {
    *  HF params). */
   setSrOptions(srOptions) {
     const next = srOptions ?? {};
-    const changed = ['srSmoothFlow', 'srSlopeRobustness', 'srLkDamping', 'pyramidNcc']
+    const changed = ['srSlopeRobustness', 'srLkDamping', 'pyramidNcc']
       .some((k) => !!next[k] !== !!this.srOptions?.[k])
       || (next.srSlopeK ?? 0.1) !== (this.srOptions?.srSlopeK ?? 0.1);
     this.srOptions = next;
@@ -2702,7 +2702,7 @@ export class InspectionSession {
       st.downscale / st.guideBlock, 'sr-grid');
     flow = refineFlowLK(this.gpu, st, compL0, flow,
       { lkTile: st.lkTile, lkRatio: st.downscale / st.guideBlock,
-        lkDamping: !!this.srOptions?.srLkDamping, smoothFlow: !!this.srOptions?.srSmoothFlow,
+        lkDamping: !!this.srOptions?.srLkDamping,
         white: st.white });
     compL0.buf.destroy();
 
@@ -2836,10 +2836,8 @@ export class InspectionSession {
     const f = this.frame(idx);
     if (!f || f.isRef || !this.framesIn[idx]?.data || this.robustnessOverrideFor(idx)?.painted) return null;
     const stFull = await this._superresRefState(noiseReduction);
-    // Margin must exceed the LK/trust locality radius: ~2 tiles normally,
-    // but smoothFlow's 2x16 diffusion steps at node pitch reach ~512px+
-    // (measured: 256px margin leaks ~2 levels mean diff into the interior).
-    const MARGIN = this.srOptions?.srSmoothFlow ? 768 : 256;
+    // Margin must exceed the LK/trust locality radius: ~2 tiles.
+    const MARGIN = 256;
     // Bbox = UNION of the display window (where weights are needed) and its
     // displacement-translated image (where comp samples land during the
     // trust compute), ± margin. Using only the translated rect left the
@@ -2852,8 +2850,7 @@ export class InspectionSession {
     }, stFull);
     const bw = bbox.x1 - bbox.x0, bh = bbox.y1 - bbox.y0;
     if (bw >= this.width * 0.9 || bh >= this.height * 0.9) return null; // whole frame: use maskFor
-    const flags = [this.srOptions?.srSmoothFlow,
-      this.srOptions?.srLkDamping, this.srOptions?.srSlopeRobustness, this.srOptions?.srSlopeK ?? 0.1]
+    const flags = [this.srOptions?.srLkDamping, this.srOptions?.srSlopeRobustness, this.srOptions?.srSlopeK ?? 0.1]
       .map((v) => (v ? 1 : 0)).join('');
     const key = `wm:${idx}:${bbox.x0},${bbox.y0},${bbox.x1},${bbox.y1}:${noiseReduction}:${flags}`;
     const hit = this._windowMaskCache.get(key);
@@ -2923,7 +2920,7 @@ export class InspectionSession {
       gridBuf.destroy();
       flow = refineFlowLK(this.gpu, st, compL0, flow,
         { lkTile: st.lkTile, lkRatio: st.downscale / st.guideBlock,
-          lkDamping: !!this.srOptions?.srLkDamping, smoothFlow: !!this.srOptions?.srSmoothFlow,
+          lkDamping: !!this.srOptions?.srLkDamping,
           white: st.white });
       compL0.buf.destroy();
       const robEroded = computeSrTrust(this.gpu, st, compPadded, flow,

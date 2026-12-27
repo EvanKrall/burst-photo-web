@@ -51,7 +51,6 @@
       "refMode": "center",
       "srKernelSize": "1",
       "inspectFirst": true,
-      "srSmoothFlow": false,
       "srSlopeRobustness": false,
       "srSlopeK": "0.1",
       "srDisableJacobian": false,

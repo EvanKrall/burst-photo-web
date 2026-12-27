@@ -958,7 +958,6 @@ try {
       // and finite flows on the shifted burst.
       t15.reg = {};
       for (const [name, extra] of [
-        ['smooth', { srSmoothFlow: true }],
         ['slope', { srSlopeRobustness: true }],
         ['no-jacobian', { srDisableJacobian: true }],
         ['hf-before', { srHfMerge: true, srHfBlur: '4', srHfWhen: 'before' }],
@@ -966,7 +965,7 @@ try {
         ['hf-recombine', { srHfMerge: true, srHfBlur: '4', srHfWhen: 'after', srHfRecombine: true }],
         ['hf-box-large', { srHfMerge: true, srHfBlur: '32', srHfKernel: 'box', srHfWhen: 'before', srHfRecombine: true }],
         ['damping', { srLkDamping: true }],
-        ['all', { srSmoothFlow: true, srSlopeRobustness: true, srDisableJacobian: true, srHfMerge: true, srHfWhen: 'after', srLkDamping: true }],
+        ['all', { srSlopeRobustness: true, srDisableJacobian: true, srHfMerge: true, srHfWhen: 'after', srLkDamping: true }],
       ]) {
         const r = await alignMergeSuperres(gpu, framesS, { ...srOpts, ...extra }, null);
         let bad = 0;

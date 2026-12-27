@@ -625,7 +625,7 @@ export async function alignMergeSuperres(gpu, frames, options, onProgress) {
     if (DIAG) initialTexels = new Float32Array(await gpu.readBack(flow.buf, gridBytes));
     flow = refineFlowLK(gpu, { refL0: lkRefPlane, refGrad, hess }, compL0, flow,
       { lkTile, lkRatio, iterations: LK_ITERATIONS, label: `sr-lk-${f}`,
-        lkDamping: !!options.srLkDamping, smoothFlow: !!options.srSmoothFlow, white });
+        lkDamping: !!options.srLkDamping, white });
     // Mesh-warp override: inside the mask (alpha=1) the prealigned seed flow
     // (the inspector's mesh field) is kept exactly — no LK refinement there;
     // the feather band lerps back to the refined flow outside.

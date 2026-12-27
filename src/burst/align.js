@@ -553,41 +553,20 @@ export function texelsToFloatFlow(gpu, texels, w, h, lkRatio, label = 'sr-grid')
 // the reference LK state. Consumes `flow` (destroyed); caller owns compL0
 // and lkRef. Returns the refined flow plane.
 //
-// Optional regularizations (settings toggles, all default off):
+// Optional regularization (settings toggle, default off):
 //  * lkDamping: Levenberg damping toward the seed with absolute μ =
 //    (0.002·white)²·lkTile² — low-detail tiles (tiny Hessian) stay near
 //    the pyramid seed instead of amplifying noise/exposure residuals.
-//  * smoothFlow: confidence-weighted diffusion of the refined grid
-//    (sr_flow_smooth), 16 steps at max alpha 0.45, before and after LK.
-// `white` scales the damping/confidence μ; callers pass the frame white
+// `white` scales the damping μ; callers pass the frame white
 // level (default 16383, 14-bit).
 export function refineFlowLK(gpu, lkRef, compL0, flow, {
   lkTile, lkRatio, iterations = 3, label = 'sr-lk',
   lkDamping = false,
-  smoothFlow = false, white = 16383,
+  white = 16383,
 } = {}) {
   const { refL0, refGrad, hess } = lkRef;
   const compPlane = compL0;
   const dampMu = lkDamping ? (0.002 * white) ** 2 * lkTile * lkTile : 0;
-  // Smoothness prior, applied to the SEED as well as the refined grid:
-  // the integer pyramid seed is where most background wander originates
-  // (LK only moves ±clamp per iteration), so smoothing only afterwards
-  // leaves the seed's tile-to-tile jumps largely intact.
-  const smoothPass = (flowIn, tag) => {
-    const confMu = (0.002 * white) ** 2 * lkTile * lkTile;
-    let f = flowIn;
-    for (let it = 0; it < 16; it++) {
-      const next = new Plane(gpu.zeros(`${label}-${tag}-${it}`, f.w * f.h * 8), f.w, f.h, 'vec2f');
-      gpu.dispatch('sr_flow_smooth',
-        [{ buffer: f.buf }, { buffer: hess.buf }, { buffer: next.buf },
-         { buffer: packUniforms(['i32', 'i32', 'f32', 'f32'], [f.w, f.h, 0.45, confMu]) }],
-        groups(f.w, f.h));
-      f.buf.destroy();
-      f = next;
-    }
-    return f;
-  };
-  if (smoothFlow) flow = smoothPass(flow, 'smooth-seed');
   for (let it = 0; it < iterations; it++) {
     const next = new Plane(gpu.zeros(`${label}-${it}`, flow.w * flow.h * 8), flow.w, flow.h, 'vec2f');
     gpu.dispatch('sr_lk',
@@ -599,7 +578,6 @@ export function refineFlowLK(gpu, lkRef, compL0, flow, {
     flow.buf.destroy(); // safe after submit — keep only the latest ping alive
     flow = next;
   }
-  if (smoothFlow) flow = smoothPass(flow, 'smooth');
   return flow;
 }
 
@@ -726,7 +704,7 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, srLkDamping = false, srSmoothFlow = false }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, srLkDamping = false }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
@@ -813,7 +791,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       const compL0 = avgPool(gpu, compPadded, guideBlock, meanBlack(comp));
       const flow = refineFlowLK(gpu, lkRef, compL0, flow0,
         { lkTile, lkRatio, label: `round-lk-${f}`,
-          lkDamping: !!srLkDamping, smoothFlow: !!srSmoothFlow,
+          lkDamping: !!srLkDamping,
           white: frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 16383 });
       compL0.buf.destroy();
       compPadded.buf.destroy();

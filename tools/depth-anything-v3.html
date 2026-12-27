@@ -1,0 +1,1122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Depth Anything V3 depth — Burst Photo Web tools</title>
+  <!--
+    Standalone Depth Anything V3 depth viewer (NOT part of the committed app).
+    The UI is copied from tools/slimsam-pca.html; instead of PCA on SlimSAM
+    embeddings, it loads one or more images (JPEG/PNG/WebP/… photos, or RAW
+    files developed through the app's flashraw path), runs each through
+    Depth Anything V3 (DA3-Small via src/depth.js estimateDepth — the same
+    model as the depth-edge prior; the ~29 MB ONNX weights download from
+    Hugging Face on first use), and shows the relative depth through a
+    colour map:
+
+      * by default every image gets its OWN colour range (its depth's
+        2nd–98th percentile mapped to the ramp);
+      * choosing a reference image (the Range menu, or a row's "Make ref"
+        button) takes the colour range from that image only, and every
+        image is rendered through that same range, so colours are directly
+        comparable across images. Note DA3 depth is relative (up to an
+        unknown per-image scale), so shared ranges compare shapes, not
+        absolute distances.
+
+    DA3 output is larger = farther. Depth is computed at the model's
+    ~518 px long side and bilinearly upsampled to the encoded image size
+    (≤1024 px) by estimateDepth.
+
+    GUI shapes (mode tabs, frame list with thumbnails/scores, scroll-panned
+    zoomable canvas, info bar) mirror the alignment inspector in index.html,
+    as in tools/jxl-compare.html and tools/slimsam-pca.html.
+
+    Serve the repo root (npm start) and open /tools/depth-anything-v3.html.
+  -->
+  <style>
+    :root { color-scheme: dark; }
+    [hidden] { display: none !important; }
+    html, body { height: 100%; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #111418; color: #d8dde4; margin: 0;
+      height: 100dvh; box-sizing: border-box; overflow: hidden; overscroll-behavior: none;
+      padding: 1.5rem 2rem;
+    }
+    select, button {
+      background: #222a33; color: #d8dde4; border: 1px solid #3a4149;
+      border-radius: 8px; padding: 0.4rem 0.8rem; font-size: 0.9rem;
+    }
+    .hint { color: #8a929c; font-size: 0.85rem; }
+
+    #depthPane {
+      display: flex; flex-direction: column; height: 100%; min-height: 0; box-sizing: border-box;
+      background: #0c0e11; border: 1px solid #22272e; border-radius: 12px; overflow: hidden;
+    }
+    /* ---- load bar ---- */
+    #depthLoadBar {
+      display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;
+      padding: 0.6rem 0.75rem; background: #181d24; border-bottom: 1px solid #22272e;
+    }
+    .depth-drop {
+      flex: 1; min-width: 220px; border: 2px dashed #3a4149; border-radius: 10px;
+      padding: 0.55rem 0.8rem; font-size: 0.78rem; color: #8a929c; cursor: pointer;
+      transition: border-color .2s, background .2s;
+    }
+    .depth-drop strong { color: #4a9eff; }
+    .depth-drop.filled { border-style: solid; color: #aab4bf; }
+    .depth-drop.drag { border-color: #4a9eff; background: #16202b; }
+    .depth-drop .depth-drop-file { display: block; color: #d8dde4; font-size: 0.72rem; margin-top: 2px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #depthLoadBar .hint { flex-basis: 100%; margin: 0; }
+
+    /* ---- toolbar (mode tabs + projection controls) — same shapes as #inspToolbar ---- */
+    #depthToolbar {
+      display: flex; align-items: center; gap: 0.7rem; flex-wrap: wrap; position: relative;
+      padding: 0.5rem 0.75rem; background: #181d24; border-bottom: 1px solid #22272e;
+    }
+    .seg { display: inline-flex; border: 1px solid #3a4149; border-radius: 8px; overflow: hidden; }
+    .seg button { background: transparent; border: none; border-right: 1px solid #3a4149; border-radius: 0;
+      padding: 0.3rem 0.8rem; font-size: 0.8rem; cursor: pointer; color: #aab4bf; }
+    .seg button:last-child { border-right: none; }
+    .seg button.active { background: #1c4e80; color: #fff; font-weight: 600; }
+    .seg button:disabled { opacity: 0.4; cursor: default; }
+    .insp-ctl { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: #8a929c; }
+    .insp-ctl input[type="checkbox"] { accent-color: #4a9eff; }
+    .insp-ctl select { max-width: 200px; font-size: 0.8rem; padding: 0.25rem 0.5rem; }
+    #depthToolbarSpacer { flex: 1; }
+    #depthToolbar button.tool { font-size: 0.75rem; padding: 0.3rem 0.7rem; cursor: pointer; }
+    #depthToolbar button.tool:disabled { opacity: 0.4; cursor: default; }
+
+    /* ---- main: sidebar (image list) + viewer — same shapes as #inspMain ---- */
+    #depthMain { flex: 1; display: flex; min-height: 0; position: relative; }
+    #depthSidebar {
+      flex: 0 0 252px; display: flex; flex-direction: column; min-height: 0;
+      min-width: 0;
+      background: #111418; border-right: 1px solid #22272e;
+    }
+    #depthProjBanner {
+      flex: none; padding: 0.45rem 0.6rem; border-bottom: 1px solid #22272e;
+      font-size: 0.68rem; color: #8a929c; line-height: 1.4;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    #depthProjBanner .insp-refbadge { margin-right: 4px; }
+    #depthFrameList { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0.25rem 0.4rem 0.5rem; }
+    .insp-row {
+      display: flex; align-items: center; gap: 6px; padding: 4px;
+      border-radius: 6px; cursor: pointer; margin-bottom: 2px;
+    }
+    .insp-row.selected { background: rgba(74, 158, 255, 0.22); }
+    .insp-thumb {
+      flex: none; width: 44px; height: 30px; border-radius: 3px;
+      background: #181d24; border: 0.5px solid #22272e; object-fit: contain;
+      image-rendering: pixelated;
+    }
+    .insp-meta { flex: 1; min-width: 0; line-height: 1.25; }
+    .insp-name { font-size: 0.72rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .insp-file { font-size: 0.62rem; color: #8a929c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .insp-refbadge {
+      font-size: 0.55rem; font-weight: 700; background: #1c4e80; color: #fff;
+      border-radius: 3px; padding: 0 3px; vertical-align: 1px;
+    }
+    .depth-rowside { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; }
+    .insp-score {
+      flex: none; min-width: 40px; text-align: right; font-size: 0.7rem;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace; opacity: 0.85;
+    }
+    .insp-score.none { opacity: 0.3; }
+    .depth-ref-btn {
+      font-size: 0.6rem; padding: 0.1rem 0.4rem; border-radius: 5px; cursor: pointer;
+      background: transparent; color: #8a929c; border: 1px solid #3a4149;
+    }
+    .depth-ref-btn:hover:not(:disabled) { color: #d8dde4; border-color: #4a9eff; }
+    .depth-ref-btn.is-ref { background: #1c4e80; color: #fff; border-color: #2b6cb0; cursor: default; }
+    .depth-ref-btn:disabled { opacity: 0.75; }
+    /* the image list keeps the inspector's column-header shape */
+    #depthColHead {
+      display: flex; align-items: center; gap: 6px;
+      padding: 0.3rem calc(0.4rem + 4px) 0.3rem;
+      font-size: 0.62rem; color: #5a626b;
+    }
+    #depthColHead .h-sp { flex: none; }
+    #depthColHead .h-thumb { width: 44px; }
+    #depthColHead .h-fill { flex: 1; }
+    #depthColHead .h-score { width: 52px; text-align: right; }
+
+    #depthImageWrap { flex: 1; position: relative; overflow: auto; background: #000; display: flex; }
+    #depthCanvasHolder { position: relative; margin: auto; flex-shrink: 0; }
+    #depthCanvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; }
+    #depthCanvasHolder.pixelated #depthCanvas { image-rendering: pixelated; }
+    #depthSpinner {
+      position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      color: #8a929c; font-size: 0.8rem; background: rgba(0,0,0,0.6); padding: 4px 10px;
+      border-radius: 6px; pointer-events: none; z-index: 5; white-space: nowrap;
+    }
+    #depthZoomBadge {
+      position: absolute; right: 10px; bottom: 10px; font-size: 0.68rem; color: #fff;
+      background: rgba(0, 0, 0, 0.55); border-radius: 4px; padding: 3px 6px; pointer-events: none; z-index: 5;
+    }
+    #depthImageWrap.grabbable #depthCanvasHolder { cursor: grab; }
+    #depthImageWrap.panning #depthCanvasHolder { cursor: grabbing; }
+
+    /* ---- info bar — same shape as #inspMergeBar ---- */
+    #depthInfoBar {
+      display: flex; align-items: center; gap: 1rem; padding: 0.45rem 0.75rem;
+      border-top: 1px solid #22272e; background: #181d24;
+    }
+    #depthInfoText { font-size: 0.75rem; color: #8a929c; flex: 1; min-width: 0;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #depthInfoText.error { color: #ff6b6b; }
+    #depthLegend { font-size: 0.7rem; flex: none; white-space: nowrap; display: flex; align-items: center; gap: 5px; }
+    #depthLegendBar {
+      display: inline-block; width: 110px; height: 10px; border-radius: 3px;
+      border: 1px solid #3a4149; vertical-align: middle;
+    }
+
+    /* phones: sidebar below the image, like the inspector's */
+    @media (max-width: 760px) {
+      select { font-size: 1rem; } /* iOS Safari zooms the page on <select> focus below 16px */
+      .insp-ctl select { font-size: 1rem; }
+    }
+    /* cramped viewports: one scrollable toolbar row (as in the inspector) */
+    @media (max-width: 1024px) {
+      #depthToolbar { flex-wrap: nowrap; overflow-x: auto; }
+      #depthToolbar > * { flex: none; }
+      #depthToolbarSpacer { flex: 0 0 8px; }
+    }
+    @media (max-width: 560px) {
+      #depthMain { flex-direction: column; }
+      #depthImageWrap { order: -1; }
+      #depthSidebar { flex: none; max-height: 40%; border-right: none; border-top: 1px solid #22272e; }
+      body { padding: 1rem; }
+    }
+  </style>
+</head>
+<body>
+  <section id="depthPane">
+    <div id="depthLoadBar">
+      <div class="depth-drop" id="depthDrop">Drop or click — <strong>images</strong> (JPEG/PNG/WebP/AVIF… or RAW .dng/.nef/.arw/.cr3/.raf…, one or more; drop anywhere in the pane to add more)
+        <span class="depth-drop-file" id="depthDropFile">no images loaded</span>
+        <input type="file" id="depthFileInput" accept="image/*,.dng,.nef,.nrw,.arw,.srf,.sr2,.arq,.cr2,.cr3,.crw,.raf,.rwl,.rw2,.orf,.ori,.pef,.srw,.mrw,.iiq,.mos,.3fr,.fff,.kdc,.dcr,.dcs,.erf,.mef,.x3f,.ari,.tif,.tiff" multiple hidden>
+      </div>
+      <p class="hint">Runs Depth Anything V3 (src/depth.js, same model as the depth-edge prior — downloaded once from Hugging Face) on each image and
+        shows relative depth through a colour map. Pick a reference image below to render every image through that image's depth range (p2–p98), so
+        colours are comparable. Zoom: wheel / pinch about the cursor (uncheck “Scroll wheel zooms” to scroll-pan instead), double-click resets, drag pans, ↑/↓ switch
+        images, ←/→ switch tabs — changing image or tab keeps the current zoom.</p>
+    </div>
+    <div id="depthToolbar">
+      <div class="seg" id="depthModes">
+        <button data-mode="depth" class="active">Depth</button>
+        <button data-mode="original">Original</button>
+      </div>
+      <label class="insp-ctl" title="Which depth colour range to display. “Own range per image”: every image's 2nd–98th depth percentile range is fit on that image alone. A named reference: the range comes from that image only, and every image — including the reference — is rendered through it, so colours are comparable across images (DA3 depth is relative, so this compares shapes, not absolute distances). Equivalent to the row's “Make ref” button.">Range
+        <select id="depthRefSelect">
+          <option value="-1">Own range per image</option>
+        </select>
+      </label>
+      <label class="insp-ctl" title="Colour map for relative depth. The ramp runs near (minimum of the range) to far (maximum); Inferno/Viridis/Turbo/Gray left→right = near→far unless Invert is on.">Colour map
+        <select id="depthCmap">
+          <option value="inferno" selected>Inferno</option>
+          <option value="viridis">Viridis</option>
+          <option value="turbo">Turbo</option>
+          <option value="gray">Gray</option>
+        </select>
+      </label>
+      <label class="insp-ctl" id="depthInvertWrap" title="Flip the colour ramp (near ↔ far): the range maximum takes the ramp's low colour and vice versa.">Invert
+        <input type="checkbox" id="depthInvert">
+      </label>
+      <label class="insp-ctl" title="Mouse wheel over the image zooms it. Uncheck to let the wheel scroll instead (pan the zoomed image); trackpad pinch-to-zoom (ctrl+wheel) always zooms either way.">Scroll wheel zooms
+        <input type="checkbox" id="depthScrollToZoom" checked>
+      </label>
+      <span id="depthToolbarSpacer"></span>
+      <button class="tool" id="depthAdd">Add images…</button>
+      <button class="tool" id="depthSave" disabled title="Save the current view as a PNG (the depth view is exported at the encoded image size, ≤1024 px on its long side)">Save PNG</button>
+      <button class="tool" id="depthClear" hidden>Clear</button>
+    </div>
+    <div id="depthMain">
+      <div id="depthSidebar">
+        <div id="depthProjBanner" hidden></div>
+        <div id="depthColHead" hidden>
+          <span class="h-sp h-thumb"></span>
+          <span style="flex:1">images</span>
+          <span class="h-score" title="This image's own depth range (2nd–98th percentile of relative depth, in model units) — the lo–hi its colour range maps to the ramp in Own-range mode">depth p2–p98</span>
+        </div>
+        <div id="depthFrameList"></div>
+      </div>
+      <div id="depthImageWrap">
+        <div id="depthCanvasHolder"><canvas id="depthCanvas"></canvas></div>
+        <div id="depthSpinner" hidden>loading…</div>
+        <div id="depthZoomBadge" hidden></div>
+      </div>
+    </div>
+    <div id="depthInfoBar">
+      <span id="depthInfoText">Load one or more images to see their Depth Anything V3 depth.</span>
+      <span id="depthLegend" hidden><span id="depthLegendNear">near</span><span id="depthLegendBar"></span><span id="depthLegendFar">far</span></span>
+    </div>
+  </section>
+
+  <script type="module">
+    import { estimateDepth } from '../src/depth.js';
+
+    const $ = (id) => document.getElementById(id);
+    const els = {
+      pane: $('depthPane'), drop: $('depthDrop'), dropFile: $('depthDropFile'), fileInput: $('depthFileInput'),
+      modes: $('depthModes'), refSelect: $('depthRefSelect'),
+      cmap: $('depthCmap'), invert: $('depthInvert'), invertWrap: $('depthInvertWrap'),
+      scrollToZoom: $('depthScrollToZoom'),
+      add: $('depthAdd'), save: $('depthSave'), clear: $('depthClear'),
+      projBanner: $('depthProjBanner'), colHead: $('depthColHead'), list: $('depthFrameList'),
+      wrap: $('depthImageWrap'), holder: $('depthCanvasHolder'), canvas: $('depthCanvas'),
+      spinner: $('depthSpinner'), badge: $('depthZoomBadge'),
+      info: $('depthInfoText'), legend: $('depthLegend'), legendBar: $('depthLegendBar'),
+    };
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const mb = (b) => `${(b / 1e6).toFixed(1)} MB`;
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    const extOf = (name) => (name.split('.').pop() ?? '').toLowerCase();
+
+    // Same RAW extension set the main app accepts (flashraw formats); anything
+    // else that the browser itself can decode (<img>) is treated as a photo.
+    const RAW_EXTENSIONS = new Set([
+      'dng', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'arq', 'cr2', 'cr3', 'crw', 'raf',
+      'rwl', 'rw2', 'orf', 'ori', 'pef', 'srw', 'mrw', 'iiq', 'mos', '3fr', 'fff',
+      'kdc', 'dcr', 'dcs', 'erf', 'mef', 'x3f', 'ari',
+    ]);
+    const RASTER_EXTENSIONS = new Set([
+      'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif', 'tif', 'tiff', 'heic', 'heif', 'jxl', 'svg',
+    ]);
+    const isRawFile = (f) => RAW_EXTENSIONS.has(extOf(f.name));
+    const isSupportedFile = (f) =>
+      isRawFile(f) || (f.type?.startsWith('image/') ?? false) || RASTER_EXTENSIONS.has(extOf(f.name));
+
+    // Stored/display images are capped at this long side. Depth runs on an
+    // image capped at ENCODE_LONG and is returned upsampled to that size
+    // (the model itself runs at ~518 px inside src/depth.js).
+    const STORE_LONG = 1600;
+    const ENCODE_LONG = 1024;
+
+    const state = {
+      frames: [],        // {name,size,file,thumbUrl,via,width,height,rgba,status,statusText,error,
+                         //  device,modelKey,depthMs,inputW,inputH,depth:{data,width,height},ownRange,row:{...},_depthKey,_depthBitmap}
+      selected: -1,
+      refIdx: -1,        // -1 = own range per image; >= 0 = shared reference range
+      mode: 'depth',     // 'depth' | 'original'
+      cmap: 'inferno',
+      invert: false,
+      scrollToZoom: true, // plain wheel zooms (toolbar checkbox); pinch always zooms
+      zoom: 1,           // 1 = fit
+      _dims: null,       // {w,h} of the current bitmap (viewer geometry)
+      _gen: 0,           // bumped by Clear: stale async work checks it and bows out
+    };
+
+    // ------------------------------------------------------------ image decode
+
+    /** Exact-partition box average of RGBA to outW×outH (the viz.downsampleRGBA algorithm). */
+    function boxDownsampleRGBA(rgba, width, height, outW, outH) {
+      const out = new Uint8ClampedArray(outW * outH * 4);
+      for (let oy = 0; oy < outH; oy++) {
+        const ly0 = Math.floor((oy * height) / outH);
+        const ly1 = Math.max(ly0 + 1, Math.floor(((oy + 1) * height) / outH));
+        for (let ox = 0; ox < outW; ox++) {
+          const lx0 = Math.floor((ox * width) / outW);
+          const lx1 = Math.max(lx0 + 1, Math.floor(((ox + 1) * width) / outW));
+          let r = 0, g = 0, b = 0, n = 0;
+          for (let y = ly0; y < ly1; y++) {
+            let i = (y * width + lx0) * 4;
+            for (let x = lx0; x < lx1; x++, i += 4) { r += rgba[i]; g += rgba[i + 1]; b += rgba[i + 2]; n++; }
+          }
+          const o = (oy * outW + ox) * 4;
+          out[o] = r / n; out[o + 1] = g / n; out[o + 2] = b / n; out[o + 3] = 255;
+        }
+      }
+      return { rgba: out, width: outW, height: outH };
+    }
+
+    /** Downscale an RGBA image so its long side is at most maxLong (copies when already clamped arrays). */
+    function fitRGBA(rgba, width, height, maxLong) {
+      const src = rgba instanceof Uint8ClampedArray ? rgba : new Uint8ClampedArray(rgba);
+      const scale = Math.min(1, maxLong / Math.max(width, height));
+      if (scale >= 1) return { rgba: src, width, height };
+      const ow = Math.max(1, Math.round(width * scale)), oh = Math.max(1, Math.round(height * scale));
+      return boxDownsampleRGBA(src, width, height, ow, oh);
+    }
+
+    async function decodeRasterImage(file) {
+      const url = URL.createObjectURL(file);
+      try {
+        const img = new Image();
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = () => reject(new Error(`the browser cannot decode ${file.name} (${file.type || 'unknown type'})`));
+          img.src = url;
+        });
+        // naturalWidth/Height already include EXIF orientation in modern browsers
+        // (and drawImage applies it), so the canvas below is display-oriented.
+        const nw = img.naturalWidth, nh = img.naturalHeight;
+        if (!nw || !nh) throw new Error(`${file.name}: empty image`);
+        const scale = Math.min(1, STORE_LONG / Math.max(nw, nh));
+        const w = Math.max(1, Math.round(nw * scale)), h = Math.max(1, Math.round(nh * scale));
+        const cv = new OffscreenCanvas(w, h);
+        const ctx = cv.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        return { rgba: ctx.getImageData(0, 0, w, h).data, width: w, height: h, via: 'photo' };
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    let rawModPromise = null;
+    async function decodeRawImage(file) {
+      if (!rawModPromise) rawModPromise = import('../src/raw.js');
+      const { decodePreviewRgba, decodeRaw, developBayer } = await rawModPromise;
+      // Fast path (as in burst detection): the embedded preview, no demosaic.
+      let previewErr = null;
+      try {
+        const pv = await decodePreviewRgba(file);
+        if (pv && pv.width >= 8 && pv.height >= 8) {
+          return { rgba: pv.rgba, width: pv.width, height: pv.height, via: 'RAW preview' };
+        }
+      } catch (err) { previewErr = err; }
+      // Fallback: full RAW decode + the app's develop chain (half-size demosaic —
+      // the encoder works at 1024 px anyway).
+      try {
+        const frame = await decodeRaw(file, file.name);
+        const dev = await developBayer(frame, { demosaic: 'half-size' });
+        return { rgba: dev.rgba, width: dev.width, height: dev.height, via: 'RAW developed' };
+      } catch (err) {
+        throw new Error(previewErr
+          ? `${file.name}: no usable embedded preview (${previewErr.message}) and develop failed (${err.message})`
+          : err.message);
+      }
+    }
+
+    async function decodeImageFile(file) {
+      const raw = isRawFile(file) ? await decodeRawImage(file) : await decodeRasterImage(file);
+      return { ...fitRGBA(raw.rgba, raw.width, raw.height, STORE_LONG), via: raw.via };
+    }
+
+    function thumbnailUrl(stored) {
+      const tw = 176;
+      const th = Math.max(1, Math.round(tw * stored.height / stored.width));
+      const cv = document.createElement('canvas');
+      cv.width = tw; cv.height = th;
+      const ctx = cv.getContext('2d');
+      const src = new OffscreenCanvas(stored.width, stored.height);
+      src.getContext('2d').putImageData(new ImageData(stored.rgba, stored.width, stored.height), 0, 0);
+      ctx.drawImage(src, 0, 0, tw, th);
+      return cv.toDataURL('image/jpeg', 0.82);
+    }
+
+    // ------------------------------------------------------------ depth colour
+
+    /** Compact rendering of a relative-depth value (model units, scale-free). */
+    const fmtDepth = (v) => {
+      if (!Number.isFinite(v)) return '–';
+      const a = Math.abs(v);
+      if (a !== 0 && a < 0.1) return v.toFixed(3);
+      if (a < 10) return v.toFixed(2);
+      return v.toFixed(1);
+    };
+
+    /**
+     * Own colour range of a depth field: 2nd–98th percentile (the same
+     * percentile scale tools/slimsam-pca.html used for PCA scores), falling
+     * back to min/max, then a unit range for a flat field.
+     */
+    function depthRangeFor(data) {
+      const n = data?.length ?? 0;
+      if (!n) return { lo: 0, hi: 1 };
+      const sorted = Float32Array.from(data).sort();
+      const at = (q) => sorted[clamp(Math.floor(q * (n - 1)), 0, n - 1)];
+      let lo = at(0.02), hi = at(0.98);
+      if (!(hi > lo)) { lo = at(0); hi = at(1); }
+      if (!(hi > lo)) hi = lo + 1;
+      return { lo, hi };
+    }
+
+    // Colour-map ramps as [t, [r, g, b]] stops (t = 0 at the range minimum /
+    // near, t = 1 at the maximum / far), linearly interpolated into a
+    // 256-entry LUT on first use.
+    const COLORMAPS = {
+      inferno: [
+        [0, [0, 0, 4]], [0.125, [31, 9, 63]], [0.25, [64, 10, 100]],
+        [0.375, [97, 19, 111]], [0.5, [147, 38, 103]], [0.625, [185, 53, 84]],
+        [0.75, [219, 85, 46]], [0.875, [249, 142, 9]], [0.94, [253, 201, 38]],
+        [1, [252, 255, 164]],
+      ],
+      viridis: [
+        [0, [68, 1, 84]], [0.125, [72, 40, 120]], [0.25, [63, 71, 136]],
+        [0.375, [49, 104, 142]], [0.5, [38, 130, 142]], [0.625, [31, 158, 137]],
+        [0.75, [53, 183, 121]], [0.875, [110, 206, 88]], [1, [253, 231, 37]],
+      ],
+      turbo: [
+        [0, [48, 18, 59]], [0.2, [55, 81, 204]], [0.4, [31, 178, 199]],
+        [0.55, [53, 200, 124]], [0.7, [148, 216, 64]], [0.85, [239, 155, 32]],
+        [1, [122, 4, 3]],
+      ],
+      gray: [[0, [0, 0, 0]], [1, [255, 255, 255]]],
+    };
+    const lutCache = new Map();
+    function colormapLut(name) {
+      if (lutCache.has(name)) return lutCache.get(name);
+      const stops = COLORMAPS[name] ?? COLORMAPS.inferno;
+      const lut = new Uint8ClampedArray(256 * 3);
+      for (let i = 0; i < 256; i++) {
+        const t = i / 255;
+        let a = stops[0], b = stops[stops.length - 1];
+        for (let s = 0; s < stops.length - 1; s++) {
+          if (t >= stops[s][0] && t <= stops[s + 1][0]) { a = stops[s]; b = stops[s + 1]; break; }
+        }
+        const u = clamp((t - a[0]) / ((b[0] - a[0]) || 1), 0, 1);
+        for (let c = 0; c < 3; c++) lut[i * 3 + c] = Math.round(a[1][c] + (b[1][c] - a[1][c]) * u);
+      }
+      lutCache.set(name, lut);
+      return lut;
+    }
+
+    /** CSS gradient for the legend bar (near → far, honouring Invert). */
+    function colormapCss(name, invert) {
+      const stops = COLORMAPS[name] ?? COLORMAPS.inferno;
+      const seq = invert ? [...stops].reverse().map(([t, rgb]) => [1 - t, rgb]) : stops;
+      const parts = seq.map(([t, [r, g, b]]) => `rgb(${r}, ${g}, ${b}) ${(t * 100).toFixed(1)}%`);
+      return `linear-gradient(90deg, ${parts.join(', ')})`;
+    }
+
+    /**
+     * Render a frame's depth field through a colour map: depth mapped
+     * [lo, hi] → t ∈ [0, 1] (clamped), optionally inverted (near ↔ far),
+     * then looked up in the ramp LUT. Returns RGBA at the depth field's
+     * size plus the fraction of pixels clipped by the range.
+     */
+    function renderDepthBitmap(frame, range, cmap, invert = false) {
+      const { data, width, height } = frame.depth;
+      const lut = colormapLut(cmap);
+      const { lo, hi } = range;
+      const span = (hi - lo) || 1;
+      const n = width * height;
+      const rgba = new Uint8ClampedArray(n * 4);
+      let clipped = 0;
+      for (let i = 0; i < n; i++) {
+        const d = data[i];
+        if (d < lo || d > hi) clipped++;
+        let t = clamp((d - lo) / span, 0, 1);
+        if (invert) t = 1 - t;
+        const li = Math.round(t * 255) * 3;
+        const o = i * 4;
+        rgba[o] = lut[li]; rgba[o + 1] = lut[li + 1]; rgba[o + 2] = lut[li + 2]; rgba[o + 3] = 255;
+      }
+      return { rgba, width, height, clippedFrac: n ? clipped / n : 0 };
+    }
+
+    // ------------------------------------------------------------ view plumbing
+
+    /** Colour range for a frame: its own, or the reference frame's in shared-range mode. */
+    function rangeFor(frame) {
+      if (!frame?.depth) return null;
+      const idx = state.frames.indexOf(frame);
+      if (state.refIdx < 0) {
+        return frame.ownRange ? { range: frame.ownRange, fitIdx: idx } : null;
+      }
+      const ref = state.frames[state.refIdx];
+      if (!ref?.ownRange) return null;
+      return { range: ref.ownRange, fitIdx: state.refIdx };
+    }
+
+    function currentBitmap() {
+      const frame = state.frames[state.selected];
+      if (!frame) return null;
+      if (state.mode === 'original') {
+        if (!frame.rgba) return null;
+        return { rgba: frame.rgba, width: frame.width, height: frame.height, pixelated: false };
+      }
+      const r = rangeFor(frame);
+      if (!r) return null;
+      const key = `${r.fitIdx}|${state.cmap}|${state.invert ? 1 : 0}`;
+      if (frame._depthKey !== key || !frame._depthBitmap) {
+        frame._depthBitmap = renderDepthBitmap(frame, r.range, state.cmap, state.invert);
+        frame._depthKey = key;
+      }
+      return { ...frame._depthBitmap, pixelated: false };
+    }
+
+    function fitScaleFor(imgW, imgH) {
+      const wrap = els.wrap;
+      // Both views keep the inspector's ≤1 fit cap (the depth bitmap is a
+      // full-size image, unlike the PCA tool's ~64 px token grid).
+      return Math.min((wrap.clientWidth || 900) / imgW, (wrap.clientHeight || 700) / imgH, 1);
+    }
+    function fullCssSize() {
+      const d = state._dims;
+      if (!d) return { w: els.wrap.clientWidth, h: els.wrap.clientHeight };
+      const s = fitScaleFor(d.w, d.h) * state.zoom;
+      return { w: d.w * s, h: d.h * s };
+    }
+    function zoomMagnification() {
+      const d = state._dims;
+      if (!d) return state.zoom;
+      return fitScaleFor(d.w, d.h) * state.zoom * (window.devicePixelRatio || 1);
+    }
+    function updateZoomBadge() {
+      if (!state._dims || state.zoom <= 1) { els.badge.hidden = true; return; }
+      const m = zoomMagnification();
+      els.badge.hidden = false;
+      els.badge.textContent = `${m < 0.1 ? (m * 100).toFixed(1) : Math.round(m * 100)}%  (double-click to reset)`;
+    }
+
+    let lastPaintKey = '';
+    let lastLegendKey = '';
+    function paint() {
+      const bitmap = currentBitmap();
+      els.invertWrap.hidden = state.mode !== 'depth';
+      els.legend.hidden = !(state.mode === 'depth' && bitmap);
+      if (state.mode === 'depth' && bitmap) {
+        const lk = `${state.cmap}|${state.invert ? 1 : 0}`;
+        if (lk !== lastLegendKey) {
+          lastLegendKey = lk;
+          els.legendBar.style.background = colormapCss(state.cmap, state.invert);
+        }
+      }
+      if (!bitmap) {
+        state._dims = null;
+        els.badge.hidden = true;
+        els.holder.style.width = '0px';
+        els.holder.style.height = '0px';
+        els.canvas.width = 1; els.canvas.height = 1;
+        lastPaintKey = '';
+        updateInfo(null);
+        return;
+      }
+      state._dims = { w: bitmap.width, h: bitmap.height };
+      const full = fullCssSize();
+      els.holder.style.width = `${Math.round(full.w)}px`;
+      els.holder.style.height = `${Math.round(full.h)}px`;
+      els.holder.classList.toggle('pixelated', !!bitmap.pixelated);
+      els.wrap.classList.toggle('grabbable', state.zoom > 1);
+      const frame = state.frames[state.selected];
+      const key = `${state.selected}|${state.mode}|${frame?._depthKey ?? ''}|${bitmap.width}x${bitmap.height}`;
+      if (key !== lastPaintKey) {
+        lastPaintKey = key;
+        els.canvas.width = bitmap.width;
+        els.canvas.height = bitmap.height;
+        els.canvas.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+      }
+      updateZoomBadge();
+      updateInfo(bitmap);
+    }
+
+    function updateInfoInner(bitmap) {
+      const frame = state.frames[state.selected];
+      els.save.disabled = !frame || (state.mode === 'depth' ? !bitmap : !frame.rgba);
+      if (!frame) {
+        els.info.textContent = 'Load one or more images to see their Depth Anything V3 depth.';
+        els.info.classList.remove('error');
+        return;
+      }
+      const head = `#${state.selected + 1} ${frame.name}`;
+      if (frame.status === 'error') {
+        els.info.textContent = `${head} — failed: ${frame.error?.message ?? frame.error}`;
+        els.info.classList.add('error');
+        return;
+      }
+      els.info.classList.remove('error');
+      if (state.mode === 'original') {
+        els.info.textContent = frame.rgba
+          ? `${head} · original (${frame.via}) · ${frame.width}×${frame.height}`
+          : `${head} · decoding…`;
+        return;
+      }
+      const r = rangeFor(frame);
+      if (!r || !bitmap) {
+        const ref = state.frames[state.refIdx];
+        els.info.textContent = state.refIdx >= 0 && ref && ref.status !== 'ready'
+          ? `${head} · waiting for the reference image (#${state.refIdx + 1} ${ref.name}) to be inferred…`
+          : `${head} · ${frame.statusText ?? 'working…'}`;
+        return;
+      }
+      const { range, fitIdx } = r;
+      const fitName = state.frames[fitIdx]?.name ?? '?';
+      const rangeDesc = fitIdx === state.selected && state.refIdx < 0
+        ? 'own range (p2–p98)'
+        : `shared range of #${fitIdx + 1} ${fitName} (its p2–p98)`;
+      const clip = bitmap.clippedFrac > 0.005 ? ` · ${(bitmap.clippedFrac * 100).toFixed(1)}% of pixels clipped by the colour range` : '';
+      els.info.textContent =
+        `${head} · Depth Anything V3 depth (${rangeDesc}: ${fmtDepth(range.lo)}–${fmtDepth(range.hi)}, near → far${state.invert ? ', inverted' : ''})` +
+        ` · model input ${frame.inputW}×${frame.inputH}${frame.device ? ` · ${frame.device}/${frame.modelKey}` : ''}` +
+        `${frame.depthMs != null ? ` · ${Math.round(frame.depthMs)} ms` : ''}${clip}`;
+    }
+
+    function updateInfo(bitmap) {
+      updateInfoInner(bitmap);
+      els.info.title = els.info.textContent; // the info line ellipsizes: hover shows the full text
+    }
+
+    function updateSpinner() {
+      const frame = state.frames[state.selected];
+      let text = null;
+      if (frame && frame.status !== 'ready' && frame.status !== 'error') {
+        text = frame.statusText ?? 'working…';
+      } else if (frame && state.mode === 'depth' && !rangeFor(frame)) {
+        const ref = state.frames[state.refIdx];
+        text = ref && ref.status !== 'ready' && state.refIdx >= 0
+          ? `waiting for reference #${state.refIdx + 1} ${ref.name}…`
+          : 'computing depth…';
+      }
+      els.spinner.hidden = !text;
+      if (text) els.spinner.textContent = text;
+    }
+
+    function scheduleRender() {
+      for (const b of els.modes.querySelectorAll('button')) b.classList.toggle('active', b.dataset.mode === state.mode);
+      paint();
+      updateSpinner();
+      updateZoomBadge();
+    }
+
+    function setZoom(zoom, anchor = null) {
+      if (!state._dims) return;
+      const wrap = els.wrap;
+      const r = wrap.getBoundingClientRect();
+      const full0 = fullCssSize();
+      const ox0 = els.holder.offsetLeft, oy0 = els.holder.offsetTop;
+      const ax = anchor ? anchor.clientX - r.left : wrap.clientWidth / 2;
+      const ay = anchor ? anchor.clientY - r.top : wrap.clientHeight / 2;
+      const fx = clamp((wrap.scrollLeft + ax - ox0) / Math.max(full0.w, 1), 0, 1);
+      const fy = clamp((wrap.scrollTop + ay - oy0) / Math.max(full0.h, 1), 0, 1);
+      state.zoom = clamp(zoom, 1, 64);
+      paint(); // holder takes the new size (painter is cheap: same bitmap, CSS only)
+      const full1 = fullCssSize();
+      wrap.scrollLeft = fx * full1.w + els.holder.offsetLeft - ax;
+      wrap.scrollTop = fy * full1.h + els.holder.offsetTop - ay;
+      updateZoomBadge();
+    }
+
+    // Wheel handling mirrors the inspector's (src/inspector.js onWheel):
+    // trackpad pinch arrives as ctrl+wheel and always zooms (preventDefault
+    // also stops the browser page-zoom); a plain wheel zooms only with the
+    // "Scroll wheel zooms" option on, otherwise it scroll-pans the wrap.
+    // Safari's pinch wheel deltas are fractional and far smaller than
+    // Chrome's, so its ctrl+wheel gain is larger.
+    const isSafariWheel = /Safari\/\d/.test(navigator.userAgent) && !/Chrome|Chromium|CriOS|Edg\//.test(navigator.userAgent);
+    els.wrap.addEventListener('wheel', (e) => {
+      if (!state._dims) return;
+      // Normalize to px first (Firefox mouse wheels report deltaMode=1
+      // lines, ~3/notch — unnormalized, the zoom gains made a notch worth
+      // ~0.5%). Same normalization as the scroll-to-scroll branch.
+      const dyPx = e.deltaMode === 1 ? e.deltaY * 16
+        : e.deltaMode === 2 ? e.deltaY * els.wrap.clientHeight : e.deltaY;
+      if (e.ctrlKey) {
+        e.preventDefault();
+        // pinch deltas are small and frequent; gentler gain than notch
+        // steps, clamped per event so a coarse delta can't jump the zoom
+        const factor = clamp(Math.exp(-dyPx * (isSafariWheel ? 0.015 : 0.010)), 1 / 1.4, 1.4);
+        setZoom(state.zoom * factor, { clientX: e.clientX, clientY: e.clientY });
+      } else if (state.scrollToZoom) {
+        e.preventDefault();
+        const factor = Math.exp(-dyPx * 0.0015);
+        setZoom(state.zoom * factor, { clientX: e.clientX, clientY: e.clientY });
+      } else {
+        // Scroll-to-scroll: pan the wrap ourselves; preventDefault only if
+        // the wrap actually moved — at its edge in that direction, or when
+        // the image fits, fall through to the browser default.
+        let dx = e.deltaX, dy = e.deltaY;
+        if (e.shiftKey && !dx) { dx = dy; dy = 0; }
+        if (e.deltaMode === 1) { dx *= 16; dy *= 16; } // lines → px
+        else if (e.deltaMode === 2) { dx *= els.wrap.clientWidth; dy *= els.wrap.clientHeight; } // pages
+        const beforeX = els.wrap.scrollLeft, beforeY = els.wrap.scrollTop;
+        els.wrap.scrollLeft += dx;
+        els.wrap.scrollTop += dy;
+        if (els.wrap.scrollLeft !== beforeX || els.wrap.scrollTop !== beforeY) e.preventDefault();
+      }
+    }, { passive: false });
+    els.wrap.addEventListener('dblclick', () => {
+      if (state.zoom !== 1) { state.zoom = 1; els.wrap.scrollLeft = 0; els.wrap.scrollTop = 0; scheduleRender(); }
+    });
+    let pan = null;
+    els.wrap.addEventListener('pointerdown', (e) => {
+      if (state.zoom <= 1 || e.button !== 0) return;
+      pan = { x: e.clientX, y: e.clientY, sl: els.wrap.scrollLeft, st: els.wrap.scrollTop };
+      els.wrap.classList.add('panning');
+      els.wrap.setPointerCapture(e.pointerId);
+    });
+    els.wrap.addEventListener('pointermove', (e) => {
+      if (!pan) return;
+      els.wrap.scrollLeft = pan.sl - (e.clientX - pan.x);
+      els.wrap.scrollTop = pan.st - (e.clientY - pan.y);
+    });
+    const endPan = () => { pan = null; els.wrap.classList.remove('panning'); };
+    els.wrap.addEventListener('pointerup', endPan);
+    els.wrap.addEventListener('pointercancel', endPan);
+
+    // ------------------------------------------------------------ list / rows
+
+    function setStatus(frame, status, text) {
+      frame.status = status;
+      frame.statusText = text;
+      if (state.frames[state.selected] === frame) updateSpinner();
+      updateRow(frame);
+    }
+
+    function buildRow(frame, i) {
+      const row = document.createElement('div');
+      row.className = 'insp-row' + (i === state.selected ? ' selected' : '');
+      const img = document.createElement('img');
+      img.className = 'insp-thumb';
+      img.alt = '';
+      if (frame.thumbUrl) img.src = frame.thumbUrl;
+      const meta = document.createElement('div');
+      meta.className = 'insp-meta';
+      const name = document.createElement('div');
+      name.className = 'insp-name';
+      name.textContent = `#${i + 1} ${frame.name}`;
+      name.title = frame.name;
+      const file = document.createElement('div');
+      file.className = 'insp-file';
+      meta.append(name, file);
+      const side = document.createElement('div');
+      side.className = 'depth-rowside';
+      const score = document.createElement('div');
+      score.className = 'insp-score none';
+      score.textContent = '–';
+      const refBtn = document.createElement('button');
+      refBtn.className = 'depth-ref-btn';
+      refBtn.textContent = 'Make ref';
+      refBtn.title = 'Render every image through this image\'s depth range (its p2–p98, fit on this image only)';
+      refBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setReference(i);
+      });
+      side.append(score, refBtn);
+      row.append(img, meta, side);
+      row.addEventListener('click', () => selectFrame(i));
+      els.list.append(row);
+      frame.row = { row, img, name, file, score, refBtn };
+      updateRow(frame);
+    }
+
+    function updateRow(frame) {
+      const r = frame.row;
+      if (!r) return;
+      const i = state.frames.indexOf(frame);
+      r.row.classList.toggle('selected', i === state.selected);
+      if (frame.thumbUrl && !r.img.src) r.img.src = frame.thumbUrl;
+      const bits = [];
+      if (frame.status === 'error') bits.push(`failed: ${frame.error?.message ?? frame.error}`);
+      else if (frame.status === 'ready') {
+        bits.push(`${frame.width}×${frame.height} · depth ${frame.depth?.width ?? '?'}×${frame.depth?.height ?? '?'}`);
+        if (frame.device) bits.push(`${frame.device}/${frame.modelKey}`);
+        if (frame.depthMs != null) bits.push(`${Math.round(frame.depthMs)} ms`);
+      } else bits.push(frame.statusText ?? 'queued…');
+      r.file.textContent = bits.join(' · ');
+      r.file.title = r.file.textContent;
+      if (frame.status === 'ready' && frame.ownRange) {
+        r.score.textContent = `${fmtDepth(frame.ownRange.lo)}–${fmtDepth(frame.ownRange.hi)}`;
+        r.score.title = `Own depth range p2–p98: ${fmtDepth(frame.ownRange.lo)}–${fmtDepth(frame.ownRange.hi)} (relative model units, larger = farther)`;
+        r.score.classList.remove('none');
+      } else if (frame.status === 'error') {
+        r.score.textContent = '!';
+        r.score.title = String(frame.error?.message ?? frame.error);
+        r.score.classList.remove('none');
+      } else {
+        r.score.textContent = '…';
+        r.score.classList.add('none');
+        r.score.title = 'inferring depth…';
+      }
+      const isRef = state.refIdx === i;
+      r.refBtn.textContent = isRef ? 'REF' : 'Make ref';
+      r.refBtn.classList.toggle('is-ref', isRef);
+      r.refBtn.disabled = isRef;
+    }
+
+    function updateBanner() {
+      const has = state.frames.length > 0;
+      els.projBanner.hidden = !has;
+      els.colHead.hidden = !has;
+      els.clear.hidden = !has;
+      if (!has) return;
+      els.projBanner.textContent = '';
+      if (state.refIdx < 0) {
+        els.projBanner.textContent = 'Range: own per image · pick “Make ref” on a row (or the Range menu) to share one image\'s depth range';
+      } else {
+        const ref = state.frames[state.refIdx];
+        const b = document.createElement('span');
+        b.className = 'insp-refbadge'; b.textContent = 'REF';
+        const rng = ref?.ownRange
+          ? ` · ${fmtDepth(ref.ownRange.lo)}–${fmtDepth(ref.ownRange.hi)}`
+          : '';
+        els.projBanner.append(b, document.createTextNode(
+          `range from #${state.refIdx + 1} ${ref?.name ?? '?'}${rng} · every image through this range`));
+      }
+      els.projBanner.title = els.projBanner.textContent;
+    }
+
+    function rebuildRefSelect() {
+      const prev = state.refIdx;
+      els.refSelect.textContent = '';
+      const own = document.createElement('option');
+      own.value = '-1';
+      own.textContent = 'Own range per image';
+      els.refSelect.append(own);
+      state.frames.forEach((f, i) => {
+        const o = document.createElement('option');
+        o.value = String(i);
+        o.textContent = `Reference range: #${i + 1} ${f.name}`;
+        els.refSelect.append(o);
+      });
+      state.refIdx = prev < state.frames.length ? prev : -1;
+      els.refSelect.value = String(state.refIdx);
+    }
+
+    function setReference(i) {
+      if (i === state.refIdx) return;
+      state.refIdx = i;
+      els.refSelect.value = String(i);
+      for (const f of state.frames) { f._depthKey = null; updateRow(f); }
+      updateBanner();
+      scheduleRender();
+    }
+
+    function selectFrame(i) {
+      if (i < 0 || i >= state.frames.length) return;
+      const changed = i !== state.selected;
+      state.selected = i;
+      // Zoom (and scroll) carry over to the new image, as in the inspector:
+      // state.zoom is a global multiplier over each bitmap's fit scale, so
+      // ↑/↓ (or clicking a row) keeps the same magnification. Double-click
+      // is the explicit zoom reset.
+      if (changed) lastPaintKey = '';
+      for (const f of state.frames) updateRow(f);
+      scheduleRender();
+    }
+
+    // ------------------------------------------------------------ loading
+
+    const inferenceQueue = [];
+    let queueBusy = false;
+
+    function onDepthProgress(e, frame) {
+      // src/depth.js stages: 'depth-load' (ORT session create / model
+      // download, first frame only) then 'depth-run'. Surface them in the
+      // spinner the way the main app surfaces model downloads.
+      let label = null;
+      if (e?.stage === 'depth-load') label = `loading Depth Anything V3 model (${e.attempt})…`;
+      else if (e?.stage === 'depth-run') label = `running Depth Anything V3 (${e.device}/${e.modelKey})…`;
+      if (!label) return;
+      frame.statusText = label;
+      if (state.frames[state.selected] === frame) {
+        els.spinner.hidden = false;
+        els.spinner.textContent = label;
+      }
+    }
+
+    async function processFrame(frame, gen) {
+      const alive = () => gen === state._gen;
+      try {
+        setStatus(frame, 'decoding', 'decoding…');
+        const dec = await decodeImageFile(frame.file);
+        if (!alive()) return;
+        const stored = fitRGBA(dec.rgba, dec.width, dec.height, STORE_LONG);
+        frame.rgba = stored.rgba;
+        frame.width = stored.width;
+        frame.height = stored.height;
+        frame.via = dec.via;
+        frame.naturalWidth = dec.width;
+        frame.naturalHeight = dec.height;
+        try { frame.thumbUrl = thumbnailUrl(stored); } catch { frame.thumbUrl = null; }
+        updateRow(frame);
+        if (state.frames[state.selected] === frame) scheduleRender();
+
+        setStatus(frame, 'inferring', `running Depth Anything V3 on ${frame.name}…`);
+        await tick();
+        const enc = fitRGBA(stored.rgba, stored.width, stored.height, ENCODE_LONG);
+        const r = await estimateDepth(
+          { rgba: enc.rgba, width: enc.width, height: enc.height },
+          { onProgress: (e) => onDepthProgress(e, frame), cancelled: () => !alive() },
+        );
+        if (!alive()) return;
+        if (!r) throw new Error('Depth Anything V3 inference failed (model download or runtime unavailable — see the console)');
+        frame.depth = r.depth;
+        frame.depthMs = r.ms;
+        frame.device = r.device;
+        frame.modelKey = r.modelKey;
+        frame.inputW = r.inputSize?.[0] ?? null;
+        frame.inputH = r.inputSize?.[1] ?? null;
+        frame.ownRange = depthRangeFor(r.depth.data);
+        console.log(`[depth-anything-v3] ${frame.name}: depth ${r.depth.width}×${r.depth.height} (model input ${frame.inputW}×${frame.inputH}), ${r.device}/${r.modelKey}, ${r.ms} ms`);
+        frame.status = 'ready';
+        frame.statusText = 'ready';
+        updateRow(frame);
+        updateBanner();
+        if (state.frames[state.selected] === frame || state.frames.indexOf(frame) === state.refIdx) scheduleRender();
+      } catch (err) {
+        if (!alive()) return;
+        console.warn(`[depth-anything-v3] ${frame.name} failed:`, err?.stack ?? err);
+        frame.error = err;
+        setStatus(frame, 'error', 'failed');
+        if (state.frames[state.selected] === frame) scheduleRender();
+      }
+    }
+
+    async function pumpQueue() {
+      if (queueBusy) return;
+      queueBusy = true;
+      const gen = state._gen;
+      while (inferenceQueue.length && gen === state._gen) {
+        const frame = inferenceQueue.shift();
+        await processFrame(frame, gen);
+      }
+      queueBusy = false;
+      updateSpinner();
+    }
+
+    function addFiles(fileList) {
+      const files = [...fileList];
+      const supported = files.filter(isSupportedFile);
+      const skipped = files.length - supported.length;
+      if (skipped) {
+        els.info.textContent = `Skipped ${skipped} unsupported file(s): ${files.filter((f) => !isSupportedFile(f)).map((f) => f.name).join(', ')}`;
+        els.info.classList.add('error');
+      }
+      if (!supported.length) return;
+      const firstNew = state.frames.length;
+      for (const file of supported) {
+        const frame = {
+          name: file.name, size: file.size, file,
+          thumbUrl: null, via: null,
+          width: 0, height: 0, rgba: null,
+          status: 'queued', statusText: 'queued…', error: null,
+          device: null, modelKey: null, depthMs: null, inputW: null, inputH: null,
+          depth: null, ownRange: null, row: null, _depthKey: null, _depthBitmap: null,
+        };
+        state.frames.push(frame);
+        buildRow(frame, state.frames.length - 1);
+        inferenceQueue.push(frame);
+      }
+      els.drop.classList.add('filled');
+      els.dropFile.textContent =
+        `${state.frames.length} image${state.frames.length === 1 ? '' : 's'}: ${state.frames.map((f) => f.name).join(', ')}`;
+      els.dropFile.title = state.frames.map((f) => f.name).join('\n');
+      rebuildRefSelect();
+      updateBanner();
+      if (state.selected < 0 || state.selected >= state.frames.length) selectFrame(firstNew);
+      els.clear.hidden = false;
+      pumpQueue();
+    }
+
+    function clearAll() {
+      state._gen++;
+      inferenceQueue.length = 0;
+      state.frames = [];
+      state.selected = -1;
+      state.refIdx = -1;
+      state.zoom = 1;
+      state._dims = null;
+      lastPaintKey = '';
+      els.list.textContent = '';
+      els.drop.classList.remove('filled');
+      els.dropFile.textContent = 'no images loaded';
+      els.dropFile.title = '';
+      els.refSelect.value = '-1';
+      rebuildRefSelect();
+      updateBanner();
+      els.wrap.scrollLeft = 0;
+      els.wrap.scrollTop = 0;
+      scheduleRender();
+    }
+
+    // ------------------------------------------------------------ wiring
+
+    els.drop.addEventListener('click', () => els.fileInput.click());
+    els.add.addEventListener('click', () => els.fileInput.click());
+    els.clear.addEventListener('click', clearAll);
+    els.fileInput.addEventListener('change', () => {
+      addFiles(els.fileInput.files);
+      els.fileInput.value = ''; // re-picking the same files must fire change again
+    });
+    els.pane.addEventListener('dragover', (e) => { e.preventDefault(); els.drop.classList.add('drag'); });
+    els.pane.addEventListener('dragleave', (e) => { if (!els.pane.contains(e.relatedTarget)) els.drop.classList.remove('drag'); });
+    els.pane.addEventListener('drop', (e) => {
+      e.preventDefault();
+      els.drop.classList.remove('drag');
+      if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+    });
+
+    for (const b of els.modes.querySelectorAll('button')) {
+      b.addEventListener('click', () => { state.mode = b.dataset.mode; lastPaintKey = ''; scheduleRender(); }); // zoom carries over (see selectFrame)
+    }
+    els.refSelect.addEventListener('change', () => {
+      setReference(Number(els.refSelect.value));
+    });
+    els.cmap.addEventListener('change', () => {
+      state.cmap = els.cmap.value;
+      scheduleRender();
+    });
+    els.invert.addEventListener('change', () => {
+      state.invert = els.invert.checked;
+      scheduleRender();
+    });
+    els.scrollToZoom.addEventListener('change', () => {
+      state.scrollToZoom = els.scrollToZoom.checked; // live, like the inspector's setScrollToZoom
+    });
+
+    els.save.addEventListener('click', async () => {
+      const frame = state.frames[state.selected];
+      if (!frame) return;
+      try {
+        let bitmap;
+        if (state.mode === 'depth') {
+          const r = rangeFor(frame);
+          if (!r) return;
+          bitmap = renderDepthBitmap(frame, r.range, state.cmap, state.invert);
+        } else {
+          if (!frame.rgba) return;
+          bitmap = { rgba: frame.rgba, width: frame.width, height: frame.height };
+        }
+        const cv = new OffscreenCanvas(bitmap.width, bitmap.height);
+        cv.getContext('2d').putImageData(new ImageData(bitmap.rgba, bitmap.width, bitmap.height), 0, 0);
+        const blob = await cv.convertToBlob({ type: 'image/png' });
+        const base = frame.name.replace(/\.[^.]+$/, '');
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${base}-depth-anything-v3-${state.mode === 'depth' ? 'depth' : 'original'}.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      } catch (err) {
+        console.error(err);
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+      const modes = ['depth', 'original'];
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        const d = e.key === 'ArrowRight' ? 1 : -1;
+        state.mode = modes[(modes.indexOf(state.mode) + d + modes.length) % modes.length];
+        lastPaintKey = ''; // zoom carries over between tabs (see selectFrame)
+        scheduleRender();
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        if (!state.frames.length) return;
+        e.preventDefault();
+        const d = e.key === 'ArrowDown' ? 1 : -1;
+        selectFrame((state.selected + d + state.frames.length) % state.frames.length);
+      }
+    });
+
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => scheduleRender(), 100);
+    });
+
+    // Test seam (mirrors the app's window.__* hooks): lets browser tests call
+    // the pure depth-colour helpers and inspect loaded frames without driving
+    // the file picker. Not used by the page itself.
+    window.__depthTool = { state, depthRangeFor, renderDepthBitmap, colormapLut, colormapCss, COLORMAPS, boxDownsampleRGBA };
+
+    scheduleRender();
+  </script>
+</body>
+</html>

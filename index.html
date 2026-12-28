@@ -741,6 +741,10 @@
           <input type="range" id="probEdgeStrength" min="0" max="3" step="0.05" value="1" style="width:90px; accent-color:#4a9eff;">
           <span id="probEdgeStrengthVal">1.00</span>
         </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK per-tile gain/bias photometric compensation strength: each tile/level fits ref ≈ gain·comp + bias on its window (regularized toward gain 1, bias 0; gain conservative) and corrects residuals before the LK update, so a brightness offset at a strong edge is not read as motion. 0 = off (default), 1 = full compensation. Caution: on a clean straight edge, bias can absorb genuine normal-direction motion.">probLK gain/bias
+          <input type="range" id="probGainBias" min="0" max="1" step="0.05" value="0" style="width:90px; accent-color:#4a9eff;">
+          <span id="probGainBiasVal">0.00</span>
+        </label>
         </div>
         </section>
         <section class="settings-section">

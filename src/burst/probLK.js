@@ -112,6 +112,45 @@ export const PROB_LK_CLAMP_PX = 4;
 //    tiles inside the conservative boundary.
 export const PROB_LK_EDGE_STRENGTH = 1;
 export const PROB_LK_EDGE_COV_K = 4;
+// Per-tile gain/bias photometric compensation (gainBias slider,
+// strength 0..1, default 0 = off, bit-identical). Brightness-constancy
+// LK reads a photometric offset at a strong edge as motion: the tuft
+// tile that motivated this (owlet DSC_4500 vs 4551, tile 97,42) slid
+// along its aperture valley at the coarsest level while the cost at
+// the neighbor flow was LOWER, and the debug counterfactual showed a
+// +0.005 bias alone (gain ~1) removing the slide. Model per tile /
+// level / IEKF iteration, at the current flow: ref ~ gain*warpedComp
+// + bias, fit by robust-weighted ridge regression on the window
+// samples (weights = the same residual-adaptive R, from the
+// UNCORRECTED residual), regularized toward gain=1, bias=0 with prior
+// stds below, then residuals corrected to ref-(gain*comp+bias) and
+// gradients scaled by gain (d residual/d flow picks up the gain
+// factor; the EIV noise-info term scales by gain^2 likewise) before
+// accumulating A/b, with R recomputed from the corrected residual.
+// This is a profile-likelihood approximation to augmenting the state
+// with photometric nuisance parameters and marginalizing them.
+// Strength s interpolates the fitted (gain,bias) toward (1,0):
+// gain_s = 1+s(gain-1), bias_s = s*bias, so s=0.5 is half-compensation.
+// Regularization is deliberately asymmetric: gain prior std 0.1 is
+// conservative (a fitted 0.81 at the finest level may be blur
+// attenuation masquerading as gain, and gain errors scale the whole
+// data term), bias prior std 8 sigma is loose (the evidence is
+// bias-driven, and a bias well above the noise floor is exactly the
+// photometric offset being modeled). Hard caps keep a degenerate
+// window from producing a wild correction. Flat/noisy tiles: comp is
+// ~constant, gain/bias are unidentifiable, ridge keeps gain~1 and the
+// corrected residuals ~0, and EIV already zeroes their information —
+// they stay at the prior either way. Known tradeoff: on a clean
+// straight edge (constant gradient), bias and normal-direction motion
+// are unidentifiable from one window; full strength can absorb
+// genuine normal motion into bias and leave the tile at its prior.
+// That is why this is opt-in, default off.
+export const PROB_LK_GAIN_BIAS = 0;
+export const PROB_LK_GAIN_BIAS_GAIN_STD = 0.1;
+export const PROB_LK_GAIN_BIAS_BIAS_STD_SIGMA = 8;
+export const PROB_LK_GAIN_BIAS_GAIN_MIN = 0.65;
+export const PROB_LK_GAIN_BIAS_GAIN_MAX = 1.55;
+export const PROB_LK_GAIN_BIAS_BIAS_MAX = 0.05;
 
 // Data-term debug capture (debugDataTerm option, inspector only): the
 // influence overlay explains the PRIOR; this explains what the DATA
@@ -141,9 +180,15 @@ export const PROB_LK_EDGE_COV_K = 4;
 //    prior, or the neighbor flow — vs linearization/clamp artifacts.
 //  gainBias[slot][tile] — counterfactual: least-squares gain/bias of
 //    warped comp vs ref at prior flow (same subsample), then data-only
-//    flow recomputed with gain/bias-corrected residuals (no EIV).
+//    flow recomputed with gain/bias-corrected residuals (no EIV), AND
+//    the uncorrected data-only flow from the SAME prior/subsamples
+//    (rawDataFx/Fy) so the isolated gain/bias effect is apples-to-
+//    apples (the traj data-only is final-linearization, full window).
 //    Brightness/blur mismatch at a strong edge shifts LK; if the
 //    corrected data fy moves toward the neighbors, that's implicated.
+//    Note the cost curves above are the UNCOMPENSATED objective even
+//    when gain/bias compensation is on; traj/halves reflect the
+//    compensated A/b the update actually used.
 // Cost: traj+clamped ~13 floats/tile/level; slots add ~10 + 2*11 + 4
 // floats/tile. Measured at 23k tiles, 4 levels: 11.1 MB per captured
 // frame and ~+60% probLK CPU time (cost curves dominate; VM numbers,
@@ -161,8 +206,10 @@ export const PROB_DEBUG_HALVES = {
   botBy: 4, botAyy: 5, botRms: 6, botMean: 7, topN: 8, botN: 9,
 };
 export const PROB_DEBUG_HALVES_STRIDE = 10;
-export const PROB_DEBUG_GAINBIAS = { gain: 0, bias: 1, dataFx: 2, dataFy: 3 };
-export const PROB_DEBUG_GAINBIAS_STRIDE = 4;
+export const PROB_DEBUG_GAINBIAS = {
+  gain: 0, bias: 1, dataFx: 2, dataFy: 3, rawDataFx: 4, rawDataFy: 5,
+};
+export const PROB_DEBUG_GAINBIAS_STRIDE = 6;
 
 // Data-only GN step A^-1 b, guarded: NaN when A is near-singular
 // (eig2 < 1% of eig1 — aperture/flat, the data does not determine a
@@ -382,6 +429,7 @@ export function probLKRefine(levels, seedFlow, {
   clampPx = PROB_LK_CLAMP_PX,
   edgeWeights = null,
   edgeStrength = PROB_LK_EDGE_STRENGTH,
+  gainBias = PROB_LK_GAIN_BIAS, // photometric compensation strength 0..1 (see PROB_LK_GAIN_BIAS)
   smoothSeed = true,
   onStage = null, // debug: ({kind:'probLKSeed'}|{kind:'probLK',level}, flowCopy)
   debugDataTerm = false, // debug: capture per-tile data-term diagnostic (see PROB_DEBUG_*)
@@ -389,6 +437,25 @@ export function probLKRefine(levels, seedFlow, {
   const nTiles = nTilesX * nTilesY;
   const sig = Math.max(sigma, 1e-6);
   const finest = levels[levels.length - 1];
+  const gainBiasStrength = Math.min(1, Math.max(0, gainBias || 0));
+  // Gain/bias sample scratch (null when off: the off path below is the
+  // original single-pass accumulation, untouched arithmetic). Sized to
+  // the largest window sample count over levels.
+  let gbScratch = null;
+  if (gainBiasStrength > 0) {
+    let maxSamples = 0;
+    for (const lv of levels) {
+      const winTile = finest.tile * lv.scale;
+      const stride = Math.max(1, Math.round(winTile / windowSamples));
+      const perAxis = Math.floor((winTile - 1) / stride) + 1;
+      maxSamples = Math.max(maxSamples, perAxis * perAxis);
+    }
+    gbScratch = {
+      ref: new Float32Array(maxSamples), comp: new Float32Array(maxSamples),
+      gx: new Float32Array(maxSamples), gy: new Float32Array(maxSamples),
+      top: new Uint8Array(maxSamples),
+    };
+  }
 
   // Per-level reference gradients (paper averages ref/comp gradients,
   // eq. 60; reference-only matches sr_lk and halves the work — the
@@ -542,6 +609,7 @@ export function probLKRefine(levels, seedFlow, {
           bias = (sr - gain * sw) / n;
         }
         let axx = 0, axy = 0, ayy = 0, bx = 0, by = 0;
+        let rAxx = 0, rAxy = 0, rAyy = 0, rBx = 0, rBy = 0;
         for (let j = 0; j < n; j++) {
           const res = sRef[j] - (gain * sWarp0[j] + bias);
           const rn = res / kSig;
@@ -551,14 +619,27 @@ export function probLKRefine(levels, seedFlow, {
           ayy += wgt * sGy[j] * sGy[j];
           bx += wgt * sGx[j] * res;
           by += wgt * sGy[j] * res;
+          // Uncorrected twin on the same prior/subsamples: the isolated
+          // gain/bias effect is dataFy - rawDataFy, not traj vs this.
+          const resRaw = sRef[j] - sWarp0[j];
+          const rnRaw = resRaw / kSig;
+          const wRaw = 1 / (sig * sig * (1 + rnRaw * rnRaw));
+          rAxx += wRaw * sGx[j] * sGx[j];
+          rAxy += wRaw * sGx[j] * sGy[j];
+          rAyy += wRaw * sGy[j] * sGy[j];
+          rBx += wRaw * sGx[j] * resRaw;
+          rBy += wRaw * sGy[j] * resRaw;
         }
         const [dsx, dsy] = dataOnlyStep(axx, axy, ayy, bx, by);
+        const [rdsx, rdsy] = dataOnlyStep(rAxx, rAxy, rAyy, rBx, rBy);
         const G = PROB_DEBUG_GAINBIAS;
         const gb = (slot * nTiles + i) * PROB_DEBUG_GAINBIAS_STRIDE;
         dbg.gainBias[gb + G.gain] = gain;
         dbg.gainBias[gb + G.bias] = bias;
         dbg.gainBias[gb + G.dataFx] = pfx + dsx;
         dbg.gainBias[gb + G.dataFy] = pfy + dsy;
+        dbg.gainBias[gb + G.rawDataFx] = pfx + rdsx;
+        dbg.gainBias[gb + G.rawDataFy] = pfy + rdsy;
       }
     }
   };
@@ -618,36 +699,108 @@ export function probLKRefine(levels, seedFlow, {
           let hTopBy = 0, hTopAyy = 0, hTopRes = 0, hTopRes2 = 0, hTopN = 0;
           let hBotBy = 0, hBotAyy = 0, hBotRes = 0, hBotRes2 = 0, hBotN = 0;
           const x0 = tx * pitch, y0 = ty * pitch;
-          for (let y = y0; y < y0 + winTile; y += stride) {
-            for (let x = x0; x < x0 + winTile; x += stride) {
-              const xi = Math.min(lv.w - 1, Math.max(0, Math.round(x)));
-              const yi = Math.min(lv.h - 1, Math.max(0, Math.round(y)));
-              const idx = yi * lv.w + xi;
-              const warped = sampleBilinear(lv.comp, lv.w, lv.h,
-                x + fx * s, y + fy * s);
-              const res = lv.ref[idx] - warped;
+          if (gbScratch) {
+            // Gain/bias compensation (see PROB_LK_GAIN_BIAS): collect
+            // window samples at the current flow, ridge-fit
+            // ref ~ gain*comp + bias with robust weights from the
+            // uncorrected residual, then accumulate A/b from corrected
+            // residuals with gain-scaled gradients and R recomputed
+            // from the corrected residual.
+            const { ref: sRef, comp: sComp, gx: sGx, gy: sGy, top: sTop } = gbScratch;
+            let n = 0;
+            let sw = 0, swc = 0, swr = 0, swcc = 0, swcr = 0;
+            for (let y = y0; y < y0 + winTile; y += stride) {
+              for (let x = x0; x < x0 + winTile; x += stride) {
+                const xi = Math.min(lv.w - 1, Math.max(0, Math.round(x)));
+                const yi = Math.min(lv.h - 1, Math.max(0, Math.round(y)));
+                const idx = yi * lv.w + xi;
+                const warped = sampleBilinear(lv.comp, lv.w, lv.h,
+                  x + fx * s, y + fy * s);
+                const res = lv.ref[idx] - warped;
+                const rNorm = res / (residualK * sig);
+                const wHat = 1 / (1 + rNorm * rNorm); // sigma^2 * (1/R)
+                sRef[n] = lv.ref[idx]; sComp[n] = warped;
+                sGx[n] = gx[idx] * s; sGy[n] = gy[idx] * s;
+                sTop[n] = y < y0 + winTile / 2 ? 1 : 0;
+                n++;
+                sw += wHat; swc += wHat * warped; swr += wHat * lv.ref[idx];
+                swcc += wHat * warped * warped; swcr += wHat * warped * lv.ref[idx];
+              }
+            }
+            // Ridge toward (1, 0): objective sum wHat*(r-gain*c-bias)^2
+            // + lamG*(gain-1)^2 + lamB*bias^2, lam in wHat units (see
+            // constants). Solve the 2x2 normal equations.
+            const lamG = (sig * sig)
+              / (PROB_LK_GAIN_BIAS_GAIN_STD * PROB_LK_GAIN_BIAS_GAIN_STD);
+            const lamB = 1 / (PROB_LK_GAIN_BIAS_BIAS_STD_SIGMA
+              * PROB_LK_GAIN_BIAS_BIAS_STD_SIGMA);
+            const m00 = swcc + lamG, m01 = swc, m11 = sw + lamB;
+            const rhs0 = swcr + lamG, rhs1 = swr;
+            const detG = m00 * m11 - m01 * m01;
+            let gain = 1, bias = 0;
+            if (detG > 1e-18) {
+              gain = (m11 * rhs0 - m01 * rhs1) / detG;
+              bias = (m00 * rhs1 - m01 * rhs0) / detG;
+            }
+            gain = Math.min(PROB_LK_GAIN_BIAS_GAIN_MAX,
+              Math.max(PROB_LK_GAIN_BIAS_GAIN_MIN, gain));
+            bias = Math.min(PROB_LK_GAIN_BIAS_BIAS_MAX,
+              Math.max(-PROB_LK_GAIN_BIAS_BIAS_MAX, bias));
+            gain = 1 + gainBiasStrength * (gain - 1);
+            bias = gainBiasStrength * bias;
+            for (let j = 0; j < n; j++) {
+              const res = sRef[j] - (gain * sComp[j] + bias);
               const rNorm = res / (residualK * sig);
               const wgt = 1 / (sig * sig * (1 + rNorm * rNorm));
-              const gxv = gx[idx] * s, gyv = gy[idx] * s;
+              const gxv = gain * sGx[j], gyv = gain * sGy[j];
               axx += wgt * gxv * gxv;
               axy += wgt * gxv * gyv;
               ayy += wgt * gyv * gyv;
-              // Noise debias (see seed confidence): E[g g^T] for pure
-              // plane noise is (sigma^2/4) I per axis in level-0 units
-              // (gradient scaled by s). Subtracting it keeps noise-only
-              // tiles from accumulating spurious information — without
-              // this, H^T R^-1 H in a dark flat tile rivals real detail
-              // and the posterior chases noise exactly like plain LK.
-              noiseInfo += wgt * sig * sig * 0.25 * s * s;
+              noiseInfo += wgt * sig * sig * 0.25 * s * s * gain * gain;
               bx += wgt * gxv * res;
               by += wgt * gyv * res;
               if (dbgHalves) {
-                if (y < y0 + winTile / 2) {
+                if (sTop[j]) {
                   hTopBy += wgt * gyv * res; hTopAyy += wgt * gyv * gyv;
                   hTopRes += res; hTopRes2 += res * res; hTopN++;
                 } else {
                   hBotBy += wgt * gyv * res; hBotAyy += wgt * gyv * gyv;
                   hBotRes += res; hBotRes2 += res * res; hBotN++;
+                }
+              }
+            }
+          } else {
+            for (let y = y0; y < y0 + winTile; y += stride) {
+              for (let x = x0; x < x0 + winTile; x += stride) {
+                const xi = Math.min(lv.w - 1, Math.max(0, Math.round(x)));
+                const yi = Math.min(lv.h - 1, Math.max(0, Math.round(y)));
+                const idx = yi * lv.w + xi;
+                const warped = sampleBilinear(lv.comp, lv.w, lv.h,
+                  x + fx * s, y + fy * s);
+                const res = lv.ref[idx] - warped;
+                const rNorm = res / (residualK * sig);
+                const wgt = 1 / (sig * sig * (1 + rNorm * rNorm));
+                const gxv = gx[idx] * s, gyv = gy[idx] * s;
+                axx += wgt * gxv * gxv;
+                axy += wgt * gxv * gyv;
+                ayy += wgt * gyv * gyv;
+                // Noise debias (see seed confidence): E[g g^T] for pure
+                // plane noise is (sigma^2/4) I per axis in level-0 units
+                // (gradient scaled by s). Subtracting it keeps noise-only
+                // tiles from accumulating spurious information — without
+                // this, H^T R^-1 H in a dark flat tile rivals real detail
+                // and the posterior chases noise exactly like plain LK.
+                noiseInfo += wgt * sig * sig * 0.25 * s * s;
+                bx += wgt * gxv * res;
+                by += wgt * gyv * res;
+                if (dbgHalves) {
+                  if (y < y0 + winTile / 2) {
+                    hTopBy += wgt * gyv * res; hTopAyy += wgt * gyv * gyv;
+                    hTopRes += res; hTopRes2 += res * res; hTopN++;
+                  } else {
+                    hBotBy += wgt * gyv * res; hBotAyy += wgt * gyv * gyv;
+                    hBotRes += res; hBotRes2 += res * res; hBotN++;
+                  }
                 }
               }
             }

@@ -433,6 +433,10 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
     dt.gainBias[gb + G.gain] > 0.6 && dt.gainBias[gb + G.gain] < 0.95
       && Number.isFinite(dt.gainBias[gb + G.dataFy]),
     `gain=${dt.gainBias[gb + G.gain].toFixed(2)} bias=${dt.gainBias[gb + G.bias].toFixed(3)} gainDataFy=${dt.gainBias[gb + G.dataFy].toFixed(2)}`);
+  check('gain/bias raw twin: same prior/subsamples, corrected closer to truth',
+    Number.isFinite(dt.gainBias[gb + G.rawDataFy])
+      && Math.abs(dt.gainBias[gb + G.dataFy] + 6) < Math.abs(dt.gainBias[gb + G.rawDataFy] + 6),
+    `rawFy=${dt.gainBias[gb + G.rawDataFy].toFixed(2)} corrFy=${dt.gainBias[gb + G.dataFy].toFixed(2)} (truth -6)`);
   const apLevels = makeLevels(
     (x) => 0.5 + 0.2 * Math.sin(x * 0.09),
     (x) => 0.5 + 0.2 * Math.sin((x - 2.5) * 0.09));
@@ -444,6 +448,76 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
   const cond = ap.debugData.traj[(last * nTiles + tile) * ap.debugData.trajStride + F.cond];
   check('aperture: data-only NaN + large cond', Number.isNaN(dataFy) && cond >= 10,
     `dataFy=${dataFy} cond=${cond.toFixed(0)}`);
+}
+
+// 11. Gain/bias compensation (opt-in, default off): fg half-plane
+// moving up 6 with seed at truth; a photometric mismatch on comp
+// pulls interior fg tiles off truth when off, compensation must
+// materially recover them; clean scene not degraded; flat/noisy
+// with a bias offset stays at prior either way; strength 0 is
+// bit-identical to the default.
+{
+  const mkLevels = (photo) => {
+    const levels = [];
+    for (const scale of [0.125, 0.25, 0.5, 1]) {
+      const w = Math.round(W * scale), h = Math.round(H * scale);
+      const ref = new Float32Array(w * h), comp = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const X = x / scale, Y = y / scale;
+        ref[y * w + x] = texture(X, Y) + (Y > 100 ? 0.35 : 0);
+        comp[y * w + x] = photo(texture(X, Y > 94 ? Y + 6 : Y) + (Y > 94 ? 0.35 : 0));
+      }
+      levels.push({ ref, comp, w, h, scale, tile: Math.max(8, TILE * scale) });
+    }
+    return levels;
+  };
+  const seed = new Float32Array(nTilesX * nTilesY * 2);
+  for (let ty = 0; ty < nTilesY; ty++) for (let tx = 0; tx < nTilesX; tx++) {
+    seed[(ty * nTilesX + tx) * 2 + 1] = ty >= 6 ? -6 : 0;
+  }
+  const rowFy = (flow, ty) => {
+    const v = [];
+    for (let tx = 3; tx < nTilesX - 3; tx++) v.push(flow[(ty * nTilesX + tx) * 2 + 1]);
+    v.sort((a, b) => a - b);
+    return v[v.length >> 1];
+  };
+  const run = (levels, gainBias) => probLKRefine(levels, seed,
+    { nTilesX, nTilesY, sigma: 0.005, gainBias }).flow;
+  // Bias offset: interior fg row (ty=8, truth -6) dragged toward 0 off.
+  const biasLevels = mkLevels((v) => v - 0.03);
+  const biasOff = run(biasLevels, 0), biasOn = run(biasLevels, 1);
+  const biasDefault = probLKRefine(biasLevels, seed, { nTilesX, nTilesY, sigma: 0.005 }).flow;
+  let identical = true;
+  for (let i = 0; i < biasOff.length; i++) if (biasOff[i] !== biasDefault[i]) identical = false;
+  check('gainBias 0 = default (bit-identical)', identical);
+  check('gain/bias: bias offset recovery (fg interior)',
+    Math.abs(rowFy(biasOn, 8) + 6) < Math.abs(rowFy(biasOff, 8) + 6) - 1,
+    `row8 fy off=${rowFy(biasOff, 8).toFixed(2)} on=${rowFy(biasOn, 8).toFixed(2)} (truth -6)`);
+  // Gain mismatch: interior fg overshoots badly off, recovered on.
+  const gainLevels = mkLevels((v) => 0.5 + 1.25 * (v - 0.5));
+  const gainOff = run(gainLevels, 0), gainOn = run(gainLevels, 1);
+  check('gain/bias: gain mismatch recovery (fg interior)',
+    Math.abs(rowFy(gainOn, 8) + 6) < 1 && Math.abs(rowFy(gainOff, 8) + 6) > 3,
+    `row8 fy off=${rowFy(gainOff, 8).toFixed(2)} on=${rowFy(gainOn, 8).toFixed(2)} (truth -6)`);
+  // Clean: genuine shift, no mismatch — compensation must not degrade.
+  const cleanLevels = mkLevels((v) => v);
+  const cleanOff = run(cleanLevels, 0), cleanOn = run(cleanLevels, 1);
+  check('gain/bias: clean scene not degraded',
+    Math.abs(rowFy(cleanOn, 8) + 6) < 0.25 && Math.abs(rowFy(cleanOn, 6) + 6) < 0.25,
+    `row6 fy off=${rowFy(cleanOff, 6).toFixed(2)} on=${rowFy(cleanOn, 6).toFixed(2)}`
+    + ` row8 off=${rowFy(cleanOff, 8).toFixed(2)} on=${rowFy(cleanOn, 8).toFixed(2)}`);
+  // Flat/noisy with a frame bias offset: stays at prior either way.
+  const flatLevels = makeLevels(
+    () => 0.3 + gauss() * 0.01,
+    () => 0.27 + gauss() * 0.01);
+  for (const s of [0, 1]) {
+    const { flow } = probLKRefine(flatLevels, seedAll(0, 0),
+      { nTilesX, nTilesY, sigma: 0.015, gainBias: s });
+    const st = flowStats(flow, interior);
+    check(`gain/bias: flat/noisy+bias stays at prior (strength ${s})`,
+      st.std < 0.5 && Math.hypot(st.mx, st.my) < 0.5,
+      `mean=(${st.mx.toFixed(3)},${st.my.toFixed(3)}) std=${st.std.toFixed(3)}`);
+  }
 }
 
 console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');

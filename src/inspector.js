@@ -7449,7 +7449,7 @@ export class InspectorUI {
         + `  fx ${f1(dt.traj[t + F.priorFx])} -> ${f1(dt.traj[t + F.postFx])}`
         + ` (data ${f1(dt.traj[t + F.dataFx])})`
         + `${dt.clamped?.[li * nTiles + i] ? '  [step clamped]' : ''}`
-        + `${dt.traj[t + F.cond] >= 10 ? `  cond ${dt.traj[t + F.cond].toFixed(0)}` : ''}`);
+        + `  cond ${Number.isFinite(dt.traj[t + F.cond]) ? dt.traj[t + F.cond].toFixed(1) : 'n/a'}`);
     }
     // Cost curve helpers: interpolate at a dy offset, discrete argmin
     // with parabolic refinement.
@@ -7506,9 +7506,12 @@ export class InspectorUI {
       lines.push(halfLine('top', Hf.topBy, Hf.topAyy, Hf.topRms, Hf.topMean));
       lines.push(halfLine('bot', Hf.botBy, Hf.botAyy, Hf.botRms, Hf.botMean));
       const gb = (slot * nTiles + i) * dt.gainBiasStride;
+      // Raw vs gain-corrected from the SAME prior/subsamples (the traj
+      // data-only above is final-linearization, full window — not the
+      // apples-to-apples baseline for the isolated gain/bias effect).
       lines.push(`L${dt.levels[li]} gain/bias g=${f2(dt.gainBias[gb + G.gain])}`
         + ` b=${f3(dt.gainBias[gb + G.bias])}`
-        + `  data fy ${f1(dt.traj[t + F.dataFy])} -> gain-corr ${f1(dt.gainBias[gb + G.dataFy])}`);
+        + `  data fy ${f1(dt.gainBias[gb + G.rawDataFy])} -> gain-corr ${f1(dt.gainBias[gb + G.dataFy])}`);
     });
     return lines;
   }

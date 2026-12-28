@@ -951,6 +951,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
           seedIterations: probLKOptions.seedIterations,
           clampPx: probLKOptions.clampPx,
           edgeStrength: probLKOptions.edgeStrength ?? 1,
+          gainBias: probLKOptions.gainBias ?? 0,
         } : {}),
         edgeWeights: probEdgeWeights,
       });

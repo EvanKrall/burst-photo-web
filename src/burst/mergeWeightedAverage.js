@@ -131,6 +131,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
     ? (await computeRoundedRefinedGrids(gpu, frames, {
         align, tileSize: options.tileSize, searchDistance: options.searchDistance,
         prealigned, floatGrids: true, pyramidNcc: !!options.pyramidNcc,
+        probLKOptions: options.probLKOptions ?? null,
         meshAlphaGrid: options.meshAlphaGrid ?? null,
       })).map((g) => g?.texels ?? null)
     : null;

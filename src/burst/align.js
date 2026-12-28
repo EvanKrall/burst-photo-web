@@ -755,7 +755,7 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false, probLKOptions = null }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
@@ -836,7 +836,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
     const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
     const norm = Math.max(1, white - meanBlack(frames[0]));
     probRefLevels = [];
-    const maxLevel = Math.min(nLevels - 1, PROB_LK_MAX_LEVEL);
+    const maxLevel = Math.min(nLevels - 1, probLKOptions?.maxLevel ?? PROB_LK_MAX_LEVEL);
     for (let l = maxLevel; l >= 0; l--) {
       const plane = refPyramid[l];
       const raw = new Float32Array(await gpu.readBack(plane.buf, plane.w * plane.h * 4));
@@ -917,7 +917,19 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       for (const plane of compPyramid) plane.buf.destroy();
       const seed = Float32Array.from(texInt);
       const { flow } = probLKRefine(levels, seed, {
-        nTilesX, nTilesY, sigma: Math.max(huber / 4, 1e-4),
+        nTilesX, nTilesY,
+        sigma: Math.max(huber / 4, 1e-4) * (probLKOptions?.sigmaScale ?? 1),
+        ...(probLKOptions ? {
+          processNoise: probLKOptions.processNoise,
+          priorVar: probLKOptions.priorVar,
+          residualK: probLKOptions.residualK,
+          iterations: probLKOptions.iterations,
+          windowSamples: probLKOptions.windowSamples,
+          confTrace0: probLKOptions.confTrace0,
+          seedAlpha: probLKOptions.seedAlpha,
+          seedIterations: probLKOptions.seedIterations,
+          clampPx: probLKOptions.clampPx,
+        } : {}),
       });
       if (captureStages) {
         refineStages = [{ kind: 'probLK', level: 0, w: nTilesX, h: nTilesY, texels: Float32Array.from(flow) }];

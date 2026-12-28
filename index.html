@@ -688,6 +688,55 @@
             </select>
           </label>
         </div>
+        <div id="probLKControls" hidden>
+        <!-- probLK tuning (pyramid+probLK only). Log-scale sliders store the
+             exponent; labels show the actual value. Defaults reproduce the
+             PROB_LK_* constants in src/burst/probLK.js exactly. -->
+        <label style="flex-direction:row; align-items:center;" title="probLK prior variance (level-0 px², log scale): how far data may pull a tile from the smoothed seed at the coarsest level. Smaller = stickier/smoother; larger = data wins sooner. Default 4 (2px std).">probLK prior var
+          <input type="range" id="probPriorVar" min="-6" max="7" step="0.05" value="2" style="width:90px; accent-color:#4a9eff;">
+          <span id="probPriorVarVal">4</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK process noise (level-0 px² per level transition, log scale): how much each finer level may disagree with the coarser posterior. Smaller = coarse/smoother solution dominates; larger = fine detail can reintroduce tile jitter. Default 0.25.">probLK process noise
+          <input type="range" id="probProcessNoise" min="-8" max="3" step="0.05" value="-2" style="width:90px; accent-color:#4a9eff;">
+          <span id="probProcessNoiseVal">0.25</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK seed-confidence threshold (mean squared gradient, log10 scale): a tile whose debiased Hessian trace equals this is half-trusted as a seed-smoothing anchor. Lower = more tiles anchor (less smoothing where weak detail exists); higher = smooth more aggressively. Default 1e-4.">probLK conf trace0
+          <input type="range" id="probConfTrace0" min="-7" max="-2" step="0.05" value="-4" style="width:90px; accent-color:#4a9eff;">
+          <span id="probConfTrace0Val">1.0e-4</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK sigma scale (log scale): multiplies the noise-derived residual sigma. Larger sigma = measurements trusted less = smoother/stickier; smaller = data wins. Default 1.">probLK sigma scale
+          <input type="range" id="probSigmaScale" min="-3" max="3" step="0.05" value="0" style="width:90px; accent-color:#4a9eff;">
+          <span id="probSigmaScaleVal">1</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK seed-diffusion strength: per-iteration blend toward the neighbor mean is alpha×(1−confidence). 0 disables seed smoothing. Default 0.45.">probLK seed alpha
+          <input type="range" id="probSeedAlpha" min="0" max="0.9" step="0.01" value="0.45" style="width:90px; accent-color:#4a9eff;">
+          <span id="probSeedAlphaVal">0.45</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK seed-diffusion iterations (log scale): how far confident anchors propagate into flat areas. Default 256.">probLK seed iters
+          <input type="range" id="probSeedIters" min="0" max="10" step="0.25" value="8" style="width:90px; accent-color:#4a9eff;">
+          <span id="probSeedItersVal">256</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK residual robustness knee, in multiples of sigma: residuals beyond this are progressively downweighted. Default 3.">probLK residual k
+          <input type="range" id="probResidualK" min="0.5" max="10" step="0.1" value="3" style="width:90px; accent-color:#4a9eff;">
+          <span id="probResidualKVal">3.0</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK coarsest pyramid level refined at (0 = finest only). Deeper = larger-scale motion captured, smoother coarse prior. Default 3.">probLK max level
+          <input type="range" id="probMaxLevel" min="0" max="5" step="1" value="3" style="width:90px; accent-color:#4a9eff;">
+          <span id="probMaxLevelVal">3</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK IEKF relinearization iterations per level. Default 2.">probLK iters/level
+          <input type="range" id="probIters" min="1" max="6" step="1" value="2" style="width:90px; accent-color:#4a9eff;">
+          <span id="probItersVal">2</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK window samples per axis per tile (stride adapts). More = slower, less sampling noise. Default 16.">probLK window samples
+          <input type="range" id="probWindowSamples" min="4" max="32" step="1" value="16" style="width:90px; accent-color:#4a9eff;">
+          <span id="probWindowSamplesVal">16</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK per-iteration step clamp at the finest level, level-0 px (log scale; scaled up at coarser levels). Default 4.">probLK step clamp
+          <input type="range" id="probClampPx" min="-1" max="4" step="0.05" value="2" style="width:90px; accent-color:#4a9eff;">
+          <span id="probClampPxVal">4</span>
+        </label>
+        </div>
         </section>
         <section class="settings-section">
         <h3>Robustness</h3>

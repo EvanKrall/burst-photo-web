@@ -179,5 +179,34 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
     err / n < 0.5, `meanErr=${(err / n).toFixed(3)}px`);
 }
 
+
+// 6. Tuning options: explicit defaults reproduce implicit defaults
+// bit-identically; seedAlpha=0 disables seed smoothing (flat area keeps
+// nonsense seed variance vs smoothed).
+{
+  const levels = makeLevels(
+    (x, y) => x < W / 2 ? texture(x, y) : 0.5,
+    (x, y) => x < W / 2 ? texture(x - 2, y + 1) : 0.5);
+  const seed = seedAll(2, -1);
+  for (let ty = 0; ty < nTilesY; ty++) for (let tx = Math.floor(nTilesX / 2); tx < nTilesX; tx++) {
+    const o = (ty * nTilesX + tx) * 2;
+    seed[o] = 2 + 8 * Math.sin(tx * 12.9898 + ty * 78.233);
+    seed[o + 1] = -1 + 8 * Math.cos(tx * 26.651 + ty * 11.135);
+  }
+  const base = probLKRefine(levels, seed, { nTilesX, nTilesY, sigma: 0.01 }).flow;
+  const explicit = probLKRefine(levels, seed, { nTilesX, nTilesY, sigma: 0.01,
+    processNoise: 0.25, priorVar: 4, residualK: 3, iterations: 2,
+    windowSamples: 16, confTrace0: 1e-4, seedAlpha: 0.45,
+    seedIterations: 256, clampPx: 4 }).flow;
+  let identical = base.length === explicit.length;
+  for (let i = 0; i < base.length; i++) if (base[i] !== explicit[i]) identical = false;
+  check('explicit default options = implicit defaults (bit-identical)', identical);
+  const noSmooth = probLKRefine(levels, seed, { nTilesX, nTilesY, sigma: 0.01, seedAlpha: 0 }).flow;
+  const flat = (tx) => tx > nTilesX * 0.75;
+  const stBase = flowStats(base, flat), stNo = flowStats(noSmooth, flat);
+  check('seedAlpha=0 keeps flat-area seed variance',
+    stNo.std > stBase.std * 3, `smoothed std=${stBase.std.toFixed(2)} unsmoothed std=${stNo.std.toFixed(2)}`);
+}
+
 console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);

@@ -79,6 +79,13 @@ export const PROB_LK_WINDOW_SAMPLES = 16;
 // is half-trusted as a seed anchor. ~ (0.01)^2: gradients of 1% of
 // white per level-0 px.
 export const PROB_LK_CONF_TRACE0 = 1e-4;
+// Seed-diffusion strength: per-iteration blend toward neighbor mean is
+// alpha*(1-conf); iterations set how far confident anchors propagate.
+export const PROB_LK_SEED_ALPHA = 0.45;
+export const PROB_LK_SEED_ITERS = 256;
+// Per-iteration IEKF step clamp at the finest level, level-0 px
+// (scaled by 1/scale at coarser levels, floored scale 0.125).
+export const PROB_LK_CLAMP_PX = 4;
 
 function sampleBilinear(img, w, h, x, y) {
   const x0 = Math.min(w - 1, Math.max(0, Math.floor(x)));
@@ -112,14 +119,14 @@ function gradients(img, w, h) {
  * confidence blend toward their neighbors; confident tiles anchor.
  * `flow` Float32Array(nTiles*2) mutated copy returned; `conf` in [0,1].
  */
-export function smoothSeedFlow(flow, conf, nTilesX, nTilesY, iterations = 256) {
+export function smoothSeedFlow(flow, conf, nTilesX, nTilesY, iterations = PROB_LK_SEED_ITERS, alphaScale = PROB_LK_SEED_ALPHA) {
   let cur = Float32Array.from(flow);
   let next = new Float32Array(cur.length);
   for (let it = 0; it < iterations; it++) {
     for (let ty = 0; ty < nTilesY; ty++) {
       for (let tx = 0; tx < nTilesX; tx++) {
         const i = ty * nTilesX + tx, o = i * 2;
-        const alpha = 0.45 * (1 - conf[i]);
+        const alpha = alphaScale * (1 - conf[i]);
         if (alpha <= 0) { next[o] = cur[o]; next[o + 1] = cur[o + 1]; continue; }
         let sx = 0, sy = 0, n = 0;
         if (tx > 0) { sx += cur[o - 2]; sy += cur[o - 1]; n++; }
@@ -158,6 +165,9 @@ export function probLKRefine(levels, seedFlow, {
   iterations = PROB_LK_ITERS,
   windowSamples = PROB_LK_WINDOW_SAMPLES,
   confTrace0 = PROB_LK_CONF_TRACE0,
+  seedAlpha = PROB_LK_SEED_ALPHA,
+  seedIterations = PROB_LK_SEED_ITERS,
+  clampPx = PROB_LK_CLAMP_PX,
   smoothSeed = true,
 } = {}) {
   const nTiles = nTilesX * nTilesY;
@@ -196,7 +206,7 @@ export function probLKRefine(levels, seedFlow, {
         conf[ty * nTilesX + tx] = meanTrace / (meanTrace + confTrace0);
       }
     }
-    priorMean = smoothSeedFlow(priorMean, conf, nTilesX, nTilesY);
+    priorMean = smoothSeedFlow(priorMean, conf, nTilesX, nTilesY, seedIterations, seedAlpha);
   }
 
   // State: mean + covariance per tile. Prior at coarsest level.
@@ -312,9 +322,9 @@ export function probLKRefine(levels, seedFlow, {
           // Clamp per-iteration step (level-0 px) like sr_lk's clamp:
           // IEKF relinearization handles the rest; wild steps mean the
           // linearization broke, not that flow really jumps.
-          const clampPx = 4 / Math.max(s, 0.125);
-          ddx = Math.min(clampPx, Math.max(-clampPx, ddx));
-          ddy = Math.min(clampPx, Math.max(-clampPx, ddy));
+          const clamp = clampPx / Math.max(s, 0.125);
+          ddx = Math.min(clamp, Math.max(-clamp, ddx));
+          ddy = Math.min(clamp, Math.max(-clamp, ddy));
           mean[o] = fx + ddx;
           mean[o + 1] = fy + ddy;
           if (iter === iterations - 1) {

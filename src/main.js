@@ -2851,7 +2851,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // pipelines actually received (and the slot order of per-frame diagnostics like
     // lkrDiagnostics/srDiagnostics). The inspector's slot mapping and the LKR/sr
     // views translate capture idx → merge slot with indexOf on this list.
-    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, kernelScale: options.kernelScale, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, depthEdgePrior: options.depthEdgePrior, pyramidNcc: options.pyramidNcc, srSlopeRobustness: options.srSlopeRobustness, srSlopeK: options.srSlopeK, srDisableJacobian: options.srDisableJacobian, srHfMerge: options.srHfMerge, srHfBlur: options.srHfBlur, srHfKernel: options.srHfKernel, srHfWhen: options.srHfWhen, srHfRecombine: options.srHfRecombine, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
+    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, kernelScale: options.kernelScale, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, depthEdgePrior: options.depthEdgePrior, pyramidNcc: options.pyramidNcc, srSlopeRobustness: options.srSlopeRobustness, srSlopeK: options.srSlopeK, srDisableJacobian: options.srDisableJacobian, srHfMerge: options.srHfMerge, srHfBlur: options.srHfBlur, srHfKernel: options.srHfKernel, srHfWhen: options.srHfWhen, srHfRecombine: options.srHfRecombine, probLKOptions: options.probLKOptions, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
   };
 }
 
@@ -3314,6 +3314,13 @@ function mergedSettingsMismatch() {
     // SR/LKR/weighted-average pipelines. (Absent = a context recorded
     // before this toggle existed, run with NCC off: treat as match.)
     if (ctx.pyramidNcc !== undefined && ctx.pyramidNcc !== cur.pyramidNcc) return true;
+    // probLK tuning sliders: only the probLK aligner consumes them.
+    // Absent ctx value = merge recorded before the sliders existed, which
+    // ran with the defaults — compare against the default object.
+    if (ctx.plan?.align === 'pyramid+probLK') {
+      const dflt = { priorVar: 4, processNoise: 0.25, confTrace0: 1e-4, sigmaScale: 1, seedAlpha: 0.45, seedIterations: 256, residualK: 3, maxLevel: 3, iterations: 2, windowSamples: 16, clampPx: 4 };
+      if (JSON.stringify(ctx.probLKOptions ?? dflt) !== JSON.stringify(cur.probLKOptions)) return true;
+    }
   }
   // Depth-vs-SlimSAM edge source: only the edge-prior aligner consumes it
   // (its handler also re-inspects live, which drops the merged result).
@@ -3486,7 +3493,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // (stored in mergeContext) or the bottom-right button never flips from
 // "Download DNG" to "Re-process burst" when the setting changes post-merge.
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx'];
 
 function loadSettings() {
   let saved;
@@ -3526,6 +3533,30 @@ function loadSettings() {
 // `overrides` (a previous merge's context, for region-update re-merges) wins
 // per key: those re-merges must reproduce the last merge's settings, not
 // whatever the toggles show now.
+// probLK tuning sliders -> probLKOptions object consumed by
+// computeRoundedRefinedGrids (inspector display + every merge branch).
+// Log-scale sliders store exponents; defaults reproduce PROB_LK_* exactly.
+function probLKOptionsFromUI(overrides = null) {
+  if (overrides?.probLKOptions !== undefined) return overrides.probLKOptions;
+  const num = (id, dflt) => {
+    const v = Number(document.getElementById(id)?.value);
+    return Number.isFinite(v) ? v : dflt;
+  };
+  return {
+    priorVar: 2 ** num('probPriorVar', 2),
+    processNoise: 2 ** num('probProcessNoise', -2),
+    confTrace0: 10 ** num('probConfTrace0', -4),
+    sigmaScale: 2 ** num('probSigmaScale', 0),
+    seedAlpha: num('probSeedAlpha', 0.45),
+    seedIterations: Math.round(2 ** num('probSeedIters', 8)),
+    residualK: num('probResidualK', 3),
+    maxLevel: Math.round(num('probMaxLevel', 3)),
+    iterations: Math.round(num('probIters', 2)),
+    windowSamples: Math.round(num('probWindowSamples', 16)),
+    clampPx: 2 ** num('probClampPx', 2),
+  };
+}
+
 function srOptionsFromUI(overrides = null) {
   const on = (id) => document.getElementById(id)?.checked ?? false;
   const pick = (key, id) => overrides?.[key] !== undefined ? overrides[key] : on(id);
@@ -3539,6 +3570,7 @@ function srOptionsFromUI(overrides = null) {
     srHfKernel: overrides?.srHfKernel !== undefined ? overrides.srHfKernel : (document.getElementById('srHfKernel')?.value ?? 'gaussian'),
     srHfWhen: overrides?.srHfWhen !== undefined ? overrides.srHfWhen : (document.getElementById('srHfWhen')?.value ?? 'before'),
     srHfRecombine: pick('srHfRecombine', 'srHfRecombine'),
+    probLKOptions: probLKOptionsFromUI(overrides),
   };
 }
 
@@ -3569,6 +3601,8 @@ function updateLkrPriorVisibility() {
   for (const pc of document.querySelectorAll('.planControl')) pc.hidden = sel !== 'custom';
   const depthEdgePriorWrap = document.getElementById('depthEdgePriorWrap');
   if (depthEdgePriorWrap) depthEdgePriorWrap.hidden = effectiveAligner() !== 'pyramid+edgePrior';
+  const probLKControls = document.getElementById('probLKControls');
+  if (probLKControls) probLKControls.hidden = effectiveAligner() !== 'pyramid+probLK';
   const hfOn = !!document.getElementById('srHfMerge')?.checked;
   for (const id of ['srHfBlurWrap', 'srHfKernelWrap', 'srHfWhenWrap', 'srHfRecombineWrap']) {
     const wrap = document.getElementById(id);
@@ -3731,9 +3765,38 @@ document.getElementById('srSlopeK')?.addEventListener('input', () => {
 });
 syncSlopeKLabel();
 
+// probLK tuning sliders: label shows the actual (de-logged) value.
+const PROB_SLIDER_LABELS = {
+  probPriorVar: (v) => String(Number((2 ** v).toPrecision(3))),
+  probProcessNoise: (v) => String(Number((2 ** v).toPrecision(3))),
+  probConfTrace0: (v) => (10 ** v).toExponential(1),
+  probSigmaScale: (v) => String(Number((2 ** v).toPrecision(3))),
+  probSeedAlpha: (v) => v.toFixed(2),
+  probSeedIters: (v) => String(Math.round(2 ** v)),
+  probResidualK: (v) => v.toFixed(1),
+  probMaxLevel: (v) => String(Math.round(v)),
+  probIters: (v) => String(Math.round(v)),
+  probWindowSamples: (v) => String(Math.round(v)),
+  probClampPx: (v) => String(Number((2 ** v).toPrecision(3))),
+};
+const syncProbLKLabels = () => {
+  for (const [id, fmt] of Object.entries(PROB_SLIDER_LABELS)) {
+    const el = document.getElementById(id);
+    const lab = document.getElementById(id + 'Val');
+    if (el && lab) lab.textContent = fmt(Number(el.value));
+  }
+};
+for (const id of Object.keys(PROB_SLIDER_LABELS)) {
+  document.getElementById(id)?.addEventListener('input', () => {
+    syncProbLKLabels();
+    updateActionButton(); // flip to Re-process live while dragging
+  });
+}
+syncProbLKLabels();
+
 // SR regularization toggles: persist, stale-mark the merge, and refresh the
 // inspector's display alignment / robustness mask live.
-for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc']) {
+for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx']) {
   document.getElementById(id)?.addEventListener('change', () => {
     saveSettings();
     updateActionButton();

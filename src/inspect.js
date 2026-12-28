@@ -1850,7 +1850,8 @@ export class InspectionSession {
     const next = srOptions ?? {};
     const changed = ['srSlopeRobustness', 'pyramidNcc']
       .some((k) => !!next[k] !== !!this.srOptions?.[k])
-      || (next.srSlopeK ?? 0.1) !== (this.srOptions?.srSlopeK ?? 0.1);
+      || (next.srSlopeK ?? 0.1) !== (this.srOptions?.srSlopeK ?? 0.1)
+      || JSON.stringify(next.probLKOptions ?? null) !== JSON.stringify(this.srOptions?.probLKOptions ?? null);
     this.srOptions = next;
     if (changed) {
       this._invalidateDisplayGrids();

@@ -7164,6 +7164,10 @@ export class InspectorUI {
   }
 
   _viewOverlayKey(kind, cropAware = false) {
+    if (kind.startsWith('prob')) {
+      // tile-resolution scalar debug grid for the selected frame
+      return `${kind}:${this.state.selectedIdx}:${this.session._displayGridVersion ?? 0}`;
+    }
     if (kind === 'semanticEdges') {
       // the semantic canvas is built at the edge map's own resolution
       return edgeMapData(this.session.edgeMap)
@@ -7205,6 +7209,33 @@ export class InspectorUI {
    * depth-edge prior setting is on). Negative results are cached per key
    * so a failed model load doesn't retry on every overlay redraw.
    */
+  /** probLK scalar debug grid as heatmap canvas (tile resolution,
+   *  full-frame fractions like the semantic canvas). Uncertainty:
+   *  sqrt(trace cov) px, log-ish scale capped 4px, red=uncertain.
+   *  Edge proximity e in [0,1] white. Confidence in [0,1] green. */
+  _probDebugCanvas(kind) {
+    const dbg = this.session.probDebugFor?.(this.state.selectedIdx);
+    if (!dbg) return null;
+    const { w, h } = dbg;
+    const data = kind === 'probUncertainty' ? dbg.uncertainty
+      : kind === 'probEdge' ? dbg.edgeE : dbg.conf;
+    if (!data) return null;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      const o = i * 4;
+      let v = kind === 'probUncertainty'
+        ? Math.min(1, Math.log1p(data[i]) / Math.log1p(4))
+        : Math.min(1, Math.max(0, data[i]));
+      if (kind === 'probUncertainty') { rgba[o] = 255; rgba[o + 1] = Math.round(255 * (1 - v)); }
+      else if (kind === 'probConf') { rgba[o + 1] = 255; rgba[o] = Math.round(255 * (1 - v)); }
+      else { rgba[o] = 255; rgba[o + 1] = 255; rgba[o + 2] = 255; }
+      rgba[o + 3] = Math.round((0.15 + 0.85 * v) * 255);
+    }
+    const cv = this._bitmapToCanvas({ rgba, width: w, height: h });
+    cv._probDebug = true;
+    return cv;
+  }
+
   async _semanticEdgeData() {
     const fromSession = edgeMapData(this.session.edgeMap);
     if (fromSession) return fromSession;
@@ -7262,7 +7293,9 @@ export class InspectorUI {
     const run = async () => {
       let canvas = null;
       try {
-        if (kind === 'semanticEdges') {
+        if (kind.startsWith('prob')) {
+          canvas = this._probDebugCanvas(kind);
+        } else if (kind === 'semanticEdges') {
           const em = await this._semanticEdgeData();
           if (em) canvas = this._semanticEdgeCanvas(em);
         } else {
@@ -7306,6 +7339,7 @@ export class InspectorUI {
     const cv = this._viewOverlayCanvas();
     if (!cv) return;
     ctx.save();
+    if (cv._probDebug) ctx.imageSmoothingEnabled = false;
     ctx.globalAlpha = clamp(this.state.overlayStrength, 0, 1);
     // Zoomed photo views render only the visible crop: the reference-kind
     // canvases are themselves that crop (drawn into the crop's sub-rect of
@@ -7318,7 +7352,7 @@ export class InspectorUI {
     } else {
       const dx = rect.x + crop.x * rect.w, dy = rect.y + crop.y * rect.h;
       const dw = crop.w * rect.w, dh = crop.h * rect.h;
-      if (this.state.overlayKind === 'semanticEdges') {
+      if (this.state.overlayKind === 'semanticEdges' || this.state.overlayKind.startsWith('prob')) {
         ctx.drawImage(cv, crop.x * cv.width, crop.y * cv.height, crop.w * cv.width, crop.h * cv.height, dx, dy, dw, dh);
       } else {
         ctx.drawImage(cv, dx, dy, dw, dh);

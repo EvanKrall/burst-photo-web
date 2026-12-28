@@ -2253,6 +2253,7 @@ export class InspectionSession {
       case 'srLK': return `LK iteration ${s.iter}`;
       case 'gnRefine': return `GN iteration ${s.iter}`;
       case 'probLK': return `probabilistic LK level ${s.level}`;
+      case 'probLKSeed': return 'probLK seed (smoothed)';
       case 'pyramid+affineLocal': return 'affine/local fit';
       case 'pyramid+globalAffine': return 'global affine fit';
       default: return String(s.kind ?? 'stage');
@@ -2278,6 +2279,16 @@ export class InspectionSession {
     let cum = 1;
     for (let i = 0; i <= li; i++) cum *= ds[i];
     return cum / ds[0];
+  }
+
+  /** probLK scalar debug grids {w,h,uncertainty,conf,edgeE} for a frame
+   *  (from the refined compute's captured stages), or null. */
+  probDebugFor(idx) {
+    const align = this.displayPlan?.align;
+    if (align !== 'pyramid+probLK') return null;
+    const entry = this._sampledCache.get(idx);
+    if (!entry || entry.failed || entry.align !== align) return null;
+    return entry.stages?.probDebug ?? null;
   }
 
   /** Level-0-sized Float32 texels for one stage (nearest-upsampled from

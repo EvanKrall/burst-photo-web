@@ -255,5 +255,24 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
     Math.abs(rowFy(edge, 7) + 6) < 0.5, `ty7 fy=${rowFy(edge, 7).toFixed(2)} (truth -6)`);
 }
 
+// 7. Debug stages: seed (smoothed) then each level coarse->fine, and
+// debug surfaces returned; onStage absent = same flow.
+{
+  const levels = makeLevels((x, y) => texture(x, y), (x, y) => texture(x - 3.2, y + 1.7));
+  const stages = [];
+  const r = probLKRefine(levels, seedAll(2, -1),
+    { nTilesX, nTilesY, sigma: 0.01, onStage: (d, f) => stages.push({ ...d, n: f.length }) });
+  const kinds = stages.map((s) => s.kind === 'probLKSeed' ? 'seed' : `L${s.level}`);
+  check('debug stages seed+L2+L1+L0 in order',
+    kinds.join(',') === 'seed,L2,L1,L0' && stages.every((s) => s.n === nTilesX * nTilesY * 2),
+    kinds.join(','));
+  check('debug conf returned, edgeE null unconditioned',
+    r.conf?.length === nTilesX * nTilesY && r.edgeE === null);
+  const r2 = probLKRefine(levels, seedAll(2, -1), { nTilesX, nTilesY, sigma: 0.01 });
+  let same = true;
+  for (let i = 0; i < r.flow.length; i++) if (r.flow[i] !== r2.flow[i]) same = false;
+  check('onStage does not change flow', same);
+}
+
 console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);

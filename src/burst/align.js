@@ -840,6 +840,13 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
     const geom = gridGeomFrom({ gridW: nTilesX, gridH: nTilesY, tileSize: tileSizeArray[0], downscale: downscale0, frameW: W, frameH: H, padX, padY });
     const { fx, fy } = tileCenterFractions(geom);
     probEdgeWeights = tileEdgeWeights(edgeMap, nTilesX, nTilesY, fx, fy);
+    let gated = 0, total = 0;
+    for (const arr of [probEdgeWeights.hW, probEdgeWeights.vW]) {
+      for (const w of arr) { total++; if (w < 0.5) gated++; }
+    }
+    console.log(`probLK edge conditioning active: ${gated}/${total} tile pairs gated (same-side w<0.5), strength ${probLKOptions?.edgeStrength ?? 1}`);
+  } else if (align === 'pyramid+probLK' && (probLKOptions?.edgeStrength ?? 1) > 0) {
+    console.log('probLK edge conditioning inactive: no edge map (plain probLK)');
   }
   if (align === 'pyramid+probLK') {
     const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
@@ -925,7 +932,9 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       }
       for (const plane of compPyramid) plane.buf.destroy();
       const seed = Float32Array.from(texInt);
-      const { flow } = probLKRefine(levels, seed, {
+      const probStages = captureStages ? [] : null;
+      const { flow, cov, conf, edgeE } = probLKRefine(levels, seed, {
+        ...(probStages ? { onStage: (desc, texels) => probStages.push({ ...desc, w: nTilesX, h: nTilesY, texels }) } : {}),
         nTilesX, nTilesY,
         sigma: Math.max(huber / 4, 1e-4) * (probLKOptions?.sigmaScale ?? 1),
         ...(probLKOptions ? {
@@ -943,7 +952,13 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         edgeWeights: probEdgeWeights,
       });
       if (captureStages) {
-        refineStages = [{ kind: 'probLK', level: 0, w: nTilesX, h: nTilesY, texels: Float32Array.from(flow) }];
+        refineStages = probStages;
+        // Scalar debug grids for inspector overlays (tile resolution).
+        const uncertainty = new Float32Array(nTilesX * nTilesY);
+        for (let i = 0; i < uncertainty.length; i++) {
+          uncertainty[i] = Math.sqrt(Math.max(0, cov[i * 3] + cov[i * 3 + 2]));
+        }
+        refineStages.probDebug = { w: nTilesX, h: nTilesY, uncertainty, conf, edgeE };
       }
       if (meshAlphaGrid?.length === nTilesX * nTilesY) blendFlowArrayTowardSeed(flow, texInt, meshAlphaGrid, 1);
       rounded = floatGrids ? Float32Array.from(flow) : Int32Array.from(flow, (v) => Math.round(v));

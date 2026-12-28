@@ -219,6 +219,7 @@ export function probLKRefine(levels, seedFlow, {
   edgeWeights = null,
   edgeStrength = PROB_LK_EDGE_STRENGTH,
   smoothSeed = true,
+  onStage = null, // debug: ({kind:'probLKSeed'}|{kind:'probLK',level}, flowCopy)
 } = {}) {
   const nTiles = nTilesX * nTilesY;
   const sig = Math.max(sigma, 1e-6);
@@ -231,8 +232,10 @@ export function probLKRefine(levels, seedFlow, {
 
   // Seed confidence from finest-level Hessian trace per tile.
   let priorMean = Float32Array.from(seedFlow);
+  let seedConf = null;
   if (smoothSeed) {
     const conf = new Float32Array(nTiles);
+    seedConf = conf;
     const { gx, gy } = levelGrads[levelGrads.length - 1];
     const tile = finest.tile, pitch = tile / 2;
     const stride = Math.max(1, Math.round(tile / windowSamples));
@@ -258,6 +261,8 @@ export function probLKRefine(levels, seedFlow, {
     }
     priorMean = smoothSeedFlow(priorMean, conf, nTilesX, nTilesY, seedIterations, seedAlpha, edgeWeights, edgeStrength);
   }
+
+  if (onStage) onStage({ kind: 'probLKSeed' }, Float32Array.from(priorMean));
 
   // Per-tile edge proximity e in [0,1] (see PROB_LK_EDGE_COV_K):
   // 1 - min same-side weight over the tile's (up to) 4 neighbors.
@@ -423,6 +428,12 @@ export function probLKRefine(levels, seedFlow, {
         }
       }
     }
+    if (onStage) {
+      const level = lv.level ?? Math.round(Math.log2(1 / Math.max(lv.scale, 1e-6)));
+      onStage({ kind: 'probLK', level }, Float32Array.from(mean));
+    }
   }
-  return { flow: mean, cov };
+  // Debug surfaces (diagnostic only): seed confidence, dilated edge
+  // proximity e (null when unconditioned), posterior cov as before.
+  return { flow: mean, cov, conf: seedConf, edgeE: edgeFactor };
 }

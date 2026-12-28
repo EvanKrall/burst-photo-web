@@ -2065,6 +2065,7 @@ export class InspectionSession {
         align, tileSize: this.tileInfo.tileSize,
         searchDistance: this.searchDistance, prealigned: orderedPre, floatGrids: true, onProgress, ...(this.srOptions ?? {}),
         edgeMap: this.probLKEdgeMap ?? this.edgeMap ?? null,
+        temporalIndices: orderedIdx,
         captureStages: true, // Alignment stage slider: refinement-chain stages ride along in the cache entry
       });
       orderedIdx.forEach((idx, k) => {
@@ -2275,6 +2276,7 @@ export class InspectionSession {
       case 'srLK': return `LK iteration ${s.iter}`;
       case 'gnRefine': return `GN iteration ${s.iter}`;
       case 'probLK': return `probabilistic LK level ${s.level}`;
+      case 'probLKChainPrior': return 'probLK chain prior';
       case 'probLKSeed': return 'probLK seed (smoothed)';
       case 'pyramid+affineLocal': return 'affine/local fit';
       case 'pyramid+globalAffine': return 'global affine fit';

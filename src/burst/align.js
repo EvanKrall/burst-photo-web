@@ -10,7 +10,7 @@ import { Plane, groups, prepareFrame, avgPool, blurPlane } from './planes.js';
 import { fitAffine, noiseSigma } from '../lkr_host.js';
 import { alignmentGridGeometry, deriveAlignmentSetup, affineSeedLevel, srGuideBlock, frameCfa, black3 } from './setup.js';
 import { tileEdgeWeights, tileCenterFractions, gridGeomFrom, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
-import { probLKRefine, PROB_LK_MAX_LEVEL } from './probLK.js';
+import { probLKRefine, PROB_LK_MAX_LEVEL, chainPriorMean } from './probLK.js';
 import { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE, solveLinear } from './globalAffine.js';
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
@@ -755,7 +755,7 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false, probLKOptions = null, edgeMap = null }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false, probLKOptions = null, edgeMap = null, temporalIndices = null }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
@@ -864,7 +864,21 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   }
 
   const grids = new Array(frames.length).fill(null);
-  for (let f = 1; f < frames.length; f++) {
+  // Chain prior (probLKOptions.chainQ > 0): process frames outward from the
+  // reference in temporal order; prior from temporal neighbor posterior.
+  // temporalIndices[f] = burst index of frames[f] (frames[0] reference);
+  // without it assume frames[1..] temporal order one side (ref 0).
+  const chainQ = align === 'pyramid+probLK' ? (probLKOptions?.chainQ ?? 0) : 0;
+  const chainVelocity = probLKOptions?.chainVelocity ?? true;
+  const tIdx = temporalIndices ?? frames.map((_, i) => i);
+  const frameOrder = Array.from({ length: frames.length - 1 }, (_, k) => k + 1);
+  if (chainQ > 0) frameOrder.sort((a, b) =>
+    Math.abs(tIdx[a] - tIdx[0]) - Math.abs(tIdx[b] - tIdx[0]));
+  const chainState = new Map();
+  if (chainQ > 0) chainState.set(tIdx[0], {
+    flow: new Float32Array(nTilesX * nTilesY * 2),
+    cov: new Float32Array(nTilesX * nTilesY * 3), velocity: null });
+  for (const f of frameOrder) {
     onProgress?.({ stage: 'refined-align', frame: f, total: frames.length - 1 });
     const comp = frames[f];
     const pre = prealigned ? prealigned[f] : null;
@@ -933,6 +947,28 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       for (const plane of compPyramid) plane.buf.destroy();
       const seed = Float32Array.from(texInt);
       const probStages = captureStages ? [] : null;
+      let chainPrior = null;
+      if (chainQ > 0) {
+        const dir = Math.sign(tIdx[f] - tIdx[0]) || 1;
+        let nb = null, gap = Infinity;
+        for (const [ti, st] of chainState) {
+          const g = Math.abs(tIdx[f] - ti);
+          if (Math.sign(tIdx[f] - ti) === dir && g < gap) { gap = g; nb = st; }
+        }
+        if (nb) {
+          const pitch = tileSizeArray[0] / 2;
+          const vel = chainVelocity && nb.velocity
+            ? Float32Array.from(nb.velocity, (v) => v * gap * dir) : null;
+          const priorMeanTiles = chainPriorMean(nb.flow, vel, nTilesX, nTilesY, pitch);
+          const priorCovTiles = new Float32Array(nTilesX * nTilesY * 3);
+          for (let i = 0; i < nTilesX * nTilesY; i++) {
+            priorCovTiles[i * 3] = nb.cov[i * 3] + chainQ * gap;
+            priorCovTiles[i * 3 + 1] = nb.cov[i * 3 + 1];
+            priorCovTiles[i * 3 + 2] = nb.cov[i * 3 + 2] + chainQ * gap;
+          }
+          chainPrior = { priorMeanTiles, priorCovTiles, nbFlow: nb.flow, gap, dir };
+        }
+      }
       const { flow, cov, conf, edgeE, priorVarTiles, debugData } = probLKRefine(levels, seed, {
         ...(probStages ? { onStage: (desc, texels) => probStages.push({ ...desc, w: nTilesX, h: nTilesY, texels }) } : {}),
         // Data-term diagnostic for the tile-influence hover readout;
@@ -954,7 +990,17 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
           gainBias: probLKOptions.gainBias ?? 0,
         } : {}),
         edgeWeights: probEdgeWeights,
+        ...(chainPrior ? { priorMeanTiles: chainPrior.priorMeanTiles, priorCovTiles: chainPrior.priorCovTiles } : {}),
       });
+      if (chainQ > 0) {
+        let velocity = null;
+        if (chainPrior) {
+          velocity = new Float32Array(flow.length);
+          const inv = 1 / (chainPrior.gap * chainPrior.dir);
+          for (let i = 0; i < flow.length; i++) velocity[i] = (flow[i] - chainPrior.nbFlow[i]) * inv;
+        }
+        chainState.set(tIdx[f], { flow: Float32Array.from(flow), cov, velocity });
+      }
       if (captureStages) {
         refineStages = probStages;
         // Scalar debug grids for inspector overlays (tile resolution).

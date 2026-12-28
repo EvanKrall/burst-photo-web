@@ -2650,6 +2650,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     dctPrior: document.getElementById('lkrPrior').checked,
     depthEdgePrior: overrides?.depthEdgePrior ?? document.getElementById('depthEdgePrior')?.checked ?? false,
     ...srOptionsFromUI(overrides),
+    temporalIndices: ordered,
     // block-windowed merge (region updates only): same-size buffers, compute
     // dispatched only inside the rect; pixels there are bit-identical to a
     // full merge. Null (user merges) = full frame, exactly as before.
@@ -3615,6 +3616,8 @@ function probLKOptionsFromUI(overrides = null) {
     windowSamples: Math.round(num('probWindowSamples', 16)),
     clampPx: 2 ** num('probClampPx', 2),
     edgeStrength: num('probEdgeStrength', 1),
+    chainQ: num('probChainQ', -5) <= -5 ? 0 : 2 ** num('probChainQ', -5),
+    chainVelocity: document.getElementById('probChainVelocity')?.checked ?? true,
     gainBias: num('probGainBias', 0),
   };
 }
@@ -3842,6 +3845,7 @@ const PROB_SLIDER_LABELS = {
   probWindowSamples: (v) => String(Math.round(v)),
   probClampPx: (v) => String(Number((2 ** v).toPrecision(3))),
   probEdgeStrength: (v) => v.toFixed(2),
+  probChainQ: (v) => v <= -5 ? 'off' : String(Number((2 ** v).toPrecision(3))),
   probGainBias: (v) => v.toFixed(2),
 };
 const syncProbLKLabels = () => {

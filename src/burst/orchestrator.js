@@ -255,6 +255,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             meshAlphaGrid: options.meshAlphaGrid ?? null,
             pyramidNcc: !!options.pyramidNcc,
             probLKOptions: options.probLKOptions ?? null,
+            temporalIndices: options.temporalIndices ?? null,
             edgeMap: options.edgeMap ?? null,
           }),
         };
@@ -282,6 +283,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             meshAlphaGrid: options.meshAlphaGrid ?? null,
             pyramidNcc: !!options.pyramidNcc,
             probLKOptions: options.probLKOptions ?? null,
+            temporalIndices: options.temporalIndices ?? null,
             edgeMap: options.edgeMap ?? null,
           }),
         };
@@ -305,6 +307,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             meshAlphaGrid: options.meshAlphaGrid ?? null,
             pyramidNcc: !!options.pyramidNcc,
             probLKOptions: options.probLKOptions ?? null,
+            temporalIndices: options.temporalIndices ?? null,
             edgeMap: options.edgeMap ?? null,
           }),
         };

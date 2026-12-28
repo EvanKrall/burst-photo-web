@@ -132,6 +132,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
         align, tileSize: options.tileSize, searchDistance: options.searchDistance,
         prealigned, floatGrids: true, pyramidNcc: !!options.pyramidNcc,
         probLKOptions: options.probLKOptions ?? null,
+            temporalIndices: options.temporalIndices ?? null,
         edgeMap: options.edgeMap ?? null,
         meshAlphaGrid: options.meshAlphaGrid ?? null,
       })).map((g) => g?.texels ?? null)

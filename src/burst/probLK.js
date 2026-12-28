@@ -401,6 +401,33 @@ export function diffusionInfluence(conf, nTilesX, nTilesY, tx, ty, {
   return cur;
 }
 
+/** Bilinear sample of a tile flow grid at fractional tile coords. */
+export function sampleFlowGrid(flow, nTilesX, nTilesY, tx, ty) {
+  const x0 = Math.min(nTilesX - 1, Math.max(0, Math.floor(tx)));
+  const y0 = Math.min(nTilesY - 1, Math.max(0, Math.floor(ty)));
+  const x1 = Math.min(nTilesX - 1, x0 + 1), y1 = Math.min(nTilesY - 1, y0 + 1);
+  const fx = Math.min(1, Math.max(0, tx - x0)), fy = Math.min(1, Math.max(0, ty - y0));
+  const o00 = (y0 * nTilesX + x0) * 2, o10 = (y0 * nTilesX + x1) * 2;
+  const o01 = (y1 * nTilesX + x0) * 2, o11 = (y1 * nTilesX + x1) * 2;
+  return [
+    (flow[o00] * (1 - fx) + flow[o10] * fx) * (1 - fy) + (flow[o01] * (1 - fx) + flow[o11] * fx) * fy,
+    (flow[o00 + 1] * (1 - fx) + flow[o10 + 1] * fx) * (1 - fy) + (flow[o01 + 1] * (1 - fx) + flow[o11 + 1] * fx) * fy,
+  ];
+}
+
+/** Chain-prior prediction: neighbor posterior flow + velocity sampled at warped positions. */
+export function chainPriorMean(fNeighbor, velocity, nTilesX, nTilesY, pitch) {
+  const out = Float32Array.from(fNeighbor);
+  if (!velocity) return out;
+  for (let ty = 0; ty < nTilesY; ty++) for (let tx = 0; tx < nTilesX; tx++) {
+    const o = (ty * nTilesX + tx) * 2;
+    const [vx, vy] = sampleFlowGrid(velocity, nTilesX, nTilesY,
+      tx + fNeighbor[o] / pitch, ty + fNeighbor[o + 1] / pitch);
+    out[o] += vx; out[o + 1] += vy;
+  }
+  return out;
+}
+
 /**
  * Probabilistic LK refinement of one frame's tile flow.
  *
@@ -433,6 +460,8 @@ export function probLKRefine(levels, seedFlow, {
   smoothSeed = true,
   onStage = null, // debug: ({kind:'probLKSeed'}|{kind:'probLK',level}, flowCopy)
   debugDataTerm = false, // debug: capture per-tile data-term diagnostic (see PROB_DEBUG_*)
+  priorMeanTiles = null, // chain prior: Float32Array(nTiles*2) prior mean (replaces smoothed seed)
+  priorCovTiles = null, // chain prior: Float32Array(nTiles*3) [cxx,cxy,cyy] prior cov
 } = {}) {
   const nTiles = nTilesX * nTilesY;
   const sig = Math.max(sigma, 1e-6);
@@ -495,6 +524,10 @@ export function probLKRefine(levels, seedFlow, {
   }
 
   if (onStage) onStage({ kind: 'probLKSeed' }, Float32Array.from(priorMean));
+  if (priorMeanTiles) {
+    priorMean = Float32Array.from(priorMeanTiles);
+    if (onStage) onStage({ kind: 'probLKChainPrior' }, Float32Array.from(priorMean));
+  }
 
   // Per-tile edge proximity e in [0,1] (see PROB_LK_EDGE_COV_K):
   // 1 - min same-side weight over the tile's (up to) 4 neighbors.
@@ -648,8 +681,14 @@ export function probLKRefine(levels, seedFlow, {
   let mean = priorMean;
   const cov = new Float32Array(nTiles * 3);
   for (let i = 0; i < nTiles; i++) {
-    const pv = priorVar * covScale(i);
-    cov[i * 3] = pv; cov[i * 3 + 2] = pv;
+    if (priorCovTiles) {
+      cov[i * 3] = priorCovTiles[i * 3] * covScale(i);
+      cov[i * 3 + 1] = priorCovTiles[i * 3 + 1] * covScale(i);
+      cov[i * 3 + 2] = priorCovTiles[i * 3 + 2] * covScale(i);
+    } else {
+      const pv = priorVar * covScale(i);
+      cov[i * 3] = pv; cov[i * 3 + 2] = pv;
+    }
   }
 
   for (let li = 0; li < levels.length; li++) {
@@ -915,7 +954,7 @@ export function probLKRefine(levels, seedFlow, {
   // proximity e (null when unconditioned), posterior cov as before.
   const priorVarTiles = new Float32Array(nTiles);
   for (let i = 0; i < nTiles; i++) {
-    priorVarTiles[i] = (priorVar + processNoise * Math.max(0, levels.length - 1)) * covScale(i);
+    priorVarTiles[i] = ((priorCovTiles ? (priorCovTiles[i*3]+priorCovTiles[i*3+2])/2 : priorVar) + processNoise * Math.max(0, levels.length - 1)) * covScale(i);
   }
   return { flow: mean, cov, conf: seedConf, edgeE: edgeFactor, priorVarTiles, debugData: dbg };
 }

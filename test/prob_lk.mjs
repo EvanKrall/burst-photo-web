@@ -10,7 +10,7 @@ function check(name, cond, detail = '') {
   if (!cond) failures++;
 }
 
-const { probLKRefine, smoothSeedFlow, diffusionInfluence,
+const { probLKRefine, chainPriorMean, smoothSeedFlow, diffusionInfluence,
   PROB_DEBUG_TRAJ, PROB_DEBUG_HALVES, PROB_DEBUG_GAINBIAS } = await import('../src/burst/probLK.js');
 
 // Deterministic RNG.
@@ -518,6 +518,23 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
       st.std < 0.5 && Math.hypot(st.mx, st.my) < 0.5,
       `mean=(${st.mx.toFixed(3)},${st.my.toFixed(3)}) std=${st.std.toFixed(3)}`);
   }
+}
+
+
+// Chain prior: priorMeanTiles/priorCovTiles replace smoothed-seed prior.
+{
+  const levels = makeLevels((x, y) => texture(x, y), (x, y) => texture(x - 3.2, y + 1.7));
+  const tight = new Float32Array(nTilesX * nTilesY * 3);
+  const loose = new Float32Array(nTilesX * nTilesY * 3);
+  for (let i = 0; i < nTilesX * nTilesY; i++) { tight[i*3]=tight[i*3+2]=1e-6; loose[i*3]=loose[i*3+2]=1e4; }
+  const a = probLKRefine(levels, seedAll(0,0), { nTilesX, nTilesY, sigma: 0.01, priorMeanTiles: seedAll(3.2,-1.7), priorCovTiles: tight });
+  const sta = flowStats(a.flow, interior);
+  check('chain prior tight cov: flow held at prior mean', Math.hypot(sta.mx-3.2, sta.my+1.7) < 0.05, `mean=(${sta.mx.toFixed(2)},${sta.my.toFixed(2)})`);
+  const b = probLKRefine(levels, seedAll(0,0), { nTilesX, nTilesY, sigma: 0.01, priorMeanTiles: seedAll(0,0), priorCovTiles: loose });
+  const stb = flowStats(b.flow, interior);
+  check('chain prior loose cov: data wins', Math.hypot(stb.mx-3.2, stb.my+1.7) < 0.2, `mean=(${stb.mx.toFixed(2)},${stb.my.toFixed(2)})`);
+  const pm = chainPriorMean(seedAll(10, 5), seedAll(0.5, -0.25), nTilesX, nTilesY, 16);
+  check('chainPriorMean adds velocity', Math.abs(pm[0]-10.5)<1e-6 && Math.abs(pm[1]-4.75)<1e-6);
 }
 
 console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');

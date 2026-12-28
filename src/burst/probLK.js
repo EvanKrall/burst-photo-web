@@ -419,10 +419,23 @@ export function sampleFlowGrid(flow, nTilesX, nTilesY, tx, ty) {
 export function chainPriorMean(fNeighbor, velocity, nTilesX, nTilesY, pitch) {
   const out = Float32Array.from(fNeighbor);
   if (!velocity) return out;
+  // Velocity is a difference of noisy per-tile posteriors: 3x3-smooth it,
+  // sample unwarped (reference coordinates; warped sampling reads a scene
+  // point ~|f|/pitch tiles away, growing with temporal distance), and
+  // clamp per-tile magnitude so one bad tile cannot extrapolate wildly.
+  const VMAX = 12; // level-0 px per temporal step
   for (let ty = 0; ty < nTilesY; ty++) for (let tx = 0; tx < nTilesX; tx++) {
+    let vx = 0, vy = 0, n = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const xx = tx + dx, yy = ty + dy;
+      if (xx < 0 || xx >= nTilesX || yy < 0 || yy >= nTilesY) continue;
+      const oo = (yy * nTilesX + xx) * 2;
+      vx += velocity[oo]; vy += velocity[oo + 1]; n++;
+    }
+    vx /= n; vy /= n;
+    const m = Math.hypot(vx, vy);
+    if (m > VMAX) { vx *= VMAX / m; vy *= VMAX / m; }
     const o = (ty * nTilesX + tx) * 2;
-    const [vx, vy] = sampleFlowGrid(velocity, nTilesX, nTilesY,
-      tx + fNeighbor[o] / pitch, ty + fNeighbor[o + 1] / pitch);
     out[o] += vx; out[o + 1] += vy;
   }
   return out;
@@ -524,8 +537,31 @@ export function probLKRefine(levels, seedFlow, {
   }
 
   if (onStage) onStage({ kind: 'probLKSeed' }, Float32Array.from(priorMean));
-  if (priorMeanTiles) {
-    priorMean = Float32Array.from(priorMeanTiles);
+  // Chain prior FUSED with smoothed-seed prior (precision-weighted), not
+  // replacing it: seed prior (mean=smoothed seed, cov=priorVar*I) anchors
+  // against chain drift/overconfidence; chain prior (neighbor posterior
+  // prediction, cov=priorCovTiles) disambiguates where it is confident.
+  // Fused cov = (Ys+Yc)^-1, mean = cov*(Ys*seedMean + Yc*chainMean).
+  let fusedCov = null;
+  if (priorMeanTiles && priorCovTiles) {
+    fusedCov = new Float32Array(nTiles * 3);
+    const ys = 1 / Math.max(priorVar, 1e-9);
+    for (let i = 0; i < nTiles; i++) {
+      const o = i * 2, c = i * 3;
+      let cxx = priorCovTiles[c], cxy = priorCovTiles[c + 1], cyy = priorCovTiles[c + 2];
+      const det = cxx * cyy - cxy * cxy;
+      if (!(det > 1e-12)) { cxx = Math.max(cxx, 1e-6); cyy = Math.max(cyy, 1e-6); cxy = 0; }
+      const d2 = cxx * cyy - cxy * cxy;
+      const yc00 = cyy / d2, yc01 = -cxy / d2, yc11 = cxx / d2;
+      const y00 = ys + yc00, y01 = yc01, y11 = ys + yc11;
+      const yd = y00 * y11 - y01 * y01;
+      const f00 = y11 / yd, f01 = -y01 / yd, f11 = y00 / yd;
+      fusedCov[c] = f00; fusedCov[c + 1] = f01; fusedCov[c + 2] = f11;
+      const bx = ys * priorMean[o] + yc00 * priorMeanTiles[o] + yc01 * priorMeanTiles[o + 1];
+      const by = ys * priorMean[o + 1] + yc01 * priorMeanTiles[o] + yc11 * priorMeanTiles[o + 1];
+      priorMean[o] = f00 * bx + f01 * by;
+      priorMean[o + 1] = f01 * bx + f11 * by;
+    }
     if (onStage) onStage({ kind: 'probLKChainPrior' }, Float32Array.from(priorMean));
   }
 
@@ -681,10 +717,10 @@ export function probLKRefine(levels, seedFlow, {
   let mean = priorMean;
   const cov = new Float32Array(nTiles * 3);
   for (let i = 0; i < nTiles; i++) {
-    if (priorCovTiles) {
-      cov[i * 3] = priorCovTiles[i * 3] * covScale(i);
-      cov[i * 3 + 1] = priorCovTiles[i * 3 + 1] * covScale(i);
-      cov[i * 3 + 2] = priorCovTiles[i * 3 + 2] * covScale(i);
+    if (fusedCov) {
+      cov[i * 3] = fusedCov[i * 3] * covScale(i);
+      cov[i * 3 + 1] = fusedCov[i * 3 + 1] * covScale(i);
+      cov[i * 3 + 2] = fusedCov[i * 3 + 2] * covScale(i);
     } else {
       const pv = priorVar * covScale(i);
       cov[i * 3] = pv; cov[i * 3 + 2] = pv;
@@ -954,7 +990,7 @@ export function probLKRefine(levels, seedFlow, {
   // proximity e (null when unconditioned), posterior cov as before.
   const priorVarTiles = new Float32Array(nTiles);
   for (let i = 0; i < nTiles; i++) {
-    priorVarTiles[i] = ((priorCovTiles ? (priorCovTiles[i*3]+priorCovTiles[i*3+2])/2 : priorVar) + processNoise * Math.max(0, levels.length - 1)) * covScale(i);
+    priorVarTiles[i] = ((fusedCov ? (fusedCov[i*3]+fusedCov[i*3+2])/2 : priorVar) + processNoise * Math.max(0, levels.length - 1)) * covScale(i);
   }
   return { flow: mean, cov, conf: seedConf, edgeE: edgeFactor, priorVarTiles, debugData: dbg };
 }

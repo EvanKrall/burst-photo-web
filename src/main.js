@@ -3554,7 +3554,7 @@ actionReprocess.addEventListener('click', () => {
 // (stored in mergeContext) or the bottom-right button never flips from
 // "Download DNG" to "Re-process burst" when the setting changes post-merge.
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity'];
 
 function loadSettings() {
   let saved;
@@ -3898,7 +3898,7 @@ async function ensureProbLKEdgeMap() {
 
 // SR regularization toggles: persist, stale-mark the merge, and refresh the
 // inspector's display alignment / robustness mask live.
-for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias']) {
+for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity']) {
   document.getElementById(id)?.addEventListener('change', () => {
     saveSettings();
     updateActionButton();

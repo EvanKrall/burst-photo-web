@@ -7253,18 +7253,26 @@ export class InspectorUI {
       : kind === 'probInfluence' ? this._probInfluenceData(dbg) : dbg.conf;
     if (!data) return null;
     const rgba = new Uint8ClampedArray(w * h * 4);
+    // Influence display: log relative to max with floor at 1e-4 of max,
+    // transparent below floor (previous absolute log + 0.15 alpha floor
+    // painted a pink baseline over the whole frame).
+    let infMax = 0;
+    if (kind === 'probInfluence') for (let i = 0; i < w * h; i++) if (data[i] > infMax) infMax = data[i];
     for (let i = 0; i < w * h; i++) {
       const o = i * 4;
       let v = kind === 'probUncertainty'
         ? Math.min(1, Math.log1p(data[i]) / Math.log1p(4))
         : kind === 'probInfluence'
-          ? Math.min(1, Math.log10(1 + data[i] * 999) / 3) // log: 0.001..1
+          ? (infMax > 0 && data[i] > infMax * 1e-4
+            ? Math.min(1, (Math.log10(data[i] / infMax) + 4) / 4) : 0)
           : Math.min(1, Math.max(0, data[i]));
       if (kind === 'probUncertainty') { rgba[o] = 255; rgba[o + 1] = Math.round(255 * (1 - v)); }
       else if (kind === 'probConf') { rgba[o + 1] = 255; rgba[o] = Math.round(255 * (1 - v)); }
       else if (kind === 'probInfluence') { rgba[o] = 255; rgba[o + 1] = Math.round(200 * v); rgba[o + 2] = Math.round(255 * (1 - v)); }
       else { rgba[o] = 255; rgba[o + 1] = 255; rgba[o + 2] = 255; }
-      rgba[o + 3] = Math.round((0.15 + 0.85 * v) * 255);
+      rgba[o + 3] = kind === 'probInfluence'
+        ? Math.round(v * 255)
+        : Math.round((0.15 + 0.85 * v) * 255);
     }
     if (kind === 'probInfluence' && this._probHover) {
       const o = (this._probHover.ty * w + this._probHover.tx) * 4;
@@ -7416,10 +7424,24 @@ export class InspectorUI {
     const postVar = dbg.cov ? (dbg.cov[i * 3] + dbg.cov[i * 3 + 2]) / 2 : null;
     const priorPct = postVar != null && dbg.priorVarTiles?.[i] > 0
       ? Math.round(100 * Math.min(1, postVar / dbg.priorVarTiles[i])) : null;
+    let radius90 = null;
+    if (data) {
+      if (this._probInfluenceRadius?.data !== data) {
+        const idx = Array.from(data.keys()).sort((a, b) => data[b] - data[a]);
+        let acc = 0, r = 0;
+        for (const j of idx) {
+          acc += data[j];
+          r = Math.max(r, Math.abs((j % dbg.w) - tx), Math.abs(Math.floor(j / dbg.w) - ty));
+          if (acc >= 0.9) break;
+        }
+        this._probInfluenceRadius = { data, r };
+      }
+      radius90 = this._probInfluenceRadius.r;
+    }
     const lines = [
       `tile ${tx},${ty}  flow ${dbg.flow ? `${dbg.flow[i * 2].toFixed(1)},${dbg.flow[i * 2 + 1].toFixed(1)}` : '?'} px`,
       `uncertainty ${dbg.uncertainty?.[i]?.toFixed(2) ?? '?'}px  conf ${dbg.conf[i].toFixed(2)}  edge e ${dbg.edgeE ? dbg.edgeE[i].toFixed(2) : 'n/a'}`,
-      `seed influence: self ${(100 * self).toFixed(1)}%  top other ${(100 * top).toFixed(1)}% @ ${topIdx % dbg.w},${Math.floor(topIdx / dbg.w)}`,
+      `seed influence: self ${(100 * self).toFixed(1)}%  top other ${(100 * top).toFixed(1)}% @ ${topIdx % dbg.w},${Math.floor(topIdx / dbg.w)}${radius90 != null ? `  90% within ${radius90} tiles` : ''}`,
       priorPct != null ? `prior vs data: ~${priorPct}% prior / ${100 - priorPct}% data` : '',
     ].filter(Boolean);
     ctx.save();

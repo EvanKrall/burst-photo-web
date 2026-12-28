@@ -303,5 +303,34 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
     `self=${row2[7 * w + 10].toFixed(4)}`);
 }
 
+// 7. Edge-gated diffusion must not leak across semantic boundary.
+{
+  const W = 60, H = 40, conf = new Float32Array(W * H).fill(0);
+  const leak = (wgt) => {
+    const hW = new Float32Array((W - 1) * H).fill(1), vW = new Float32Array(W * (H - 1)).fill(1);
+    for (let y = 0; y < H; y++) hW[y * (W - 1) + 29] = wgt;
+    const row = diffusionInfluence(conf, W, H, 28, 20,
+      { iterations: 256, alphaScale: 0.45, edgeWeights: { hW, vW }, edgeStrength: 1 });
+    let cross = 0;
+    for (let y = 0; y < H; y++) for (let x = 30; x < W; x++) cross += row[y * W + x];
+    return cross;
+  };
+  check('edge gate w=0: no cross-boundary influence', leak(0) < 1e-6, `leak=${leak(0).toExponential(2)}`);
+  check('edge gate w=0.2: leak ~0 (was 33% normalized-soft)', leak(0.2) < 0.01, `leak=${leak(0.2).toFixed(4)}`);
+  check('edge gate w=0.5: leak small vs ungated', leak(0.5) < 0.12 && leak(1) > 0.35,
+    `w0.5=${leak(0.5).toFixed(3)} ungated=${leak(1).toFixed(3)}`);
+  // Ungated diffusion bit-identical to strength 0 with weights present.
+  const seed = new Float32Array(W * H * 2);
+  for (let i = 0; i < seed.length; i++) seed[i] = rand() * 10 - 5;
+  const hW = new Float32Array((W - 1) * H).fill(0.3), vW = new Float32Array(W * (H - 1)).fill(0.3);
+  const a = smoothSeedFlow(seed, conf, W, H, 256, 0.45, null, 0);
+  const b = smoothSeedFlow(seed, conf, W, H, 256, 0.45, { hW, vW }, 0);
+  const c = smoothSeedFlow(seed, conf, W, H, 256, 0.45,
+    { hW: new Float32Array((W - 1) * H).fill(1), vW: new Float32Array(W * (H - 1)).fill(1) }, 1);
+  let identical = true;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i] || a[i] !== c[i]) identical = false;
+  check('ungated / strength-0 / all-w=1 diffusion bit-identical', identical);
+}
+
 console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);

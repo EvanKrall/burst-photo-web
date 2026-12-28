@@ -140,6 +140,23 @@ function gradients(img, w, h) {
   return { gx, gy };
 }
 
+
+// Edge conductance from same-side weight w in [0,1]. w^strength is far
+// too soft: over 256 diffusion iterations even c=0.2 leaks ~33% of
+// influence mass across a boundary (ungated 42%), c=0.05 still 16%.
+// Semantic boundaries need c<~0.01 to hold, so map sharply:
+// c = exp(-4*strength * ((1-w)/w)^2) — w=0.9 => 0.95 (open),
+// w=0.8 => 0.78, w=0.5 => 0.018 (leak ~7% vs 42% ungated),
+// w=0.2 => ~0 (closed). w=1 => 1 exactly, so
+// no-edge areas are bit-identical to ungated diffusion.
+function edgeConductance(w, strength) {
+  const ww = Math.min(1, Math.max(0, w));
+  if (ww >= 1) return 1;
+  if (ww <= 0) return 0;
+  const r = (1 - ww) / ww;
+  return Math.exp(-4 * strength * r * r);
+}
+
 /**
  * Confidence-weighted diffusion of a seed flow field: tiles with low
  * confidence blend toward their neighbors; confident tiles anchor.
@@ -147,7 +164,7 @@ function gradients(img, w, h) {
  */
 export function smoothSeedFlow(flow, conf, nTilesX, nTilesY, iterations = PROB_LK_SEED_ITERS, alphaScale = PROB_LK_SEED_ALPHA, edgeWeights = null, edgeStrength = 0) {
   const gated = edgeWeights && edgeStrength > 0;
-  const cond = (w) => Math.pow(Math.min(1, Math.max(0, w)), edgeStrength);
+  const cond = (w) => edgeConductance(w, edgeStrength);
   // Dilated same-side weights (conservative-boundary widening, above):
   // h pair (tx,ty) also sees h pairs at ty-1/ty+1; v pair sees tx-1/tx+1.
   const hCond = (tx, ty) => {
@@ -170,19 +187,26 @@ export function smoothSeedFlow(flow, conf, nTilesX, nTilesY, iterations = PROB_L
         const i = ty * nTilesX + tx, o = i * 2;
         const alpha = alphaScale * (1 - conf[i]);
         if (alpha <= 0) { next[o] = cur[o]; next[o + 1] = cur[o + 1]; continue; }
-        let sx = 0, sy = 0, n = 0;
+        let sx = 0, sy = 0, n = 0, m = 0;
         // Neighbor weights: 1 ungated (arithmetic identical to the
         // original diffusion); w^strength when edge-gated. hW index
         // [ty*(nTilesX-1)+tx] joins (tx,ty)-(tx+1,ty); vW [ty*nTilesX+tx]
         // joins (tx,ty)-(tx,ty+1).
-        const add = (oo, c) => { sx += c * cur[oo]; sy += c * cur[oo + 1]; n += c; };
+        const add = (oo, c) => { sx += c * cur[oo]; sy += c * cur[oo + 1]; n += c; m++; };
         if (tx > 0) add(o - 2, gated ? hCond(tx - 1, ty) : 1);
         if (tx < nTilesX - 1) add(o + 2, gated ? hCond(tx, ty) : 1);
         if (ty > 0) add(o - nTilesX * 2, gated ? vCond(tx, ty - 1) : 1);
         if (ty < nTilesY - 1) add(o + nTilesX * 2, gated ? vCond(tx, ty) : 1);
         if (n <= 0) { next[o] = cur[o]; next[o + 1] = cur[o + 1]; continue; }
-        next[o] = cur[o] + alpha * (sx / n - cur[o]);
-        next[o + 1] = cur[o + 1] + alpha * (sy / n - cur[o + 1]);
+        // ABSOLUTE conductance: divide by neighbor COUNT m, not by
+        // conductance sum n. Normalizing by n only redistributed
+        // diffusion among neighbors (total rate unchanged, leak through
+        // any w>0 over 256 iters); dividing by m makes effective alpha
+        // alpha*mean(c), self-weight absorbs the remainder, and crossing
+        // a gated pair is genuinely slow. Ungated (all c=1, n=m) this is
+        // bit-identical to the original normalized mean.
+        next[o] = cur[o] + alpha * (sx / m - (n / m) * cur[o]);
+        next[o + 1] = cur[o + 1] + alpha * (sy / m - (n / m) * cur[o + 1]);
       }
     }
     [cur, next] = [next, cur];
@@ -196,7 +220,8 @@ export function smoothSeedFlow(flow, conf, nTilesX, nTilesY, iterations = PROB_L
  * by adjoint (transpose) diffusion of a delta at tile i — the operator
  * is not symmetric (per-tile alpha, conductance-normalized neighbor
  * mean), so transpose coefficients are derived, not assumed:
- *   next_i = (1-a_i) cur_i + a_i * sum_j c_ij cur_j / n_i
+ *   next_i = (1-a_i*n_i/m_i) cur_i + a_i * sum_j c_ij cur_j / m_i
+ *   (m_i = neighbor count, n_i = conductance sum; absolute conductance)
  *   (A^T y)_j = sum_i y_i * coeff_ij
  * Entries are >= 0 and rows sum to 1 (convex combination) when every
  * tile diffuses; confident tiles (a_i=0) are identity rows.
@@ -207,7 +232,7 @@ export function diffusionInfluence(conf, nTilesX, nTilesY, tx, ty, {
   edgeWeights = null, edgeStrength = 0,
 } = {}) {
   const gated = edgeWeights && edgeStrength > 0;
-  const cond = (w) => Math.pow(Math.min(1, Math.max(0, w)), edgeStrength);
+  const cond = (w) => edgeConductance(w, edgeStrength);
   const hC = new Float32Array(Math.max(0, (nTilesX - 1) * nTilesY)).fill(1);
   const vC = new Float32Array(Math.max(0, nTilesX * (nTilesY - 1))).fill(1);
   if (gated) {
@@ -224,19 +249,21 @@ export function diffusionInfluence(conf, nTilesX, nTilesY, tx, ty, {
       vC[y * nTilesX + x] = cond(w);
     }
   }
-  // Per-tile alpha and conductance sum n_i (0 => identity row).
+  // Per-tile alpha, conductance sum n_i, neighbor count m_i.
   const alpha = new Float32Array(nTilesX * nTilesY);
   const invN = new Float32Array(nTilesX * nTilesY);
+  const selfK = new Float32Array(nTilesX * nTilesY);
   for (let y = 0; y < nTilesY; y++) for (let x = 0; x < nTilesX; x++) {
     const i = y * nTilesX + x;
-    let n = 0;
-    if (x > 0) n += hC[y * (nTilesX - 1) + x - 1];
-    if (x < nTilesX - 1) n += hC[y * (nTilesX - 1) + x];
-    if (y > 0) n += vC[(y - 1) * nTilesX + x];
-    if (y < nTilesY - 1) n += vC[y * nTilesX + x];
+    let n = 0, m = 0;
+    if (x > 0) { n += hC[y * (nTilesX - 1) + x - 1]; m++; }
+    if (x < nTilesX - 1) { n += hC[y * (nTilesX - 1) + x]; m++; }
+    if (y > 0) { n += vC[(y - 1) * nTilesX + x]; m++; }
+    if (y < nTilesY - 1) { n += vC[y * nTilesX + x]; m++; }
     alpha[i] = alphaScale * (1 - conf[i]);
-    invN[i] = n > 0 ? 1 / n : 0;
-    if (!invN[i]) alpha[i] = 0;
+    invN[i] = m > 0 ? 1 / m : 0;
+    if (!n) alpha[i] = 0;
+    selfK[i] = 1 - alpha[i] * n * invN[i];
   }
   let cur = new Float32Array(nTilesX * nTilesY);
   let next = new Float32Array(nTilesX * nTilesY);
@@ -247,7 +274,7 @@ export function diffusionInfluence(conf, nTilesX, nTilesY, tx, ty, {
       const i = y * nTilesX + x, yi = cur[i];
       if (!yi) continue;
       const a = alpha[i];
-      next[i] += yi * (1 - a);
+      next[i] += yi * selfK[i];
       if (!a) continue;
       const k = yi * a * invN[i];
       if (x > 0) next[i - 1] += k * hC[y * (nTilesX - 1) + x - 1];

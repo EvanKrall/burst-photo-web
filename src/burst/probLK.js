@@ -217,9 +217,15 @@ export function probLKRefine(levels, seedFlow, {
     }
     const prior = Float32Array.from(mean);
     const priorCov = Float32Array.from(cov);
-    const pitch = lv.tile / 2;
-    const stride = Math.max(1, Math.round(lv.tile / windowSamples));
     const s = lv.scale;
+    // Window geometry must scale with the level, NOT use lv.tile:
+    // tileSizeArray floors at 8, so at coarse levels lv.tile/2 is larger
+    // than the true tile pitch in level px and window origins run off
+    // the plane (clamping superimposes the field onto itself in the
+    // upper-left quadrant(s)). True pitch = finest pitch * scale.
+    const winTile = finest.tile * s;
+    const pitch = winTile / 2;
+    const stride = Math.max(1, Math.round(winTile / windowSamples));
 
     for (let iter = 0; iter < iterations; iter++) {
       for (let ty = 0; ty < nTilesY; ty++) {
@@ -239,8 +245,8 @@ export function probLKRefine(levels, seedFlow, {
           // with H = sum grad grad^T s^2. Keep that convention.
           let axx = 0, axy = 0, ayy = 0, bx = 0, by = 0, noiseInfo = 0;
           const x0 = tx * pitch, y0 = ty * pitch;
-          for (let y = y0; y < y0 + lv.tile; y += stride) {
-            for (let x = x0; x < x0 + lv.tile; x += stride) {
+          for (let y = y0; y < y0 + winTile; y += stride) {
+            for (let x = x0; x < x0 + winTile; x += stride) {
               const xi = Math.min(lv.w - 1, Math.max(0, Math.round(x)));
               const yi = Math.min(lv.h - 1, Math.max(0, Math.round(y)));
               const idx = yi * lv.w + xi;

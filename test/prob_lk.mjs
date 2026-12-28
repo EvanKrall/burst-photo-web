@@ -147,5 +147,37 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
     `mean=(${st.mx.toFixed(2)},${st.my.toFixed(2)}) std=${st.std.toFixed(2)}`);
 }
 
+// 5. Small tile (16) regression: tileSizeArray floors at 8, so coarse
+// levels have tile=8 while scale keeps halving. Window origins must
+// scale with level, else coarse updates map onto wrong tiles
+// (field superimposed on itself in upper-left quadrants). Spatially
+// varying true shift catches mis-mapping that uniform shift cannot.
+{
+  const T2 = 16, nTx2 = W / (T2 / 2) - 1, nTy2 = H / (T2 / 2) - 1;
+  const shiftAt = (x, y) => [2 + 3 * x / W, -1 + 2 * y / H];
+  const levels = [];
+  for (const scale of [0.125, 0.25, 0.5, 1]) {
+    const w = Math.round(W * scale), h = Math.round(H * scale);
+    const ref = new Float32Array(w * h), comp = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const X = x / scale, Y = y / scale, [dx, dy] = shiftAt(X, Y);
+      ref[y * w + x] = texture(X, Y);
+      comp[y * w + x] = texture(X - dx, Y - dy);
+    }
+    levels.push({ ref, comp, w, h, scale, tile: Math.max(8, T2 * scale) });
+  }
+  const seed = new Float32Array(nTx2 * nTy2 * 2);
+  for (let i = 0; i < nTx2 * nTy2; i++) { seed[i * 2] = 3.5; seed[i * 2 + 1] = 0; }
+  const { flow } = probLKRefine(levels, seed, { nTilesX: nTx2, nTilesY: nTy2, sigma: 0.01 });
+  let err = 0, n = 0;
+  for (let ty = 2; ty < nTy2 - 2; ty++) for (let tx = 2; tx < nTx2 - 2; tx++) {
+    const cx = (tx + 1) * (T2 / 2), cy = (ty + 1) * (T2 / 2);
+    const [dx, dy] = shiftAt(cx, cy), o = (ty * nTx2 + tx) * 2;
+    err += Math.hypot(flow[o] - dx, flow[o + 1] - dy); n++;
+  }
+  check('small-tile floored levels: spatially varying shift recovered',
+    err / n < 0.5, `meanErr=${(err / n).toFixed(3)}px`);
+}
+
 console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);

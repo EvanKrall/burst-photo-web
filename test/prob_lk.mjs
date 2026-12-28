@@ -208,5 +208,52 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
     stNo.std > stBase.std * 3, `smoothed std=${stBase.std.toFixed(2)} unsmoothed std=${stNo.std.toFixed(2)}`);
 }
 
+// 7. SlimSAM edge-conditioned prior: bg texture stationary, fg
+// half-plane (y>100) moving up 6px, pyramid-like seed (bg rows 0,
+// fg rows -6). The tile row just above the boundary (ty=5, window
+// 80-112) is pulled toward fg motion by diffusion across the edge +
+// edge-gradient data; with same-side weights vW=0 across the boundary
+// it must stay closer to bg motion. Strength 0 = bit-identical to
+// no edge weights.
+{
+  const mk = (scale) => {
+    const w = Math.round(W * scale), h = Math.round(H * scale);
+    const ref = new Float32Array(w * h), comp = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const X = x / scale, Y = y / scale;
+      ref[y * w + x] = texture(X, Y) + (Y > 100 ? 0.35 : 0);
+      comp[y * w + x] = texture(X, Y > 94 ? Y + 6 : Y) + (Y > 94 ? 0.35 : 0);
+    }
+    return { ref, comp, w, h, scale, tile: Math.max(8, TILE * scale) };
+  };
+  const levels = [mk(0.25), mk(0.5), mk(1)];
+  const seed = new Float32Array(nTilesX * nTilesY * 2);
+  for (let ty = 0; ty < nTilesY; ty++) for (let tx = 0; tx < nTilesX; tx++) {
+    seed[(ty * nTilesX + tx) * 2 + 1] = ty >= 6 ? -6 : 0;
+  }
+  const hW = new Float32Array((nTilesX - 1) * nTilesY).fill(1);
+  const vW = new Float32Array(nTilesX * (nTilesY - 1)).fill(1);
+  for (let tx = 0; tx < nTilesX; tx++) vW[5 * nTilesX + tx] = 0;
+  const rowFy = (flow, ty) => {
+    const v = [];
+    for (let tx = 3; tx < nTilesX - 3; tx++) v.push(flow[(ty * nTilesX + tx) * 2 + 1]);
+    v.sort((a, b) => a - b);
+    return v[v.length >> 1];
+  };
+  const plain = probLKRefine(levels, seed, { nTilesX, nTilesY, sigma: 0.01 }).flow;
+  const edge = probLKRefine(levels, seed, { nTilesX, nTilesY, sigma: 0.01,
+    edgeWeights: { hW, vW }, edgeStrength: 1 }).flow;
+  const off = probLKRefine(levels, seed, { nTilesX, nTilesY, sigma: 0.01,
+    edgeWeights: { hW, vW }, edgeStrength: 0 }).flow;
+  let identical = plain.length === off.length;
+  for (let i = 0; i < plain.length; i++) if (plain[i] !== off[i]) identical = false;
+  check('edge strength 0 = plain probLK (bit-identical)', identical);
+  check('edge-conditioned prior: boundary bg tile stays near bg motion',
+    Math.abs(rowFy(edge, 5)) < Math.abs(rowFy(plain, 5)) - 0.5,
+    `ty5 fy plain=${rowFy(plain, 5).toFixed(2)} edge=${rowFy(edge, 5).toFixed(2)} (truth 0)`);
+  check('edge-conditioned prior: fg interior still recovers fg motion',
+    Math.abs(rowFy(edge, 7) + 6) < 0.5, `ty7 fy=${rowFy(edge, 7).toFixed(2)} (truth -6)`);
+}
+
 console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);

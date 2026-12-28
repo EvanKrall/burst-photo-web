@@ -86,6 +86,32 @@ export const PROB_LK_SEED_ITERS = 256;
 // Per-iteration IEKF step clamp at the finest level, level-0 px
 // (scaled by 1/scale at coarser levels, floored scale 0.125).
 export const PROB_LK_CLAMP_PX = 4;
+// SlimSAM edge-map conditioning of the prior (edgeStrength slider,
+// default 1; 0 = exactly the unconditioned prior, bit-identical).
+// Same-side weights w in [0,1] between adjacent tiles come from
+// tileEdgeWeights (segment_prior.js): w=1 no edge between tile centers,
+// w=0 a certain semantic boundary. Two mechanisms, both scaled by
+// edgeStrength s:
+//  * Seed diffusion conductance across a tile pair is w^s, so the
+//    prior MEAN is smoothed within a segment, not across its boundary
+//    (a background tile above a subject no longer inherits subject
+//    motion through diffusion).
+//  * Prior/process covariance inflation near edges: with
+//    e = 1 - min(adjacent w) (0 interior, 1 on a certain boundary),
+//    priorVar and per-transition processNoise are multiplied by
+//    (1 + s * PROB_LK_EDGE_COV_K * e), so boundary tiles — whose seed
+//    window straddles two motions and whose smoothed prior mean is
+//    least trustworthy — may be pulled further by their own data.
+//  * Conservative-boundary dilation (~1 tile, fixed): SlimSAM
+//    boundaries land slightly INSIDE the true outline (feathers), so
+//    both mechanisms widen by one tile — diffusion conductance for a
+//    pair is the min same-side weight over the parallel pairs in the
+//    adjacent rows/columns, and e is max-filtered over the 3x3 tile
+//    neighborhood. Conditioning thus covers the tile row just
+//    OUTSIDE the outline (where the stretch artifact lives), not only
+//    tiles inside the conservative boundary.
+export const PROB_LK_EDGE_STRENGTH = 1;
+export const PROB_LK_EDGE_COV_K = 4;
 
 function sampleBilinear(img, w, h, x, y) {
   const x0 = Math.min(w - 1, Math.max(0, Math.floor(x)));
@@ -119,7 +145,23 @@ function gradients(img, w, h) {
  * confidence blend toward their neighbors; confident tiles anchor.
  * `flow` Float32Array(nTiles*2) mutated copy returned; `conf` in [0,1].
  */
-export function smoothSeedFlow(flow, conf, nTilesX, nTilesY, iterations = PROB_LK_SEED_ITERS, alphaScale = PROB_LK_SEED_ALPHA) {
+export function smoothSeedFlow(flow, conf, nTilesX, nTilesY, iterations = PROB_LK_SEED_ITERS, alphaScale = PROB_LK_SEED_ALPHA, edgeWeights = null, edgeStrength = 0) {
+  const gated = edgeWeights && edgeStrength > 0;
+  const cond = (w) => Math.pow(Math.min(1, Math.max(0, w)), edgeStrength);
+  // Dilated same-side weights (conservative-boundary widening, above):
+  // h pair (tx,ty) also sees h pairs at ty-1/ty+1; v pair sees tx-1/tx+1.
+  const hCond = (tx, ty) => {
+    let w = edgeWeights.hW[ty * (nTilesX - 1) + tx];
+    if (ty > 0) w = Math.min(w, edgeWeights.hW[(ty - 1) * (nTilesX - 1) + tx]);
+    if (ty < nTilesY - 1) w = Math.min(w, edgeWeights.hW[(ty + 1) * (nTilesX - 1) + tx]);
+    return cond(w);
+  };
+  const vCond = (tx, ty) => {
+    let w = edgeWeights.vW[ty * nTilesX + tx];
+    if (tx > 0) w = Math.min(w, edgeWeights.vW[ty * nTilesX + tx - 1]);
+    if (tx < nTilesX - 1) w = Math.min(w, edgeWeights.vW[ty * nTilesX + tx + 1]);
+    return cond(w);
+  };
   let cur = Float32Array.from(flow);
   let next = new Float32Array(cur.length);
   for (let it = 0; it < iterations; it++) {
@@ -129,10 +171,16 @@ export function smoothSeedFlow(flow, conf, nTilesX, nTilesY, iterations = PROB_L
         const alpha = alphaScale * (1 - conf[i]);
         if (alpha <= 0) { next[o] = cur[o]; next[o + 1] = cur[o + 1]; continue; }
         let sx = 0, sy = 0, n = 0;
-        if (tx > 0) { sx += cur[o - 2]; sy += cur[o - 1]; n++; }
-        if (tx < nTilesX - 1) { sx += cur[o + 2]; sy += cur[o + 3]; n++; }
-        if (ty > 0) { sx += cur[o - nTilesX * 2]; sy += cur[o - nTilesX * 2 + 1]; n++; }
-        if (ty < nTilesY - 1) { sx += cur[o + nTilesX * 2]; sy += cur[o + nTilesX * 2 + 1]; n++; }
+        // Neighbor weights: 1 ungated (arithmetic identical to the
+        // original diffusion); w^strength when edge-gated. hW index
+        // [ty*(nTilesX-1)+tx] joins (tx,ty)-(tx+1,ty); vW [ty*nTilesX+tx]
+        // joins (tx,ty)-(tx,ty+1).
+        const add = (oo, c) => { sx += c * cur[oo]; sy += c * cur[oo + 1]; n += c; };
+        if (tx > 0) add(o - 2, gated ? hCond(tx - 1, ty) : 1);
+        if (tx < nTilesX - 1) add(o + 2, gated ? hCond(tx, ty) : 1);
+        if (ty > 0) add(o - nTilesX * 2, gated ? vCond(tx, ty - 1) : 1);
+        if (ty < nTilesY - 1) add(o + nTilesX * 2, gated ? vCond(tx, ty) : 1);
+        if (n <= 0) { next[o] = cur[o]; next[o + 1] = cur[o + 1]; continue; }
         next[o] = cur[o] + alpha * (sx / n - cur[o]);
         next[o + 1] = cur[o + 1] + alpha * (sy / n - cur[o + 1]);
       }
@@ -168,6 +216,8 @@ export function probLKRefine(levels, seedFlow, {
   seedAlpha = PROB_LK_SEED_ALPHA,
   seedIterations = PROB_LK_SEED_ITERS,
   clampPx = PROB_LK_CLAMP_PX,
+  edgeWeights = null,
+  edgeStrength = PROB_LK_EDGE_STRENGTH,
   smoothSeed = true,
 } = {}) {
   const nTiles = nTilesX * nTilesY;
@@ -206,13 +256,49 @@ export function probLKRefine(levels, seedFlow, {
         conf[ty * nTilesX + tx] = meanTrace / (meanTrace + confTrace0);
       }
     }
-    priorMean = smoothSeedFlow(priorMean, conf, nTilesX, nTilesY, seedIterations, seedAlpha);
+    priorMean = smoothSeedFlow(priorMean, conf, nTilesX, nTilesY, seedIterations, seedAlpha, edgeWeights, edgeStrength);
   }
+
+  // Per-tile edge proximity e in [0,1] (see PROB_LK_EDGE_COV_K):
+  // 1 - min same-side weight over the tile's (up to) 4 neighbors.
+  // Null when unconditioned, so strength 0 / no edge map is untouched.
+  let edgeFactor = null;
+  if (edgeWeights && edgeStrength > 0) {
+    edgeFactor = new Float32Array(nTiles);
+    for (let ty = 0; ty < nTilesY; ty++) {
+      for (let tx = 0; tx < nTilesX; tx++) {
+        let minW = 1;
+        if (tx > 0) minW = Math.min(minW, edgeWeights.hW[ty * (nTilesX - 1) + tx - 1]);
+        if (tx < nTilesX - 1) minW = Math.min(minW, edgeWeights.hW[ty * (nTilesX - 1) + tx]);
+        if (ty > 0) minW = Math.min(minW, edgeWeights.vW[(ty - 1) * nTilesX + tx]);
+        if (ty < nTilesY - 1) minW = Math.min(minW, edgeWeights.vW[ty * nTilesX + tx]);
+        edgeFactor[ty * nTilesX + tx] = 1 - Math.min(1, Math.max(0, minW));
+      }
+    }
+    // Dilate ~1 tile (conservative SlimSAM boundary, see header).
+    const raw = Float32Array.from(edgeFactor);
+    for (let ty = 0; ty < nTilesY; ty++) {
+      for (let tx = 0; tx < nTilesX; tx++) {
+        let m = 0;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const xx = tx + dx, yy = ty + dy;
+          if (xx >= 0 && xx < nTilesX && yy >= 0 && yy < nTilesY) {
+            m = Math.max(m, raw[yy * nTilesX + xx]);
+          }
+        }
+        edgeFactor[ty * nTilesX + tx] = m;
+      }
+    }
+  }
+  const covScale = (i) => edgeFactor ? 1 + edgeStrength * PROB_LK_EDGE_COV_K * edgeFactor[i] : 1;
 
   // State: mean + covariance per tile. Prior at coarsest level.
   let mean = priorMean;
   const cov = new Float32Array(nTiles * 3);
-  for (let i = 0; i < nTiles; i++) { cov[i * 3] = priorVar; cov[i * 3 + 2] = priorVar; }
+  for (let i = 0; i < nTiles; i++) {
+    const pv = priorVar * covScale(i);
+    cov[i * 3] = pv; cov[i * 3 + 2] = pv;
+  }
 
   for (let li = 0; li < levels.length; li++) {
     const lv = levels[li];
@@ -221,8 +307,9 @@ export function probLKRefine(levels, seedFlow, {
       // Transition: prior mean = coarser posterior; covariance inflated
       // by process noise omega*I (paper eq. 54, in level-0 units).
       for (let i = 0; i < nTiles; i++) {
-        cov[i * 3] += processNoise;
-        cov[i * 3 + 2] += processNoise;
+        const pn = processNoise * covScale(i);
+        cov[i * 3] += pn;
+        cov[i * 3 + 2] += pn;
       }
     }
     const prior = Float32Array.from(mean);

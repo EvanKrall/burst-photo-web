@@ -481,6 +481,14 @@ export async function performInspection(gpu, frames, options, onProgress) {
   } catch { edgePriorMap = null; }
   const edgePriorStrength = options.edgePrior?.strength ?? options.edgePriorStrength ?? 3;
   session.edgeMap = edgePriorMap;
+  // probLK prior conditioning map (SlimSAM, reference frame): resolved
+  // separately so it does NOT turn the session seed search into the
+  // edge-prior search; only the probLK display refinement consumes it.
+  try {
+    session.probLKEdgeMap = options.probLKEdgeMapProvider
+      ? await options.probLKEdgeMapProvider(refIdx)
+      : (options.probLKEdgeMap ?? null);
+  } catch { session.probLKEdgeMap = null; }
   session.edgePriorStrength = edgePriorStrength;
   const edgePrior = edgePriorMap ? {
     edgeMap: edgePriorMap, strength: edgePriorStrength,
@@ -663,6 +671,9 @@ export class InspectionSession {
     this.subjectMask = null;      // SlimSAM subject mask {mask|data, width, height, bbox} in reference-frame
                                   // fractions (set by main.js after the auto segmentation, or by the
                                   // inspector's click-to-segment UI); null when unavailable
+    this.probLKEdgeMap = null;    // SlimSAM edge map for probLK prior conditioning (reference frame);
+                                  // separate from edgeMap so aligner-switch re-inspection logic
+                                  // (which keys off edgeMap) is unaffected
     this.edgeMap = null;          // dense semantic/depth edge map of the reference frame ({edge,width,height,...})
                                   // when the inspection aligned with the edge prior; refineSegmented's
                                   // pairwise term consumes it (tileEdgeWeights)
@@ -2032,6 +2043,7 @@ export class InspectionSession {
       const grids = await computeRoundedRefinedGrids(this.gpu, orderedFrames, {
         align, tileSize: this.tileInfo.tileSize,
         searchDistance: this.searchDistance, prealigned: orderedPre, floatGrids: true, onProgress, ...(this.srOptions ?? {}),
+        edgeMap: this.probLKEdgeMap ?? this.edgeMap ?? null,
         captureStages: true, // Alignment stage slider: refinement-chain stages ride along in the cache entry
       });
       orderedIdx.forEach((idx, k) => {

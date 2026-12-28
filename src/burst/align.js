@@ -9,7 +9,7 @@ import { packUniforms } from '../gpu.js';
 import { Plane, groups, prepareFrame, avgPool, blurPlane } from './planes.js';
 import { fitAffine, noiseSigma } from '../lkr_host.js';
 import { alignmentGridGeometry, deriveAlignmentSetup, affineSeedLevel, srGuideBlock, frameCfa, black3 } from './setup.js';
-import { tileEdgeWeights, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
+import { tileEdgeWeights, tileCenterFractions, gridGeomFrom, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
 import { probLKRefine, PROB_LK_MAX_LEVEL } from './probLK.js';
 import { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE, solveLinear } from './globalAffine.js';
 
@@ -755,7 +755,7 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false, probLKOptions = null }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false, probLKOptions = null, edgeMap = null }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
@@ -832,6 +832,15 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   // IEKF core (probLK.js) refines each frame coarse -> fine. Sigma is the
   // residual std in normalized units (huber = 4*sigma by construction).
   let probRefLevels = null;
+  // SlimSAM edge-map conditioning of the probLK prior (see probLK.js):
+  // same-side tile-pair weights from the reference edge map, computed
+  // once per grid geometry. No map / strength 0 => plain probLK.
+  let probEdgeWeights = null;
+  if (align === 'pyramid+probLK' && edgeMap && (probLKOptions?.edgeStrength ?? 1) > 0) {
+    const geom = gridGeomFrom({ gridW: nTilesX, gridH: nTilesY, tileSize: tileSizeArray[0], downscale: downscale0, frameW: W, frameH: H, padX, padY });
+    const { fx, fy } = tileCenterFractions(geom);
+    probEdgeWeights = tileEdgeWeights(edgeMap, nTilesX, nTilesY, fx, fy);
+  }
   if (align === 'pyramid+probLK') {
     const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
     const norm = Math.max(1, white - meanBlack(frames[0]));
@@ -929,7 +938,9 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
           seedAlpha: probLKOptions.seedAlpha,
           seedIterations: probLKOptions.seedIterations,
           clampPx: probLKOptions.clampPx,
+          edgeStrength: probLKOptions.edgeStrength ?? 1,
         } : {}),
+        edgeWeights: probEdgeWeights,
       });
       if (captureStages) {
         refineStages = [{ kind: 'probLK', level: 0, w: nTilesX, h: nTilesY, texels: Float32Array.from(flow) }];

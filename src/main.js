@@ -3349,7 +3349,7 @@ function mergedSettingsMismatch() {
     // Absent ctx value = merge recorded before the sliders existed, which
     // ran with the defaults — compare against the default object.
     if (ctx.plan?.align === 'pyramid+probLK') {
-      const dflt = { priorVar: 4, processNoise: 0.25, confTrace0: 1e-4, sigmaScale: 1, seedAlpha: 0.45, seedIterations: 256, residualK: 3, maxLevel: 3, iterations: 2, windowSamples: 16, clampPx: 4, edgeStrength: 0, gainBias: 0 };
+      const dflt = { priorVar: 4, processNoise: 0.25, confTrace0: 1e-4, sigmaScale: 1, seedAlpha: 0.45, seedIterations: 256, residualK: 3, maxLevel: 3, iterations: 2, windowSamples: 16, clampPx: 4, edgeStrength: 0, gainBias: 0, chainQ: 0, chainVelocity: true };
       if (JSON.stringify(ctx.probLKOptions ?? dflt) !== JSON.stringify(cur.probLKOptions)) return true;
     }
   }

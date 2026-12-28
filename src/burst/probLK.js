@@ -416,14 +416,14 @@ export function sampleFlowGrid(flow, nTilesX, nTilesY, tx, ty) {
 }
 
 /** Chain-prior prediction: neighbor posterior flow + velocity sampled at warped positions. */
-export function chainPriorMean(fNeighbor, velocity, nTilesX, nTilesY, pitch) {
+export function chainPriorMean(fNeighbor, velocity, nTilesX, nTilesY, pitch, vmax = 12) {
   const out = Float32Array.from(fNeighbor);
   if (!velocity) return out;
   // Velocity is a difference of noisy per-tile posteriors: 3x3-smooth it,
   // sample unwarped (reference coordinates; warped sampling reads a scene
   // point ~|f|/pitch tiles away, growing with temporal distance), and
   // clamp per-tile magnitude so one bad tile cannot extrapolate wildly.
-  const VMAX = 12; // level-0 px per temporal step
+  const VMAX = vmax; // level-0 px for this hop (caller scales by gap)
   for (let ty = 0; ty < nTilesY; ty++) for (let tx = 0; tx < nTilesX; tx++) {
     let vx = 0, vy = 0, n = 0;
     for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
@@ -559,8 +559,15 @@ export function probLKRefine(levels, seedFlow, {
       fusedCov[c] = f00; fusedCov[c + 1] = f01; fusedCov[c + 2] = f11;
       const bx = ys * priorMean[o] + yc00 * priorMeanTiles[o] + yc01 * priorMeanTiles[o + 1];
       const by = ys * priorMean[o + 1] + yc01 * priorMeanTiles[o] + yc11 * priorMeanTiles[o + 1];
-      priorMean[o] = f00 * bx + f01 * by;
-      priorMean[o + 1] = f01 * bx + f11 * by;
+      let mx = f00 * bx + f01 * by;
+      let my = f01 * bx + f11 * by;
+      // Clamp fused deviation from seed: chain extrapolation error beyond
+      // coarse-level LK capture range locks in wrong; seed is the anchor.
+      const dx = mx - priorMean[o], dy = my - priorMean[o + 1];
+      const dm = Math.hypot(dx, dy), DMAX = 10;
+      if (dm > DMAX) { mx = priorMean[o] + dx * DMAX / dm; my = priorMean[o + 1] + dy * DMAX / dm; }
+      priorMean[o] = mx;
+      priorMean[o + 1] = my;
     }
     if (onStage) onStage({ kind: 'probLKChainPrior' }, Float32Array.from(priorMean));
   }

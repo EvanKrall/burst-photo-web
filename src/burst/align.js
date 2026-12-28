@@ -875,6 +875,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   if (chainQ > 0) frameOrder.sort((a, b) =>
     Math.abs(tIdx[a] - tIdx[0]) - Math.abs(tIdx[b] - tIdx[0]));
   const chainState = new Map();
+  if (chainQ > 0) console.log(`probLK chain prior active: Q=${chainQ} velocity=${chainVelocity}`);
   if (chainQ > 0) chainState.set(tIdx[0], {
     flow: new Float32Array(nTilesX * nTilesY * 2),
     cov: new Float32Array(nTilesX * nTilesY * 3), velocity: null });
@@ -959,7 +960,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
           const pitch = tileSizeArray[0] / 2;
           const vel = chainVelocity && nb.velocity
             ? Float32Array.from(nb.velocity, (v) => v * gap * dir) : null;
-          const priorMeanTiles = chainPriorMean(nb.flow, vel, nTilesX, nTilesY, pitch);
+          const priorMeanTiles = chainPriorMean(nb.flow, vel, nTilesX, nTilesY, pitch, 12 * gap);
           const priorCovTiles = new Float32Array(nTilesX * nTilesY * 3);
           for (let i = 0; i < nTilesX * nTilesY; i++) {
             priorCovTiles[i * 3] = nb.cov[i * 3] + chainQ * gap;

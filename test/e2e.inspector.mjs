@@ -3396,6 +3396,131 @@ try {
   check('view overlay none: overlay canvas cleared and strength slider hidden',
     noneOverlayA === 0 && strengthHiddenNone === true,
     `centerA=${noneOverlayA} strengthHidden=${strengthHiddenNone}`);
+  // Warped-tab cursor line + Original-tab wireframe overlay. The synthetic
+  // burst's uniform shifts medoid-subtract to ~zero residual, so patch the
+  // display texels with a known gradient field (restored below) to make the
+  // line/grid displacement unambiguous on any selected frame.
+  await page.evaluate(() => {
+    const insp = window.__inspector, sess = insp.session;
+    window.__wfSaved = {
+      idx: insp.state.selectedIdx, roi: insp.state.roi,
+      subjectSource: insp.state.subjectSource, mask: sess.subjectMask,
+      ver: insp._subjectVersion,
+    };
+    const idx = sess.frame(insp.state.selectedIdx)?.isRef
+      ? sess.comparisonFrames()[0].idx : insp.state.selectedIdx;
+    insp.state.selectedIdx = idx;
+    const ti = sess.tileInfo;
+    const synth = new Float32Array(ti.w * ti.h * 2);
+    for (let ty = 0; ty < ti.h; ty++) for (let tx = 0; tx < ti.w; tx++) {
+      const o = (ty * ti.w + tx) * 2;
+      synth[o] = (tx - 2) * 3; synth[o + 1] = (ty - 2) * -2;
+    }
+    insp._warpCursorTexels = () => synth;
+    const orig = sess.displayFloatTexelsCached.bind(sess);
+    sess.displayFloatTexelsCached = (i) => (i === idx ? synth : orig(i));
+  });
+  const orangeCount = () => page.evaluate(() => {
+    const ov = window.__inspector.el.overlay;
+    const d = ov.getContext('2d').getImageData(0, 0, ov.width, ov.height).data;
+    let n = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i] > 200 && d[i + 1] > 130 && d[i + 1] < 215 && d[i + 2] < 130 && d[i + 3] > 150) n++;
+    }
+    return n;
+  });
+  const cursorGeo = () => page.evaluate(() => {
+    const insp = window.__inspector;
+    insp._cursor = { u: 0.8, v: 0.5 };
+    const wrap = insp.el.imageWrap, full = insp.fittedRect();
+    const rect = { x: full.x - wrap.scrollLeft, y: full.y - wrap.scrollTop, w: full.w, h: full.h };
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 4;
+    const g = insp._drawWarpCursorLine(cv.getContext('2d'), rect);
+    const idx = insp.state.selectedIdx;
+    const tex = insp._warpCursorTexels(idx);
+    const [dx, dy] = insp.session._shiftAtTexels(tex, 0.8, 0.5);
+    let mx, my;
+    if (insp.currentSubject()) [mx, my] = insp._meshOriginalMedoidSensor(idx);
+    else {
+      const ds = insp.session.tileInfo.downscale;
+      [mx, my] = insp.session.subjectMedoidShift(idx,
+        { kind: 'box', roi: { x0: 0, y0: 0, x1: 1, y1: 1 } }, tex).map((v) => v * ds);
+    }
+    return { g, expectDx: dx - mx, expectDy: dy - my, hasSubject: !!insp.currentSubject() };
+  });
+  const geoSubj = await cursorGeo();
+  check('warped cursor line: endpoint = cursor + shift - subject medoid',
+    geoSubj.g && Math.abs(geoSubj.g.dx - geoSubj.expectDx) < 1e-6
+    && Math.abs(geoSubj.g.dy - geoSubj.expectDy) < 1e-6,
+    JSON.stringify(geoSubj));
+  const cursorPt = await page.evaluate(() => {
+    const insp = window.__inspector, ov = insp.el.overlay, wrap = insp.el.imageWrap;
+    const r = ov.getBoundingClientRect(), full = insp.fittedRect();
+    return {
+      x: r.left + full.x - wrap.scrollLeft + 0.8 * full.w,
+      y: r.top + full.y - wrap.scrollTop + 0.5 * full.h,
+    };
+  });
+  await page.mouse.move(5, 5);
+  await page.mouse.move(cursorPt.x, cursorPt.y, { steps: 3 });
+  await page.waitForFunction(() => {
+    const c = window.__inspector._cursor;
+    return c && Math.abs(c.u - 0.8) < 0.03 && Math.abs(c.v - 0.5) < 0.03;
+  }, { timeout: 10000 });
+  const cursorOrange = await orangeCount();
+  check('warped cursor line: hover draws the orange source line on the overlay',
+    cursorOrange > 20, `orange=${cursorOrange}`);
+  // No subject selected: the medoid comes from the currently displayed
+  // (visible) area — at fit that's the whole frame.
+  await page.evaluate(() => {
+    const insp = window.__inspector;
+    insp.state.roi = null;
+    insp.state.subjectSource = 'none';
+    insp._subjectVersion++;
+    insp._warpMedoidCache = null;
+    insp.drawOverlay();
+  });
+  const geoVis = await cursorGeo();
+  check('warped cursor line (no subject): endpoint subtracts visible-area medoid',
+    !geoVis.hasSubject && geoVis.g && Math.abs(geoVis.g.dx - geoVis.expectDx) < 1e-6
+    && Math.abs(geoVis.g.dy - geoVis.expectDy) < 1e-6,
+    JSON.stringify(geoVis));
+  await page.evaluate(() => window.__inspector.setMode('original'));
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'original' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  await setOverlay('wireframe', 100);
+  const wfOrange = await orangeCount();
+  const wfOptOriginal = await page.evaluate(() =>
+    document.querySelector('#inspOverlayKind option[value="wireframe"]').disabled);
+  check('wireframe overlay (Original): warped grid drawn, option enabled',
+    wfOrange > 50 && wfOptOriginal === false, `orange=${wfOrange} disabled=${wfOptOriginal}`);
+  await page.evaluate(() => window.__inspector.setMode('warped'));
+  await page.waitForFunction(() =>
+    window.__inspector._renderedMode === 'warped' && !window.__inspector.renderBusy,
+    { timeout: 60000 });
+  await page.mouse.move(5, 5);
+  const wfWarpedOrange = await orangeCount();
+  const wfOptWarped = await page.evaluate(() =>
+    document.querySelector('#inspOverlayKind option[value="wireframe"]').disabled);
+  check('wireframe overlay: disabled and not drawn outside the Original tab',
+    wfOptWarped === true && wfWarpedOrange < wfOrange / 4,
+    `disabled=${wfOptWarped} warpedOrange=${wfWarpedOrange} originalOrange=${wfOrange}`);
+  await page.evaluate(() => {
+    const insp = window.__inspector, s = window.__wfSaved;
+    delete insp._warpCursorTexels;
+    delete insp.session.displayFloatTexelsCached;
+    insp.state.selectedIdx = s.idx;
+    insp.state.roi = s.roi;
+    insp.state.subjectSource = s.subjectSource;
+    insp.session.subjectMask = s.mask;
+    insp._subjectVersion = s.ver + 1;
+    insp._warpMedoidCache = null;
+    insp._cursor = null;
+    delete window.__wfSaved;
+  });
+  await setOverlay('none');
   await page.evaluate(() => window.__inspector.setMode('reference'));
   await page.waitForFunction(() =>
     window.__inspector._renderedMode === 'reference' && !window.__inspector.renderBusy,

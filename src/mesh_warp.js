@@ -87,6 +87,22 @@ export function sampleGridShift(texels, geom, x, y) {
   ];
 }
 
+/**
+ * Where tile node (tx, ty)'s warped-space location comes from in the
+ * comparison (original) frame: its node center plus the node's own shift,
+ * in frame fractions (unclamped — a large shift may land outside [0,1]).
+ * This is the exact per-node inverse of the warp: warped(x) =
+ * comp(x + shift), sampled at the node center. Registration offsets a
+ * particular view applies (e.g. the Original tab's subject-medoid shift)
+ * are the caller's to subtract.
+ */
+export function tileNodeSourceFractions(texels, geom, tx, ty) {
+  const c = nodeCenterL0(tx, ty, geom);
+  const i = (ty * geom.gridW + tx) * 2;
+  const dx = texels?.[i] || 0, dy = texels?.[i + 1] || 0;
+  return l0ToFraction(c.x + dx, c.y + dy, geom);
+}
+
 /** Solve A·X = B (A: n×n flat row-major, B: n×m flat row-major) by Gaussian
  *  elimination with partial pivoting. Returns X flat (n×m) or null when the
  *  system is (numerically) singular. Inputs are not mutated. */

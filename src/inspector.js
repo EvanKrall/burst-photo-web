@@ -33,7 +33,7 @@ import { renderAlignmentField, renderLkrMotionField, renderLkrWeights, lkrFieldS
 import { developBayer } from './raw.js';
 import { prepareSegmentation, decodeSegmentation } from './segment.js';
 import { gridGeomFrom, subjectCoverageGrid, priorAlphaGrid, tileWindowFractions, edgeMapData, relaxRegion } from './segment_prior.js';
-import { meshAlphaGrid, optimizePinShifts } from './mesh_warp.js';
+import { meshAlphaGrid, optimizePinShifts, tileNodeSourceFractions } from './mesh_warp.js';
 import { RelaxPool } from './relax-pool.js';
 import { edgeMapForFrame } from './edge_prior.js';
 import { fixedAfBox } from './af_area.js';
@@ -320,7 +320,7 @@ export class InspectorUI {
       overlayKind: (() => {
         try {
           const v = localStorage.getItem('bpw.overlayKind');
-          return ['none', 'reference', 'refEdges', 'refHF', 'semanticEdges'].includes(v) ? v : 'none';
+          return ['none', 'reference', 'refEdges', 'refHF', 'semanticEdges', 'wireframe'].includes(v) ? v : 'none';
         } catch { return 'none'; }
       })(), // toolbar view overlay layer (persisted)
       overlayStrength: (() => {
@@ -1603,6 +1603,8 @@ export class InspectorUI {
             this._meshHoverPin = hov;
             this.drawOverlay();
           }
+        } else if (this.state.mode === 'warped' && this._cursor) {
+          this.drawOverlay(); // warp cursor line follows the hover
         }
         return;
       }
@@ -1639,7 +1641,8 @@ export class InspectorUI {
       if (this._meshHoverPin.index >= 0) { this._meshHoverPin = { idx: -1, index: -1 }; this.drawOverlay(); }
       if (this._segPreviewActive() || this.state.subjectTool === 'slimsam' || this.state.meshTool === 'slimsam') { this._clearSegPreview(); this.drawOverlay(); }
       else if (this.state.robustTool === 'paint' || this.state.subjectTool === 'paint' || this.state.subjectTool === 'erase'
-        || this.state.meshTool === 'paint' || this.state.meshTool === 'erase') this.drawOverlay();
+        || this.state.meshTool === 'paint' || this.state.meshTool === 'erase'
+        || this.state.mode === 'warped') this.drawOverlay(); // warped: clears the cursor line
     }, { signal });
     overlay.addEventListener('pointerup', (e) => {
       meshPinGen++; // a still-pending fresh-pin seed lands without a drag
@@ -6009,8 +6012,16 @@ export class InspectorUI {
     {
       const inOverlay = OVERLAY_MODES.includes(mode);
       if (el.viewOverlayCtl) el.viewOverlayCtl.hidden = !inOverlay;
+      // The wireframe overlay only has meaning in the Original tab (it plots
+      // warped-space tiles in original-frame coordinates): disable its menu
+      // entry elsewhere and hide the strength slider while it is selected
+      // outside that tab (the draw itself is gated the same way).
+      const wireframeHere = this.state.overlayKind === 'wireframe' && mode === 'original';
+      const wfOpt = el.viewOverlayKind?.querySelector?.('option[value="wireframe"]');
+      if (wfOpt) wfOpt.disabled = mode !== 'original';
       if (el.viewOverlayStrengthCtl) {
-        el.viewOverlayStrengthCtl.hidden = !(inOverlay && this.state.overlayKind !== 'none');
+        el.viewOverlayStrengthCtl.hidden = !(inOverlay && this.state.overlayKind !== 'none'
+          && (this.state.overlayKind !== 'wireframe' || wireframeHere));
       }
       if (el.viewOverlayKind && el.viewOverlayKind.value !== this.state.overlayKind) {
         el.viewOverlayKind.value = this.state.overlayKind;
@@ -6666,6 +6677,12 @@ export class InspectorUI {
       });
     }
 
+    // wireframe overlay (Original tab only, toolbar overlay menu): warped-
+    // space tile nodes plotted at their original-frame source positions,
+    // connected to their NESW warped-space neighbors. Under the subject
+    // box/pins so those stay readable on top of the grid.
+    if (!liveRect) this._drawWireframeOverlay(ctx, rect);
+
     // committed displayed area: box boundary only (color from the toolbar setting), no
     // darkened surround — the photo views must stay readable inside and outside the box
     const roi = dispRoi && dispRoi.x1 > dispRoi.x0 && dispRoi.y1 > dispRoi.y0 ? dispRoi : null;
@@ -6816,6 +6833,11 @@ export class InspectorUI {
       }
     }
 
+    // Warped-tab hover line: cursor -> where that pixel came from in the
+    // original frame, medoid-subtracted (selected area, else visible area).
+    // Topmost geometry so it stays readable over brushes/badges beneath it.
+    if (!liveRect) this._drawWarpCursorLine(ctx, rect);
+
     // +/- badges southeast of the cursor:
     // - subject tools: while Shift/Alt is held (+ add / − subtract; not
     //   during click-to-seed, whose clicks have no modifiers)
@@ -6927,6 +6949,202 @@ export class InspectorUI {
   updateZoomBadge(suffix = '  (double-click to reset)') {
     this.el.zoomBadge.hidden = false;
     this.el.zoomBadge.textContent = `${this.formatZoomPercent()}${suffix}`;
+  }
+
+  /** Texels the Warped view currently warps by: the selected stage grid
+   *  while the stage slider is parked on an intermediate phase, else the
+   *  cached float display grid (the same peek the shift badge uses). */
+  _warpCursorTexels(idx) {
+    if (this.state.mode === 'warped' && this.state.alignStage != null) {
+      const stage = this.session.stageDisplayTexels?.(idx, this.state.alignStage);
+      if (stage) return stage;
+    }
+    const f = this.session.frame(idx);
+    return this.session.displayFloatTexelsCached?.(idx) ?? f?.texels ?? null;
+  }
+
+  /** Frame fractions of the viewport's visible window under `rect` (the
+   *  overlay rect in CSS px; the viewport is the wrap's client box). At fit
+   *  this clamps to the whole frame; zoomed/panned it is the visible crop. */
+  _visibleFractions(rect) {
+    const full = { x0: 0, y0: 0, x1: 1, y1: 1 };
+    if (!rect?.w || !rect?.h) return full;
+    const vw = this.el.imageWrap.clientWidth, vh = this.el.imageWrap.clientHeight;
+    if (!(vw > 0 && vh > 0)) return full;
+    const x0 = clamp(-rect.x / rect.w, 0, 1), y0 = clamp(-rect.y / rect.h, 0, 1);
+    const x1 = clamp((vw - rect.x) / rect.w, 0, 1), y1 = clamp((vh - rect.y) / rect.h, 0, 1);
+    return (x1 > x0 && y1 > y0) ? { x0, y0, x1, y1 } : full;
+  }
+
+  /**
+   * Medoid shift (sensor px) subtracted by the Warped-tab cursor line: the
+   * subject medoid of the selected area when a subject is set (the canonical
+   * registration the Original view and the shift badge use — computed on
+   * the medoid-reference grid, frozen-aware), else the medoid of the tiles
+   * inside the currently displayed (visible) area, computed on the grid
+   * being inspected. Cached per frame/subject/visible-window/grid: the
+   * visible-window key is quantized to 1e-3 frame fractions so pans only
+   * recompute when the window actually moves.
+   */
+  _warpCursorMedoidSensor(idx, tex, rect) {
+    const subj = this.currentSubject();
+    let vis = null, key, medTex = tex;
+    if (subj) {
+      medTex = this.session.medoidReferenceTexelsCached?.(idx) ?? tex;
+      const fr = this.session._frozenMedoid?.idx === idx
+        ? `:frozen${this.session._frozenMedoid.dx},${this.session._frozenMedoid.dy}` : '';
+      key = `subj:${idx}:${this._subjectVersion ?? 0}${fr}`;
+    } else {
+      const q = (v) => Math.round(v * 1000) / 1000;
+      const v0 = this._visibleFractions(rect);
+      vis = { x0: q(v0.x0), y0: q(v0.y0), x1: q(v0.x1), y1: q(v0.y1) };
+      key = `vis:${idx}:${vis.x0},${vis.y0},${vis.x1},${vis.y1}`;
+    }
+    const cached = this._warpMedoidCache;
+    if (cached?.key === key && cached.tex === medTex) return [cached.mx, cached.my];
+    let mx = 0, my = 0;
+    if (subj) {
+      [mx, my] = this._meshOriginalMedoidSensor(idx);
+    } else if (tex && !this.session.frame(idx)?.isRef) {
+      const [dx, dy] = this.session.subjectMedoidShift(idx, { kind: 'box', roi: vis }, tex);
+      const ds = this.session.tileInfo.downscale;
+      mx = dx * ds; my = dy * ds;
+    }
+    this._warpMedoidCache = { key, tex: medTex, mx, my };
+    return [mx, my];
+  }
+
+  /**
+   * Warped-tab hover line: from the cursor to where that pixel came from in
+   * the original frame (cursor + warp shift there), with the medoid shift
+   * of the selected area (or of the visible area when nothing is selected)
+   * subtracted — so the line shows the local deformation around the bulk
+   * registration, exactly the quantity the Alignment view colors. The
+   * endpoint is ringed (source position in the medoid-registered frame).
+   * Returns the geometry {x, y, ex, ey, dx, dy} (CSS px + residual sensor
+   * px), or null when nothing applies; a ~zero residual returns the
+   * geometry without drawing.
+   */
+  _drawWarpCursorLine(ctx, rect) {
+    if (this.state.mode !== 'warped' || !this._cursor || !rect?.w || !rect?.h) return null;
+    const idx = this.state.selectedIdx;
+    const f = this.session.frame(idx);
+    if (!f) return null;
+    const tex = this._warpCursorTexels(idx);
+    if (!tex) return null;
+    const [dx, dy] = this.session._shiftAtTexels(tex, this._cursor.u, this._cursor.v);
+    const [mx, my] = this._warpCursorMedoidSensor(idx, tex, rect);
+    const x = rect.x + this._cursor.u * rect.w, y = rect.y + this._cursor.v * rect.h;
+    const ex = x + ((dx - mx) / this.session.width) * rect.w;
+    const ey = y + ((dy - my) / this.session.height) * rect.h;
+    if (!Number.isFinite(ex) || !Number.isFinite(ey)) return null;
+    const out = { x, y, ex, ey, dx: dx - mx, dy: dy - my };
+    if (Math.hypot(ex - x, ey - y) < 1.5) return out;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.6)';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(ex, ey); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 178, 64, 0.95)';
+    ctx.lineWidth = 1.75;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(ex, ey); ctx.stroke();
+    const len = Math.hypot(ex - x, ey - y);
+    if (len > 10) {
+      const ux = (ex - x) / len, uy = (ey - y) / len, px = -uy, py = ux, hs = 7, hw = 4;
+      ctx.fillStyle = 'rgba(255, 178, 64, 0.95)';
+      ctx.beginPath();
+      ctx.moveTo(ex, ey);
+      ctx.lineTo(ex - ux * hs + px * hw, ey - uy * hs + py * hw);
+      ctx.lineTo(ex - ux * hs - px * hw, ey - uy * hs - py * hw);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.arc(ex, ey, 4, 0, 2 * Math.PI);
+    ctx.fillStyle = 'rgba(255, 178, 64, 0.95)';
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+    ctx.stroke();
+    ctx.restore();
+    return out;
+  }
+
+  /**
+   * Wireframe overlay (Original tab, overlayKind 'wireframe'): one point
+   * per tile node — the node center as positioned in warped (reference)
+   * space, mapped to where that location comes from in the original frame
+   * (center + the node's display-grid shift) and registered exactly like
+   * the Original view itself (subject medoid subtracted, so points land on
+   * the pictured content). Each point is connected to its east/south
+   * neighbors in warped space, so a well-behaved warp shows a regular grid
+   * and a stretched/folded tile shows as a distorted cell. Segments and
+   * points are viewport-culled. Returns {points, segments} counts.
+   */
+  _drawWireframeOverlay(ctx, rect) {
+    if (this.state.mode !== 'original' || this.state.overlayKind !== 'wireframe' || !rect?.w || !rect?.h) return null;
+    const idx = this.state.selectedIdx;
+    const f = this.session.frame(idx);
+    if (!f) return null;
+    const geom = this.session._meshGeom();
+    const gw = geom.gridW, gh = geom.gridH;
+    if (!gw || !gh) return null;
+    const tex = f.isRef ? null : (this.session.displayFloatTexelsCached?.(idx) ?? f.texels);
+    const [mx, my] = this._meshOriginalMedoidSensor(idx);
+    const W = this.session.width, H = this.session.height;
+    const px = new Float32Array(gw * gh), py = new Float32Array(gw * gh);
+    for (let ty = 0; ty < gh; ty++) {
+      for (let tx = 0; tx < gw; tx++) {
+        const { u, v } = tileNodeSourceFractions(tex, geom, tx, ty);
+        const i = ty * gw + tx;
+        px[i] = rect.x + (u - mx / W) * rect.w;
+        py[i] = rect.y + (v - my / H) * rect.h;
+      }
+    }
+    const alpha = clamp(this.state.overlayStrength, 0, 1);
+    const vw = this.el.imageWrap.clientWidth, vh = this.el.imageWrap.clientHeight;
+    const m = 48;
+    const hits = (ax, ay, bx, by) =>
+      Math.max(ax, bx) >= -m && Math.min(ax, bx) <= vw + m
+      && Math.max(ay, by) >= -m && Math.min(ay, by) <= vh + m;
+    const segPath = new Path2D();
+    let segments = 0;
+    for (let ty = 0; ty < gh; ty++) {
+      for (let tx = 0; tx < gw; tx++) {
+        const i = ty * gw + tx;
+        if (tx + 1 < gw && hits(px[i], py[i], px[i + 1], py[i + 1])) {
+          segPath.moveTo(px[i], py[i]); segPath.lineTo(px[i + 1], py[i + 1]); segments++;
+        }
+        if (ty + 1 < gh && hits(px[i], py[i], px[i + gw], py[i + gw])) {
+          segPath.moveTo(px[i], py[i]); segPath.lineTo(px[i + gw], py[i + gw]); segments++;
+        }
+      }
+    }
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (segments) {
+      ctx.strokeStyle = `rgba(0, 0, 0, ${0.55 * alpha})`;
+      ctx.lineWidth = 3;
+      ctx.stroke(segPath);
+      ctx.strokeStyle = `rgba(255, 178, 64, ${alpha})`;
+      ctx.lineWidth = 1.25;
+      ctx.stroke(segPath);
+    }
+    const dotPath = new Path2D();
+    let dots = 0;
+    for (let i = 0; i < gw * gh; i++) {
+      if (px[i] < -m || px[i] > vw + m || py[i] < -m || py[i] > vh + m) continue;
+      dotPath.rect(px[i] - 1, py[i] - 1, 2, 2);
+      dots++;
+    }
+    if (dots) {
+      ctx.fillStyle = `rgba(255, 178, 64, ${alpha})`;
+      ctx.fill(dotPath);
+    }
+    ctx.restore();
+    return { points: gw * gh, segments, dots };
   }
 
   /** Alignment-tab cursor readout (bottom-left badge twin of the zoom
@@ -7375,7 +7593,8 @@ export class InspectorUI {
    *  cache miss and returns null until it lands (drawOverlay redraws then). */
   _viewOverlayCanvas() {
     const kind = this.state.overlayKind;
-    if (kind === 'none' || !OVERLAY_MODES.includes(this.state.mode)) return null;
+    // 'wireframe' is drawn as vectors by _drawWireframeOverlay, not a bitmap layer
+    if (kind === 'none' || kind === 'wireframe' || !OVERLAY_MODES.includes(this.state.mode)) return null;
     const key = this._viewOverlayKey(kind, true);
     if (this._viewOverlayCache.has(key)) return this._viewOverlayCache.get(key);
     this._loadViewOverlay(kind, key, true);

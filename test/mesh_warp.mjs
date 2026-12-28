@@ -6,7 +6,7 @@
 import {
   nodeCenterL0, fractionToL0, l0ToFraction, sampleGridShift,
   solveResidualField, evalResidual, meshAlphaGrid, applyMeshWarpTexels,
-  optimizePinShifts,
+  optimizePinShifts, tileNodeSourceFractions,
 } from '../src/mesh_warp.js';
 
 let failures = 0;
@@ -35,6 +35,19 @@ for (let i = 0; i < base.length; i += 2) { base[i] = (i / 2) % 7 - 3; base[i + 1
   const s = sampleGridShift(base, geom, c.x, c.y);
   const i = (2 * geom.gridW + 3) * 2;
   check('sampleGridShift at a node returns its texel', s[0] === base[i] && s[1] === base[i + 1], JSON.stringify(s));
+  // Wireframe node source: node center + the node's own shift, in frame
+  // fractions (l0 shift * downscale sensor px). Node (3,2): center
+  // (32,24) padded l0, texel (base[i], base[i+1]) — expected fractions
+  // ((32+dx)*2-64)/384, ((24+dy)*2-48)/288.
+  const src = tileNodeSourceFractions(base, geom, 3, 2);
+  const expU = ((c.x + base[i]) * geom.downscale - geom.padX) / geom.frameW;
+  const expV = ((c.y + base[i + 1]) * geom.downscale - geom.padY) / geom.frameH;
+  check('tileNodeSourceFractions = center + node shift (fractions)',
+    near(src.u, expU, 1e-12) && near(src.v, expV, 1e-12), JSON.stringify(src));
+  const zero = tileNodeSourceFractions(null, geom, 3, 2);
+  const ctr = l0ToFraction(c.x, c.y, geom);
+  check('tileNodeSourceFractions with no texels = node center',
+    near(zero.u, ctr.u, 1e-12) && near(zero.v, ctr.v, 1e-12), JSON.stringify(zero));
 }
 
 // ---- no points: identity ----

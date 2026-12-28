@@ -1102,13 +1102,14 @@
                 <option value="lf">LF</option>
               </select>
             </label>
-            <label class="insp-ctl" id="inspOverlayCtl" hidden title="Overlay a reference-derived layer on this view: the reference frame itself, its luma edges (Sobel edge detection as an opacity mask over the reference image), its high-frequency detail (reference minus a 2px Gaussian-blurred copy; alpha = residual magnitude, flat areas transparent), or the semantic edge map behind the edge prior (SlimSAM/depth boundaries of the reference frame — computed on demand when the session aligned without the prior)">overlay
+            <label class="insp-ctl" id="inspOverlayCtl" hidden title="Overlay a reference-derived layer on this view: the reference frame itself, its luma edges (Sobel edge detection as an opacity mask over the reference image), its high-frequency detail (reference minus a 2px Gaussian-blurred copy; alpha = residual magnitude, flat areas transparent), or the semantic edge map behind the edge prior (SlimSAM/depth boundaries of the reference frame — computed on demand when the session aligned without the prior). Wireframe (Original tab only): one point per tile showing where that warped-space tile's pixel comes from in this (original) frame, connected to its warped-space neighbors — stretches/folds in the warp show as distorted grid cells">overlay
               <select id="inspOverlayKind">
                 <option value="none" selected>none</option>
                 <option value="reference">reference</option>
                 <option value="refEdges">reference edges</option>
                 <option value="refHF">reference HF</option>
                 <option value="semanticEdges">semantic edges</option>
+                <option value="wireframe">wireframe (Original tab)</option>
                 <option value="probUncertainty">probLK uncertainty</option>
                 <option value="probEdge">probLK edge proximity</option>
                 <option value="probConf">probLK seed confidence</option>

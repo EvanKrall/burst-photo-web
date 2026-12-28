@@ -11,6 +11,7 @@ import { fitAffine, noiseSigma } from '../lkr_host.js';
 import { alignmentGridGeometry, deriveAlignmentSetup, affineSeedLevel, srGuideBlock, frameCfa, black3 } from './setup.js';
 import { tileEdgeWeights, tileCenterFractions, gridGeomFrom, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
 import { probLKRefine, PROB_LK_MAX_LEVEL, chainPriorMean } from './probLK.js';
+import { buildTemporalPriorLevels, priorSigmaL0, temporalRefSigmaL0, priorSlopeGradients, predictTemporalPrior, TEMPORAL_PRIOR_WEIGHT, TEMPORAL_PRIOR_SIGMA0 } from './temporalPrior.js';
 import { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE, solveLinear } from './globalAffine.js';
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
@@ -93,7 +94,7 @@ function upsampleNearest(gpu, align, outW, outH) {
 // The returned tile geometry describes the level-0 grid: tiles of `tileSize` level-0 px with
 // 50% overlap, grid pitch = tileSize/2, tile (ix, iy) centered at level-0 (ix+1, iy+1)*tileSize/2
 // (see the warp kernel).
-export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null, seed = null, ncc = false, captureStages = false }) {
+export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null, seed = null, ncc = false, captureStages = false, temporalPrior = null }) {
   // prebuiltComp: a caller-owned comparison pyramid (the reference trial aligns
   // one comparison frame against many candidates, so its pyramid is built once
   // and shared) — no rebuild here and no internal destruction of its levels.
@@ -187,8 +188,15 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     // parent vector across a strong edge is penalized in the correction,
     // and candidate flows are penalized against the corrected parent field.
     // (An embedding level replaces the intensity data term wholesale, so the
-    // edge prior does not apply there.)
-    const useEdgePrior = !useEmb && !!(edgePrior?.edgeMap && edgePrior.frame);
+    // edge prior does not apply there.) The temporal prior
+    // ('pyramid+temporalPrior': per-level prior grids from the temporal
+    // chain, see temporalPrior.js) REPLACES the edge prior for this call —
+    // one prior per pick, so the same evidence is never spent twice in the
+    // same cost function. Its penalty is applied in the find-best dispatch
+    // below; the upsampling correction stays stock either way.
+    const tpLevel = (!useEmb && temporalPrior?.levels?.[i]) || null;
+    const useTemporalPrior = !!tpLevel && tpLevel.weight > 0;
+    const useEdgePrior = !useEmb && !useTemporalPrior && !!(edgePrior?.edgeMap && edgePrior.frame);
     let hwBuf = null, vwBuf = null;
     let pairK = 0, sigma2 = 2 * 1.25 * 1.25;
     if (useEmb) {
@@ -253,7 +261,21 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     }
 
     let curAlign = new Plane(gpu.zeros('align-cur', nTilesX * nTilesY * 8), nTilesX, nTilesY);
-    if (useEdgePrior && (i < nLevels - 1 || seed)) {
+    if (useTemporalPrior) {
+      // one-pass temporal-prior pick: data cost + capped saturating penalty
+      // vs this tile's prior flow at this level (weight/sigma2 pre-split by
+      // the host across active levels — see temporalPrior.js).
+      if (tpLevel.w !== nTilesX || tpLevel.h !== nTilesY) {
+        throw new Error(`alignTextureEx: temporal prior grid ${tpLevel.w}x${tpLevel.h} does not match level ${i} tile grid ${nTilesX}x${nTilesY}`);
+      }
+      const tpBuf = gpu.storageFromData('temporal-prior', tpLevel.texels);
+      gpu.dispatch('find_best_tile_alignment_temporal',
+        [{ buffer: tileDiff.buf }, { buffer: prevUp.buf }, { buffer: tpBuf }, { buffer: curAlign.buf },
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
+           [nTilesX, nTilesY, nPos1d, 2, downscale, tpLevel.weight, tpLevel.sigma2]) }],
+        groups(nTilesX, nTilesY));
+      tpBuf.destroy(); // safe: dispatch submits synchronously
+    } else if (useEdgePrior && (i < nLevels - 1 || seed)) {
       // one-pass prior pick: candidates scored against the corrected parent
       // field (prevUp bound as both the candidate center and the neighbor
       // reference). Skipped at the coarsest level, where the parent field
@@ -595,17 +617,27 @@ export function texelsToFloatFlow(gpu, texels, w, h, lkRatio, label = 'sr-grid')
 // and lkRef. Returns the refined flow plane.
 //
 export function refineFlowLK(gpu, lkRef, compL0, flow, {
-  lkTile, lkRatio, iterations = 3, label = 'sr-lk', stagesOut = null,
+  lkTile, lkRatio, iterations = 3, label = 'sr-lk', stagesOut = null, priorGrad = null,
 } = {}) {
   const { refL0, refGrad, hess } = lkRef;
   const compPlane = compL0;
+  // priorGrad (temporalPrior.js priorSlopeGradients output, vec4/tile in
+  // LK-plane px): switches every iteration to the slope-adjusted kernel,
+  // whose warp model is flow + G·(x−center). The prior contributes its
+  // deformation shape only — no value penalty anywhere in the LK objective.
+  const gradPlane = priorGrad
+    ? new Plane(gpu.storageFromData(`${label}-prior-grad`, priorGrad), flow.w, flow.h, 'vec4f')
+    : null;
   for (let it = 0; it < iterations; it++) {
     const next = new Plane(gpu.zeros(`${label}-${it}`, flow.w * flow.h * 8), flow.w, flow.h, 'vec2f');
-    gpu.dispatch('sr_lk',
-      [{ buffer: refL0.buf }, { buffer: compPlane.buf }, { buffer: refGrad.buf }, { buffer: hess.buf },
-       { buffer: flow.buf }, { buffer: next.buf },
-       { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
-         [refL0.w, refL0.h, flow.w, flow.h, lkTile, lkRatio]) }],
+    const uni = { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
+      [refL0.w, refL0.h, flow.w, flow.h, lkTile, lkRatio]) };
+    gpu.dispatch(gradPlane ? 'sr_lk_prior_slope' : 'sr_lk',
+      gradPlane
+        ? [{ buffer: refL0.buf }, { buffer: compPlane.buf }, { buffer: refGrad.buf }, { buffer: hess.buf },
+           { buffer: gradPlane.buf }, { buffer: flow.buf }, { buffer: next.buf }, uni]
+        : [{ buffer: refL0.buf }, { buffer: compPlane.buf }, { buffer: refGrad.buf }, { buffer: hess.buf },
+           { buffer: flow.buf }, { buffer: next.buf }, uni],
       groups(flow.w, flow.h));
     // stagesOut (inspector Alignment stage slider): retain each iteration's
     // output buffer for the caller to read back — the last entry's buf IS
@@ -614,6 +646,7 @@ export function refineFlowLK(gpu, lkRef, compL0, flow, {
     if (!stagesOut?.some((s) => s.buf === flow.buf)) flow.buf.destroy(); // safe after submit — keep only the latest ping alive
     flow = next;
   }
+  gradPlane?.buf.destroy();
   return flow;
 }
 
@@ -755,7 +788,7 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false, probLKOptions = null, edgeMap = null, temporalIndices = null }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false, probLKOptions = null, edgeMap = null, temporalIndices = null, temporalPriorOptions = null }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
@@ -799,7 +832,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       return { texels: floatGrids ? Float32Array.from(blend) : Int32Array.from(blend, (v) => Math.round(v)), w: gg.nTilesX, h: gg.nTilesY, ...(refineStages ? { stages: refineStages } : {}) };
     });
   }
-  if (align !== 'pyramid+srLK' && align !== 'pyramid+gnRefine' && align !== 'pyramid+probLK') {
+  if (align !== 'pyramid+srLK' && align !== 'pyramid+gnRefine' && align !== 'pyramid+probLK' && align !== 'pyramid+temporalPrior') {
     throw new Error(`computeRoundedRefinedGrids: unsupported aligner '${align}'`);
   }
   const mosaic = frames[0].mosaic ?? 2;
@@ -819,9 +852,11 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   const refPadded = await prepareFrame(gpu, frames[0], padX, padY);
   const refPyramid = buildPyramid(gpu, refPadded, downscaleFactorArray, meanBlack(frames[0]));
 
-  // srLK reference state (LK planes at guideBlock px, as in merge_superres)
+  // srLK reference state (LK planes at guideBlock px, as in merge_superres);
+  // the temporal-prior aligner's optional slope-LK stage consumes the same.
+  const tpLK = align === 'pyramid+temporalPrior' && (temporalPriorOptions?.lk ?? true);
   let lkRef = null;
-  if (align === 'pyramid+srLK') {
+  if (align === 'pyramid+srLK' || tpLK) {
     const refL0 = avgPool(gpu, refPadded, guideBlock, meanBlack(frames[0]));
     lkRef = { refL0, ...buildLKGradHess(gpu, refL0, { nTilesX, nTilesY, lkTile }) };
   }
@@ -872,13 +907,29 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   const chainVelocity = probLKOptions?.chainVelocity ?? true;
   const tIdx = temporalIndices ?? frames.map((_, i) => i);
   const frameOrder = Array.from({ length: frames.length - 1 }, (_, k) => k + 1);
-  if (chainQ > 0) frameOrder.sort((a, b) =>
+  // Both chain consumers (probLK chain prior, pyramid+temporalPrior) process
+  // frames outward from the reference in temporal order.
+  if (chainQ > 0 || align === 'pyramid+temporalPrior') frameOrder.sort((a, b) =>
     Math.abs(tIdx[a] - tIdx[0]) - Math.abs(tIdx[b] - tIdx[0]));
   const chainState = new Map();
   if (chainQ > 0) console.log(`probLK chain prior active: Q=${chainQ} velocity=${chainVelocity}`);
   if (chainQ > 0) chainState.set(tIdx[0], {
     flow: new Float32Array(nTilesX * nTilesY * 2),
     cov: new Float32Array(nTilesX * nTilesY * 3), velocity: null });
+  // temporalPrior chain state: temporal index -> {flow (level-0 px posterior),
+  // velocity (per single step, outward sign convention), isRef}. The
+  // reference seeds the chain with a zero flow; frames whose nearest
+  // processed neighbor IS the reference get the zero-centered scoring
+  // prior with process-noise sigma (no seed — see the branch below) and
+  // still record velocity for the next hop.
+  const tpChainState = new Map();
+  let tpGeom0 = null;
+  if (align === 'pyramid+temporalPrior') {
+    tpChainState.set(tIdx[0], {
+      flow: new Float32Array(nTilesX * nTilesY * 2), velocity: null, isRef: true });
+    tpGeom0 = gridGeomFrom({ gridW: nTilesX, gridH: nTilesY, tileSize: tileSizeArray[0], downscale: downscale0, frameW: W, frameH: H, padX, padY });
+    console.log(`temporalPrior chain active: weight=${temporalPriorOptions?.weight ?? TEMPORAL_PRIOR_WEIGHT} sigma=${temporalPriorOptions?.sigma ?? TEMPORAL_PRIOR_SIGMA0} lk=${tpLK} velocity=${temporalPriorOptions?.velocity ?? true}`);
+  }
   for (const f of frameOrder) {
     onProgress?.({ stage: 'refined-align', frame: f, total: frames.length - 1 });
     const comp = frames[f];
@@ -888,7 +939,10 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
     }
     let texInt = pre?.texels ?? null;
     let compPadded = null;
-    if (!texInt) {
+    // pyramid+temporalPrior always runs its own chain search below (the
+    // pyramid is the primary search, seeded/scored by the temporal prior);
+    // a supplied prealigned grid only feeds the mesh blend there.
+    if (!texInt && align !== 'pyramid+temporalPrior') {
       compPadded = await prepareFrame(gpu, comp, padX, padY);
       const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
         nLevels, downscaleFactorArray, tileSizeArray,
@@ -1024,6 +1078,126 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       }
       if (meshAlphaGrid?.length === nTilesX * nTilesY) blendFlowArrayTowardSeed(flow, texInt, meshAlphaGrid, 1);
       rounded = floatGrids ? Float32Array.from(flow) : Int32Array.from(flow, (v) => Math.round(v));
+    } else if (align === 'pyramid+temporalPrior') {
+      // Temporal-chain pyramid search (temporalPrior.js): frames run outward
+      // from the reference; the nearest processed same-side neighbor's
+      // posterior (velocity-predicted) seeds the search at the residual-
+      // capture level and supplies the budget-split saturating scoring
+      // penalty at every active level. Reference-adjacent frames get the
+      // chain prior in proper form — the reference delta at zero flow
+      // propagated one step: zero-centered scoring prior with large
+      // process-noise sigma (temporalRefSigmaL0), but NO seed (centering
+      // stays stock full-depth, which starts at zero at the coarsest
+      // level; a shallow seed at zero would cap first-hop capture).
+      const totalWeight = temporalPriorOptions?.weight ?? TEMPORAL_PRIOR_WEIGHT;
+      const sigma0 = temporalPriorOptions?.sigma ?? TEMPORAL_PRIOR_SIGMA0;
+      compPadded = await prepareFrame(gpu, comp, padX, padY);
+      const dir = Math.sign(tIdx[f] - tIdx[0]) || 1;
+      let nb = null, gap = Infinity;
+      for (const [ti, st] of tpChainState) {
+        const g = Math.abs(tIdx[f] - ti);
+        if (Math.sign(tIdx[f] - ti) === dir && g < gap) { gap = g; nb = st; }
+      }
+      let seed = null, tpLevels = null, predicted = null;
+      if (nb && totalWeight > 0) {
+        const fromRef = nb.isRef;
+        // Reference hop: prior grid is the reference's zero flow (nb.flow);
+        // `predicted` stays null so the slope-LK falls back to this frame's
+        // own grid slope (a zero slope would just disable the adjustment).
+        const priorGrid = fromRef ? nb.flow : predictTemporalPrior(nb.flow, nb.velocity, gap, dir,
+          nTilesX, nTilesY, tileSizeArray[0] / 2, temporalPriorOptions?.velocity ?? true);
+        if (!fromRef) predicted = priorGrid;
+        const topLevel = fromRef ? nLevels - 1 : affineSeedLevel(setup, searchDistance).level;
+        const cumDownscales = [];
+        { let acc = 1; for (const ds of downscaleFactorArray) { acc *= ds; cumDownscales.push(acc); } }
+        const levelGeoms = [];
+        for (let l = 0; l <= topLevel; l++) {
+          levelGeoms[l] = {
+            level: l,
+            gridW: Math.floor(refPyramid[l].w / (tileSizeArray[l] / 2)) - 1,
+            gridH: Math.floor(refPyramid[l].h / (tileSizeArray[l] / 2)) - 1,
+            tileSize: tileSizeArray[l], cumDownscale: cumDownscales[l],
+            frameW: W, frameH: H, padX, padY,
+          };
+        }
+        tpLevels = buildTemporalPriorLevels(priorGrid, tpGeom0, levelGeoms,
+          topLevel, totalWeight,
+          fromRef ? temporalRefSigmaL0(sigma0, gap) : priorSigmaL0(sigma0, gap)).levels;
+        if (!fromRef) {
+          const sl = tpLevels[topLevel];
+          seed = { texels: sl.texels, w: sl.w, h: sl.h, level: topLevel };
+        }
+      }
+      const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
+        nLevels, downscaleFactorArray, tileSizeArray,
+        compBlackMean: meanBlack(comp), skipWarp: true, ncc: pyramidNcc,
+        ...(seed ? { seed } : {}),
+        ...(tpLevels ? { temporalPrior: { levels: tpLevels } } : {}),
+        captureStages,
+      });
+      let pyramidTexInt, pyramidStages = null;
+      if (captureStages) {
+        const rb = await readbackAlignmentStages(gpu, alignment);
+        pyramidTexInt = new Int32Array(rb.texels);
+        pyramidStages = rb.stages.map((s) => ({
+          ...s,
+          kind: s.kind === 'pick' ? 'temporalPick' : s.kind === 'corrected' ? 'temporalCorrected' : s.kind,
+        }));
+      } else {
+        pyramidTexInt = new Int32Array(await gpu.readBack(alignment.buf, nTilesX * nTilesY * 8));
+        alignment.buf.destroy();
+      }
+      let flowFloat = Float32Array.from(pyramidTexInt);
+      let lkStageObjs = null;
+      if (tpLK && lkRef) {
+        // Optional SR-LK refinement with the prior's SLOPE in the warp model
+        // (sr_lk_prior_slope): slope source is the temporal prediction when
+        // present, else this frame's own pyramid grid. No prior value term.
+        const compL0 = avgPool(gpu, compPadded, guideBlock, meanBlack(comp));
+        const slopeLK = Float32Array.from(predicted ?? flowFloat, (v) => v * lkRatio);
+        const grads = priorSlopeGradients(slopeLK, nTilesX, nTilesY, lkTile / 2);
+        const flow0 = texelsToFloatFlow(gpu, pyramidTexInt, nTilesX, nTilesY, lkRatio, `round-tp-grid-${f}`);
+        const lkStages = captureStages ? [] : null;
+        const flow = refineFlowLK(gpu, lkRef, compL0, flow0, {
+          lkTile, lkRatio, label: `round-tp-lk-${f}`, priorGrad: grads,
+          ...(lkStages ? { stagesOut: lkStages } : {}),
+        });
+        compL0.buf.destroy();
+        let tex;
+        if (lkStages) {
+          const rawStages = [];
+          for (const s of lkStages) rawStages.push(new Float32Array(await gpu.readBack(s.buf, s.w * s.h * 8)));
+          for (const s of lkStages) s.buf.destroy();
+          tex = rawStages[rawStages.length - 1];
+          lkStageObjs = rawStages.map((raw, it) => ({
+            kind: 'srLK', iter: it + 1, w: nTilesX, h: nTilesY,
+            texels: Float32Array.from(raw, (v) => v / lkRatio),
+          }));
+        } else {
+          tex = new Float32Array(await gpu.readBack(flow.buf, nTilesX * nTilesY * 8));
+          flow.buf.destroy();
+        }
+        flowFloat = Float32Array.from(tex, (v) => v / lkRatio);
+      }
+      compPadded.buf.destroy();
+      compPadded = null;
+      // Chain posterior (pre-mesh-blend, like probLK): velocity from the
+      // neighbor actually used (reference included — first hop's velocity
+      // is the full ref→frame motion, which seeds the extrapolation).
+      let velocity = null;
+      if (nb) {
+        velocity = new Float32Array(flowFloat.length);
+        const inv = 1 / (gap * dir);
+        for (let i = 0; i < flowFloat.length; i++) velocity[i] = (flowFloat[i] - nb.flow[i]) * inv;
+      }
+      tpChainState.set(tIdx[f], { flow: Float32Array.from(flowFloat), velocity, isRef: false });
+      if (captureStages) refineStages = [...(pyramidStages ?? []), ...(lkStageObjs ?? [])];
+      // Mesh override: inside the mask the prealigned (mesh) seed wins over
+      // the chain result — blend toward the supplied grid when there is one,
+      // else toward this frame's own pyramid grid (pre-LK), mirroring srLK.
+      const meshSeed = pre?.texels ?? pyramidTexInt;
+      if (meshAlphaGrid?.length === nTilesX * nTilesY) blendFlowArrayTowardSeed(flowFloat, meshSeed, meshAlphaGrid, 1);
+      rounded = floatGrids ? Float32Array.from(flowFloat) : Int32Array.from(flowFloat, (v) => Math.round(v));
     } else {
       const gnStages = captureStages ? [] : null;
       const floatTex = await refineGridSubpixel(gpu, texInt, {

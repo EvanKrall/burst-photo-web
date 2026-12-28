@@ -2008,6 +2008,7 @@ export class InspectionSession {
     }
     return JSON.stringify({
       p: this.srOptions?.probLKOptions ?? null,
+      t: this.srOptions?.temporalPriorOptions ?? null,
       n: !!this.srOptions?.pyramidNcc,
       e: emTok,
     });
@@ -2258,7 +2259,10 @@ export class InspectionSession {
     }
     // A seeded-compute stage chain (starts with the affine seed) describes
     // the whole alignment for its aligner — it replaces the session base.
-    const list = refineStages?.some((s) => s.kind === 'affine')
+    // The temporalPrior chain likewise replaces the base: its pyramid
+    // stages ARE that aligner's search (the base stages are the stock
+    // session search it supersedes).
+    const list = refineStages?.some((s) => s.kind === 'affine' || s.kind === 'temporalPick' || s.kind === 'temporalCorrected')
       ? refineStages
       : [...(base ?? []), ...(refineStages ?? [])];
     for (const s of list) {
@@ -2273,6 +2277,8 @@ export class InspectionSession {
       case 'affine': return 'global affine';
       case 'corrected': return `pyramid level ${s.level} · upsampled+corrected`;
       case 'pick': return `pyramid level ${s.level} · candidates`;
+      case 'temporalCorrected': return `pyramid level ${s.level} · temporal prior, upsampled+corrected`;
+      case 'temporalPick': return `pyramid level ${s.level} · temporal-prior search`;
       case 'srLK': return `LK iteration ${s.iter}`;
       case 'gnRefine': return `GN iteration ${s.iter}`;
       case 'probLK': return `probabilistic LK level ${s.level}`;

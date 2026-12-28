@@ -406,6 +406,9 @@ function planFromUI() {
     align = 'pyramid';
     affineFirst = true;
   }
+  // temporalPrior carries its own temporal seed prior; the global-affine
+  // seed would double-spend a second prior (validatePlan rejects the combo).
+  if (align === 'pyramid+temporalPrior') affineFirst = false;
   return makePlan({
     align,
     trust: document.getElementById('planTrust').value,
@@ -2882,7 +2885,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // pipelines actually received (and the slot order of per-frame diagnostics like
     // lkrDiagnostics/srDiagnostics). The inspector's slot mapping and the LKR/sr
     // views translate capture idx → merge slot with indexOf on this list.
-    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, kernelScale: options.kernelScale, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, depthEdgePrior: options.depthEdgePrior, pyramidNcc: options.pyramidNcc, srSlopeRobustness: options.srSlopeRobustness, srSlopeK: options.srSlopeK, srDisableJacobian: options.srDisableJacobian, srHfMerge: options.srHfMerge, srHfBlur: options.srHfBlur, srHfKernel: options.srHfKernel, srHfWhen: options.srHfWhen, srHfRecombine: options.srHfRecombine, probLKOptions: options.probLKOptions, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
+    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, kernelScale: options.kernelScale, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, depthEdgePrior: options.depthEdgePrior, pyramidNcc: options.pyramidNcc, srSlopeRobustness: options.srSlopeRobustness, srSlopeK: options.srSlopeK, srDisableJacobian: options.srDisableJacobian, srHfMerge: options.srHfMerge, srHfBlur: options.srHfBlur, srHfKernel: options.srHfKernel, srHfWhen: options.srHfWhen, srHfRecombine: options.srHfRecombine, probLKOptions: options.probLKOptions, temporalPriorOptions: options.temporalPriorOptions, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
   };
 }
 
@@ -3352,6 +3355,11 @@ function mergedSettingsMismatch() {
       const dflt = { priorVar: 4, processNoise: 0.25, confTrace0: 2e-4, sigmaScale: 1, seedAlpha: 0.6, seedIterations: 256, residualK: 3, maxLevel: 3, iterations: 2, windowSamples: 16, clampPx: 4, edgeStrength: 0, gainBias: 0, chainQ: 0, chainVelocity: true };
       if (JSON.stringify(ctx.probLKOptions ?? dflt) !== JSON.stringify(cur.probLKOptions)) return true;
     }
+    // temporalPrior tuning sliders: only the temporalPrior aligner consumes them.
+    if (ctx.plan?.align === 'pyramid+temporalPrior') {
+      const dflt = { weight: 2 ** -1.75, sigma: 2, lk: true, velocity: true };
+      if (JSON.stringify(ctx.temporalPriorOptions ?? dflt) !== JSON.stringify(cur.temporalPriorOptions)) return true;
+    }
   }
   // Depth-vs-SlimSAM edge source: only the edge-prior aligner consumes it
   // (its handler also re-inspects live, which drops the merged result).
@@ -3554,7 +3562,7 @@ actionReprocess.addEventListener('click', () => {
 // (stored in mergeContext) or the bottom-right button never flips from
 // "Download DNG" to "Re-process burst" when the setting changes post-merge.
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity', 'tpWeight', 'tpSigma', 'tpLK', 'tpVelocity'];
 
 function loadSettings() {
   let saved;
@@ -3622,6 +3630,23 @@ function probLKOptionsFromUI(overrides = null) {
   };
 }
 
+// temporalPrior tuning controls -> temporalPriorOptions consumed by
+// computeRoundedRefinedGrids. Log-scale sliders store exponents;
+// defaults reproduce TEMPORAL_PRIOR_* in temporalPrior.js exactly.
+function temporalPriorOptionsFromUI(overrides = null) {
+  if (overrides?.temporalPriorOptions !== undefined) return overrides.temporalPriorOptions;
+  const num = (id, dflt) => {
+    const v = Number(document.getElementById(id)?.value);
+    return Number.isFinite(v) ? v : dflt;
+  };
+  return {
+    weight: 2 ** num('tpWeight', -1.75),
+    sigma: 2 ** num('tpSigma', 1),
+    lk: document.getElementById('tpLK')?.checked ?? true,
+    velocity: document.getElementById('tpVelocity')?.checked ?? true,
+  };
+}
+
 function srOptionsFromUI(overrides = null) {
   const on = (id) => document.getElementById(id)?.checked ?? false;
   const pick = (key, id) => overrides?.[key] !== undefined ? overrides[key] : on(id);
@@ -3636,6 +3661,7 @@ function srOptionsFromUI(overrides = null) {
     srHfWhen: overrides?.srHfWhen !== undefined ? overrides.srHfWhen : (document.getElementById('srHfWhen')?.value ?? 'before'),
     srHfRecombine: pick('srHfRecombine', 'srHfRecombine'),
     probLKOptions: probLKOptionsFromUI(overrides),
+    temporalPriorOptions: temporalPriorOptionsFromUI(overrides),
   };
 }
 
@@ -3668,6 +3694,8 @@ function updateLkrPriorVisibility() {
   if (depthEdgePriorWrap) depthEdgePriorWrap.hidden = effectiveAligner() !== 'pyramid+edgePrior';
   const probLKControls = document.getElementById('probLKControls');
   if (probLKControls) probLKControls.hidden = effectiveAligner() !== 'pyramid+probLK';
+  const temporalPriorControls = document.getElementById('temporalPriorControls');
+  if (temporalPriorControls) temporalPriorControls.hidden = effectiveAligner() !== 'pyramid+temporalPrior';
   const hfOn = !!document.getElementById('srHfMerge')?.checked;
   for (const id of ['srHfBlurWrap', 'srHfKernelWrap', 'srHfWhenWrap', 'srHfRecombineWrap']) {
     const wrap = document.getElementById(id);
@@ -3864,6 +3892,26 @@ document.getElementById('probEdgeStrength')?.addEventListener('change', () => { 
 }
 syncProbLKLabels();
 
+// temporalPrior tuning sliders: label shows the actual (de-logged) value.
+const TP_SLIDER_LABELS = {
+  tpWeight: (v) => String(Number((2 ** v).toPrecision(3))),
+  tpSigma: (v) => String(Number((2 ** v).toPrecision(3))),
+};
+const syncTemporalPriorLabels = () => {
+  for (const [id, fmt] of Object.entries(TP_SLIDER_LABELS)) {
+    const el = document.getElementById(id);
+    const lab = document.getElementById(id + 'Val');
+    if (el && lab) lab.textContent = fmt(Number(el.value));
+  }
+};
+for (const id of Object.keys(TP_SLIDER_LABELS)) {
+  document.getElementById(id)?.addEventListener('input', () => {
+    syncTemporalPriorLabels();
+    updateActionButton(); // flip to Re-process live while dragging
+  });
+}
+syncTemporalPriorLabels();
+
 // probLK edge conditioning switched on after load (aligner change or
 // strength 0 -> >0): fetch the SlimSAM edge map for the session
 // reference lazily and invalidate display grids so the Warped/Alignment
@@ -3898,7 +3946,7 @@ async function ensureProbLKEdgeMap() {
 
 // SR regularization toggles: persist, stale-mark the merge, and refresh the
 // inspector's display alignment / robustness mask live.
-for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity']) {
+for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity', 'tpWeight', 'tpSigma', 'tpLK', 'tpVelocity']) {
   document.getElementById(id)?.addEventListener('change', () => {
     saveSettings();
     updateActionButton();

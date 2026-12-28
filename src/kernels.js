@@ -847,6 +847,62 @@ fn find_best_tile_alignment_prior(@builtin(global_invocation_id) gid3: vec3<u32>
     fbp_out[tile] = best_f;
 }
 
+// ============================================ find_best_tile_alignment_temporal
+// Temporal-prior variant of find_best_tile_alignment ('pyramid+temporalPrior'):
+// each candidate pays a SATURATING penalty against this tile's temporal-prior
+// flow (the neighbor frame's posterior, velocity-predicted — host-resampled
+// to this level, in level px): e = data + pair_k·(best data cost)·(1−exp(−|f−prior|²/σ²)).
+// The penalty is capped (rho ≤ 1), so strong data always overrides the prior;
+// pair_k here is this level's SHARE of the total prior budget (the host splits
+// it geometrically across active levels — see temporalPrior.js), never the
+// full weight per level. With pair_k 0 (or sigma2 huge) it degenerates to the
+// plain argmin bit-exactly. Candidates are centered on the corrected parent
+// field (fbta prev), exactly like the plain kernel.
+// Params: n_tiles_x, n_tiles_y, n_pos_1d, search_dist, downscale, pair_k, sigma2 (= 2σ²)
+struct FbtaTpParams {
+    n_tiles_x: i32, n_tiles_y: i32, n_pos_1d: i32, search_dist: i32, downscale: i32,
+    pair_k: f32, sigma2: f32,
+};
+@group(0) @binding(0) var<storage, read>       ftp_diff:  array<f32>;
+@group(0) @binding(1) var<storage, read>       ftp_prev:  array<vec2<i32>>;
+@group(0) @binding(2) var<storage, read>       ftp_prior: array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read_write> ftp_out:   array<vec2<i32>>;
+@group(0) @binding(4) var<uniform>             ftp_p:     FbtaTpParams;
+
+@compute @workgroup_size(8, 8)
+fn find_best_tile_alignment_temporal(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= ftp_p.n_tiles_x || ty >= ftp_p.n_tiles_y) { return; }
+    let nx = ftp_p.n_tiles_x;
+    let n_pos_2d = ftp_p.n_pos_1d * ftp_p.n_pos_1d;
+    let tile = ty * nx + tx;
+
+    var min_diff_val = 1e20;
+    for (var i = 0; i < n_pos_2d; i++) {
+        let d = ftp_diff[tile * n_pos_2d + i];
+        if (d < min_diff_val) { min_diff_val = d; }
+    }
+    let scale = ftp_p.pair_k * max(min_diff_val, 0.0);
+    let prev = ftp_prev[tile] * vec2<i32>(ftp_p.downscale, ftp_p.downscale);
+    let prior = ftp_prior[tile];
+
+    var best_e = 1e30;
+    var best_f = vec2<i32>(prev.x - ftp_p.search_dist, prev.y - ftp_p.search_dist);
+    for (var i = 0; i < n_pos_2d; i++) {
+        let cx = prev.x + (i % ftp_p.n_pos_1d) - ftp_p.search_dist;
+        let cy = prev.y + (i / ftp_p.n_pos_1d) - ftp_p.search_dist;
+        var e = ftp_diff[tile * n_pos_2d + i];
+        if (scale > 0.0 && ftp_p.sigma2 > 0.0) {
+            let dx = f32(cx - prior.x);
+            let dy = f32(cy - prior.y);
+            e += scale * (1.0 - exp(-(dx * dx + dy * dy) / ftp_p.sigma2));
+        }
+        if (e < best_e) { best_e = e; best_f = vec2<i32>(cx, cy); }
+    }
+    ftp_out[tile] = best_f;
+}
+
 // ============================================ refine_tile_alignment
 // Manual alignment refinement (alignment inspector): one invocation per batch entry
 // searches the level-0 L1 differences within ±search_dist of a per-entry search
@@ -3133,6 +3189,66 @@ fn sr_lk(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let ddx = clamp((hyy * bx - hxy * by) / det, -lk_p.clamp_px, lk_p.clamp_px);
     let ddy = clamp((hxx * by - hxy * bx) / det, -lk_p.clamp_px, lk_p.clamp_px);
     lk_flow_out[tile_idx] = flow + vec2<f32>(ddx, ddy);
+}
+
+// ----------------------------------------------------- sr_lk_prior_slope
+// Slope-adjusted twin of sr_lk ('pyramid+temporalPrior' LK refinement): the
+// per-tile warp model is flow + G·(x−center), where G is the temporal
+// prior's local flow gradient (host-computed, LK px per LK px, vec4 per
+// tile: [dPx/dx, dPx/dy, dPy/dx, dPy/dy]). The unknown stays the tile
+// translation, so the normal equations are sr_lk's unchanged — the prior
+// contributes its deformation SHAPE inside the window, never a value
+// penalty (see temporalPrior.js for the conditioning rationale). Zero
+// gradients reproduce sr_lk's samples exactly (modulo fp association).
+// Params: w, h (LK-plane dims), n_tiles_x, n_tiles_y, tile (LK-plane px)
+struct LkPsParams { w: i32, h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32, clamp_px: f32, };
+@group(0) @binding(0) var<storage, read>       lkps_ref:      array<f32>;
+@group(0) @binding(1) var<storage, read>       lkps_mov:      array<f32>;
+@group(0) @binding(2) var<storage, read>       lkps_grad:     array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read>       lkps_hess:     array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read>       lkps_pgrad:    array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read>       lkps_flow_in:  array<vec2<f32>>;
+@group(0) @binding(6) var<storage, read_write> lkps_flow_out: array<vec2<f32>>;
+@group(0) @binding(7) var<uniform>             lkps_p:        LkPsParams;
+
+@compute @workgroup_size(8, 8)
+fn sr_lk_prior_slope(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= lkps_p.n_tiles_x || ty >= lkps_p.n_tiles_y) { return; }  // exact-dispatch guard
+    let tile = lkps_p.tile;
+    let tile_idx = ty * lkps_p.n_tiles_x + tx;
+    let flow = lkps_flow_in[tile_idx];
+    let h = lkps_hess[tile_idx];
+    let g = lkps_pgrad[tile_idx];
+    let x0 = tx * (tile / 2);
+    let y0 = ty * (tile / 2);
+    let cx = f32(x0) + f32(tile) * 0.5;
+    let cy = f32(y0) + f32(tile) * 0.5;
+    var bx = 0.0;
+    var by = 0.0;
+    for (var dy = 0; dy < tile; dy++) {
+        for (var dx = 0; dx < tile; dx++) {
+            let px = x0 + dx;
+            let py = y0 + dy;
+            let ox = f32(px) - cx;
+            let oy = f32(py) - cy;
+            let warped = lk_sample(&lkps_mov, lkps_p.w, lkps_p.h,
+                f32(px) + flow.x + g.x * ox + g.y * oy,
+                f32(py) + flow.y + g.z * ox + g.w * oy);
+            let res = lkps_ref[py * lkps_p.w + px] - warped;
+            let gr = lkps_grad[py * lkps_p.w + px];
+            bx += gr.x * res;
+            by += gr.y * res;
+        }
+    }
+    let hxx = h.x;
+    let hyy = h.z;
+    let hxy = h.y;
+    let det = hxx * hyy - hxy * hxy + 1e-6;
+    let ddx = clamp((hyy * bx - hxy * by) / det, -lkps_p.clamp_px, lkps_p.clamp_px);
+    let ddy = clamp((hxx * by - hxy * bx) / det, -lkps_p.clamp_px, lkps_p.clamp_px);
+    lkps_flow_out[tile_idx] = flow + vec2<f32>(ddx, ddy);
 }
 
 // -------------------------------------------------------------- ga_eval / ga_normal

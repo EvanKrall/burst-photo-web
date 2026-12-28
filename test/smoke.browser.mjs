@@ -1807,6 +1807,8 @@ try {
         affineToWeighted: makePlan({ align: 'pyramid+affineLocal', trust: 'spatial', merge: 'weighted-average' }),
         probLKToSpatial: makePlan({ align: 'pyramid+probLK', trust: 'spatial', merge: 'spatial-pairwise' }),
         probLKToWeighted: makePlan({ align: 'pyramid+probLK', trust: 'spatial', merge: 'weighted-average' }),
+        temporalToSpatial: makePlan({ align: 'pyramid+temporalPrior', trust: 'spatial', merge: 'spatial-pairwise' }),
+        temporalToWeighted: makePlan({ align: 'pyramid+temporalPrior', trust: 'spatial', merge: 'weighted-average' }),
       };
       for (const [name, plan] of Object.entries(combos)) {
         const idRes = await mergeBurst(gpu, [ref, mkFrame()], plan, opts, null);
@@ -2101,6 +2103,46 @@ try {
         t26[`${key}Stages`] = sts.map((s) => `${s.kind}${s.iter}`);
         t26[`${key}LastDelta`] = maxDelta;
       }
+    }
+
+    // ---- T27: temporalPrior chain pyramid (pyramid+temporalPrior core) ----
+    // Three frames with steadily increasing shift ((0,0), (4,2), (8,4)
+    // sensor px): frame 2 aligns stock against the reference, frame 3's
+    // search is seeded/scored by frame 2's velocity-predicted posterior and
+    // refined by the slope-adjusted LK — both must land on the true shift.
+    // Weight 0 (seeded stock search) and LK off (integer picks) variants
+    // must not degrade the result either.
+    const t27 = {};
+    {
+      const { computeRoundedRefinedGrids } = await import('/src/burst/align.js');
+      const frames27 = [mkFrameI(), mkFrameI(4, 2), mkFrameI(8, 4)];
+      const medVec = (arr) => {
+        if (!arr) return [NaN, NaN];
+        const xs = [], ys = [];
+        for (let i = 0; i < arr.length; i += 2) { xs.push(arr[i]); ys.push(arr[i + 1]); }
+        xs.sort((a, b) => a - b); ys.sort((a, b) => a - b);
+        return [xs[xs.length >> 1], ys[ys.length >> 1]];
+      };
+      const run27 = (temporalPriorOptions) => computeRoundedRefinedGrids(gpu, frames27, {
+        align: 'pyramid+temporalPrior', tileSize: 16, searchDistance: 32,
+        floatGrids: true, captureStages: true, temporalPriorOptions,
+      });
+      const grids27 = await run27({ weight: 0.3, sigma: 2, lk: true, velocity: true });
+      t27.frame2Median = medVec(grids27[1]?.texels);
+      t27.frame3Median = medVec(grids27[2]?.texels);
+      const sts27 = grids27[2]?.stages ?? [];
+      t27.stageKinds = sts27.map((s) => (s.iter ? `${s.kind}${s.iter}` : `${s.kind}@${s.level}`));
+      let maxDelta27 = Infinity;
+      const last27 = sts27[sts27.length - 1]?.texels;
+      if (last27 && grids27[2]) {
+        maxDelta27 = 0;
+        for (let i = 0; i < last27.length; i++) maxDelta27 = Math.max(maxDelta27, Math.abs(last27[i] - grids27[2].texels[i]));
+      }
+      t27.lastDelta = maxDelta27;
+      const gridsNoLK = await run27({ weight: 0.3, sigma: 2, lk: false, velocity: true });
+      t27.noLKFrame3Median = medVec(gridsNoLK[2]?.texels);
+      const gridsW0 = await run27({ weight: 0, sigma: 2, lk: true, velocity: true });
+      t27.w0Frame3Median = medVec(gridsW0[2]?.texels);
     }
 
     // ---- T25: SlimSAM-embedding coarse levels (pyramid+slimsamEmb core) ----
@@ -2820,6 +2862,14 @@ try {
       out.t20.affineToWeighted.identical.nonFinite === 0 && out.t20.affineToWeighted.identical.mean < 3
       && out.t20.affineToWeighted.shifted.mean < 8,
       JSON.stringify(out.t20.affineToWeighted));
+    check('T20 temporalPrior rounded -> spatial-pairwise: identical reproduces ref, shifted tracks',
+      out.t20.temporalToSpatial.identical.nonFinite === 0 && out.t20.temporalToSpatial.identical.mean < 3
+      && out.t20.temporalToSpatial.shifted.mean < 5,
+      JSON.stringify(out.t20.temporalToSpatial));
+    check('T20 temporalPrior sampled -> weighted-average (packed warp): identical reproduces ref, shifted tracks',
+      out.t20.temporalToWeighted.identical.nonFinite === 0 && out.t20.temporalToWeighted.identical.mean < 3
+      && out.t20.temporalToWeighted.shifted.mean < 8,
+      JSON.stringify(out.t20.temporalToWeighted));
     check('T20 weighted-average merge is deterministic', out.t20.deterministic === true);
     check('T20 weighted-average rejects a moved subject better than a naive average',
       out.t20.subject.waErr < out.t20.subject.naiveErr * 0.6,
@@ -2908,6 +2958,19 @@ try {
           && out.t26.srLastDelta < 1e-3 && out.t26.gnLastDelta < 1e-3,
         `sr=${JSON.stringify(out.t26.srStages)} gn=${JSON.stringify(out.t26.gnStages)} d=${out.t26.srLastDelta}/${out.t26.gnLastDelta}`);
       console.log('T26 details:', JSON.stringify(out.t26));
+    }
+    if (out.t27) {
+      const medNear = (m, x, y) => Math.abs(m[0] - x) <= 0.6 && Math.abs(m[1] - y) <= 0.6;
+      check('T27 temporalPrior: chain frames land on true shifts (2,1) and (4,2) l0 px',
+        medNear(out.t27.frame2Median, 2, 1) && medNear(out.t27.frame3Median, 4, 2),
+        `f2=${JSON.stringify(out.t27.frame2Median)} f3=${JSON.stringify(out.t27.frame3Median)}`);
+      check('T27 temporalPrior: stages carry temporal picks + LK iters, last = final grid',
+        out.t27.stageKinds.some((k) => k.startsWith('temporalPick')) && out.t27.lastDelta < 1e-3,
+        `${JSON.stringify(out.t27.stageKinds)} d=${out.t27.lastDelta}`);
+      check('T27 temporalPrior: LK off and weight 0 still land on (4,2) (no degradation)',
+        medNear(out.t27.noLKFrame3Median, 4, 2) && medNear(out.t27.w0Frame3Median, 4, 2),
+        `noLK=${JSON.stringify(out.t27.noLKFrame3Median)} w0=${JSON.stringify(out.t27.w0Frame3Median)}`);
+      console.log('T27 details:', JSON.stringify(out.t27));
     }
     if (out.t23) {
       check('T23 robustness blend (scalar): GPU matches CPU blend bit-exactly',

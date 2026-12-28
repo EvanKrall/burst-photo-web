@@ -684,6 +684,7 @@
               <option value="pyramid+srLK">Pyramid + SR Lucas-Kanade (super-res)</option>
               <option value="pyramid+gnRefine">Pyramid + grid refine (LK-Reloaded)</option>
               <option value="pyramid+probLK">Pyramid + probabilistic LK (Kalman over resolutions)</option>
+              <option value="pyramid+temporalPrior">Pyramid + temporal chain prior (search from reference outward)</option>
               <option value="pyramid+affineLocal">Pyramid → affine/local seed (LK-Reloaded)</option>
               <option value="pyramid+globalAffine">Pyramid → global affine (single transform)</option>
             </select>
@@ -751,6 +752,25 @@
         <label style="flex-direction:row; align-items:center;" title="probLK per-tile gain/bias photometric compensation strength: each tile/level fits ref ≈ gain·comp + bias on its window (regularized toward gain 1, bias 0; gain conservative) and corrects residuals before the LK update, so a brightness offset at a strong edge is not read as motion. 0 = off (default), 1 = full compensation. Caution: on a clean straight edge, bias can absorb genuine normal-direction motion.">probLK gain/bias
           <input type="range" id="probGainBias" min="0" max="1" step="0.05" value="0" style="width:90px; accent-color:#4a9eff;">
           <span id="probGainBiasVal">0.00</span>
+        </label>
+        </div>
+        <div id="temporalPriorControls" hidden>
+        <!-- temporalPrior tuning (pyramid+temporalPrior only). Log-scale
+             sliders store the exponent; labels show the actual value.
+             Defaults reproduce TEMPORAL_PRIOR_* in temporalPrior.js. -->
+        <label style="flex-direction:row; align-items:center;" title="Temporal-chain prior TOTAL penalty budget (fraction of a tile's best data cost, log scale), split geometrically across the pyramid levels the search runs — it is not spent per level. The penalty saturates (exp form), so clear data always overrides it; it mainly breaks ties in flat/ambiguous tiles. Lower = drift-prone chain, higher = stickier to the neighbor prediction (watch for lock-in/drift). Default 0.3.">temporal prior weight
+          <input type="range" id="tpWeight" min="-4" max="1" step="0.05" value="-1.75" style="width:90px; accent-color:#4a9eff;">
+          <span id="tpWeightVal">0.30</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Temporal prior sigma at a 1-frame gap (level-0 px, log scale); grows in quadrature with temporal distance (sqrt(σ² + gap·1²)). Wider = weaker/softer prior falloff with displacement from the prediction. Default 2.">temporal prior sigma
+          <input type="range" id="tpSigma" min="-2" max="4" step="0.05" value="1" style="width:90px; accent-color:#4a9eff;">
+          <span id="tpSigmaVal">2</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="Constant-velocity prediction of the prior (neighbor flow + smoothed/clamped per-step velocity × gap). Off = neighbor flow as-is.">temporal prior velocity
+          <input type="checkbox" id="tpVelocity" checked style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="After the pyramid search, refine with SR Lucas-Kanade steps whose warp model includes the prior's local slope (flow + ∇prior·(x−center)) — the prior supplies deformation shape inside each tile, the LK translation is still fit to this frame's data only (no prior value penalty in the LK objective). Off = integer pyramid grids.">prior-slope LK refine
+          <input type="checkbox" id="tpLK" checked style="accent-color:#4a9eff;">
         </label>
         </div>
         </section>

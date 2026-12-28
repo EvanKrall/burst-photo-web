@@ -54,8 +54,8 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
   const mosaic = frames[0].mosaic ?? 2;
   const align = options.plan?.align ?? options.align ?? 'pyramid';
   const trustKind = options.plan?.trust ?? options.trust ?? 'spatial';
-  if (align !== 'pyramid' && align !== 'pyramid+srLK' && align !== 'pyramid+affineLocal' && align !== 'pyramid+globalAffine' && align !== 'pyramid+affineSeed' && align !== 'pyramid+affineSeedGPU' && align !== 'pyramid+probLK') {
-    throw new Error(`weighted-average merge: aligner '${align}' is not supported (use 'pyramid', 'pyramid+srLK', 'pyramid+affineLocal', 'pyramid+globalAffine', 'pyramid+affineSeed', 'pyramid+affineSeedGPU' or 'pyramid+probLK')`);
+  if (align !== 'pyramid' && align !== 'pyramid+srLK' && align !== 'pyramid+affineLocal' && align !== 'pyramid+globalAffine' && align !== 'pyramid+affineSeed' && align !== 'pyramid+affineSeedGPU' && align !== 'pyramid+probLK' && align !== 'pyramid+temporalPrior') {
+    throw new Error(`weighted-average merge: aligner '${align}' is not supported (use 'pyramid', 'pyramid+srLK', 'pyramid+affineLocal', 'pyramid+globalAffine', 'pyramid+affineSeed', 'pyramid+affineSeedGPU', 'pyramid+probLK' or 'pyramid+temporalPrior')`);
   }
   if (!['spatial', 'freqMismatch', 'srRhat', 'none'].includes(trustKind)) {
     throw new Error(`weighted-average merge: trust '${trustKind}' is not supported (use spatial | freqMismatch | srRhat | none)`);
@@ -127,11 +127,12 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
       : null);
   // affine-local seed field sampled to level-0 grids (converted to LK units
   // at upload below so the packed warp and srRhat trust share one scale)
-  const probSampled = align === 'pyramid+probLK'
+  const probSampled = (align === 'pyramid+probLK' || align === 'pyramid+temporalPrior')
     ? (await computeRoundedRefinedGrids(gpu, frames, {
         align, tileSize: options.tileSize, searchDistance: options.searchDistance,
         prealigned, floatGrids: true, pyramidNcc: !!options.pyramidNcc,
         probLKOptions: options.probLKOptions ?? null,
+        temporalPriorOptions: options.temporalPriorOptions ?? null,
             temporalIndices: options.temporalIndices ?? null,
         edgeMap: options.edgeMap ?? null,
         meshAlphaGrid: options.meshAlphaGrid ?? null,
@@ -170,7 +171,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
       return refined;
     };
 
-    if (floatAlign || align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+probLK') {
+    if (floatAlign || align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+probLK' || align === 'pyramid+temporalPrior') {
       let gridFloat;
       if (pre) {
         if (pre.w !== nTilesX || pre.h !== nTilesY) {
@@ -189,7 +190,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
         flow = await refineFlow(gridFloat, pre?.texels ?? null);
       } else {
         // sampled level-0 texels -> LK units (packed warp + srRhat trust)
-        const sampled = align === 'pyramid+probLK' ? probSampled[f] : affineSampled[f];
+        const sampled = (align === 'pyramid+probLK' || align === 'pyramid+temporalPrior') ? probSampled[f] : affineSampled[f];
         const texLK = Float32Array.from(sampled, (v) => v * lkRatio);
         flow = new Plane(gpu.storageFromData(`wa-affine-${f}`, texLK), nTilesX, nTilesY, 'vec2f');
       }

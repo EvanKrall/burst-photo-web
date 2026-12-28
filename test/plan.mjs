@@ -100,6 +100,14 @@ check('valid (float): probLK -> spatial-pairwise / freq-wiener / sr-gather / wei
   && makePlan({ align: 'pyramid+probLK', trust: 'spatial', merge: 'weighted-average' }).merge === 'weighted-average'
   && makePlan({ align: 'pyramid+probLK', trust: 'lkrIterative', merge: 'lkr-hqs' }).merge === 'lkr-hqs'
   && makePlan({ align: 'pyramid+probLK', trust: 'srRhat', merge: 'sr-gather', affineFirst: true }).affineFirst === true);
+check('valid (float): temporalPrior -> spatial-pairwise / freq-wiener / sr-gather / weighted-average / lkr-hqs',
+  makePlan({ align: 'pyramid+temporalPrior', trust: 'spatial', merge: 'spatial-pairwise' }).merge === 'spatial-pairwise'
+  && makePlan({ align: 'pyramid+temporalPrior', trust: 'freqMismatch', merge: 'freq-wiener' }).merge === 'freq-wiener'
+  && makePlan({ align: 'pyramid+temporalPrior', trust: 'srRhat', merge: 'sr-gather' }).merge === 'sr-gather'
+  && makePlan({ align: 'pyramid+temporalPrior', trust: 'spatial', merge: 'weighted-average' }).merge === 'weighted-average'
+  && makePlan({ align: 'pyramid+temporalPrior', trust: 'lkrIterative', merge: 'lkr-hqs' }).merge === 'lkr-hqs');
+check('reject: temporalPrior + affineFirst (two seed priors double-spend)',
+  throws(() => makePlan({ align: 'pyramid+temporalPrior', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true })));
 check('reject: lkrIterative (closed-loop) feeding weighted-average',
   throws(() => makePlan({ align: 'pyramid', trust: 'lkrIterative', merge: 'weighted-average' })));
 check('reject: gnRefine float not yet supported by weighted-average',

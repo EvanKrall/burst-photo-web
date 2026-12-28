@@ -17,7 +17,7 @@ import { computeRoundedRefinedGrids, computeEdgePriorGrids } from './align.js';
 import { computeSlimSamEmbGrids, slimSamEmbeddingFieldForFrame } from '../slimsam_align.js';
 import { deriveAlignmentSetup } from './setup.js';
 
-export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+probLK', 'pyramid+affineLocal', 'pyramid+globalAffine', 'pyramid+affineSeed', 'pyramid+affineSeedGPU', 'pyramid+edgePrior', 'pyramid+slimsamEmb'];
+export const ALIGNERS = ['pyramid', 'pyramid+srLK', 'pyramid+gnRefine', 'pyramid+probLK', 'pyramid+temporalPrior', 'pyramid+affineLocal', 'pyramid+globalAffine', 'pyramid+affineSeed', 'pyramid+affineSeedGPU', 'pyramid+edgePrior', 'pyramid+slimsamEmb'];
 export const TRUSTS = ['spatial', 'freqMismatch', 'srRhat', 'lkrIterative', 'none'];
 export const MERGES = ['spatial-pairwise', 'freq-wiener', 'sr-gather', 'lkr-hqs', 'weighted-average'];
 export const OUTPUTS = ['mosaic', 'linearRGB'];
@@ -45,7 +45,7 @@ const MERGE_ZOOM = {
 // freq-wiener) consume them rounded to the nearest integer level-0 grid
 // (computeRoundedRefinedGrids in mergeBurst — CFA-phase safe, residual
 // ≤ mosaic/2 sensor px discarded; fine on Bayer, coarse on X-Trans).
-const FLOAT_ALIGNERS = ['pyramid+srLK', 'pyramid+gnRefine', 'pyramid+probLK'];
+const FLOAT_ALIGNERS = ['pyramid+srLK', 'pyramid+gnRefine', 'pyramid+probLK', 'pyramid+temporalPrior'];
 const FLOAT_OK_MERGES = ['sr-gather', 'lkr-hqs', 'weighted-average', 'spatial-pairwise', 'freq-wiener'];
 
 /**
@@ -96,6 +96,12 @@ export function validatePlan(plan) {
   // affineSeed aligners already begin with the affine — combining is redundant.
   if (plan.affineFirst && (align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU')) {
     throw new Error(`aligner '${align}' already runs the global affine first — drop affineFirst (or use 'pyramid' with affineFirst)`);
+  }
+  if (plan.affineFirst && align === 'pyramid+temporalPrior') {
+    // The temporal chain carries its own seed prior (neighbor posterior);
+    // stacking the global-affine seed under it would double-spend two
+    // different priors on the same search centering.
+    throw new Error(`aligner 'pyramid+temporalPrior' cannot combine with affineFirst — drop affineFirst (its temporal prior replaces the affine seed)`);
   }
   if (!TRUSTS.includes(trust)) throw new Error(`unknown trust provider '${trust}' (known: ${TRUSTS.join(', ')})`);
   if (!MERGES.includes(merge)) throw new Error(`unknown merge operator '${merge}' (known: ${MERGES.join(', ')})`);
@@ -255,6 +261,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             meshAlphaGrid: options.meshAlphaGrid ?? null,
             pyramidNcc: !!options.pyramidNcc,
             probLKOptions: options.probLKOptions ?? null,
+            temporalPriorOptions: options.temporalPriorOptions ?? null,
             temporalIndices: options.temporalIndices ?? null,
             edgeMap: options.edgeMap ?? null,
           }),
@@ -272,7 +279,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
       // its usual int->float conversion + LK polish); other aligner labels
       // alias to the operator's native pyramid+srLK pipeline.
       let opOpts = opts;
-      if (plan.align === 'pyramid+affineLocal' || plan.align === 'pyramid+globalAffine' || plan.align === 'pyramid+probLK') {
+      if (plan.align === 'pyramid+affineLocal' || plan.align === 'pyramid+globalAffine' || plan.align === 'pyramid+probLK' || plan.align === 'pyramid+temporalPrior') {
         opOpts = {
           ...opts,
           prealigned: await computeRoundedRefinedGrids(gpu, frames, {
@@ -283,6 +290,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             meshAlphaGrid: options.meshAlphaGrid ?? null,
             pyramidNcc: !!options.pyramidNcc,
             probLKOptions: options.probLKOptions ?? null,
+            temporalPriorOptions: options.temporalPriorOptions ?? null,
             temporalIndices: options.temporalIndices ?? null,
             edgeMap: options.edgeMap ?? null,
           }),
@@ -296,7 +304,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
       // rounded sampled grid's affine decomposition is the one global
       // transform, with only rounding-scale local residuals.
       let opOpts = opts;
-      if (plan.align === 'pyramid+globalAffine' || plan.align === 'pyramid+probLK') {
+      if (plan.align === 'pyramid+globalAffine' || plan.align === 'pyramid+probLK' || plan.align === 'pyramid+temporalPrior') {
         opOpts = {
           ...opts,
           prealigned: await computeRoundedRefinedGrids(gpu, frames, {
@@ -307,6 +315,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             meshAlphaGrid: options.meshAlphaGrid ?? null,
             pyramidNcc: !!options.pyramidNcc,
             probLKOptions: options.probLKOptions ?? null,
+            temporalPriorOptions: options.temporalPriorOptions ?? null,
             temporalIndices: options.temporalIndices ?? null,
             edgeMap: options.edgeMap ?? null,
           }),

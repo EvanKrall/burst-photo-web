@@ -101,6 +101,7 @@ const stateFileInput = document.getElementById('stateFileInput');
 const stateFramesInput = document.getElementById('stateFramesInput');
 const actionMenuBtn = document.getElementById('actionMenuBtn'); // the ▾ half of the split button
 const actionMenu = document.getElementById('actionMenu');
+const actionReprocess = document.getElementById('actionReprocess'); // the menu's forced "Re-process burst" item
 const actionDownloadCropped = document.getElementById('actionDownloadCropped');
 const mergedPane = document.getElementById('mergedPane');
 const mergedWrap = document.getElementById('mergedWrap');
@@ -3409,6 +3410,14 @@ function updateActionButton() {
       : included < 2
         ? 'Select at least 2 images to merge'
         : 'Merge the checked images with the current settings';
+  // the ▾ menu's forced re-process item: unlike the main button it merges
+  // even in the clean "Download DNG" state (where the main button only
+  // downloads) — the escape hatch for re-running with unchanged settings.
+  // In the Merge/Re-process states it simply duplicates the main button.
+  actionReprocess.disabled = decoding || processing || (inspecting && !inspector) || included < 2;
+  actionReprocess.title = included < 2
+    ? 'Select at least 2 images to merge'
+    : 'Re-run the merge with the current settings, even if they match the last merge';
   // the ▾ menu's cropped-DNG item: usable whenever a subject area exists
   const roi = inspector?.subjectRoi ?? null;
   actionDownloadCropped.disabled = decoding || processing || !roi || included < 2;
@@ -3455,9 +3464,12 @@ progressBackBtn?.addEventListener('click', () => {
 });
 
 // ---- the action button's ▾ menu ----
-// One item today: "Download cropped DNG" — a one-shot merge of just the
-// subject area (drawn with the inspector's subject tools) whose DNG
-// downloads as soon as the merge finishes.
+// Two items: "Re-process burst" — a forced merge with the current settings,
+// offered even in the clean "Download DNG" state where the main button only
+// downloads (no setting changed to flip it to "Re-process burst") — and
+// "Download cropped DNG", a one-shot merge of just the subject area (drawn
+// with the inspector's subject tools) whose DNG downloads as soon as the
+// merge finishes.
 const closeActionMenu = () => {
   actionMenu.hidden = true;
   actionMenuBtn.setAttribute('aria-expanded', 'false');
@@ -3511,6 +3523,25 @@ function downloadCroppedDng() {
 actionDownloadCropped.addEventListener('click', () => {
   closeActionMenu();
   downloadCroppedDng();
+});
+
+// Forced re-process: always merges with the current settings/selection —
+// in particular in the clean "Download DNG" state, where the main button
+// only downloads and nothing has changed to flip it to "Re-process burst".
+// (In the Merge/Re-process states this just duplicates the main button.)
+actionReprocess.addEventListener('click', () => {
+  closeActionMenu();
+  if (decoding || processing || (inspecting && !inspector)) {
+    log('Still working — wait for the current operation to finish first.');
+    return;
+  }
+  const included = inspector ? inspector.includedFrames().map((f) => f.idx) : null;
+  if (included && included.length < 2) {
+    log('At least 2 images must be checked to merge.');
+    return;
+  }
+  processBurst(included,
+    { reuse: inspectionReuse ? inspectionReuse() : null, returnToInspector: !!inspector });
 });
 
 // ---- persisted settings ----

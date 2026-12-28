@@ -933,8 +933,11 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       for (const plane of compPyramid) plane.buf.destroy();
       const seed = Float32Array.from(texInt);
       const probStages = captureStages ? [] : null;
-      const { flow, cov, conf, edgeE, priorVarTiles } = probLKRefine(levels, seed, {
+      const { flow, cov, conf, edgeE, priorVarTiles, debugData } = probLKRefine(levels, seed, {
         ...(probStages ? { onStage: (desc, texels) => probStages.push({ ...desc, w: nTilesX, h: nTilesY, texels }) } : {}),
+        // Data-term diagnostic for the tile-influence hover readout;
+        // inspector capture only, merges never pay for it.
+        debugDataTerm: captureStages,
         nTilesX, nTilesY,
         sigma: Math.max(huber / 4, 1e-4) * (probLKOptions?.sigmaScale ?? 1),
         ...(probLKOptions ? {
@@ -966,6 +969,9 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
           seedIterations: probLKOptions?.seedIterations ?? 256,
           edgeStrength: probLKOptions?.edgeStrength ?? 1,
           edgeWeights: probEdgeWeights,
+          // Per-tile data-term capture (trajectory / cost-vs-dy /
+          // window halves / gain-bias counterfactual), see probLK.js.
+          dataTerm: debugData,
         };
       }
       if (meshAlphaGrid?.length === nTilesX * nTilesY) blendFlowArrayTowardSeed(flow, texInt, meshAlphaGrid, 1);

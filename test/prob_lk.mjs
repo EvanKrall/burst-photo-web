@@ -10,7 +10,8 @@ function check(name, cond, detail = '') {
   if (!cond) failures++;
 }
 
-const { probLKRefine, smoothSeedFlow, diffusionInfluence } = await import('../src/burst/probLK.js');
+const { probLKRefine, smoothSeedFlow, diffusionInfluence,
+  PROB_DEBUG_TRAJ, PROB_DEBUG_HALVES, PROB_DEBUG_GAINBIAS } = await import('../src/burst/probLK.js');
 
 // Deterministic RNG.
 let rngState = 123456789;
@@ -342,6 +343,107 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
   check('confTrace0 slider reaches core: conf responds',
     mean(lo.conf) > mean(hi.conf) + 0.1,
     `conf mean trace0=1e-7 ${mean(lo.conf).toFixed(3)} vs 1e-2 ${mean(hi.conf).toFixed(3)}`);
+}
+
+// 8. Data-term debug capture: off = bit-identical flow; on a scene
+// whose data pulls fy up (-6) from a zero seed, trajectory / data-only
+// / cost argmin must all say so, at coarsest and finest levels.
+{
+  const levels = makeLevels((x, y) => texture(x, y), (x, y) => texture(x, y + 6));
+  const off = probLKRefine(levels, seedAll(0, 0), { nTilesX, nTilesY, sigma: 0.01 });
+  const on = probLKRefine(levels, seedAll(0, 0),
+    { nTilesX, nTilesY, sigma: 0.01, debugDataTerm: true });
+  let identical = off.debugData === null;
+  for (let i = 0; i < off.flow.length; i++) if (off.flow[i] !== on.flow[i]) identical = false;
+  check('debugDataTerm off/on: flow bit-identical, null when off', identical);
+  const dt = on.debugData, F = PROB_DEBUG_TRAJ;
+  const tile = 5 * nTilesX + 5, nTiles = nTilesX * nTilesY;
+  const traj = (li, f) => dt.traj[(li * nTiles + tile) * dt.trajStride + f];
+  const last = dt.levels.length - 1;
+  check('data-term traj: prior fy ~0, posterior pulled up at finest',
+    Math.abs(traj(0, F.priorFy)) < 1 && traj(last, F.postFy) < -4,
+    `prior=${traj(0, F.priorFy).toFixed(2)} postL0=${traj(last, F.postFy).toFixed(2)}`);
+  check('data-term data-only fy near truth -6 (coarsest + finest)',
+    Math.abs(traj(0, F.dataFy) + 6) < 2.5 && Math.abs(traj(last, F.dataFy) + 6) < 1.5,
+    `coarse=${traj(0, F.dataFy).toFixed(2)} fine=${traj(last, F.dataFy).toFixed(2)}`);
+  // Cost curve at coarsest slot (prior fy ~0, truth -6): argmin offset
+  // negative, cost there below cost at prior dy (offset 0). At the
+  // finest slot the prior already converged, so cost@0 must beat the
+  // neighbor-like offset +8 instead.
+  const cBaseC = (0 * nTiles + tile) * dt.offsets.length;
+  const cBaseF = ((dt.slotLevels.length - 1) * nTiles + tile) * dt.offsets.length;
+  const argmin = (arr, base) => {
+    let b = 0;
+    for (let k = 1; k < dt.offsets.length; k++) if (arr[base + k] < arr[base + b]) b = k;
+    return b;
+  };
+  const zeroIdx = dt.offsets.indexOf(0);
+  const rb = argmin(dt.costRobust, cBaseC), sb = argmin(dt.costSsd, cBaseC);
+  check('data-term cost argmin dy negative at coarsest, beats prior (robust + SSD)',
+    dt.offsets[rb] < 0 && dt.offsets[sb] < 0
+      && dt.costRobust[cBaseC + rb] < dt.costRobust[cBaseC + zeroIdx]
+      && dt.costSsd[cBaseC + sb] < dt.costSsd[cBaseC + zeroIdx],
+    `robust argmin dy=${dt.offsets[rb]} ssd argmin dy=${dt.offsets[sb]}`);
+  const plus8 = dt.offsets.indexOf(8);
+  check('data-term cost at finest: converged prior beats +8 offset',
+    dt.costRobust[cBaseF + zeroIdx] < dt.costRobust[cBaseF + plus8]
+      && dt.costSsd[cBaseF + zeroIdx] < dt.costSsd[cBaseF + plus8],
+    `robust @0=${dt.costRobust[cBaseF + zeroIdx].toFixed(2)} @+8=${dt.costRobust[cBaseF + plus8].toFixed(2)}`);
+}
+
+// 9. Window halves split: top half stationary, bottom half moving up
+// (-6); the straddling tile row (ty=5, window y 80..112, boundary 96)
+// must attribute the pull to the bottom half.
+{
+  const levels = makeLevels(
+    (x, y) => texture(x, y),
+    (x, y) => (y < 96 ? texture(x, y) : texture(x, y + 6)));
+  const { debugData: dt } = probLKRefine(levels, seedAll(0, 0),
+    { nTilesX, nTilesY, sigma: 0.01, debugDataTerm: true });
+  const F = PROB_DEBUG_TRAJ, Hf = PROB_DEBUG_HALVES;
+  const tile = 5 * nTilesX + 5, nTiles = nTilesX * nTilesY;
+  const last = dt.levels.length - 1, slot = dt.slotLevels.length - 1;
+  const linFy = dt.traj[(last * nTiles + tile) * dt.trajStride + F.linFy];
+  const hb = (slot * nTiles + tile) * dt.halvesStride;
+  const topFy = linFy + dt.halves[hb + Hf.topBy] / dt.halves[hb + Hf.topAyy];
+  const botFy = linFy + dt.halves[hb + Hf.botBy] / dt.halves[hb + Hf.botAyy];
+  check('halves split: bottom half pulls up, top half ~stationary',
+    botFy < -2 && topFy > botFy + 2 && topFy > -3,
+    `top fy~${topFy.toFixed(2)} bot fy~${botFy.toFixed(2)} (linFy=${linFy.toFixed(2)})`);
+  check('halves split: counts + residual stats captured',
+    dt.halves[hb + Hf.topN] > 0 && dt.halves[hb + Hf.botN] > 0
+      && Number.isFinite(dt.halves[hb + Hf.topRms]),
+    `topN=${dt.halves[hb + Hf.topN]} botN=${dt.halves[hb + Hf.botN]}`);
+}
+
+// 10. Gain/bias counterfactual + aperture guard: comp with gain 1.3 /
+// bias +0.05 must fit gain ~1/1.3; vertical-stripe aperture tile must
+// report data-only NaN (near-singular A), not a fabricated flow.
+{
+  const levels = makeLevels(
+    (x, y) => texture(x, y),
+    (x, y) => 0.55 + 1.3 * (texture(x, y + 6) - 0.5));
+  const { debugData: dt } = probLKRefine(levels, seedAll(0, 0),
+    { nTilesX, nTilesY, sigma: 0.01, debugDataTerm: true });
+  const G = PROB_DEBUG_GAINBIAS;
+  const tile = 5 * nTilesX + 5, nTiles = nTilesX * nTilesY;
+  const slot = dt.slotLevels.length - 1;
+  const gb = (slot * nTiles + tile) * dt.gainBiasStride;
+  check('gain/bias counterfactual recovers inverse gain',
+    dt.gainBias[gb + G.gain] > 0.6 && dt.gainBias[gb + G.gain] < 0.95
+      && Number.isFinite(dt.gainBias[gb + G.dataFy]),
+    `gain=${dt.gainBias[gb + G.gain].toFixed(2)} bias=${dt.gainBias[gb + G.bias].toFixed(3)} gainDataFy=${dt.gainBias[gb + G.dataFy].toFixed(2)}`);
+  const apLevels = makeLevels(
+    (x) => 0.5 + 0.2 * Math.sin(x * 0.09),
+    (x) => 0.5 + 0.2 * Math.sin((x - 2.5) * 0.09));
+  const ap = probLKRefine(apLevels, seedAll(1.5, 0.5),
+    { nTilesX, nTilesY, sigma: 0.005, debugDataTerm: true });
+  const F = PROB_DEBUG_TRAJ;
+  const last = ap.debugData.levels.length - 1;
+  const dataFy = ap.debugData.traj[(last * nTiles + tile) * ap.debugData.trajStride + F.dataFy];
+  const cond = ap.debugData.traj[(last * nTiles + tile) * ap.debugData.trajStride + F.cond];
+  check('aperture: data-only NaN + large cond', Number.isNaN(dataFy) && cond >= 10,
+    `dataFy=${dataFy} cond=${cond.toFixed(0)}`);
 }
 
 console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');

@@ -113,6 +113,73 @@ export const PROB_LK_CLAMP_PX = 4;
 export const PROB_LK_EDGE_STRENGTH = 1;
 export const PROB_LK_EDGE_COV_K = 4;
 
+// Data-term debug capture (debugDataTerm option, inspector only): the
+// influence overlay explains the PRIOR; this explains what the DATA
+// term did, per tile. Layout of the returned typed arrays:
+//  traj[li][tile] stride PROB_DEBUG_TRAJ_STRIDE, fields below — prior
+//    mean entering the level, linearization point of the final IEKF
+//    iteration, posterior mean leaving it, data-only estimate
+//    (lin + A^-1 b from that final linearization, RAW pre-EIV A/b —
+//    the EIV-shrunk A is often rank-1 at the finest level, which would
+//    make data-only NaN exactly where it matters; raw vs posterior
+//    also exposes the EIV/prior/clamp contribution. NaN when raw A is
+//    near-singular, step capped at 64 level-0 px), raw A diagonal + b,
+//    and cond = sqrt(eig1/eig2) of raw A (capped 999). Level-0 px.
+//  clamped[li][tile] 1 when the final iteration's step hit the clamp.
+//  Coarsest + finest levels only (slots): halves[slot][tile] — top /
+//    bottom window-half split of the final linearization (raw,
+//    pre-EIV): b_y, A_yy, residual RMS/mean, sample count per half.
+//    Implied half flow fy ~ linFy + b_y/A_yy (approximate: ignores
+//    x/y coupling and EIV shrink). For a tile straddling an outline
+//    this separates background pull from subject pull.
+//  costRobust / costSsd[slot][tile][offset] — per-sample mean data
+//    cost vs dy offset from that level's prior fy (dx held at prior
+//    fx), subsampled to <=6x6 window samples. Robust cost is the
+//    potential implied by R: rho = (k^2/2) ln(1+(res/(k sigma))^2),
+//    SSD is res^2/(2 sigma^2); both in sigma^2 units, comparable.
+//    Answers whether the actual objective prefers the posterior, the
+//    prior, or the neighbor flow — vs linearization/clamp artifacts.
+//  gainBias[slot][tile] — counterfactual: least-squares gain/bias of
+//    warped comp vs ref at prior flow (same subsample), then data-only
+//    flow recomputed with gain/bias-corrected residuals (no EIV).
+//    Brightness/blur mismatch at a strong edge shifts LK; if the
+//    corrected data fy moves toward the neighbors, that's implicated.
+// Cost: traj+clamped ~13 floats/tile/level; slots add ~10 + 2*11 + 4
+// floats/tile. Measured at 23k tiles, 4 levels: 11.1 MB per captured
+// frame and ~+60% probLK CPU time (cost curves dominate; VM numbers,
+// hardware will be faster in absolute terms).
+// Inspector captureStages path only; merges never enable it, and with
+// it off the flow is bit-identical (unit-tested).
+export const PROB_DEBUG_COST_OFFSETS = [-16, -8, -4, -2, -1, 0, 1, 2, 4, 8, 16];
+export const PROB_DEBUG_TRAJ = {
+  priorFx: 0, priorFy: 1, linFx: 2, linFy: 3, postFx: 4, postFy: 5,
+  dataFx: 6, dataFy: 7, aXX: 8, aYY: 9, bX: 10, bY: 11, cond: 12,
+};
+export const PROB_DEBUG_TRAJ_STRIDE = 13;
+export const PROB_DEBUG_HALVES = {
+  topBy: 0, topAyy: 1, topRms: 2, topMean: 3,
+  botBy: 4, botAyy: 5, botRms: 6, botMean: 7, topN: 8, botN: 9,
+};
+export const PROB_DEBUG_HALVES_STRIDE = 10;
+export const PROB_DEBUG_GAINBIAS = { gain: 0, bias: 1, dataFx: 2, dataFy: 3 };
+export const PROB_DEBUG_GAINBIAS_STRIDE = 4;
+
+// Data-only GN step A^-1 b, guarded: NaN when A is near-singular
+// (eig2 < 1% of eig1 — aperture/flat, the data does not determine a
+// 2D flow), magnitude capped at 64 level-0 px. Debug only.
+function dataOnlyStep(axx, axy, ayy, bx, by) {
+  const tr = axx + ayy, df = axx - ayy;
+  const disc = Math.sqrt(df * df + 4 * axy * axy);
+  const e1 = (tr + disc) / 2, e2 = Math.max((tr - disc) / 2, 0);
+  if (!(e1 > 0) || e2 < 0.01 * e1) return [NaN, NaN];
+  const det = axx * ayy - axy * axy;
+  let dx = (ayy * bx - axy * by) / det;
+  let dy = (axx * by - axy * bx) / det;
+  const mag = Math.hypot(dx, dy);
+  if (mag > 64) { dx *= 64 / mag; dy *= 64 / mag; }
+  return [dx, dy];
+}
+
 function sampleBilinear(img, w, h, x, y) {
   const x0 = Math.min(w - 1, Math.max(0, Math.floor(x)));
   const y0 = Math.min(h - 1, Math.max(0, Math.floor(y)));
@@ -317,6 +384,7 @@ export function probLKRefine(levels, seedFlow, {
   edgeStrength = PROB_LK_EDGE_STRENGTH,
   smoothSeed = true,
   onStage = null, // debug: ({kind:'probLKSeed'}|{kind:'probLK',level}, flowCopy)
+  debugDataTerm = false, // debug: capture per-tile data-term diagnostic (see PROB_DEBUG_*)
 } = {}) {
   const nTiles = nTilesX * nTilesY;
   const sig = Math.max(sigma, 1e-6);
@@ -394,6 +462,107 @@ export function probLKRefine(levels, seedFlow, {
   }
   const covScale = (i) => edgeFactor ? 1 + edgeStrength * PROB_LK_EDGE_COV_K * edgeFactor[i] : 1;
 
+  // Data-term debug capture allocation (null when off; every capture
+  // write below is guarded so the off path is untouched arithmetic).
+  const dbgSlotLevels = levels.length > 1 ? [0, levels.length - 1] : [0];
+  const dbg = debugDataTerm ? {
+    levels: levels.map((lv) => lv.level ?? Math.round(Math.log2(1 / Math.max(lv.scale, 1e-6)))),
+    scales: levels.map((lv) => lv.scale),
+    offsets: Float32Array.from(PROB_DEBUG_COST_OFFSETS),
+    traj: new Float32Array(levels.length * nTiles * PROB_DEBUG_TRAJ_STRIDE),
+    trajStride: PROB_DEBUG_TRAJ_STRIDE,
+    clamped: new Uint8Array(levels.length * nTiles),
+    slotLevels: dbgSlotLevels, // indices into levels[]: [coarsest, finest]
+    halves: new Float32Array(dbgSlotLevels.length * nTiles * PROB_DEBUG_HALVES_STRIDE),
+    halvesStride: PROB_DEBUG_HALVES_STRIDE,
+    costRobust: new Float32Array(dbgSlotLevels.length * nTiles * PROB_DEBUG_COST_OFFSETS.length),
+    costSsd: new Float32Array(dbgSlotLevels.length * nTiles * PROB_DEBUG_COST_OFFSETS.length),
+    gainBias: new Float32Array(dbgSlotLevels.length * nTiles * PROB_DEBUG_GAINBIAS_STRIDE),
+    gainBiasStride: PROB_DEBUG_GAINBIAS_STRIDE,
+    sigma: sig, residualK,
+  } : null;
+  const dbgSlotOf = (li) => dbg ? dbgSlotLevels.indexOf(li) : -1;
+
+  // Cost-vs-dy curve + gain/bias counterfactual for one slot level,
+  // evaluated at that level's prior mean (dx held at prior fx).
+  // Subsampled to <=6x6 window samples/tile to bound capture cost.
+  const captureDebugCost = (li, lv, gx, gy, prior, winTile, pitch) => {
+    const slot = dbgSlotOf(li);
+    if (slot < 0) return;
+    const s = lv.scale;
+    const strideC = Math.max(1, Math.ceil(winTile / 6));
+    const offsets = PROB_DEBUG_COST_OFFSETS;
+    const kSig = residualK * sig;
+    const sx = new Float32Array(128), sy = new Float32Array(128);
+    const sRef = new Float32Array(128), sGx = new Float32Array(128), sGy = new Float32Array(128);
+    const sWarp0 = new Float32Array(128);
+    for (let ty = 0; ty < nTilesY; ty++) {
+      for (let tx = 0; tx < nTilesX; tx++) {
+        const i = ty * nTilesX + tx, o = i * 2;
+        const pfx = prior[o], pfy = prior[o + 1];
+        let n = 0;
+        const x0 = tx * pitch, y0 = ty * pitch;
+        for (let y = y0; y < y0 + winTile && n < 128; y += strideC) {
+          for (let x = x0; x < x0 + winTile && n < 128; x += strideC) {
+            const xi = Math.min(lv.w - 1, Math.max(0, Math.round(x)));
+            const yi = Math.min(lv.h - 1, Math.max(0, Math.round(y)));
+            const idx = yi * lv.w + xi;
+            sx[n] = x; sy[n] = y; sRef[n] = lv.ref[idx];
+            sGx[n] = gx[idx] * s; sGy[n] = gy[idx] * s;
+            n++;
+          }
+        }
+        const cBase = (slot * nTiles + i) * offsets.length;
+        for (let oi = 0; oi < offsets.length; oi++) {
+          const fy = pfy + offsets[oi];
+          let robust = 0, ssd = 0;
+          for (let j = 0; j < n; j++) {
+            const warped = sampleBilinear(lv.comp, lv.w, lv.h,
+              sx[j] + pfx * s, sy[j] + fy * s);
+            if (offsets[oi] === 0) sWarp0[j] = warped;
+            const res = sRef[j] - warped;
+            const rn = res / kSig;
+            robust += 0.5 * residualK * residualK * Math.log1p(rn * rn);
+            const rs = res / sig;
+            ssd += 0.5 * rs * rs;
+          }
+          dbg.costRobust[cBase + oi] = n ? robust / n : NaN;
+          dbg.costSsd[cBase + oi] = n ? ssd / n : NaN;
+        }
+        // Gain/bias counterfactual at prior flow: ref ~ gain*warped+bias.
+        let sw = 0, sr = 0, sww = 0, swr = 0;
+        for (let j = 0; j < n; j++) {
+          sw += sWarp0[j]; sr += sRef[j];
+          sww += sWarp0[j] * sWarp0[j]; swr += sWarp0[j] * sRef[j];
+        }
+        const detG = n * sww - sw * sw;
+        let gain = 1, bias = n ? (sr - sw) / n : 0;
+        if (n > 1 && detG > 1e-12) {
+          gain = Math.min(4, Math.max(0.25, (n * swr - sw * sr) / detG));
+          bias = (sr - gain * sw) / n;
+        }
+        let axx = 0, axy = 0, ayy = 0, bx = 0, by = 0;
+        for (let j = 0; j < n; j++) {
+          const res = sRef[j] - (gain * sWarp0[j] + bias);
+          const rn = res / kSig;
+          const wgt = 1 / (sig * sig * (1 + rn * rn));
+          axx += wgt * sGx[j] * sGx[j];
+          axy += wgt * sGx[j] * sGy[j];
+          ayy += wgt * sGy[j] * sGy[j];
+          bx += wgt * sGx[j] * res;
+          by += wgt * sGy[j] * res;
+        }
+        const [dsx, dsy] = dataOnlyStep(axx, axy, ayy, bx, by);
+        const G = PROB_DEBUG_GAINBIAS;
+        const gb = (slot * nTiles + i) * PROB_DEBUG_GAINBIAS_STRIDE;
+        dbg.gainBias[gb + G.gain] = gain;
+        dbg.gainBias[gb + G.bias] = bias;
+        dbg.gainBias[gb + G.dataFx] = pfx + dsx;
+        dbg.gainBias[gb + G.dataFy] = pfy + dsy;
+      }
+    }
+  };
+
   // State: mean + covariance per tile. Prior at coarsest level.
   let mean = priorMean;
   const cov = new Float32Array(nTiles * 3);
@@ -443,6 +612,11 @@ export function probLKRefine(levels, seedFlow, {
           // approx (as sr_lk), the GN step is +H^-1 sum grad*residual
           // with H = sum grad grad^T s^2. Keep that convention.
           let axx = 0, axy = 0, ayy = 0, bx = 0, by = 0, noiseInfo = 0;
+          // Debug halves split (final iteration, coarsest/finest only):
+          // raw per-half b_y / A_yy / residual stats, pre-EIV.
+          const dbgHalves = dbg && iter === iterations - 1 && dbgSlotOf(li) >= 0;
+          let hTopBy = 0, hTopAyy = 0, hTopRes = 0, hTopRes2 = 0, hTopN = 0;
+          let hBotBy = 0, hBotAyy = 0, hBotRes = 0, hBotRes2 = 0, hBotN = 0;
           const x0 = tx * pitch, y0 = ty * pitch;
           for (let y = y0; y < y0 + winTile; y += stride) {
             for (let x = x0; x < x0 + winTile; x += stride) {
@@ -467,8 +641,20 @@ export function probLKRefine(levels, seedFlow, {
               noiseInfo += wgt * sig * sig * 0.25 * s * s;
               bx += wgt * gxv * res;
               by += wgt * gyv * res;
+              if (dbgHalves) {
+                if (y < y0 + winTile / 2) {
+                  hTopBy += wgt * gyv * res; hTopAyy += wgt * gyv * gyv;
+                  hTopRes += res; hTopRes2 += res * res; hTopN++;
+                } else {
+                  hBotBy += wgt * gyv * res; hBotAyy += wgt * gyv * gyv;
+                  hBotRes += res; hBotRes2 += res * res; hBotN++;
+                }
+              }
             }
           }
+          // Raw (pre-EIV) A/b snapshot for the data-term diagnostic.
+          const dbgRaw = (dbg && iter === iterations - 1)
+            ? [axx, axy, ayy, bx, by] : null;
           // Errors-in-variables correction: gradients are noisy too.
           // A_raw includes expected noise information noiseInfo*I, and
           // b's noise is consistent with A_raw, not with the signal
@@ -512,11 +698,52 @@ export function probLKRefine(levels, seedFlow, {
           // IEKF relinearization handles the rest; wild steps mean the
           // linearization broke, not that flow really jumps.
           const clamp = clampPx / Math.max(s, 0.125);
+          const dbgClamped = dbg && (Math.abs(ddx) > clamp || Math.abs(ddy) > clamp);
           ddx = Math.min(clamp, Math.max(-clamp, ddx));
           ddy = Math.min(clamp, Math.max(-clamp, ddy));
           mean[o] = fx + ddx;
           mean[o + 1] = fy + ddy;
           if (iter === iterations - 1) {
+            if (dbg) {
+              const F = PROB_DEBUG_TRAJ;
+              const t = (li * nTiles + i) * PROB_DEBUG_TRAJ_STRIDE;
+              const [dsx, dsy] = dataOnlyStep(dbgRaw[0], dbgRaw[1], dbgRaw[2], dbgRaw[3], dbgRaw[4]);
+              dbg.traj[t + F.priorFx] = prior[o];
+              dbg.traj[t + F.priorFy] = prior[o + 1];
+              dbg.traj[t + F.linFx] = fx;
+              dbg.traj[t + F.linFy] = fy;
+              dbg.traj[t + F.postFx] = mean[o];
+              dbg.traj[t + F.postFy] = mean[o + 1];
+              dbg.traj[t + F.dataFx] = fx + dsx;
+              dbg.traj[t + F.dataFy] = fy + dsy;
+              dbg.traj[t + F.aXX] = dbgRaw[0];
+              dbg.traj[t + F.aYY] = dbgRaw[2];
+              dbg.traj[t + F.bX] = dbgRaw[3];
+              dbg.traj[t + F.bY] = dbgRaw[4];
+              {
+                const trR = dbgRaw[0] + dbgRaw[2], dfR = dbgRaw[0] - dbgRaw[2];
+                const discR = Math.sqrt(dfR * dfR + 4 * dbgRaw[1] * dbgRaw[1]);
+                const e1R = (trR + discR) / 2, e2R = Math.max((trR - discR) / 2, 0);
+                dbg.traj[t + F.cond] = e2R > 0
+                  ? Math.min(999, Math.sqrt(e1R / e2R)) : 999;
+              }
+              dbg.clamped[li * nTiles + i] = dbgClamped ? 1 : 0;
+              const slot = dbgSlotOf(li);
+              if (slot >= 0) {
+                const Hf = PROB_DEBUG_HALVES;
+                const hb = (slot * nTiles + i) * PROB_DEBUG_HALVES_STRIDE;
+                dbg.halves[hb + Hf.topBy] = hTopBy;
+                dbg.halves[hb + Hf.topAyy] = hTopAyy;
+                dbg.halves[hb + Hf.topRms] = hTopN ? Math.sqrt(hTopRes2 / hTopN) : NaN;
+                dbg.halves[hb + Hf.topMean] = hTopN ? hTopRes / hTopN : NaN;
+                dbg.halves[hb + Hf.botBy] = hBotBy;
+                dbg.halves[hb + Hf.botAyy] = hBotAyy;
+                dbg.halves[hb + Hf.botRms] = hBotN ? Math.sqrt(hBotRes2 / hBotN) : NaN;
+                dbg.halves[hb + Hf.botMean] = hBotN ? hBotRes / hBotN : NaN;
+                dbg.halves[hb + Hf.topN] = hTopN;
+                dbg.halves[hb + Hf.botN] = hBotN;
+              }
+            }
             // Posterior covariance = Y_post^-1.
             cov[i * 3] = myy / det;
             cov[i * 3 + 1] = -mxy / det;
@@ -525,6 +752,7 @@ export function probLKRefine(levels, seedFlow, {
         }
       }
     }
+    if (dbg) captureDebugCost(li, lv, gx, gy, prior, winTile, pitch);
     if (onStage) {
       const level = lv.level ?? Math.round(Math.log2(1 / Math.max(lv.scale, 1e-6)));
       onStage({ kind: 'probLK', level }, Float32Array.from(mean));
@@ -536,5 +764,5 @@ export function probLKRefine(levels, seedFlow, {
   for (let i = 0; i < nTiles; i++) {
     priorVarTiles[i] = (priorVar + processNoise * Math.max(0, levels.length - 1)) * covScale(i);
   }
-  return { flow: mean, cov, conf: seedConf, edgeE: edgeFactor, priorVarTiles };
+  return { flow: mean, cov, conf: seedConf, edgeE: edgeFactor, priorVarTiles, debugData: dbg };
 }

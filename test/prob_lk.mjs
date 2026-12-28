@@ -332,5 +332,17 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
   check('ungated / strength-0 / all-w=1 diffusion bit-identical', identical);
 }
 
+// 6. confTrace0 / seedIterations actually reach the core (slider plumbing
+// regression: stale debug showed conf unchanged at trace0=1e-7).
+{
+  const levels = makeLevels((x, y) => texture(x, y), (x, y) => texture(x - 2, y + 1));
+  const lo = probLKRefine(levels, seedAll(2, -1), { nTilesX, nTilesY, sigma: 0.01, confTrace0: 1e-7 });
+  const hi = probLKRefine(levels, seedAll(2, -1), { nTilesX, nTilesY, sigma: 0.01, confTrace0: 1e-2 });
+  const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+  check('confTrace0 slider reaches core: conf responds',
+    mean(lo.conf) > mean(hi.conf) + 0.1,
+    `conf mean trace0=1e-7 ${mean(lo.conf).toFixed(3)} vs 1e-2 ${mean(hi.conf).toFixed(3)}`);
+}
+
 console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);

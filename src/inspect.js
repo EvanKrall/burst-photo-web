@@ -629,7 +629,9 @@ export class InspectionSession {
     this.displayPlan = null;
     this._displayGridVersion = 0;
     this._displayGridPromise = null; // {key, promise<Map<idx, Int32Array>>}
-    this._sampledCache = new Map(); // idx -> {align, gen, texels|failed} unrounded refined grids shared by the rounded + float display maps and mesh-pin seeding; per-frame entries survive display invalidations (mesh applies) and only refit when that frame's seed gen bumps (external refinement) or the aligner changes
+    this._sampledCache = new Map(); // idx -> {align, gen, optsKey, texels|failed} unrounded refined grids shared by the rounded + float display maps and mesh-pin seeding; per-frame entries survive display invalidations (mesh applies) and only refit when that frame's seed gen bumps (external refinement), the aligner changes, or optsKey changes (probLK sliders / NCC / edge map — without this, slider changes reused stale grids + probDebug)
+    this._edgeMapTokens = new WeakMap(); // edge map object -> identity token for optsKey
+    this._edgeMapTokenSeq = 0;
     this._sampledInflight = null; // in-flight stale-set recompute (serializes concurrent _refinedSampledTexelsMap calls)
     this.seededSessionAlign = null; // 'pyramid+affineSeed(+GPU)' when the session texels ARE the affine-seeded grids (set by performInspection); an affine-first display plan shows them verbatim (_seededSessionIsDisplay), a non-affine-first pyramid plan recomputes plain-pyramid grids lazily via _pyramidSessionTexelsMap
     this._pyramidCache = null; // Promise<Map<idx, Int32Array>> plain-pyramid session grids (lazy, only for seeded sessions switched to a pyramid-family aligner)
@@ -1993,11 +1995,30 @@ export class InspectionSession {
    * gen, so they never refit. `onProgress` fires only on a computing call.
    * Concurrent calls serialize on _sampledInflight (one stale-set recompute).
    */
+  /** Fingerprint of everything (besides aligner + seed gen) that changes
+   *  refined display grids: probLK slider options, pyramid NCC, and which
+   *  edge map (if any) conditions the prior. Sampled-cache entries are
+   *  only valid under the fingerprint they were computed with. */
+  _refinedOptsKey() {
+    const em = this.probLKEdgeMap ?? this.edgeMap ?? null;
+    let emTok = 0;
+    if (em && typeof em === 'object') {
+      emTok = this._edgeMapTokens.get(em);
+      if (!emTok) { emTok = ++this._edgeMapTokenSeq; this._edgeMapTokens.set(em, emTok); }
+    }
+    return JSON.stringify({
+      p: this.srOptions?.probLKOptions ?? null,
+      n: !!this.srOptions?.pyramidNcc,
+      e: emTok,
+    });
+  }
+
   async _refinedSampledTexelsMap(onProgress = null) {
     while (this._sampledInflight) {
       try { await this._sampledInflight; } catch { /* recompute below if still stale */ }
     }
     const align = this.displayPlan?.align;
+    const optsKey = this._refinedOptsKey();
     const genOf = (idx) => this.frame(idx)?.seedGen ?? 0;
     const compIdx = this.framesIn.map((_, i) => i).filter((i) => i !== this.refIdx);
     // Seeded sessions: the session texels already ARE this aligner's refined
@@ -2014,14 +2035,14 @@ export class InspectionSession {
       const map = new Map();
       for (const idx of compIdx) {
         const hit = this._sampledCache.get(idx);
-        if (hit && !hit.failed && hit.align === align && hit.gen === genOf(idx)) {
+        if (hit && !hit.failed && hit.align === align && hit.gen === genOf(idx) && hit.optsKey === optsKey) {
           map.set(idx, hit.texels);
           continue;
         }
         const seeded = seededHit(idx);
         if (seeded) {
           const texels = Float32Array.from(seeded);
-          this._sampledCache.set(idx, { align, gen: genOf(idx), texels });
+          this._sampledCache.set(idx, { align, gen: genOf(idx), optsKey, texels });
           map.set(idx, texels);
         }
       }
@@ -2029,7 +2050,7 @@ export class InspectionSession {
     };
     const stale = compIdx.filter((idx) => {
       const hit = this._sampledCache.get(idx);
-      const validHit = hit && !hit.failed && hit.align === align && hit.gen === genOf(idx);
+      const validHit = hit && !hit.failed && hit.align === align && hit.gen === genOf(idx) && hit.optsKey === optsKey;
       return !validHit && !seededHit(idx);
     });
     if (!stale.length) return assemble();
@@ -2049,9 +2070,9 @@ export class InspectionSession {
       orderedIdx.forEach((idx, k) => {
         if (idx === this.refIdx) return;
         if (grids[k]) {
-          this._sampledCache.set(idx, { align, gen: gens.get(idx), texels: Float32Array.from(grids[k].texels), stages: grids[k].stages ?? null });
+          this._sampledCache.set(idx, { align, gen: gens.get(idx), optsKey, texels: Float32Array.from(grids[k].texels), stages: grids[k].stages ?? null });
         } else {
-          this._sampledCache.set(idx, { align, gen: gens.get(idx), failed: true });
+          this._sampledCache.set(idx, { align, gen: gens.get(idx), optsKey, failed: true });
         }
       });
     })();
@@ -2061,7 +2082,7 @@ export class InspectionSession {
     } catch (err) {
       // Negative-cache the stale set so renders fall back to seed grids
       // instead of retrying a failing compute on every frame.
-      for (const idx of stale) this._sampledCache.set(idx, { align, gen: gens.get(idx), failed: true });
+      for (const idx of stale) this._sampledCache.set(idx, { align, gen: gens.get(idx), optsKey, failed: true });
       throw err;
     } finally {
       if (this._sampledInflight === promise) this._sampledInflight = null;
@@ -2224,7 +2245,8 @@ export class InspectionSession {
     const align = this.displayPlan?.align ?? null;
     const refineEntry = this._sampledCache.get(idx);
     const refineStages = (refineEntry && !refineEntry.failed && refineEntry.align === align
-      && refineEntry.gen === (f.seedGen ?? 0)) ? (refineEntry.stages ?? null) : null;
+      && refineEntry.gen === (f.seedGen ?? 0)
+      && refineEntry.optsKey === this._refinedOptsKey()) ? (refineEntry.stages ?? null) : null;
     let base = null;
     if (!align || align === 'pyramid' || align === 'pyramid+edgePrior' || align === 'pyramid+slimsamEmb') {
       base = (this.seededSessionAlign && !this._seededSessionIsDisplay())
@@ -2287,7 +2309,7 @@ export class InspectionSession {
     const align = this.displayPlan?.align;
     if (align !== 'pyramid+probLK') return null;
     const entry = this._sampledCache.get(idx);
-    if (!entry || entry.failed || entry.align !== align) return null;
+    if (!entry || entry.failed || entry.align !== align || entry.optsKey !== this._refinedOptsKey()) return null;
     return entry.stages?.probDebug ?? null;
   }
 

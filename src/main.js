@@ -3349,7 +3349,7 @@ function mergedSettingsMismatch() {
     // Absent ctx value = merge recorded before the sliders existed, which
     // ran with the defaults — compare against the default object.
     if (ctx.plan?.align === 'pyramid+probLK') {
-      const dflt = { priorVar: 4, processNoise: 0.25, confTrace0: 1e-4, sigmaScale: 1, seedAlpha: 0.45, seedIterations: 256, residualK: 3, maxLevel: 3, iterations: 2, windowSamples: 16, clampPx: 4, edgeStrength: 0, gainBias: 0, chainQ: 0, chainVelocity: true };
+      const dflt = { priorVar: 4, processNoise: 0.25, confTrace0: 2e-4, sigmaScale: 1, seedAlpha: 0.6, seedIterations: 256, residualK: 3, maxLevel: 3, iterations: 2, windowSamples: 16, clampPx: 4, edgeStrength: 0, gainBias: 0, chainQ: 0, chainVelocity: true };
       if (JSON.stringify(ctx.probLKOptions ?? dflt) !== JSON.stringify(cur.probLKOptions)) return true;
     }
   }
@@ -3606,9 +3606,9 @@ function probLKOptionsFromUI(overrides = null) {
   return {
     priorVar: 2 ** num('probPriorVar', 2),
     processNoise: 2 ** num('probProcessNoise', -2),
-    confTrace0: 10 ** num('probConfTrace0', -4),
+    confTrace0: 10 ** num('probConfTrace0', -3.7),
     sigmaScale: 2 ** num('probSigmaScale', 0),
-    seedAlpha: num('probSeedAlpha', 0.45),
+    seedAlpha: num('probSeedAlpha', 0.6),
     seedIterations: Math.round(2 ** num('probSeedIters', 8)),
     residualK: num('probResidualK', 3),
     maxLevel: Math.round(num('probMaxLevel', 3)),

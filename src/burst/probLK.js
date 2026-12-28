@@ -78,10 +78,10 @@ export const PROB_LK_WINDOW_SAMPLES = 16;
 // intensity^2 per sample: a tile whose mean squared gradient is this
 // is half-trusted as a seed anchor. ~ (0.01)^2: gradients of 1% of
 // white per level-0 px.
-export const PROB_LK_CONF_TRACE0 = 1e-4;
+export const PROB_LK_CONF_TRACE0 = 2e-4;
 // Seed-diffusion strength: per-iteration blend toward neighbor mean is
 // alpha*(1-conf); iterations set how far confident anchors propagate.
-export const PROB_LK_SEED_ALPHA = 0.45;
+export const PROB_LK_SEED_ALPHA = 0.6;
 export const PROB_LK_SEED_ITERS = 256;
 // Per-iteration IEKF step clamp at the finest level, level-0 px
 // (scaled by 1/scale at coarser levels, floored scale 0.125).
@@ -268,7 +268,7 @@ function edgeConductance(w, strength) {
   if (ww >= 1) return 1;
   if (ww <= 0) return 0;
   const r = (1 - ww) / ww;
-  return Math.exp(-4 * strength * r * r);
+  return Math.exp(-8 * strength * r * r);
 }
 
 /**

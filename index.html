@@ -702,16 +702,16 @@
           <span id="probProcessNoiseVal">0.25</span>
         </label>
         <label style="flex-direction:row; align-items:center;" title="probLK seed-confidence threshold (mean squared gradient, log10 scale): a tile whose debiased Hessian trace equals this is half-trusted as a seed-smoothing anchor. Lower = more tiles anchor (less smoothing where weak detail exists); higher = smooth more aggressively. Default 1e-4.">probLK conf trace0
-          <input type="range" id="probConfTrace0" min="-7" max="-2" step="0.05" value="-4" style="width:90px; accent-color:#4a9eff;">
-          <span id="probConfTrace0Val">1.0e-4</span>
+          <input type="range" id="probConfTrace0" min="-7" max="-2" step="0.05" value="-3.7" style="width:90px; accent-color:#4a9eff;">
+          <span id="probConfTrace0Val">2.0e-4</span>
         </label>
         <label style="flex-direction:row; align-items:center;" title="probLK sigma scale (log scale): multiplies the noise-derived residual sigma. Larger sigma = measurements trusted less = smoother/stickier; smaller = data wins. Default 1.">probLK sigma scale
           <input type="range" id="probSigmaScale" min="-3" max="3" step="0.05" value="0" style="width:90px; accent-color:#4a9eff;">
           <span id="probSigmaScaleVal">1</span>
         </label>
         <label style="flex-direction:row; align-items:center;" title="probLK seed-diffusion strength: per-iteration blend toward the neighbor mean is alpha×(1−confidence). 0 disables seed smoothing. Default 0.45.">probLK seed alpha
-          <input type="range" id="probSeedAlpha" min="0" max="0.9" step="0.01" value="0.45" style="width:90px; accent-color:#4a9eff;">
-          <span id="probSeedAlphaVal">0.45</span>
+          <input type="range" id="probSeedAlpha" min="0" max="0.9" step="0.01" value="0.6" style="width:90px; accent-color:#4a9eff;">
+          <span id="probSeedAlphaVal">0.60</span>
         </label>
         <label style="flex-direction:row; align-items:center;" title="probLK seed-diffusion iterations (log scale): how far confident anchors propagate into flat areas. Default 256.">probLK seed iters
           <input type="range" id="probSeedIters" min="0" max="10" step="0.25" value="8" style="width:90px; accent-color:#4a9eff;">

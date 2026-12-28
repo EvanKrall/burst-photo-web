@@ -197,7 +197,7 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
   const base = probLKRefine(levels, seed, { nTilesX, nTilesY, sigma: 0.01 }).flow;
   const explicit = probLKRefine(levels, seed, { nTilesX, nTilesY, sigma: 0.01,
     processNoise: 0.25, priorVar: 4, residualK: 3, iterations: 2,
-    windowSamples: 16, confTrace0: 1e-4, seedAlpha: 0.45,
+    windowSamples: 16, confTrace0: 2e-4, seedAlpha: 0.6,
     seedIterations: 256, clampPx: 4 }).flow;
   let identical = base.length === explicit.length;
   for (let i = 0; i < base.length; i++) if (base[i] !== explicit[i]) identical = false;

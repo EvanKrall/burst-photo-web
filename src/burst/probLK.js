@@ -191,6 +191,76 @@ export function smoothSeedFlow(flow, conf, nTilesX, nTilesY, iterations = PROB_L
 }
 
 /**
+ * Exact seed-influence row for one tile: A_i where smoothedSeed_i =
+ * sum_j A_ij * seed_j, A = smoothSeedFlow's linear operator. Computed
+ * by adjoint (transpose) diffusion of a delta at tile i — the operator
+ * is not symmetric (per-tile alpha, conductance-normalized neighbor
+ * mean), so transpose coefficients are derived, not assumed:
+ *   next_i = (1-a_i) cur_i + a_i * sum_j c_ij cur_j / n_i
+ *   (A^T y)_j = sum_i y_i * coeff_ij
+ * Entries are >= 0 and rows sum to 1 (convex combination) when every
+ * tile diffuses; confident tiles (a_i=0) are identity rows.
+ * Returns Float32Array(nTilesX*nTilesY).
+ */
+export function diffusionInfluence(conf, nTilesX, nTilesY, tx, ty, {
+  iterations = PROB_LK_SEED_ITERS, alphaScale = PROB_LK_SEED_ALPHA,
+  edgeWeights = null, edgeStrength = 0,
+} = {}) {
+  const gated = edgeWeights && edgeStrength > 0;
+  const cond = (w) => Math.pow(Math.min(1, Math.max(0, w)), edgeStrength);
+  const hC = new Float32Array(Math.max(0, (nTilesX - 1) * nTilesY)).fill(1);
+  const vC = new Float32Array(Math.max(0, nTilesX * (nTilesY - 1))).fill(1);
+  if (gated) {
+    for (let y = 0; y < nTilesY; y++) for (let x = 0; x < nTilesX - 1; x++) {
+      let w = edgeWeights.hW[y * (nTilesX - 1) + x];
+      if (y > 0) w = Math.min(w, edgeWeights.hW[(y - 1) * (nTilesX - 1) + x]);
+      if (y < nTilesY - 1) w = Math.min(w, edgeWeights.hW[(y + 1) * (nTilesX - 1) + x]);
+      hC[y * (nTilesX - 1) + x] = cond(w);
+    }
+    for (let y = 0; y < nTilesY - 1; y++) for (let x = 0; x < nTilesX; x++) {
+      let w = edgeWeights.vW[y * nTilesX + x];
+      if (x > 0) w = Math.min(w, edgeWeights.vW[y * nTilesX + x - 1]);
+      if (x < nTilesX - 1) w = Math.min(w, edgeWeights.vW[y * nTilesX + x + 1]);
+      vC[y * nTilesX + x] = cond(w);
+    }
+  }
+  // Per-tile alpha and conductance sum n_i (0 => identity row).
+  const alpha = new Float32Array(nTilesX * nTilesY);
+  const invN = new Float32Array(nTilesX * nTilesY);
+  for (let y = 0; y < nTilesY; y++) for (let x = 0; x < nTilesX; x++) {
+    const i = y * nTilesX + x;
+    let n = 0;
+    if (x > 0) n += hC[y * (nTilesX - 1) + x - 1];
+    if (x < nTilesX - 1) n += hC[y * (nTilesX - 1) + x];
+    if (y > 0) n += vC[(y - 1) * nTilesX + x];
+    if (y < nTilesY - 1) n += vC[y * nTilesX + x];
+    alpha[i] = alphaScale * (1 - conf[i]);
+    invN[i] = n > 0 ? 1 / n : 0;
+    if (!invN[i]) alpha[i] = 0;
+  }
+  let cur = new Float32Array(nTilesX * nTilesY);
+  let next = new Float32Array(nTilesX * nTilesY);
+  cur[ty * nTilesX + tx] = 1;
+  for (let it = 0; it < iterations; it++) {
+    next.fill(0);
+    for (let y = 0; y < nTilesY; y++) for (let x = 0; x < nTilesX; x++) {
+      const i = y * nTilesX + x, yi = cur[i];
+      if (!yi) continue;
+      const a = alpha[i];
+      next[i] += yi * (1 - a);
+      if (!a) continue;
+      const k = yi * a * invN[i];
+      if (x > 0) next[i - 1] += k * hC[y * (nTilesX - 1) + x - 1];
+      if (x < nTilesX - 1) next[i + 1] += k * hC[y * (nTilesX - 1) + x];
+      if (y > 0) next[i - nTilesX] += k * vC[(y - 1) * nTilesX + x];
+      if (y < nTilesY - 1) next[i + nTilesX] += k * vC[y * nTilesX + x];
+    }
+    [cur, next] = [next, cur];
+  }
+  return cur;
+}
+
+/**
  * Probabilistic LK refinement of one frame's tile flow.
  *
  * levels: coarse-to-fine array of { ref, comp, w, h, scale, tile } —
@@ -435,5 +505,9 @@ export function probLKRefine(levels, seedFlow, {
   }
   // Debug surfaces (diagnostic only): seed confidence, dilated edge
   // proximity e (null when unconditioned), posterior cov as before.
-  return { flow: mean, cov, conf: seedConf, edgeE: edgeFactor };
+  const priorVarTiles = new Float32Array(nTiles);
+  for (let i = 0; i < nTiles; i++) {
+    priorVarTiles[i] = (priorVar + processNoise * Math.max(0, levels.length - 1)) * covScale(i);
+  }
+  return { flow: mean, cov, conf: seedConf, edgeE: edgeFactor, priorVarTiles };
 }

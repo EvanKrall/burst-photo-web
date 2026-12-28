@@ -933,7 +933,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       for (const plane of compPyramid) plane.buf.destroy();
       const seed = Float32Array.from(texInt);
       const probStages = captureStages ? [] : null;
-      const { flow, cov, conf, edgeE } = probLKRefine(levels, seed, {
+      const { flow, cov, conf, edgeE, priorVarTiles } = probLKRefine(levels, seed, {
         ...(probStages ? { onStage: (desc, texels) => probStages.push({ ...desc, w: nTilesX, h: nTilesY, texels }) } : {}),
         nTilesX, nTilesY,
         sigma: Math.max(huber / 4, 1e-4) * (probLKOptions?.sigmaScale ?? 1),
@@ -958,7 +958,15 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         for (let i = 0; i < uncertainty.length; i++) {
           uncertainty[i] = Math.sqrt(Math.max(0, cov[i * 3] + cov[i * 3 + 2]));
         }
-        refineStages.probDebug = { w: nTilesX, h: nTilesY, uncertainty, conf, edgeE };
+        refineStages.probDebug = {
+          w: nTilesX, h: nTilesY, uncertainty, conf, edgeE,
+          // Tile-influence hover: diffusion operator inputs + readout data.
+          flow: Float32Array.from(flow), cov, priorVarTiles,
+          seedAlpha: probLKOptions?.seedAlpha ?? 0.45,
+          seedIterations: probLKOptions?.seedIterations ?? 256,
+          edgeStrength: probLKOptions?.edgeStrength ?? 1,
+          edgeWeights: probEdgeWeights,
+        };
       }
       if (meshAlphaGrid?.length === nTilesX * nTilesY) blendFlowArrayTowardSeed(flow, texInt, meshAlphaGrid, 1);
       rounded = floatGrids ? Float32Array.from(flow) : Int32Array.from(flow, (v) => Math.round(v));

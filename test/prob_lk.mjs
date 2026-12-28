@@ -10,7 +10,7 @@ function check(name, cond, detail = '') {
   if (!cond) failures++;
 }
 
-const { probLKRefine } = await import('../src/burst/probLK.js');
+const { probLKRefine, smoothSeedFlow, diffusionInfluence } = await import('../src/burst/probLK.js');
 
 // Deterministic RNG.
 let rngState = 123456789;
@@ -272,6 +272,35 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
   let same = true;
   for (let i = 0; i < r.flow.length; i++) if (r.flow[i] !== r2.flow[i]) same = false;
   check('onStage does not change flow', same);
+}
+
+
+// 6. Tile influence: adjoint diffusion row is exact.
+{
+  const w = 20, h = 14, n = w * h;
+  const conf = new Float32Array(n), seed = new Float32Array(n * 2);
+  for (let i = 0; i < n; i++) { conf[i] = rand(); seed[i * 2] = rand() * 10 - 5; seed[i * 2 + 1] = rand() * 10 - 5; }
+  const hW = new Float32Array((w - 1) * h), vW = new Float32Array(w * (h - 1));
+  for (let i = 0; i < hW.length; i++) hW[i] = rand();
+  for (let i = 0; i < vW.length; i++) vW[i] = rand();
+  const opts = { iterations: 64, alphaScale: 0.45, edgeWeights: { hW, vW }, edgeStrength: 1.5 };
+  const smoothed = smoothSeedFlow(seed, conf, w, h, opts.iterations, opts.alphaScale, opts.edgeWeights, opts.edgeStrength);
+  let maxErr = 0, rowSumErr = 0;
+  for (const [tx, ty] of [[0, 0], [10, 7], [19, 13], [3, 11]]) {
+    const row = diffusionInfluence(conf, w, h, tx, ty, opts);
+    let dotX = 0, dotY = 0, sum = 0;
+    for (let i = 0; i < n; i++) { dotX += row[i] * seed[i * 2]; dotY += row[i] * seed[i * 2 + 1]; sum += row[i]; }
+    const o = (ty * w + tx) * 2;
+    maxErr = Math.max(maxErr, Math.abs(dotX - smoothed[o]), Math.abs(dotY - smoothed[o + 1]));
+    rowSumErr = Math.max(rowSumErr, Math.abs(sum - 1));
+  }
+  check('influence adjoint exact vs diffusion', maxErr < 1e-4, `maxErr=${maxErr.toExponential(2)}`);
+  check('influence rows sum to 1', rowSumErr < 1e-5, `err=${rowSumErr.toExponential(2)}`);
+  // Confident tile: identity row.
+  const conf2 = new Float32Array(n).fill(0); conf2[7 * w + 10] = 1;
+  const row2 = diffusionInfluence(conf2, w, h, 10, 7, { iterations: 256 });
+  check('confident tile influence is identity', Math.abs(row2[7 * w + 10] - 1) < 1e-6,
+    `self=${row2[7 * w + 10].toFixed(4)}`);
 }
 
 console.log(failures ? `\n${failures} FAILURES` : '\nALL CHECKS PASSED');

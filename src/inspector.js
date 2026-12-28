@@ -39,6 +39,7 @@ import { edgeMapForFrame } from './edge_prior.js';
 import { fixedAfBox } from './af_area.js';
 import { createRobustnessOverride, robustnessPlaneDims, stampRobustnessDab, applyRobustnessCoverage, sampleFloatPlane } from './robustness.js';
 import { computeAffineSeededPyramidGrids } from './burst/align.js';
+import { diffusionInfluence } from './burst/probLK.js';
 import { analyzeReferenceSharpness, MIN_INFORMATIVE_PATCHES } from './reference_frame.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
@@ -1499,6 +1500,17 @@ export class InspectorUI {
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
       this._cursor = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? { u, v } : null;
+      if (this.state.overlayKind === 'probInfluence' && this._cursor && !drag) {
+        const dbg = this.session.probDebugFor?.(this.state.selectedIdx);
+        if (dbg?.conf) {
+          const tx = Math.min(dbg.w - 1, Math.floor(u * dbg.w));
+          const ty = Math.min(dbg.h - 1, Math.floor(v * dbg.h));
+          if (this._probHover?.tx !== tx || this._probHover?.ty !== ty) {
+            this._probHover = { tx, ty };
+            this.drawOverlay();
+          }
+        }
+      }
       this._updateShiftBadge();
       this._ctrlStroke = (e.ctrlKey && this._cursor) ? { ...this._ctrlStroke } : null; // live Ctrl line-preview flag (endpoints from the hover anchor)
       this._cursorMod = e.altKey ? 'subtract' : e.shiftKey ? 'add' : null;
@@ -7166,7 +7178,9 @@ export class InspectorUI {
   _viewOverlayKey(kind, cropAware = false) {
     if (kind.startsWith('prob')) {
       // tile-resolution scalar debug grid for the selected frame
-      return `${kind}:${this.state.selectedIdx}:${this.session._displayGridVersion ?? 0}`;
+      const hov = kind === 'probInfluence' && this._probHover
+        ? `:${this._probHover.tx},${this._probHover.ty}` : '';
+      return `${kind}:${this.state.selectedIdx}:${this.session._displayGridVersion ?? 0}${hov}`;
     }
     if (kind === 'semanticEdges') {
       // the semantic canvas is built at the edge map's own resolution
@@ -7213,23 +7227,48 @@ export class InspectorUI {
    *  full-frame fractions like the semantic canvas). Uncertainty:
    *  sqrt(trace cov) px, log-ish scale capped 4px, red=uncertain.
    *  Edge proximity e in [0,1] white. Confidence in [0,1] green. */
+  /** Exact seed-influence row for hovered tile (adjoint diffusion),
+   *  cached per tile/frame/grid-version. Null without probDebug/conf. */
+  _probInfluenceData(dbg) {
+    if (!dbg?.conf || !this._probHover) return null;
+    const key = `${this.state.selectedIdx}:${this.session._displayGridVersion ?? 0}:${this._probHover.tx},${this._probHover.ty}`;
+    if (this._probInfluenceCache?.key === key) return this._probInfluenceCache.data;
+    const data = diffusionInfluence(dbg.conf, dbg.w, dbg.h,
+      this._probHover.tx, this._probHover.ty, {
+        iterations: dbg.seedIterations ?? 256,
+        alphaScale: dbg.seedAlpha ?? 0.45,
+        edgeWeights: dbg.edgeWeights ?? null,
+        edgeStrength: dbg.edgeStrength ?? 0,
+      });
+    this._probInfluenceCache = { key, data };
+    return data;
+  }
+
   _probDebugCanvas(kind) {
     const dbg = this.session.probDebugFor?.(this.state.selectedIdx);
     if (!dbg) return null;
     const { w, h } = dbg;
     const data = kind === 'probUncertainty' ? dbg.uncertainty
-      : kind === 'probEdge' ? dbg.edgeE : dbg.conf;
+      : kind === 'probEdge' ? dbg.edgeE
+      : kind === 'probInfluence' ? this._probInfluenceData(dbg) : dbg.conf;
     if (!data) return null;
     const rgba = new Uint8ClampedArray(w * h * 4);
     for (let i = 0; i < w * h; i++) {
       const o = i * 4;
       let v = kind === 'probUncertainty'
         ? Math.min(1, Math.log1p(data[i]) / Math.log1p(4))
-        : Math.min(1, Math.max(0, data[i]));
+        : kind === 'probInfluence'
+          ? Math.min(1, Math.log10(1 + data[i] * 999) / 3) // log: 0.001..1
+          : Math.min(1, Math.max(0, data[i]));
       if (kind === 'probUncertainty') { rgba[o] = 255; rgba[o + 1] = Math.round(255 * (1 - v)); }
       else if (kind === 'probConf') { rgba[o + 1] = 255; rgba[o] = Math.round(255 * (1 - v)); }
+      else if (kind === 'probInfluence') { rgba[o] = 255; rgba[o + 1] = Math.round(200 * v); rgba[o + 2] = Math.round(255 * (1 - v)); }
       else { rgba[o] = 255; rgba[o + 1] = 255; rgba[o + 2] = 255; }
       rgba[o + 3] = Math.round((0.15 + 0.85 * v) * 255);
+    }
+    if (kind === 'probInfluence' && this._probHover) {
+      const o = (this._probHover.ty * w + this._probHover.tx) * 4;
+      rgba[o] = rgba[o + 1] = rgba[o + 2] = 255; rgba[o + 3] = 255;
     }
     const cv = this._bitmapToCanvas({ rgba, width: w, height: h });
     cv._probDebug = true;
@@ -7358,6 +7397,39 @@ export class InspectorUI {
         ctx.drawImage(cv, dx, dy, dw, dh);
       }
     }
+    ctx.restore();
+    if (this.state.overlayKind === 'probInfluence' && this._probHover) {
+      this._drawProbInfluenceReadout(ctx, rect);
+    }
+  }
+
+  _drawProbInfluenceReadout(ctx, rect) {
+    const dbg = this.session.probDebugFor?.(this.state.selectedIdx);
+    if (!dbg?.conf) return;
+    const { tx, ty } = this._probHover;
+    const i = ty * dbg.w + tx;
+    const data = this._probInfluenceData(dbg);
+    let self = data ? data[i] : 0, top = 0, topIdx = i;
+    if (data) for (let j = 0; j < data.length; j++) {
+      if (j !== i && data[j] > top) { top = data[j]; topIdx = j; }
+    }
+    const postVar = dbg.cov ? (dbg.cov[i * 3] + dbg.cov[i * 3 + 2]) / 2 : null;
+    const priorPct = postVar != null && dbg.priorVarTiles?.[i] > 0
+      ? Math.round(100 * Math.min(1, postVar / dbg.priorVarTiles[i])) : null;
+    const lines = [
+      `tile ${tx},${ty}  flow ${dbg.flow ? `${dbg.flow[i * 2].toFixed(1)},${dbg.flow[i * 2 + 1].toFixed(1)}` : '?'} px`,
+      `uncertainty ${dbg.uncertainty?.[i]?.toFixed(2) ?? '?'}px  conf ${dbg.conf[i].toFixed(2)}  edge e ${dbg.edgeE ? dbg.edgeE[i].toFixed(2) : 'n/a'}`,
+      `seed influence: self ${(100 * self).toFixed(1)}%  top other ${(100 * top).toFixed(1)}% @ ${topIdx % dbg.w},${Math.floor(topIdx / dbg.w)}`,
+      priorPct != null ? `prior vs data: ~${priorPct}% prior / ${100 - priorPct}% data` : '',
+    ].filter(Boolean);
+    ctx.save();
+    ctx.font = '12px system-ui, sans-serif';
+    const wpx = Math.max(...lines.map((l) => ctx.measureText(l).width)) + 16;
+    const x = rect.x + 8, y = rect.y + 8, hpx = lines.length * 16 + 10;
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
+    ctx.fillRect(x, y, wpx, hpx);
+    ctx.fillStyle = '#fff';
+    lines.forEach((l, k) => ctx.fillText(l, x + 8, y + 18 + k * 16));
     ctx.restore();
   }
 

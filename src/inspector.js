@@ -39,6 +39,7 @@ import { edgeMapForFrame } from './edge_prior.js';
 import { fixedAfBox } from './af_area.js';
 import { createRobustnessOverride, robustnessPlaneDims, stampRobustnessDab, applyRobustnessCoverage, sampleFloatPlane } from './robustness.js';
 import { computeAffineSeededPyramidGrids } from './burst/align.js';
+import { diffusionInfluence, PROB_DEBUG_TRAJ, PROB_DEBUG_HALVES, PROB_DEBUG_GAINBIAS } from './burst/probLK.js';
 import { analyzeReferenceSharpness, MIN_INFORMATIVE_PATCHES } from './reference_frame.js';
 
 const MODES = ['alignment', 'difference', 'mask', 'original', 'warped', 'reference'];
@@ -1499,6 +1500,17 @@ export class InspectorUI {
       const pos = this.overlayPos(e);
       const u = (pos.x - rect.x) / rect.w, v = (pos.y - rect.y) / rect.h;
       this._cursor = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? { u, v } : null;
+      if (this.state.overlayKind === 'probInfluence' && this._cursor && !drag) {
+        const dbg = this.session.probDebugFor?.(this.state.selectedIdx);
+        if (dbg?.conf) {
+          const tx = Math.min(dbg.w - 1, Math.floor(u * dbg.w));
+          const ty = Math.min(dbg.h - 1, Math.floor(v * dbg.h));
+          if (this._probHover?.tx !== tx || this._probHover?.ty !== ty) {
+            this._probHover = { tx, ty };
+            this.drawOverlay();
+          }
+        }
+      }
       this._updateShiftBadge();
       this._ctrlStroke = (e.ctrlKey && this._cursor) ? { ...this._ctrlStroke } : null; // live Ctrl line-preview flag (endpoints from the hover anchor)
       this._cursorMod = e.altKey ? 'subtract' : e.shiftKey ? 'add' : null;
@@ -7164,6 +7176,12 @@ export class InspectorUI {
   }
 
   _viewOverlayKey(kind, cropAware = false) {
+    if (kind.startsWith('prob')) {
+      // tile-resolution scalar debug grid for the selected frame
+      const hov = kind === 'probInfluence' && this._probHover
+        ? `:${this._probHover.tx},${this._probHover.ty}` : '';
+      return `${kind}:${this.state.selectedIdx}:${this.session._displayGridVersion ?? 0}${hov}`;
+    }
     if (kind === 'semanticEdges') {
       // the semantic canvas is built at the edge map's own resolution
       return edgeMapData(this.session.edgeMap)
@@ -7205,6 +7223,66 @@ export class InspectorUI {
    * depth-edge prior setting is on). Negative results are cached per key
    * so a failed model load doesn't retry on every overlay redraw.
    */
+  /** probLK scalar debug grid as heatmap canvas (tile resolution,
+   *  full-frame fractions like the semantic canvas). Uncertainty:
+   *  sqrt(trace cov) px, log-ish scale capped 4px, red=uncertain.
+   *  Edge proximity e in [0,1] white. Confidence in [0,1] green. */
+  /** Exact seed-influence row for hovered tile (adjoint diffusion),
+   *  cached per tile/frame/grid-version. Null without probDebug/conf. */
+  _probInfluenceData(dbg) {
+    if (!dbg?.conf || !this._probHover) return null;
+    const key = `${this.state.selectedIdx}:${this.session._displayGridVersion ?? 0}:${this._probHover.tx},${this._probHover.ty}`;
+    if (this._probInfluenceCache?.key === key) return this._probInfluenceCache.data;
+    const data = diffusionInfluence(dbg.conf, dbg.w, dbg.h,
+      this._probHover.tx, this._probHover.ty, {
+        iterations: dbg.seedIterations ?? 256,
+        alphaScale: dbg.seedAlpha ?? 0.45,
+        edgeWeights: dbg.edgeWeights ?? null,
+        edgeStrength: dbg.edgeStrength ?? 0,
+      });
+    this._probInfluenceCache = { key, data };
+    return data;
+  }
+
+  _probDebugCanvas(kind) {
+    const dbg = this.session.probDebugFor?.(this.state.selectedIdx);
+    if (!dbg) return null;
+    const { w, h } = dbg;
+    const data = kind === 'probUncertainty' ? dbg.uncertainty
+      : kind === 'probEdge' ? dbg.edgeE
+      : kind === 'probInfluence' ? this._probInfluenceData(dbg) : dbg.conf;
+    if (!data) return null;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    // Influence display: log relative to max with floor at 1e-4 of max,
+    // transparent below floor (previous absolute log + 0.15 alpha floor
+    // painted a pink baseline over the whole frame).
+    let infMax = 0;
+    if (kind === 'probInfluence') for (let i = 0; i < w * h; i++) if (data[i] > infMax) infMax = data[i];
+    for (let i = 0; i < w * h; i++) {
+      const o = i * 4;
+      let v = kind === 'probUncertainty'
+        ? Math.min(1, Math.log1p(data[i]) / Math.log1p(4))
+        : kind === 'probInfluence'
+          ? (infMax > 0 && data[i] > infMax * 1e-4
+            ? Math.min(1, (Math.log10(data[i] / infMax) + 4) / 4) : 0)
+          : Math.min(1, Math.max(0, data[i]));
+      if (kind === 'probUncertainty') { rgba[o] = 255; rgba[o + 1] = Math.round(255 * (1 - v)); }
+      else if (kind === 'probConf') { rgba[o + 1] = 255; rgba[o] = Math.round(255 * (1 - v)); }
+      else if (kind === 'probInfluence') { rgba[o] = 255; rgba[o + 1] = Math.round(200 * v); rgba[o + 2] = Math.round(255 * (1 - v)); }
+      else { rgba[o] = 255; rgba[o + 1] = 255; rgba[o + 2] = 255; }
+      rgba[o + 3] = kind === 'probInfluence'
+        ? Math.round(v * 255)
+        : Math.round((0.15 + 0.85 * v) * 255);
+    }
+    if (kind === 'probInfluence' && this._probHover) {
+      const o = (this._probHover.ty * w + this._probHover.tx) * 4;
+      rgba[o] = rgba[o + 1] = rgba[o + 2] = 255; rgba[o + 3] = 255;
+    }
+    const cv = this._bitmapToCanvas({ rgba, width: w, height: h });
+    cv._probDebug = true;
+    return cv;
+  }
+
   async _semanticEdgeData() {
     const fromSession = edgeMapData(this.session.edgeMap);
     if (fromSession) return fromSession;
@@ -7262,7 +7340,9 @@ export class InspectorUI {
     const run = async () => {
       let canvas = null;
       try {
-        if (kind === 'semanticEdges') {
+        if (kind.startsWith('prob')) {
+          canvas = this._probDebugCanvas(kind);
+        } else if (kind === 'semanticEdges') {
           const em = await this._semanticEdgeData();
           if (em) canvas = this._semanticEdgeCanvas(em);
         } else {
@@ -7306,6 +7386,7 @@ export class InspectorUI {
     const cv = this._viewOverlayCanvas();
     if (!cv) return;
     ctx.save();
+    if (cv._probDebug) ctx.imageSmoothingEnabled = false;
     ctx.globalAlpha = clamp(this.state.overlayStrength, 0, 1);
     // Zoomed photo views render only the visible crop: the reference-kind
     // canvases are themselves that crop (drawn into the crop's sub-rect of
@@ -7318,12 +7399,172 @@ export class InspectorUI {
     } else {
       const dx = rect.x + crop.x * rect.w, dy = rect.y + crop.y * rect.h;
       const dw = crop.w * rect.w, dh = crop.h * rect.h;
-      if (this.state.overlayKind === 'semanticEdges') {
+      if (this.state.overlayKind === 'semanticEdges' || this.state.overlayKind.startsWith('prob')) {
         ctx.drawImage(cv, crop.x * cv.width, crop.y * cv.height, crop.w * cv.width, crop.h * cv.height, dx, dy, dw, dh);
       } else {
         ctx.drawImage(cv, dx, dy, dw, dh);
       }
     }
+    ctx.restore();
+    if (this.state.overlayKind === 'probInfluence' && this._probHover) {
+      this._drawProbInfluenceReadout(ctx, rect);
+    }
+  }
+
+  /** Data-term diagnostic lines for the hovered tile (probLK.js
+   *  debugDataTerm capture): per-level fy trajectory prior -> posterior
+   *  with the data-only estimate, cost-vs-dy argmin and cost at
+   *  prior/posterior/neighbor-median dy (coarsest + finest), top/bottom
+   *  window-half implied fy, and the gain/bias counterfactual. All
+   *  flows level-0 px; dy offsets relative to that level's prior fy. */
+  _probDataTermLines(dbg, tx, ty) {
+    const dt = dbg.dataTerm;
+    if (!dt?.traj || !dbg.flow) return [];
+    const i = ty * dbg.w + tx;
+    const f1 = (v) => Number.isFinite(v) ? v.toFixed(1) : 'n/a';
+    const f2 = (v) => Number.isFinite(v) ? v.toFixed(2) : 'n/a';
+    const f3 = (v) => Number.isFinite(v) ? v.toFixed(3) : 'n/a';
+    const fc = (v) => !Number.isFinite(v) ? 'n/a' : Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(2);
+    // Neighbor-median final flow (3x3 excluding center): the
+    // "aligned like the adjacent tiles" reference.
+    const nfx = [], nfy = [];
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      const xx = tx + dx, yy = ty + dy;
+      if (xx < 0 || yy < 0 || xx >= dbg.w || yy >= dbg.h) continue;
+      const o = (yy * dbg.w + xx) * 2;
+      nfx.push(dbg.flow[o]); nfy.push(dbg.flow[o + 1]);
+    }
+    const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1] : NaN; };
+    const neighFx = median(nfx), neighFy = median(nfy);
+    const F = PROB_DEBUG_TRAJ, nTiles = dbg.w * dbg.h;
+    const trajAt = (li) => (li * nTiles + i) * dt.trajStride;
+    const lines = [
+      `data term: final fy ${f1(dbg.flow[i * 2 + 1])}  neighbor-median fy ${f1(neighFy)} (fx ${f1(neighFx)})`,
+    ];
+    for (let li = 0; li < dt.levels.length; li++) {
+      const t = trajAt(li);
+      lines.push(`L${dt.levels[li]} fy ${f1(dt.traj[t + F.priorFy])} -> ${f1(dt.traj[t + F.postFy])}`
+        + ` (data-only ${f1(dt.traj[t + F.dataFy])})`
+        + `  fx ${f1(dt.traj[t + F.priorFx])} -> ${f1(dt.traj[t + F.postFx])}`
+        + ` (data ${f1(dt.traj[t + F.dataFx])})`
+        + `${dt.clamped?.[li * nTiles + i] ? '  [step clamped]' : ''}`
+        + `  cond ${Number.isFinite(dt.traj[t + F.cond]) ? dt.traj[t + F.cond].toFixed(1) : 'n/a'}`);
+    }
+    // Cost curve helpers: interpolate at a dy offset, discrete argmin
+    // with parabolic refinement.
+    const offsets = dt.offsets;
+    const costAt = (arr, base, d) => {
+      if (!Number.isFinite(d)) return NaN;
+      const dd = Math.min(offsets[offsets.length - 1], Math.max(offsets[0], d));
+      for (let k = 1; k < offsets.length; k++) {
+        if (dd <= offsets[k]) {
+          const u = (dd - offsets[k - 1]) / (offsets[k] - offsets[k - 1]);
+          return arr[base + k - 1] * (1 - u) + arr[base + k] * u;
+        }
+      }
+      return arr[base + offsets.length - 1];
+    };
+    const argminDy = (arr, base) => {
+      let best = 0;
+      for (let k = 1; k < offsets.length; k++) if (arr[base + k] < arr[base + best]) best = k;
+      if (best > 0 && best < offsets.length - 1) {
+        const y0 = arr[base + best - 1], y1 = arr[base + best], y2 = arr[base + best + 1];
+        const den = y0 - 2 * y1 + y2;
+        if (den > 0) {
+          const u = 0.5 * (y0 - y2) / den; // in index units, uneven spacing: approx
+          if (Math.abs(u) <= 1) {
+            return offsets[best] + u * (u > 0
+              ? offsets[best + 1] - offsets[best] : offsets[best] - offsets[best - 1]);
+          }
+        }
+      }
+      return offsets[best];
+    };
+    const Hf = PROB_DEBUG_HALVES, G = PROB_DEBUG_GAINBIAS;
+    dt.slotLevels.forEach((li, slot) => {
+      const t = trajAt(li);
+      const priorFy = dt.traj[t + F.priorFy];
+      const dPost = dt.traj[t + F.postFy] - priorFy;
+      const dNeigh = neighFy - priorFy;
+      const cBase = (slot * nTiles + i) * offsets.length;
+      for (const [name, arr] of [['robust', dt.costRobust], ['SSD   ', dt.costSsd]]) {
+        lines.push(`L${dt.levels[li]} cost ${name} argmin dy ${f1(argminDy(arr, cBase))}`
+          + `  @prior ${fc(costAt(arr, cBase, 0))}`
+          + ` @post ${fc(costAt(arr, cBase, dPost))}`
+          + ` @neigh ${fc(costAt(arr, cBase, dNeigh))} (sigma^2)`);
+      }
+      const hb = (slot * nTiles + i) * dt.halvesStride;
+      const linFy = dt.traj[t + F.linFy];
+      const halfLine = (label, byF, ayyF, rmsF, meanF) => {
+        const ayy = dt.halves[hb + ayyF];
+        const fy = ayy > 0 ? linFy + dt.halves[hb + byF] / ayy : NaN;
+        return `L${dt.levels[li]} ${label} half fy~${f1(fy)}`
+          + `  Ayy ${Number.isFinite(ayy) ? ayy.toExponential(1) : 'n/a'}`
+          + `  res rms ${f3(dt.halves[hb + rmsF])} mean ${f3(dt.halves[hb + meanF])}`;
+      };
+      lines.push(halfLine('top', Hf.topBy, Hf.topAyy, Hf.topRms, Hf.topMean));
+      lines.push(halfLine('bot', Hf.botBy, Hf.botAyy, Hf.botRms, Hf.botMean));
+      const gb = (slot * nTiles + i) * dt.gainBiasStride;
+      // Raw vs gain-corrected from the SAME prior/subsamples (the traj
+      // data-only above is final-linearization, full window — not the
+      // apples-to-apples baseline for the isolated gain/bias effect).
+      lines.push(`L${dt.levels[li]} gain/bias g=${f2(dt.gainBias[gb + G.gain])}`
+        + ` b=${f3(dt.gainBias[gb + G.bias])}`
+        + `  data fy ${f1(dt.gainBias[gb + G.rawDataFy])} -> gain-corr ${f1(dt.gainBias[gb + G.dataFy])}`);
+    });
+    return lines;
+  }
+
+  _drawProbInfluenceReadout(ctx, rect) {
+    const dbg = this.session.probDebugFor?.(this.state.selectedIdx);
+    if (!dbg?.conf) return;
+    const { tx, ty } = this._probHover;
+    const i = ty * dbg.w + tx;
+    const data = this._probInfluenceData(dbg);
+    let self = data ? data[i] : 0, top = 0, topIdx = i;
+    if (data) for (let j = 0; j < data.length; j++) {
+      if (j !== i && data[j] > top) { top = data[j]; topIdx = j; }
+    }
+    const postVar = dbg.cov ? (dbg.cov[i * 3] + dbg.cov[i * 3 + 2]) / 2 : null;
+    const priorPct = postVar != null && dbg.priorVarTiles?.[i] > 0
+      ? Math.round(100 * Math.min(1, postVar / dbg.priorVarTiles[i])) : null;
+    let radius90 = null;
+    if (data) {
+      if (this._probInfluenceRadius?.data !== data) {
+        const idx = Array.from(data.keys()).sort((a, b) => data[b] - data[a]);
+        let acc = 0, r = 0;
+        for (const j of idx) {
+          acc += data[j];
+          r = Math.max(r, Math.abs((j % dbg.w) - tx), Math.abs(Math.floor(j / dbg.w) - ty));
+          if (acc >= 0.9) break;
+        }
+        this._probInfluenceRadius = { data, r };
+      }
+      radius90 = this._probInfluenceRadius.r;
+    }
+    const lines = [
+      `tile ${tx},${ty}  flow ${dbg.flow ? `${dbg.flow[i * 2].toFixed(1)},${dbg.flow[i * 2 + 1].toFixed(1)}` : '?'} px`,
+      `uncertainty ${dbg.uncertainty?.[i]?.toFixed(2) ?? '?'}px  conf ${dbg.conf[i].toFixed(2)}  edge e ${dbg.edgeE ? dbg.edgeE[i].toFixed(2) : 'n/a'}`,
+      `seed influence: self ${(100 * self).toFixed(1)}%  top other ${(100 * top).toFixed(1)}% @ ${topIdx % dbg.w},${Math.floor(topIdx / dbg.w)}${radius90 != null ? `  90% within ${radius90} tiles` : ''}`,
+      priorPct != null ? `prior vs data: ~${priorPct}% prior / ${100 - priorPct}% data` : '',
+      ...this._probDataTermLines(dbg, tx, ty),
+    ].filter(Boolean);
+    ctx.save();
+    ctx.font = '11px ui-monospace, monospace';
+    const lh = 14;
+    const wpx = Math.max(...lines.map((l) => ctx.measureText(l).width)) + 16;
+    const hpx = lines.length * lh + 10;
+    // Anchor inside the VISIBLE canvas, not the full-image rect: when
+    // zoomed/scrolled, rect.x/y are offscreen and the readout vanished.
+    const dpr = ctx.getTransform?.().a || 1;
+    const cw = ctx.canvas.width / dpr, ch = ctx.canvas.height / dpr;
+    const x = Math.min(Math.max(rect.x + 8, 8), Math.max(8, cw - wpx - 8));
+    const y = Math.min(Math.max(rect.y + 8, 8), Math.max(8, ch - hpx - 8));
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
+    ctx.fillRect(x, y, wpx, hpx);
+    ctx.fillStyle = '#fff';
+    lines.forEach((l, k) => ctx.fillText(l, x + 8, y + 16 + k * lh));
     ctx.restore();
   }
 

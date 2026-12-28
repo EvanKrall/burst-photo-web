@@ -294,7 +294,9 @@ LinearRaw samples and would otherwise render them with a pink cast; every other
 converter reads both layouts identically. Afterwards the bottom-right button
 tracks the merge state: *Re-process burst* when settings have changed since
 the merge, *Merge M of N images* when the checked frames (or crop) differ
-from what was merged, and *Download DNG* when everything still matches. The
+from what was merged, and *Download DNG* when everything still matches; the
+▾ menu next to it also offers *Re-process burst* even in that clean state,
+forcing a fresh merge with the current settings. The
 settings panel on the left collapses by itself once a stack finishes
 processing (reopen it with the «/» toggle at its edge); error log lines
 reopen it automatically at the newest log entry, while ordinary progress

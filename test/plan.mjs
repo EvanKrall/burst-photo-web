@@ -93,6 +93,13 @@ check('valid (rounded): srLK float -> spatial-pairwise',
   makePlan({ align: 'pyramid+srLK', trust: 'spatial', merge: 'spatial-pairwise' }).merge === 'spatial-pairwise');
 check('valid (rounded): gnRefine float -> freq-wiener',
   makePlan({ align: 'pyramid+gnRefine', trust: 'freqMismatch', merge: 'freq-wiener' }).merge === 'freq-wiener');
+check('valid (float): probLK -> spatial-pairwise / freq-wiener / sr-gather / weighted-average / lkr-hqs + affineFirst',
+  makePlan({ align: 'pyramid+probLK', trust: 'spatial', merge: 'spatial-pairwise' }).merge === 'spatial-pairwise'
+  && makePlan({ align: 'pyramid+probLK', trust: 'freqMismatch', merge: 'freq-wiener' }).merge === 'freq-wiener'
+  && makePlan({ align: 'pyramid+probLK', trust: 'srRhat', merge: 'sr-gather' }).merge === 'sr-gather'
+  && makePlan({ align: 'pyramid+probLK', trust: 'spatial', merge: 'weighted-average' }).merge === 'weighted-average'
+  && makePlan({ align: 'pyramid+probLK', trust: 'lkrIterative', merge: 'lkr-hqs' }).merge === 'lkr-hqs'
+  && makePlan({ align: 'pyramid+probLK', trust: 'srRhat', merge: 'sr-gather', affineFirst: true }).affineFirst === true);
 check('reject: lkrIterative (closed-loop) feeding weighted-average',
   throws(() => makePlan({ align: 'pyramid', trust: 'lkrIterative', merge: 'weighted-average' })));
 check('reject: gnRefine float not yet supported by weighted-average',

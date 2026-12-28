@@ -9,7 +9,8 @@ import { packUniforms } from '../gpu.js';
 import { Plane, groups, prepareFrame, avgPool, blurPlane } from './planes.js';
 import { fitAffine, noiseSigma } from '../lkr_host.js';
 import { alignmentGridGeometry, deriveAlignmentSetup, affineSeedLevel, srGuideBlock, frameCfa, black3 } from './setup.js';
-import { tileEdgeWeights, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
+import { tileEdgeWeights, tileCenterFractions, gridGeomFrom, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
+import { probLKRefine, PROB_LK_MAX_LEVEL, chainPriorMean } from './probLK.js';
 import { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE, solveLinear } from './globalAffine.js';
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
@@ -754,7 +755,7 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false }) {
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false, probLKOptions = null, edgeMap = null, temporalIndices = null }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
@@ -798,7 +799,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       return { texels: floatGrids ? Float32Array.from(blend) : Int32Array.from(blend, (v) => Math.round(v)), w: gg.nTilesX, h: gg.nTilesY, ...(refineStages ? { stages: refineStages } : {}) };
     });
   }
-  if (align !== 'pyramid+srLK' && align !== 'pyramid+gnRefine') {
+  if (align !== 'pyramid+srLK' && align !== 'pyramid+gnRefine' && align !== 'pyramid+probLK') {
     throw new Error(`computeRoundedRefinedGrids: unsupported aligner '${align}'`);
   }
   const mosaic = frames[0].mosaic ?? 2;
@@ -826,10 +827,59 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   }
   refPadded.buf.destroy();
 
-  const huber = align === 'pyramid+gnRefine' ? gridRefineHuber(frames[0]) : 0.01;
+  const huber = align === 'pyramid+gnRefine' || align === 'pyramid+probLK' ? gridRefineHuber(frames[0]) : 0.01;
+  // probLK: read back the guide pyramid planes once (normalized), the CPU
+  // IEKF core (probLK.js) refines each frame coarse -> fine. Sigma is the
+  // residual std in normalized units (huber = 4*sigma by construction).
+  let probRefLevels = null;
+  // SlimSAM edge-map conditioning of the probLK prior (see probLK.js):
+  // same-side tile-pair weights from the reference edge map, computed
+  // once per grid geometry. No map / strength 0 => plain probLK.
+  let probEdgeWeights = null;
+  if (align === 'pyramid+probLK' && edgeMap && (probLKOptions?.edgeStrength ?? 1) > 0) {
+    const geom = gridGeomFrom({ gridW: nTilesX, gridH: nTilesY, tileSize: tileSizeArray[0], downscale: downscale0, frameW: W, frameH: H, padX, padY });
+    const { fx, fy } = tileCenterFractions(geom);
+    probEdgeWeights = tileEdgeWeights(edgeMap, nTilesX, nTilesY, fx, fy);
+    let gated = 0, total = 0;
+    for (const arr of [probEdgeWeights.hW, probEdgeWeights.vW]) {
+      for (const w of arr) { total++; if (w < 0.5) gated++; }
+    }
+    console.log(`probLK edge conditioning active: ${gated}/${total} tile pairs gated (same-side w<0.5), strength ${probLKOptions?.edgeStrength ?? 1}`);
+  } else if (align === 'pyramid+probLK' && (probLKOptions?.edgeStrength ?? 1) > 0) {
+    console.log('probLK edge conditioning inactive: no edge map (plain probLK)');
+  }
+  if (align === 'pyramid+probLK') {
+    const white = frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535;
+    const norm = Math.max(1, white - meanBlack(frames[0]));
+    probRefLevels = [];
+    const maxLevel = Math.min(nLevels - 1, probLKOptions?.maxLevel ?? PROB_LK_MAX_LEVEL);
+    for (let l = maxLevel; l >= 0; l--) {
+      const plane = refPyramid[l];
+      const raw = new Float32Array(await gpu.readBack(plane.buf, plane.w * plane.h * 4));
+      for (let i = 0; i < raw.length; i++) raw[i] /= norm;
+      let scale = 1;
+      for (let i = 1; i <= l; i++) scale /= downscaleFactorArray[i];
+      probRefLevels.push({ ref: raw, w: plane.w, h: plane.h, scale, tile: tileSizeArray[l], level: l });
+    }
+  }
 
   const grids = new Array(frames.length).fill(null);
-  for (let f = 1; f < frames.length; f++) {
+  // Chain prior (probLKOptions.chainQ > 0): process frames outward from the
+  // reference in temporal order; prior from temporal neighbor posterior.
+  // temporalIndices[f] = burst index of frames[f] (frames[0] reference);
+  // without it assume frames[1..] temporal order one side (ref 0).
+  const chainQ = align === 'pyramid+probLK' ? (probLKOptions?.chainQ ?? 0) : 0;
+  const chainVelocity = probLKOptions?.chainVelocity ?? true;
+  const tIdx = temporalIndices ?? frames.map((_, i) => i);
+  const frameOrder = Array.from({ length: frames.length - 1 }, (_, k) => k + 1);
+  if (chainQ > 0) frameOrder.sort((a, b) =>
+    Math.abs(tIdx[a] - tIdx[0]) - Math.abs(tIdx[b] - tIdx[0]));
+  const chainState = new Map();
+  if (chainQ > 0) console.log(`probLK chain prior active: Q=${chainQ} velocity=${chainVelocity}`);
+  if (chainQ > 0) chainState.set(tIdx[0], {
+    flow: new Float32Array(nTilesX * nTilesY * 2),
+    cov: new Float32Array(nTilesX * nTilesY * 3), velocity: null });
+  for (const f of frameOrder) {
     onProgress?.({ stage: 'refined-align', frame: f, total: frames.length - 1 });
     const comp = frames[f];
     const pre = prealigned ? prealigned[f] : null;
@@ -882,6 +932,98 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       rounded = floatGrids
         ? Float32Array.from(tex, (v) => v / lkRatio)
         : Int32Array.from(tex, (v) => Math.round(v / lkRatio));
+    } else if (align === 'pyramid+probLK') {
+      compPadded ??= await prepareFrame(gpu, comp, padX, padY);
+      const compPyramid = buildPyramid(gpu, compPadded, downscaleFactorArray, meanBlack(comp));
+      compPadded.buf.destroy(); compPadded = null;
+      const white = comp.whiteLevel > 0 ? comp.whiteLevel : 65535;
+      const norm = Math.max(1, white - meanBlack(comp));
+      const levels = [];
+      for (const rl of probRefLevels) {
+        const plane = compPyramid[rl.level];
+        const raw = new Float32Array(await gpu.readBack(plane.buf, plane.w * plane.h * 4));
+        for (let i = 0; i < raw.length; i++) raw[i] /= norm;
+        levels.push({ ...rl, comp: raw });
+      }
+      for (const plane of compPyramid) plane.buf.destroy();
+      const seed = Float32Array.from(texInt);
+      const probStages = captureStages ? [] : null;
+      let chainPrior = null;
+      if (chainQ > 0) {
+        const dir = Math.sign(tIdx[f] - tIdx[0]) || 1;
+        let nb = null, gap = Infinity;
+        for (const [ti, st] of chainState) {
+          const g = Math.abs(tIdx[f] - ti);
+          if (Math.sign(tIdx[f] - ti) === dir && g < gap) { gap = g; nb = st; }
+        }
+        if (nb) {
+          const pitch = tileSizeArray[0] / 2;
+          const vel = chainVelocity && nb.velocity
+            ? Float32Array.from(nb.velocity, (v) => v * gap * dir) : null;
+          const priorMeanTiles = chainPriorMean(nb.flow, vel, nTilesX, nTilesY, pitch, 12 * gap);
+          const priorCovTiles = new Float32Array(nTilesX * nTilesY * 3);
+          for (let i = 0; i < nTilesX * nTilesY; i++) {
+            priorCovTiles[i * 3] = nb.cov[i * 3] + chainQ * gap;
+            priorCovTiles[i * 3 + 1] = nb.cov[i * 3 + 1];
+            priorCovTiles[i * 3 + 2] = nb.cov[i * 3 + 2] + chainQ * gap;
+          }
+          chainPrior = { priorMeanTiles, priorCovTiles, nbFlow: nb.flow, gap, dir };
+        }
+      }
+      const { flow, cov, conf, edgeE, priorVarTiles, debugData } = probLKRefine(levels, seed, {
+        ...(probStages ? { onStage: (desc, texels) => probStages.push({ ...desc, w: nTilesX, h: nTilesY, texels }) } : {}),
+        // Data-term diagnostic for the tile-influence hover readout;
+        // inspector capture only, merges never pay for it.
+        debugDataTerm: captureStages,
+        nTilesX, nTilesY,
+        sigma: Math.max(huber / 4, 1e-4) * (probLKOptions?.sigmaScale ?? 1),
+        ...(probLKOptions ? {
+          processNoise: probLKOptions.processNoise,
+          priorVar: probLKOptions.priorVar,
+          residualK: probLKOptions.residualK,
+          iterations: probLKOptions.iterations,
+          windowSamples: probLKOptions.windowSamples,
+          confTrace0: probLKOptions.confTrace0,
+          seedAlpha: probLKOptions.seedAlpha,
+          seedIterations: probLKOptions.seedIterations,
+          clampPx: probLKOptions.clampPx,
+          edgeStrength: probLKOptions.edgeStrength ?? 1,
+          gainBias: probLKOptions.gainBias ?? 0,
+        } : {}),
+        edgeWeights: probEdgeWeights,
+        ...(chainPrior ? { priorMeanTiles: chainPrior.priorMeanTiles, priorCovTiles: chainPrior.priorCovTiles } : {}),
+      });
+      if (chainQ > 0) {
+        let velocity = null;
+        if (chainPrior) {
+          velocity = new Float32Array(flow.length);
+          const inv = 1 / (chainPrior.gap * chainPrior.dir);
+          for (let i = 0; i < flow.length; i++) velocity[i] = (flow[i] - chainPrior.nbFlow[i]) * inv;
+        }
+        chainState.set(tIdx[f], { flow: Float32Array.from(flow), cov, velocity });
+      }
+      if (captureStages) {
+        refineStages = probStages;
+        // Scalar debug grids for inspector overlays (tile resolution).
+        const uncertainty = new Float32Array(nTilesX * nTilesY);
+        for (let i = 0; i < uncertainty.length; i++) {
+          uncertainty[i] = Math.sqrt(Math.max(0, cov[i * 3] + cov[i * 3 + 2]));
+        }
+        refineStages.probDebug = {
+          w: nTilesX, h: nTilesY, uncertainty, conf, edgeE,
+          // Tile-influence hover: diffusion operator inputs + readout data.
+          flow: Float32Array.from(flow), cov, priorVarTiles,
+          seedAlpha: probLKOptions?.seedAlpha ?? 0.45,
+          seedIterations: probLKOptions?.seedIterations ?? 256,
+          edgeStrength: probLKOptions?.edgeStrength ?? 1,
+          edgeWeights: probEdgeWeights,
+          // Per-tile data-term capture (trajectory / cost-vs-dy /
+          // window halves / gain-bias counterfactual), see probLK.js.
+          dataTerm: debugData,
+        };
+      }
+      if (meshAlphaGrid?.length === nTilesX * nTilesY) blendFlowArrayTowardSeed(flow, texInt, meshAlphaGrid, 1);
+      rounded = floatGrids ? Float32Array.from(flow) : Int32Array.from(flow, (v) => Math.round(v));
     } else {
       const gnStages = captureStages ? [] : null;
       const floatTex = await refineGridSubpixel(gpu, texInt, {

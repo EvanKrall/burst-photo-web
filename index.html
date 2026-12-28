@@ -494,7 +494,8 @@
     #inspMergeText { font-size: 0.75rem; color: #8a929c; flex: 1; }
     /* the single bottom-right action button (Merge / Re-process burst /
        Download DNG — src/main.js owns its label and behaviour), split with a
-       ▾ that opens the action menu (cropped DNG download) */
+       ▾ that opens the action menu (forced re-process + cropped DNG
+       download) */
     #actionSplit { position: relative; display: inline-flex; flex: none; }
     #actionSplit > button { font-size: 0.85rem; padding: 0.35rem 1rem; cursor: pointer; }
     #actionSplit > #actionBtn { border-top-right-radius: 0; border-bottom-right-radius: 0; }
@@ -682,10 +683,75 @@
               <option value="pyramid+slimsamEmb">Pyramid + SlimSAM embedding (coarse levels)</option>
               <option value="pyramid+srLK">Pyramid + SR Lucas-Kanade (super-res)</option>
               <option value="pyramid+gnRefine">Pyramid + grid refine (LK-Reloaded)</option>
+              <option value="pyramid+probLK">Pyramid + probabilistic LK (Kalman over resolutions)</option>
               <option value="pyramid+affineLocal">Pyramid → affine/local seed (LK-Reloaded)</option>
               <option value="pyramid+globalAffine">Pyramid → global affine (single transform)</option>
             </select>
           </label>
+        </div>
+        <div id="probLKControls" hidden>
+        <!-- probLK tuning (pyramid+probLK only). Log-scale sliders store the
+             exponent; labels show the actual value. Defaults reproduce the
+             PROB_LK_* constants in src/burst/probLK.js exactly. -->
+        <label style="flex-direction:row; align-items:center;" title="probLK prior variance (level-0 px², log scale): how far data may pull a tile from the smoothed seed at the coarsest level. Smaller = stickier/smoother; larger = data wins sooner. Default 4 (2px std).">probLK prior var
+          <input type="range" id="probPriorVar" min="-6" max="7" step="0.05" value="2" style="width:90px; accent-color:#4a9eff;">
+          <span id="probPriorVarVal">4</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK process noise (level-0 px² per level transition, log scale): how much each finer level may disagree with the coarser posterior. Smaller = coarse/smoother solution dominates; larger = fine detail can reintroduce tile jitter. Default 0.25.">probLK process noise
+          <input type="range" id="probProcessNoise" min="-8" max="3" step="0.05" value="-2" style="width:90px; accent-color:#4a9eff;">
+          <span id="probProcessNoiseVal">0.25</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK seed-confidence threshold (mean squared gradient, log10 scale): a tile whose debiased Hessian trace equals this is half-trusted as a seed-smoothing anchor. Lower = more tiles anchor (less smoothing where weak detail exists); higher = smooth more aggressively. Default 1e-4.">probLK conf trace0
+          <input type="range" id="probConfTrace0" min="-7" max="-2" step="0.05" value="-4" style="width:90px; accent-color:#4a9eff;">
+          <span id="probConfTrace0Val">1.0e-4</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK sigma scale (log scale): multiplies the noise-derived residual sigma. Larger sigma = measurements trusted less = smoother/stickier; smaller = data wins. Default 1.">probLK sigma scale
+          <input type="range" id="probSigmaScale" min="-3" max="3" step="0.05" value="0" style="width:90px; accent-color:#4a9eff;">
+          <span id="probSigmaScaleVal">1</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK seed-diffusion strength: per-iteration blend toward the neighbor mean is alpha×(1−confidence). 0 disables seed smoothing. Default 0.45.">probLK seed alpha
+          <input type="range" id="probSeedAlpha" min="0" max="0.9" step="0.01" value="0.45" style="width:90px; accent-color:#4a9eff;">
+          <span id="probSeedAlphaVal">0.45</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK seed-diffusion iterations (log scale): how far confident anchors propagate into flat areas. Default 256.">probLK seed iters
+          <input type="range" id="probSeedIters" min="0" max="10" step="0.25" value="8" style="width:90px; accent-color:#4a9eff;">
+          <span id="probSeedItersVal">256</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK residual robustness knee, in multiples of sigma: residuals beyond this are progressively downweighted. Default 3.">probLK residual k
+          <input type="range" id="probResidualK" min="0.5" max="10" step="0.1" value="3" style="width:90px; accent-color:#4a9eff;">
+          <span id="probResidualKVal">3.0</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK coarsest pyramid level refined at (0 = finest only). Deeper = larger-scale motion captured, smoother coarse prior. Default 3.">probLK max level
+          <input type="range" id="probMaxLevel" min="0" max="5" step="1" value="3" style="width:90px; accent-color:#4a9eff;">
+          <span id="probMaxLevelVal">3</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK IEKF relinearization iterations per level. Default 2.">probLK iters/level
+          <input type="range" id="probIters" min="1" max="6" step="1" value="2" style="width:90px; accent-color:#4a9eff;">
+          <span id="probItersVal">2</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK window samples per axis per tile (stride adapts). More = slower, less sampling noise. Default 16.">probLK window samples
+          <input type="range" id="probWindowSamples" min="4" max="32" step="1" value="16" style="width:90px; accent-color:#4a9eff;">
+          <span id="probWindowSamplesVal">16</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK per-iteration step clamp at the finest level, level-0 px (log scale; scaled up at coarser levels). Default 4.">probLK step clamp
+          <input type="range" id="probClampPx" min="-1" max="4" step="0.05" value="2" style="width:90px; accent-color:#4a9eff;">
+          <span id="probClampPxVal">4</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK SlimSAM edge-map conditioning of the prior: seed diffusion does not cross semantic boundaries (conductance = same-side weight^strength) and prior/process covariance near edges is inflated ×(1+4·strength·edge-proximity) so boundary tiles can follow their own data. Computes the SlimSAM edge map of the reference frame. 0 = unconditioned prior. Default 1.">probLK edge strength
+          <input type="range" id="probEdgeStrength" min="0" max="3" step="0.05" value="1" style="width:90px; accent-color:#4a9eff;">
+          <span id="probEdgeStrengthVal">1.00</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK chain prior: frames processed outward from reference in temporal order; prior mean/covariance from temporal neighbor posterior (constant-velocity prediction) + Q/step, data term still vs reference. Log px²/step; leftmost = off. Try 0.25–1.">probLK chain Q
+          <input type="range" id="probChainQ" min="-5" max="3" step="0.25" value="-5" style="width:90px; accent-color:#4a9eff;">
+          <span id="probChainQVal">off</span>
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK chain prior constant-velocity prediction. Off = neighbor flow as-is.">probLK chain velocity
+          <input type="checkbox" id="probChainVelocity" checked style="accent-color:#4a9eff;">
+        </label>
+        <label style="flex-direction:row; align-items:center;" title="probLK per-tile gain/bias photometric compensation strength: each tile/level fits ref ≈ gain·comp + bias on its window (regularized toward gain 1, bias 0; gain conservative) and corrects residuals before the LK update, so a brightness offset at a strong edge is not read as motion. 0 = off (default), 1 = full compensation. Caution: on a clean straight edge, bias can absorb genuine normal-direction motion.">probLK gain/bias
+          <input type="range" id="probGainBias" min="0" max="1" step="0.05" value="0" style="width:90px; accent-color:#4a9eff;">
+          <span id="probGainBiasVal">0.00</span>
+        </label>
         </div>
         </section>
         <section class="settings-section">
@@ -864,7 +930,7 @@
         <h2>Instructions</h2>
         <ol>
           <li>Drag multiple raw files representing one burst of photos into the box above — once they're loaded, processing starts automatically. Drop a whole folder instead and it is scanned for bursts first: pick one from the list to open it in the inspector.</li>
-          <li>To reprocess with different settings, adjust them and click the "Re-process burst" button at the bottom-right of the inspector (it appears once the settings differ from the last merge), or drag-and-drop the same photos again. The settings panel collapses itself when processing finishes — reopen it with the chevron button at the edge of the screen (or at the left of the inspector toolbar).</li>
+          <li>To reprocess with different settings, adjust them and click the "Re-process burst" button at the bottom-right of the inspector (it appears once the settings differ from the last merge), or drag-and-drop the same photos again. To re-run the merge with unchanged settings, pick "Re-process burst" from the ▾ menu next to that button. The settings panel collapses itself when processing finishes — reopen it with the chevron button at the edge of the screen (or at the left of the inspector toolbar).</li>
           <li>If you're happy with the result, the same bottom-right button reads "Download DNG" — click it to save the merged DNG.</li>
         </ol>
         <h1>Examples</h1>
@@ -1043,6 +1109,10 @@
                 <option value="refEdges">reference edges</option>
                 <option value="refHF">reference HF</option>
                 <option value="semanticEdges">semantic edges</option>
+                <option value="probUncertainty">probLK uncertainty</option>
+                <option value="probEdge">probLK edge proximity</option>
+                <option value="probConf">probLK seed confidence</option>
+                <option value="probInfluence">probLK tile influence (hover)</option>
               </select>
             </label>
             <span class="insp-ctl" id="inspOverlayStrengthCtl" hidden title="Overlay strength">
@@ -1231,6 +1301,7 @@
             <button id="actionBtn" class="primary" title="Merge the checked images" data-action="merge">Merge</button>
             <button id="actionMenuBtn" class="primary" aria-haspopup="menu" aria-expanded="false" title="More actions"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
             <span id="actionMenu" role="menu" hidden>
+              <button id="actionReprocess" role="menuitem" title="Re-run the merge with the current settings, even if they match the last merge">Re-process burst</button>
               <button id="actionDownloadCropped" role="menuitem" title="Merge just the subject area and download the cropped DNG (the inspection alignment is not reused)">Download cropped DNG</button>
             </span>
           </span>

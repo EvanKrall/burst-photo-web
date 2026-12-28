@@ -288,6 +288,43 @@ try {
   check('idle after a run: panel auto-collapsed, action button offers Download DNG',
     idleAction.collapsed && idleAction.label === 'Download DNG' && idleAction.action === 'download' && !idleAction.disabled,
     JSON.stringify(idleAction));
+  // the ▾ menu next to the action button offers a forced "Re-process burst"
+  // even in this clean Download state (no setting changed since the merge,
+  // so the main button itself would only download): clicking it re-runs the
+  // merge — a second DNG is written — and lands back on Download DNG
+  const dngWritesBefore = await page.evaluate(() =>
+    (document.getElementById('log').textContent.match(/DNG written/g) || []).length);
+  await page.click('#actionMenuBtn');
+  const menuReprocess = await page.evaluate(() => {
+    const el = document.getElementById('actionReprocess');
+    return {
+      label: el?.textContent, disabled: el?.disabled,
+      menuHidden: document.getElementById('actionMenu').hidden,
+    };
+  });
+  check('action menu offers an enabled Re-process burst in the clean Download DNG state',
+    menuReprocess.label === 'Re-process burst' && !menuReprocess.disabled && !menuReprocess.menuHidden,
+    JSON.stringify(menuReprocess));
+  await page.click('#actionReprocess');
+  await page.waitForFunction((before) => {
+    const writes = (document.getElementById('log').textContent.match(/DNG written/g) || []).length;
+    const b = document.getElementById('actionBtn');
+    const mergedBtn = document.querySelector('#inspModes button[data-mode="merged"]');
+    return writes > before && b.textContent === 'Download DNG' && b.dataset.action === 'download'
+      && !b.disabled && !document.getElementById('inspectorPane').hidden
+      && mergedBtn && mergedBtn.classList.contains('active');
+  }, { timeout: 120000 }, dngWritesBefore);
+  const forcedReprocess = await page.evaluate(() => ({
+    writes: (document.getElementById('log').textContent.match(/DNG written/g) || []).length,
+    actionLabel: document.getElementById('actionBtn').textContent,
+    action: document.getElementById('actionBtn').dataset.action,
+    menuHidden: document.getElementById('actionMenu').hidden,
+  }));
+  check('menu Re-process burst re-runs the merge with unchanged settings (new DNG, back to Download DNG)',
+    forcedReprocess.writes > dngWritesBefore
+      && forcedReprocess.actionLabel === 'Download DNG' && forcedReprocess.action === 'download'
+      && forcedReprocess.menuHidden,
+    JSON.stringify({ ...forcedReprocess, dngWritesBefore }));
   await expandPanel();
   const reopened = await page.evaluate(() =>
     !document.getElementById('app').classList.contains('panel-collapsed'));

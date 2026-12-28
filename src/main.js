@@ -101,6 +101,7 @@ const stateFileInput = document.getElementById('stateFileInput');
 const stateFramesInput = document.getElementById('stateFramesInput');
 const actionMenuBtn = document.getElementById('actionMenuBtn'); // the ▾ half of the split button
 const actionMenu = document.getElementById('actionMenu');
+const actionReprocess = document.getElementById('actionReprocess'); // the menu's forced "Re-process burst" item
 const actionDownloadCropped = document.getElementById('actionDownloadCropped');
 const mergedPane = document.getElementById('mergedPane');
 const mergedWrap = document.getElementById('mergedWrap');
@@ -2236,6 +2237,12 @@ async function runInspectionInner(refIdxOverride = null, carried = null, autoMer
     // (SlimSAM boundary accumulation, + Depth Anything edges when the
     // depth-edge checkbox is on); any failure falls back to plain pyramid.
     const edgeAligner = effectiveAligner() === 'pyramid+edgePrior';
+    // probLK prior conditioning: SlimSAM edge map of the reference,
+    // resolved at inspection load when probLK + edge strength > 0.
+    // Separate provider from edgePrior's: it must not turn the session
+    // seed search into the edge-prior search.
+    const probEdgeAligner = effectiveAligner() === 'pyramid+probLK'
+      && probLKOptionsFromUI().edgeStrength > 0;
     // 'pyramid+slimsamEmb' aligner: per-frame SlimSAM embedding fields are
     // resolved sequentially by the provider below (the shared encoder session
     // cannot run concurrently); any failure falls back to the plain pyramid.
@@ -2270,6 +2277,21 @@ async function runInspectionInner(refIdxOverride = null, carried = null, autoMer
           });
           if (m) log(`Semantic edge map (${m.sources?.sam ? 'SlimSAM' : ''}${m.sources?.sam && m.sources?.depth ? ' + ' : ''}${m.sources?.depth ? 'Depth Anything v3' : ''}): ${m.width}×${m.height}${m.kept != null ? `, ${m.kept} kept masks` : ''} — aligning with the edge prior at every pyramid level.`);
           else log('Semantic edge map unavailable — aligning with the plain pyramid search.');
+          return m;
+        },
+      } : {}),
+      ...(probEdgeAligner ? {
+        probLKEdgeMapProvider: async (idx) => {
+          setProgress(stageProgress('inspect', 0.02), 'computing SlimSAM edge map (probLK prior)…');
+          const m = await computeEdgeMap(loadedFrames[idx], {
+            useDepth: false,
+            onProgress: (p) => {
+              if (p?.stage === 'edge-grid' && p.total > 1) setProgress(stageProgress('inspect', 0.02 + 0.1 * clamp01(p.points / p.total)), `SlimSAM edge map… ${p.points}/${p.total}`);
+              else if (p?.status === 'progress' && p.progress != null) setProgress(stageProgress('inspect', 0.02 + 0.05 * clamp01(p.progress / 100)), `downloading segmentation model… ${Math.round(p.progress)}%`);
+            },
+          });
+          if (m) log(`SlimSAM edge map for probLK prior conditioning: ${m.width}×${m.height}${m.kept != null ? `, ${m.kept} kept masks` : ''}.`);
+          else log('SlimSAM edge map unavailable — probLK prior unconditioned.');
           return m;
         },
       } : {}),
@@ -2628,6 +2650,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     dctPrior: document.getElementById('lkrPrior').checked,
     depthEdgePrior: overrides?.depthEdgePrior ?? document.getElementById('depthEdgePrior')?.checked ?? false,
     ...srOptionsFromUI(overrides),
+    temporalIndices: ordered,
     // block-windowed merge (region updates only): same-size buffers, compute
     // dispatched only inside the rect; pixels there are bit-identical to a
     // full merge. Null (user merges) = full frame, exactly as before.
@@ -2658,6 +2681,14 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
   // mergeBurst run the edge-prior pyramid search centrally. Any failure
   // falls back to the plain pyramid aligner for this merge.
   let edgeMap = null;
+  if (plan.align === 'pyramid+probLK' && (options.probLKOptions?.edgeStrength ?? 1) > 0) {
+    // Reuse the inspection's map when it matches the merge reference;
+    // otherwise compute (edge_prior caches per frame identity).
+    edgeMap = (inspector?.session?.probLKEdgeMap && inspector.session.refIdx === refIdxCapture)
+      ? inspector.session.probLKEdgeMap
+      : frames[0].data ? await computeEdgeMap(frames[0], { useDepth: false }) : null;
+    if (!edgeMap && !quiet) log('SlimSAM edge map unavailable — probLK prior unconditioned for this merge.');
+  }
   if (plan.align === 'pyramid+edgePrior' && !prealigned) {
     edgeMap = frames[0].data ? await computeEdgeMap(frames[0], {
       useDepth: options.depthEdgePrior,
@@ -2851,7 +2882,7 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
     // pipelines actually received (and the slot order of per-frame diagnostics like
     // lkrDiagnostics/srDiagnostics). The inspector's slot mapping and the LKR/sr
     // views translate capture idx → merge slot with indexOf on this list.
-    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, kernelScale: options.kernelScale, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, depthEdgePrior: options.depthEdgePrior, pyramidNcc: options.pyramidNcc, srSlopeRobustness: options.srSlopeRobustness, srSlopeK: options.srSlopeK, srDisableJacobian: options.srDisableJacobian, srHfMerge: options.srHfMerge, srHfBlur: options.srHfBlur, srHfKernel: options.srHfKernel, srHfWhen: options.srHfWhen, srHfRecombine: options.srHfRecombine, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
+    mergeContext: { frameIndices: ordered, algorithm, zoom, plan: result.plan ?? plan, noiseReduction: options.noiseReduction, kernelScale: options.kernelScale, tileSize: options.tileSize, searchDistance: options.searchDistance, dctPrior: options.dctPrior, depthEdgePrior: options.depthEdgePrior, pyramidNcc: options.pyramidNcc, srSlopeRobustness: options.srSlopeRobustness, srSlopeK: options.srSlopeK, srDisableJacobian: options.srDisableJacobian, srHfMerge: options.srHfMerge, srHfBlur: options.srHfBlur, srHfKernel: options.srHfKernel, srHfWhen: options.srHfWhen, srHfRecombine: options.srHfRecombine, probLKOptions: options.probLKOptions, cropRoi: crop ? { ...cropRoi } : null, robustness: robustnessStamp() },
   };
 }
 
@@ -3314,6 +3345,13 @@ function mergedSettingsMismatch() {
     // SR/LKR/weighted-average pipelines. (Absent = a context recorded
     // before this toggle existed, run with NCC off: treat as match.)
     if (ctx.pyramidNcc !== undefined && ctx.pyramidNcc !== cur.pyramidNcc) return true;
+    // probLK tuning sliders: only the probLK aligner consumes them.
+    // Absent ctx value = merge recorded before the sliders existed, which
+    // ran with the defaults — compare against the default object.
+    if (ctx.plan?.align === 'pyramid+probLK') {
+      const dflt = { priorVar: 4, processNoise: 0.25, confTrace0: 1e-4, sigmaScale: 1, seedAlpha: 0.45, seedIterations: 256, residualK: 3, maxLevel: 3, iterations: 2, windowSamples: 16, clampPx: 4, edgeStrength: 0, gainBias: 0, chainQ: 0, chainVelocity: true };
+      if (JSON.stringify(ctx.probLKOptions ?? dflt) !== JSON.stringify(cur.probLKOptions)) return true;
+    }
   }
   // Depth-vs-SlimSAM edge source: only the edge-prior aligner consumes it
   // (its handler also re-inspects live, which drops the merged result).
@@ -3373,6 +3411,14 @@ function updateActionButton() {
       : included < 2
         ? 'Select at least 2 images to merge'
         : 'Merge the checked images with the current settings';
+  // the ▾ menu's forced re-process item: unlike the main button it merges
+  // even in the clean "Download DNG" state (where the main button only
+  // downloads) — the escape hatch for re-running with unchanged settings.
+  // In the Merge/Re-process states it simply duplicates the main button.
+  actionReprocess.disabled = decoding || processing || (inspecting && !inspector) || included < 2;
+  actionReprocess.title = included < 2
+    ? 'Select at least 2 images to merge'
+    : 'Re-run the merge with the current settings, even if they match the last merge';
   // the ▾ menu's cropped-DNG item: usable whenever a subject area exists
   const roi = inspector?.subjectRoi ?? null;
   actionDownloadCropped.disabled = decoding || processing || !roi || included < 2;
@@ -3419,9 +3465,12 @@ progressBackBtn?.addEventListener('click', () => {
 });
 
 // ---- the action button's ▾ menu ----
-// One item today: "Download cropped DNG" — a one-shot merge of just the
-// subject area (drawn with the inspector's subject tools) whose DNG
-// downloads as soon as the merge finishes.
+// Two items: "Re-process burst" — a forced merge with the current settings,
+// offered even in the clean "Download DNG" state where the main button only
+// downloads (no setting changed to flip it to "Re-process burst") — and
+// "Download cropped DNG", a one-shot merge of just the subject area (drawn
+// with the inspector's subject tools) whose DNG downloads as soon as the
+// merge finishes.
 const closeActionMenu = () => {
   actionMenu.hidden = true;
   actionMenuBtn.setAttribute('aria-expanded', 'false');
@@ -3477,6 +3526,25 @@ actionDownloadCropped.addEventListener('click', () => {
   downloadCroppedDng();
 });
 
+// Forced re-process: always merges with the current settings/selection —
+// in particular in the clean "Download DNG" state, where the main button
+// only downloads and nothing has changed to flip it to "Re-process burst".
+// (In the Merge/Re-process states this just duplicates the main button.)
+actionReprocess.addEventListener('click', () => {
+  closeActionMenu();
+  if (decoding || processing || (inspecting && !inspector)) {
+    log('Still working — wait for the current operation to finish first.');
+    return;
+  }
+  const included = inspector ? inspector.includedFrames().map((f) => f.idx) : null;
+  if (included && included.length < 2) {
+    log('At least 2 images must be checked to merge.');
+    return;
+  }
+  processBurst(included,
+    { reuse: inspectionReuse ? inspectionReuse() : null, returnToInspector: !!inspector });
+});
+
 // ---- persisted settings ----
 // The user-facing controls survive a page refresh: every change is written
 // to localStorage and the saved values are restored at startup (falling back to
@@ -3486,7 +3554,7 @@ actionDownloadCropped.addEventListener('click', () => {
 // (stored in mergeContext) or the bottom-right button never flips from
 // "Download DNG" to "Re-process burst" when the setting changes post-merge.
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity'];
 
 function loadSettings() {
   let saved;
@@ -3526,6 +3594,34 @@ function loadSettings() {
 // `overrides` (a previous merge's context, for region-update re-merges) wins
 // per key: those re-merges must reproduce the last merge's settings, not
 // whatever the toggles show now.
+// probLK tuning sliders -> probLKOptions object consumed by
+// computeRoundedRefinedGrids (inspector display + every merge branch).
+// Log-scale sliders store exponents; defaults reproduce PROB_LK_* exactly.
+function probLKOptionsFromUI(overrides = null) {
+  if (overrides?.probLKOptions !== undefined) return overrides.probLKOptions;
+  const num = (id, dflt) => {
+    const v = Number(document.getElementById(id)?.value);
+    return Number.isFinite(v) ? v : dflt;
+  };
+  return {
+    priorVar: 2 ** num('probPriorVar', 2),
+    processNoise: 2 ** num('probProcessNoise', -2),
+    confTrace0: 10 ** num('probConfTrace0', -4),
+    sigmaScale: 2 ** num('probSigmaScale', 0),
+    seedAlpha: num('probSeedAlpha', 0.45),
+    seedIterations: Math.round(2 ** num('probSeedIters', 8)),
+    residualK: num('probResidualK', 3),
+    maxLevel: Math.round(num('probMaxLevel', 3)),
+    iterations: Math.round(num('probIters', 2)),
+    windowSamples: Math.round(num('probWindowSamples', 16)),
+    clampPx: 2 ** num('probClampPx', 2),
+    edgeStrength: num('probEdgeStrength', 1),
+    chainQ: num('probChainQ', -5) <= -5 ? 0 : 2 ** num('probChainQ', -5),
+    chainVelocity: document.getElementById('probChainVelocity')?.checked ?? true,
+    gainBias: num('probGainBias', 0),
+  };
+}
+
 function srOptionsFromUI(overrides = null) {
   const on = (id) => document.getElementById(id)?.checked ?? false;
   const pick = (key, id) => overrides?.[key] !== undefined ? overrides[key] : on(id);
@@ -3539,6 +3635,7 @@ function srOptionsFromUI(overrides = null) {
     srHfKernel: overrides?.srHfKernel !== undefined ? overrides.srHfKernel : (document.getElementById('srHfKernel')?.value ?? 'gaussian'),
     srHfWhen: overrides?.srHfWhen !== undefined ? overrides.srHfWhen : (document.getElementById('srHfWhen')?.value ?? 'before'),
     srHfRecombine: pick('srHfRecombine', 'srHfRecombine'),
+    probLKOptions: probLKOptionsFromUI(overrides),
   };
 }
 
@@ -3569,6 +3666,8 @@ function updateLkrPriorVisibility() {
   for (const pc of document.querySelectorAll('.planControl')) pc.hidden = sel !== 'custom';
   const depthEdgePriorWrap = document.getElementById('depthEdgePriorWrap');
   if (depthEdgePriorWrap) depthEdgePriorWrap.hidden = effectiveAligner() !== 'pyramid+edgePrior';
+  const probLKControls = document.getElementById('probLKControls');
+  if (probLKControls) probLKControls.hidden = effectiveAligner() !== 'pyramid+probLK';
   const hfOn = !!document.getElementById('srHfMerge')?.checked;
   for (const id of ['srHfBlurWrap', 'srHfKernelWrap', 'srHfWhenWrap', 'srHfRecombineWrap']) {
     const wrap = document.getElementById(id);
@@ -3640,6 +3739,7 @@ for (const id of ['noiseReduction', 'tileSize', 'searchDistance', 'mergeAlgorith
     // reference, user state carried over) or the view silently keeps showing
     // the previous session alignment. Session.edgeMap / Session.slimSamEmb /
     // Session.seededSessionAlign record which providers the current grids used.
+    if (id === 'planAlign') void ensureProbLKEdgeMap();
     if ((id === 'planAlign' || id === 'planAffineFirst') && inspector && loadedFrames.length >= 2) {
       const planNow = planForCurrentSelectionOrNull();
       if (planNow) {
@@ -3731,9 +3831,74 @@ document.getElementById('srSlopeK')?.addEventListener('input', () => {
 });
 syncSlopeKLabel();
 
+// probLK tuning sliders: label shows the actual (de-logged) value.
+const PROB_SLIDER_LABELS = {
+  probPriorVar: (v) => String(Number((2 ** v).toPrecision(3))),
+  probProcessNoise: (v) => String(Number((2 ** v).toPrecision(3))),
+  probConfTrace0: (v) => (10 ** v).toExponential(1),
+  probSigmaScale: (v) => String(Number((2 ** v).toPrecision(3))),
+  probSeedAlpha: (v) => v.toFixed(2),
+  probSeedIters: (v) => String(Math.round(2 ** v)),
+  probResidualK: (v) => v.toFixed(1),
+  probMaxLevel: (v) => String(Math.round(v)),
+  probIters: (v) => String(Math.round(v)),
+  probWindowSamples: (v) => String(Math.round(v)),
+  probClampPx: (v) => String(Number((2 ** v).toPrecision(3))),
+  probEdgeStrength: (v) => v.toFixed(2),
+  probChainQ: (v) => v <= -5 ? 'off' : String(Number((2 ** v).toPrecision(3))),
+  probGainBias: (v) => v.toFixed(2),
+};
+const syncProbLKLabels = () => {
+  for (const [id, fmt] of Object.entries(PROB_SLIDER_LABELS)) {
+    const el = document.getElementById(id);
+    const lab = document.getElementById(id + 'Val');
+    if (el && lab) lab.textContent = fmt(Number(el.value));
+  }
+};
+for (const id of Object.keys(PROB_SLIDER_LABELS)) {
+  document.getElementById(id)?.addEventListener('input', () => {
+    syncProbLKLabels();
+document.getElementById('probEdgeStrength')?.addEventListener('change', () => { void ensureProbLKEdgeMap(); });
+    updateActionButton(); // flip to Re-process live while dragging
+  });
+}
+syncProbLKLabels();
+
+// probLK edge conditioning switched on after load (aligner change or
+// strength 0 -> >0): fetch the SlimSAM edge map for the session
+// reference lazily and invalidate display grids so the Warped/Alignment
+// views pick it up without a reload. Failure leaves plain probLK.
+let probEdgeFetchInflight = false;
+async function ensureProbLKEdgeMap() {
+  if (!inspector || probEdgeFetchInflight) return;
+  if (effectiveAligner() !== 'pyramid+probLK') return;
+  if (probLKOptionsFromUI().edgeStrength <= 0) return;
+  const session = inspector.session;
+  if (session.probLKEdgeMap || session.edgeMap) return;
+  const refFrame = loadedFrames[session.refIdx];
+  if (!refFrame?.data) return;
+  probEdgeFetchInflight = true;
+  try {
+    const m = await computeEdgeMap(refFrame, { useDepth: false });
+    if (m && inspector?.session === session) {
+      session.probLKEdgeMap = m;
+      session._invalidateDisplayGrids();
+      log(`SlimSAM edge map for probLK prior conditioning: ${m.width}×${m.height} — display grids refreshed.`);
+      const algo = algorithmSetting();
+      inspector.setMergeContext({ algorithm: algo.algorithm, noiseReduction: Number(document.getElementById('noiseReduction').value), plan: planForCurrentSelectionOrNull(), srOptions: srOptionsFromUI() });
+    } else if (!m) {
+      log('SlimSAM edge map unavailable — probLK prior unconditioned.');
+    }
+  } catch (err) {
+    console.warn('probLK edge map fetch failed (plain probLK):', err?.stack ?? err);
+  } finally {
+    probEdgeFetchInflight = false;
+  }
+}
+
 // SR regularization toggles: persist, stale-mark the merge, and refresh the
 // inspector's display alignment / robustness mask live.
-for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc']) {
+for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity']) {
   document.getElementById(id)?.addEventListener('change', () => {
     saveSettings();
     updateActionButton();

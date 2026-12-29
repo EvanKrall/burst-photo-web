@@ -1172,6 +1172,505 @@ fn icm_refine_tile(@builtin(global_invocation_id) gid3: vec3<u32>) {
     icm_grid[tile] = bestF;
 }
 
+// ============================================ dist_costs / dist_bp_sweep / dist_output
+// Distribution ICM (mean-field / BP) for 'pyramid+temporalPrior': per
+// tile a distribution over 5x5 candidate residual positions around the
+// find-best pick (own flow + offsets -2..2 level px), initialized by
+// softmax(-dataCost/T) with T noise-anchored host-side (expected SSD
+// under noise ~2*sigma^2 per sample; see temporalPrior.js). Sweeps:
+//   P_i <- normalize( (1-damp) P_i + damp * softmax_x(
+///     -cost_i(x)/T + sum_j log m_j->i(x) ) )
+//   m_j->i(x) = sum_y P_j(y) * exp(-s_i * w_ij * (rho_innov(x,y)
+//     + fold_k * rho_fold(x,y))),  s_i = pair_k(level share) * bestData_i / T
+// rho_innov is the saturating innovation-difference kernel of the
+// candidate-adoption ICM (same sigma), rho_fold the directional
+// neighbor-ordering violation kernel of the ICM fold barrier (same
+// sigma, half-pitch from the tile size). Messages only from valid,
+// same-side-gated neighbors (w_ij from the edge-weight buffers; all-1
+// when no edge map). Product-of-messages = sum in log domain.
+// dist_output writes MAP (mode 0) or rounded posterior-mean (mode 1)
+// offsets back into the integer pick grid (subpixel refinement, when
+// on, then proceeds via the usual slope-LK from that grid).
+struct DistCostParams {
+    level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32,
+    weight_ssd: i32, use_ncc: i32,
+    temp: f32,
+};
+@group(0) @binding(0) var<storage, read>       dstc_ref:  array<f32>;
+@group(0) @binding(1) var<storage, read>       dstc_comp: array<f32>;
+@group(0) @binding(2) var<storage, read>       dstc_grid: array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read_write> dstc_costs: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dstc_prob:    array<f32>;
+@group(0) @binding(5) var<uniform>             dstc_par:   DistCostParams;
+
+fn distDataCost(tx: i32, ty: i32, fx: i32, fy: i32) -> f32 {
+    let x0 = tx * dstc_par.tile / 2;
+    let y0 = ty * dstc_par.tile / 2;
+    if (dstc_par.use_ncc != 0) {
+        var sr = 0.0; var sc = 0.0; var srr = 0.0; var scc = 0.0; var src = 0.0;
+        var n_in = 0.0;
+        for (var dx1 = 0; dx1 < dstc_par.tile; dx1++) {
+            for (var dy1 = 0; dy1 < dstc_par.tile; dy1++) {
+                let rx = x0 + dx1;
+                let ry = y0 + dy1;
+                let cx = rx + fx;
+                let cy = ry + fy;
+                if (cx >= 0 && cy >= 0 && cx < dstc_par.level_w && cy < dstc_par.level_h) {
+                    let rv = dstc_ref[ry * dstc_par.level_w + rx];
+                    let cv = dstc_comp[cy * dstc_par.level_w + cx];
+                    sr += rv; sc += cv; srr += rv * rv; scc += cv * cv; src += rv * cv;
+                    n_in += 1.0;
+                }
+            }
+        }
+        if (n_in <= 0.0) { return 1e30; }
+        let n = f32(dstc_par.tile * dstc_par.tile);
+        let crr = max(srr - sr * sr / n_in, 0.0);
+        let ccc = max(scc - sc * sc / n_in, 0.0);
+        let crc = src - sr * sc / n_in;
+        return max(crr - crc * crc / (ccc + 0.02 * crr + 1e-12), 0.0) + (n - n_in) / n * crr;
+    }
+    var diff = 0.0;
+    let wssd = f32(dstc_par.weight_ssd);
+    for (var dx1 = 0; dx1 < dstc_par.tile; dx1++) {
+        for (var dy1 = 0; dy1 < dstc_par.tile; dy1++) {
+            let rx = x0 + dx1;
+            let ry = y0 + dy1;
+            let cx = rx + fx;
+            let cy = ry + fy;
+            var d: f32;
+            if (cx < 0 || cy < 0 || cx >= dstc_par.level_w || cy >= dstc_par.level_h) {
+                d = abs(dstc_ref[ry * dstc_par.level_w + rx] - 2.0 * FLOAT16_MIN_VAL);
+            } else {
+                d = abs(dstc_ref[ry * dstc_par.level_w + rx] - dstc_comp[cy * dstc_par.level_w + cx]);
+            }
+            diff += (1.0 - wssd) * d + wssd * d * d;
+        }
+    }
+    return diff;
+}
+
+@compute @workgroup_size(8, 8)
+fn dist_costs(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= dstc_par.n_tiles_x || ty >= dstc_par.n_tiles_y) { return; }
+    let tile = ty * dstc_par.n_tiles_x + tx;
+    let own = dstc_grid[tile];
+    let temp = max(dstc_par.temp, 1e-12);
+    var mn = 1e30;
+    for (var k = 0; k < 25; k++) {
+        let off = vec2<i32>(k % 5 - 2, k / 5 - 2);
+        let c = distDataCost(tx, ty, own.x + off.x, own.y + off.y);
+        dstc_costs[tile * 25 + k] = c;
+        if (c < mn) { mn = c; }
+    }
+    var sum = 0.0;
+    for (var k = 0; k < 25; k++) {
+        let w = exp(-(dstc_costs[tile * 25 + k] - mn) / temp);
+        dstc_prob[tile * 25 + k] = w;
+        sum += w;
+    }
+    let inv = select(1.0 / 25.0, 1.0 / sum, sum > 0.0);
+    for (var k = 0; k < 25; k++) { dstc_prob[tile * 25 + k] *= inv; }
+}
+
+struct DistBpParams {
+    n_tiles_x: i32, n_tiles_y: i32, has_validity: i32,
+    pair_k: f32, sigma2: f32, fold_k: f32, half_pitch: f32, temp: f32, damping: f32,
+};
+@group(0) @binding(0) var<storage, read>       db_costs: array<f32>;
+@group(0) @binding(1) var<storage, read>       db_own:   array<vec2<i32>>;
+@group(0) @binding(2) var<storage, read>       db_tp:    array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read>       db_hw:    array<f32>;
+@group(0) @binding(4) var<storage, read>       db_vw:    array<f32>;
+@group(0) @binding(5) var<storage, read>       db_valid: array<u32>;
+@group(0) @binding(6) var<storage, read>       db_pcur:  array<f32>;
+@group(0) @binding(7) var<storage, read_write> db_pnext: array<f32>;
+@group(0) @binding(8) var<uniform>             db_p:     DistBpParams;
+
+@compute @workgroup_size(8, 8)
+fn dist_bp_sweep(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= db_p.n_tiles_x || ty >= db_p.n_tiles_y) { return; }
+    let nx = db_p.n_tiles_x;
+    let tile = ty * nx + tx;
+    let own = db_own[tile];
+    let tpi = db_tp[tile];
+    let temp = max(db_p.temp, 1e-12);
+    var bestData = 1e30;
+    for (var k = 0; k < 25; k++) { bestData = min(bestData, db_costs[tile * 25 + k]); }
+    let scale_i = db_p.pair_k * max(bestData, 0.0) / temp;
+
+    // eligible neighbors: tile index, same-side weight, direction (0=L,1=R,2=U,3=D)
+    var nt2 = array<i32, 4>(0, 0, 0, 0);
+    var nw2 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var nd2 = array<i32, 4>(0, 0, 0, 0);
+    var nn2 = 0;
+    if (tx > 0 && (db_p.has_validity == 0 || db_valid[tile - 1] != 0u)) { nt2[nn2] = tile - 1; nw2[nn2] = db_hw[ty * (nx - 1) + (tx - 1)]; nd2[nn2] = 0; nn2++; }
+    if (tx + 1 < nx && (db_p.has_validity == 0 || db_valid[tile + 1] != 0u)) { nt2[nn2] = tile + 1; nw2[nn2] = db_hw[ty * (nx - 1) + tx]; nd2[nn2] = 1; nn2++; }
+    if (ty > 0 && (db_p.has_validity == 0 || db_valid[tile - nx] != 0u)) { nt2[nn2] = tile - nx; nw2[nn2] = db_vw[(ty - 1) * nx + tx]; nd2[nn2] = 2; nn2++; }
+    if (ty + 1 < db_p.n_tiles_y && (db_p.has_validity == 0 || db_valid[tile + nx] != 0u)) { nt2[nn2] = tile + nx; nw2[nn2] = db_vw[ty * nx + tx]; nd2[nn2] = 3; nn2++; }
+
+    var logPost = array<f32, 25>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (var kx = 0; kx < 25; kx++) {
+        let offx = vec2<i32>(kx % 5 - 2, kx / 5 - 2);
+        let candx = own + offx;
+        let innovx = candx - tpi;
+        var lp = -db_costs[tile * 25 + kx] / temp;
+        for (var j = 0; j < nn2; j++) {
+            let jt = nt2[j];
+            let ownj = db_own[jt];
+            let tpj = db_tp[jt];
+            var msum = 0.0;
+            for (var ky = 0; ky < 25; ky++) {
+                let offy = vec2<i32>(ky % 5 - 2, ky / 5 - 2);
+                let candy = ownj + offy;
+                let innovy = candy - tpj;
+                let ddx = f32(innovx.x - innovy.x);
+                let ddy = f32(innovx.y - innovy.y);
+                var term = 1.0 - exp(-(ddx * ddx + ddy * ddy) / db_p.sigma2);
+                if (db_p.fold_k > 0.0) {
+                    var viol = 0.0;
+                    if (nd2[j] == 0) { viol = max(0.0, f32(candy.x - candx.x) - db_p.half_pitch); }
+                    else if (nd2[j] == 1) { viol = max(0.0, f32(candx.x - candy.x) - db_p.half_pitch); }
+                    else if (nd2[j] == 2) { viol = max(0.0, f32(candy.y - candx.y) - db_p.half_pitch); }
+                    else { viol = max(0.0, f32(candy.y - candx.y) - db_p.half_pitch); }
+                    term += db_p.fold_k * (1.0 - exp(-(viol * viol) / db_p.sigma2));
+                }
+                msum += db_pcur[jt * 25 + ky] * exp(-scale_i * nw2[j] * term);
+            }
+            lp += log(max(msum, 1e-30));
+        }
+        logPost[kx] = lp;
+    }
+    var mx = -1e30;
+    for (var k = 0; k < 25; k++) { mx = max(mx, logPost[k]); }
+    let damp = clamp(db_p.damping, 0.0, 1.0);
+    var sum = 0.0;
+    for (var k = 0; k < 25; k++) {
+        let w = exp(logPost[k] - mx);
+        let mixed = (1.0 - damp) * db_pcur[tile * 25 + k] + damp * w;
+        db_pnext[tile * 25 + k] = mixed;
+        sum += mixed;
+    }
+    let inv = select(1.0 / 25.0, 1.0 / sum, sum > 0.0);
+    for (var k = 0; k < 25; k++) { db_pnext[tile * 25 + k] *= inv; }
+}
+
+struct DistOutParams {
+    n_tiles_x: i32, n_tiles_y: i32, mode: i32,
+};
+@group(0) @binding(0) var<storage, read>       do_own: array<vec2<i32>>;
+@group(0) @binding(1) var<storage, read>       do_p:   array<f32>;
+@group(0) @binding(2) var<storage, read_write> do_out: array<vec2<i32>>;
+@group(0) @binding(3) var<uniform>             do_p2:  DistOutParams;
+
+@compute @workgroup_size(8, 8)
+fn dist_output(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= do_p2.n_tiles_x || ty >= do_p2.n_tiles_y) { return; }
+    let tile = ty * do_p2.n_tiles_x + tx;
+    let own = do_own[tile];
+    if (do_p2.mode == 0) {
+        var bestK = 0;
+        var bestP = -1.0;
+        for (var k = 0; k < 25; k++) {
+            if (do_p[tile * 25 + k] > bestP) { bestP = do_p[tile * 25 + k]; bestK = k; }
+        }
+        do_out[tile] = own + vec2<i32>(bestK % 5 - 2, bestK / 5 - 2);
+    } else {
+        var mx = 0.0;
+        var my = 0.0;
+        for (var k = 0; k < 25; k++) {
+            let p = do_p[tile * 25 + k];
+            mx += p * f32(k % 5 - 2);
+            my += p * f32(k / 5 - 2);
+        }
+        do_out[tile] = own + vec2<i32>(i32(floor(mx + 0.5)), i32(floor(my + 0.5)));
+    }
+}
+
+// ============================================ dist_support / dist_costs35 / dist_bp_sweep35 / dist_output35
+// Union-support distribution ICM: per-tile support (fixed 35 slots,
+// built once from the initial data-only distributions) = own 5x5 grid
+// (slots 0-24) + per-direction neighbor MAP-implied flows (25-28) and
+// neighbor MEAN-implied flows (29-32) — absolute flows of valid
+// neighbors, so a tile can adopt a neighbor's mode far beyond its own
+// +/-2 window, as candidate ICM can — + temporal prior (33) + median
+// of neighbor MAP flows (34). Absent/invalid neighbors fill with the
+// own pick (harmless duplicates). BP sweeps then run over the fixed
+// 35-slot support; messages sum over the neighbor's full 35 slots.
+struct DistSupParams {
+    n_tiles_x: i32, n_tiles_y: i32, has_validity: i32,
+};
+@group(0) @binding(0) var<storage, read>       ds_grid:  array<vec2<i32>>;
+@group(0) @binding(1) var<storage, read>       ds_p0:    array<f32>;
+@group(0) @binding(2) var<storage, read>       ds_tp:    array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read>       ds_valid: array<u32>;
+@group(0) @binding(4) var<storage, read_write> ds_sup:   array<vec2<i32>>;
+@group(0) @binding(5) var<uniform>             ds_p:     DistSupParams;
+
+@compute @workgroup_size(8, 8)
+fn dist_support(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= ds_p.n_tiles_x || ty >= ds_p.n_tiles_y) { return; }
+    let nx = ds_p.n_tiles_x;
+    let tile = ty * nx + tx;
+    let own = ds_grid[tile];
+    for (var k = 0; k < 25; k++) {
+        ds_sup[tile * 35 + k] = own + vec2<i32>(k % 5 - 2, k / 5 - 2);
+    }
+    var mapX = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var mapY = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var nMap = 0;
+    for (var dir = 0; dir < 4; dir++) {
+        var jt = tile;
+        var present = false;
+        if (dir == 0 && tx > 0) { jt = tile - 1; present = true; }
+        if (dir == 1 && tx + 1 < nx) { jt = tile + 1; present = true; }
+        if (dir == 2 && ty > 0) { jt = tile - nx; present = true; }
+        if (dir == 3 && ty + 1 < ds_p.n_tiles_y) { jt = tile + nx; present = true; }
+        if (present && ds_p.has_validity != 0 && ds_valid[jt] == 0u) { present = false; }
+        if (!present) {
+            ds_sup[tile * 35 + 25 + dir] = own;
+            ds_sup[tile * 35 + 29 + dir] = own;
+            continue;
+        }
+        let ownJ = ds_grid[jt];
+        var bestK = 0;
+        var bestP = -1.0;
+        var mx = 0.0;
+        var my = 0.0;
+        for (var k = 0; k < 25; k++) {
+            let p = ds_p0[jt * 25 + k];
+            if (p > bestP) { bestP = p; bestK = k; }
+            mx += p * f32(k % 5 - 2);
+            my += p * f32(k / 5 - 2);
+        }
+        let mapFlow = ownJ + vec2<i32>(bestK % 5 - 2, bestK / 5 - 2);
+        let meanFlow = ownJ + vec2<i32>(i32(floor(mx + 0.5)), i32(floor(my + 0.5)));
+        ds_sup[tile * 35 + 25 + dir] = mapFlow;
+        ds_sup[tile * 35 + 29 + dir] = meanFlow;
+        mapX[nMap] = f32(mapFlow.x);
+        mapY[nMap] = f32(mapFlow.y);
+        nMap++;
+    }
+    ds_sup[tile * 35 + 33] = ds_tp[tile];
+    if (nMap > 0) {
+        for (var a = 0; a < nMap; a++) {
+            for (var b = a + 1; b < nMap; b++) {
+                if (mapX[b] < mapX[a]) { let t = mapX[a]; mapX[a] = mapX[b]; mapX[b] = t; }
+                if (mapY[b] < mapY[a]) { let t = mapY[a]; mapY[a] = mapY[b]; mapY[b] = t; }
+            }
+        }
+        var mx2 = 0.0;
+        var my2 = 0.0;
+        if (nMap % 2 == 1) { mx2 = mapX[nMap / 2]; my2 = mapY[nMap / 2]; }
+        else { mx2 = 0.5 * (mapX[nMap / 2 - 1] + mapX[nMap / 2]); my2 = 0.5 * (mapY[nMap / 2 - 1] + mapY[nMap / 2]); }
+        ds_sup[tile * 35 + 34] = vec2<i32>(i32(floor(mx2 + 0.5)), i32(floor(my2 + 0.5)));
+    } else {
+        ds_sup[tile * 35 + 34] = own;
+    }
+}
+
+struct Dist35Params {
+    level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32,
+    weight_ssd: i32, use_ncc: i32,
+    temp: f32,
+};
+@group(0) @binding(0) var<storage, read>       d35_ref:   array<f32>;
+@group(0) @binding(1) var<storage, read>       d35_comp:  array<f32>;
+@group(0) @binding(2) var<storage, read>       d35_sup:   array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read>       d35_c25:   array<f32>;
+@group(0) @binding(4) var<storage, read_write> d35_costs: array<f32>;
+@group(0) @binding(5) var<storage, read_write> d35_p:     array<f32>;
+@group(0) @binding(6) var<uniform>             d35_p2:    Dist35Params;
+
+fn dist35DataCost(tx: i32, ty: i32, fx: i32, fy: i32) -> f32 {
+    let x0 = tx * d35_p2.tile / 2;
+    let y0 = ty * d35_p2.tile / 2;
+    if (d35_p2.use_ncc != 0) {
+        var sr = 0.0; var sc = 0.0; var srr = 0.0; var scc = 0.0; var src = 0.0;
+        var n_in = 0.0;
+        for (var dx1 = 0; dx1 < d35_p2.tile; dx1++) {
+            for (var dy1 = 0; dy1 < d35_p2.tile; dy1++) {
+                let rx = x0 + dx1;
+                let ry = y0 + dy1;
+                let cx = rx + fx;
+                let cy = ry + fy;
+                if (cx >= 0 && cy >= 0 && cx < d35_p2.level_w && cy < d35_p2.level_h) {
+                    let rv = d35_ref[ry * d35_p2.level_w + rx];
+                    let cv = d35_comp[cy * d35_p2.level_w + cx];
+                    sr += rv; sc += cv; srr += rv * rv; scc += cv * cv; src += rv * cv;
+                    n_in += 1.0;
+                }
+            }
+        }
+        if (n_in <= 0.0) { return 1e30; }
+        let n = f32(d35_p2.tile * d35_p2.tile);
+        let crr = max(srr - sr * sr / n_in, 0.0);
+        let ccc = max(scc - sc * sc / n_in, 0.0);
+        let crc = src - sr * sc / n_in;
+        return max(crr - crc * crc / (ccc + 0.02 * crr + 1e-12), 0.0) + (n - n_in) / n * crr;
+    }
+    var diff = 0.0;
+    let wssd = f32(d35_p2.weight_ssd);
+    for (var dx1 = 0; dx1 < d35_p2.tile; dx1++) {
+        for (var dy1 = 0; dy1 < d35_p2.tile; dy1++) {
+            let rx = x0 + dx1;
+            let ry = y0 + dy1;
+            let cx = rx + fx;
+            let cy = ry + fy;
+            var d: f32;
+            if (cx < 0 || cy < 0 || cx >= d35_p2.level_w || cy >= d35_p2.level_h) {
+                d = abs(d35_ref[ry * d35_p2.level_w + rx] - 2.0 * FLOAT16_MIN_VAL);
+            } else {
+                d = abs(d35_ref[ry * d35_p2.level_w + rx] - d35_comp[cy * d35_p2.level_w + cx]);
+            }
+            diff += (1.0 - wssd) * d + wssd * d * d;
+        }
+    }
+    return diff;
+}
+
+@compute @workgroup_size(8, 8)
+fn dist_costs35(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= d35_p2.n_tiles_x || ty >= d35_p2.n_tiles_y) { return; }
+    let tile = ty * d35_p2.n_tiles_x + tx;
+    for (var k = 0; k < 25; k++) { d35_costs[tile * 35 + k] = d35_c25[tile * 25 + k]; }
+    for (var k = 25; k < 35; k++) {
+        let sf = d35_sup[tile * 35 + k];
+        d35_costs[tile * 35 + k] = dist35DataCost(tx, ty, sf.x, sf.y);
+    }
+    let temp = max(d35_p2.temp, 1e-12);
+    var mn = 1e30;
+    for (var k = 0; k < 35; k++) { mn = min(mn, d35_costs[tile * 35 + k]); }
+    var sum = 0.0;
+    for (var k = 0; k < 35; k++) {
+        let w = exp(-(d35_costs[tile * 35 + k] - mn) / temp);
+        d35_p[tile * 35 + k] = w;
+        sum += w;
+    }
+    let inv = select(1.0 / 35.0, 1.0 / sum, sum > 0.0);
+    for (var k = 0; k < 35; k++) { d35_p[tile * 35 + k] *= inv; }
+}
+
+struct DistBp35Params {
+    n_tiles_x: i32, n_tiles_y: i32, has_validity: i32,
+    pair_k: f32, sigma2: f32, fold_k: f32, half_pitch: f32, temp: f32, damping: f32,
+};
+@group(0) @binding(0) var<storage, read>       db35_costs: array<f32>;
+@group(0) @binding(1) var<storage, read>       db35_sup:   array<vec2<i32>>;
+@group(0) @binding(2) var<storage, read>       db35_tp:    array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read>       db35_hw:    array<f32>;
+@group(0) @binding(4) var<storage, read>       db35_vw:    array<f32>;
+@group(0) @binding(5) var<storage, read>       db35_valid: array<u32>;
+@group(0) @binding(6) var<storage, read>       db35_pcur:  array<f32>;
+@group(0) @binding(7) var<storage, read_write> db35_pnext: array<f32>;
+@group(0) @binding(8) var<uniform>             db35_p:     DistBp35Params;
+
+@compute @workgroup_size(8, 8)
+fn dist_bp_sweep35(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= db35_p.n_tiles_x || ty >= db35_p.n_tiles_y) { return; }
+    let nx = db35_p.n_tiles_x;
+    let tile = ty * nx + tx;
+    let tpi = db35_tp[tile];
+    let temp = max(db35_p.temp, 1e-12);
+    var bestData = 1e30;
+    for (var k = 0; k < 35; k++) { bestData = min(bestData, db35_costs[tile * 35 + k]); }
+    let scale_i = db35_p.pair_k * max(bestData, 0.0) / temp;
+    var nt2 = array<i32, 4>(0, 0, 0, 0);
+    var nw2 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var nd2 = array<i32, 4>(0, 0, 0, 0);
+    var nn2 = 0;
+    if (tx > 0 && (db35_p.has_validity == 0 || db35_valid[tile - 1] != 0u)) { nt2[nn2] = tile - 1; nw2[nn2] = db35_hw[ty * (nx - 1) + (tx - 1)]; nd2[nn2] = 0; nn2++; }
+    if (tx + 1 < nx && (db35_p.has_validity == 0 || db35_valid[tile + 1] != 0u)) { nt2[nn2] = tile + 1; nw2[nn2] = db35_hw[ty * (nx - 1) + tx]; nd2[nn2] = 1; nn2++; }
+    if (ty > 0 && (db35_p.has_validity == 0 || db35_valid[tile - nx] != 0u)) { nt2[nn2] = tile - nx; nw2[nn2] = db35_vw[(ty - 1) * nx + tx]; nd2[nn2] = 2; nn2++; }
+    if (ty + 1 < db35_p.n_tiles_y && (db35_p.has_validity == 0 || db35_valid[tile + nx] != 0u)) { nt2[nn2] = tile + nx; nw2[nn2] = db35_vw[ty * nx + tx]; nd2[nn2] = 3; nn2++; }
+    var logPost = array<f32, 35>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (var kx = 0; kx < 35; kx++) {
+        let candx = db35_sup[tile * 35 + kx];
+        let innovx = candx - tpi;
+        var lp = -db35_costs[tile * 35 + kx] / temp;
+        for (var j = 0; j < nn2; j++) {
+            let jt = nt2[j];
+            let tpj = db35_tp[jt];
+            var msum = 0.0;
+            for (var ky = 0; ky < 35; ky++) {
+                let candy = db35_sup[jt * 35 + ky];
+                let innovy = candy - tpj;
+                let ddx = f32(innovx.x - innovy.x);
+                let ddy = f32(innovx.y - innovy.y);
+                var term = 1.0 - exp(-(ddx * ddx + ddy * ddy) / db35_p.sigma2);
+                if (db35_p.fold_k > 0.0) {
+                    var viol = 0.0;
+                    if (nd2[j] == 0) { viol = max(0.0, f32(candy.x - candx.x) - db35_p.half_pitch); }
+                    else if (nd2[j] == 1) { viol = max(0.0, f32(candx.x - candy.x) - db35_p.half_pitch); }
+                    else if (nd2[j] == 2) { viol = max(0.0, f32(candy.y - candx.y) - db35_p.half_pitch); }
+                    else { viol = max(0.0, f32(candx.y - candy.y) - db35_p.half_pitch); }
+                    term += db35_p.fold_k * (1.0 - exp(-(viol * viol) / db35_p.sigma2));
+                }
+                msum += db35_pcur[jt * 35 + ky] * exp(-scale_i * nw2[j] * term);
+            }
+            lp += log(max(msum, 1e-30));
+        }
+        logPost[kx] = lp;
+    }
+    var mx = -1e30;
+    for (var k = 0; k < 35; k++) { mx = max(mx, logPost[k]); }
+    let damp = clamp(db35_p.damping, 0.0, 1.0);
+    var sum = 0.0;
+    for (var k = 0; k < 35; k++) {
+        let w = exp(logPost[k] - mx);
+        let mixed = (1.0 - damp) * db35_pcur[tile * 35 + k] + damp * w;
+        db35_pnext[tile * 35 + k] = mixed;
+        sum += mixed;
+    }
+    let inv = select(1.0 / 35.0, 1.0 / sum, sum > 0.0);
+    for (var k = 0; k < 35; k++) { db35_pnext[tile * 35 + k] *= inv; }
+}
+
+struct DistOut35Params {
+    n_tiles_x: i32, n_tiles_y: i32, mode: i32,
+};
+@group(0) @binding(0) var<storage, read>       do35_sup: array<vec2<i32>>;
+@group(0) @binding(1) var<storage, read>       do35_p:   array<f32>;
+@group(0) @binding(2) var<storage, read_write> do35_out: array<vec2<i32>>;
+@group(0) @binding(3) var<uniform>             do35_p2:  DistOut35Params;
+
+@compute @workgroup_size(8, 8)
+fn dist_output35(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= do35_p2.n_tiles_x || ty >= do35_p2.n_tiles_y) { return; }
+    let tile = ty * do35_p2.n_tiles_x + tx;
+    if (do35_p2.mode == 0) {
+        var bestK = 0;
+        var bestP = -1.0;
+        for (var k = 0; k < 35; k++) {
+            if (do35_p[tile * 35 + k] > bestP) { bestP = do35_p[tile * 35 + k]; bestK = k; }
+        }
+        do35_out[tile] = do35_sup[tile * 35 + bestK];
+    } else {
+        var mx = 0.0;
+        var my = 0.0;
+        for (var k = 0; k < 35; k++) {
+            let p = do35_p[tile * 35 + k];
+            mx += p * f32(do35_sup[tile * 35 + k].x);
+            my += p * f32(do35_sup[tile * 35 + k].y);
+        }
+        do35_out[tile] = vec2<i32>(i32(floor(mx + 0.5)), i32(floor(my + 0.5)));
+    }
+}
+
 // ============================================ refine_tile_alignment
 // Manual alignment refinement (alignment inspector): one invocation per batch entry
 // searches the level-0 L1 differences within ±search_dist of a per-entry search

@@ -161,6 +161,20 @@ export const TEMPORAL_SPATIAL_PRIOR_SHARE = 0.5;
 // × pair_k × bestData per neighbor term); the in-search term rides the
 // spatial share's scale the same way. foldPenalty:false disables both.
 export const TEMPORAL_FOLD_PENALTY_K = 1.0;
+// Distribution ICM (mean-field/BP over candidate distributions,
+// kernels.js dist_*): replaces candidate-adoption ICM behind
+// temporalPriorOptions.distIcm (default on) when smoothness > 0 and a
+// temporal prior is active. Support is the union (distUnion, default
+// on): own 5x5 residuals + neighbor MAP/mean-implied positions +
+// prior + neighbor median (35 slots, built pre-sweep); messages are
+// products (log-sums) over the neighbor's full support with the same
+// saturating innovation kernel + fold barrier, edge-gated, valid
+// neighbors only; damping 0.5 (distDamping), temperature anchored to
+// the noise model (distTempScale, default 1). Output is the posterior
+// mean rounded to the level grid (distOutput:'map' for MAP; the LK
+// stage then recovers subpixel). Measured on owlet TP+affine s1:
+// union+mean beat both candidate ICM and 25-slot BP on det<0, slope
+// and NE-region folds at hops 20/51 (see kernels/align comments).
 // Per-tile validity for the chain state and ICM: a tile is VALID iff, at
 // its chosen flow, its window center lands inside the (unpadded) comp
 // frame AND at least this fraction of the window's area overlaps the

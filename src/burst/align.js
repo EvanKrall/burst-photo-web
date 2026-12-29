@@ -364,18 +364,119 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
       const smValid = gpu.storageFromData('icm-valid', smValidArr ? Uint32Array.from(smValidArr) : new Uint32Array([1]));
       const sweeps = spatialSmooth.sweeps ?? TEMPORAL_SMOOTH_SWEEPS;
       const sigma2 = 2 * TEMPORAL_SMOOTH_SIGMA * TEMPORAL_SMOOTH_SIGMA;
-      for (let s = 0; s < sweeps; s++) {
-        for (let parity = 0; parity < 2; parity++) {
-          gpu.dispatch('icm_refine_tile',
-            [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: curAlign.buf },
-             { buffer: smTp }, { buffer: smHw }, { buffer: smVw },
-             { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32'],
-               [refLayer.w, refLayer.h, nTilesX, nTilesY, tile, useSsd, ncc ? 1 : 0, parity, hasPrior, hasPrior,
-                Math.max(4, Math.round(64 * downscaleFactorArray[0] / cumDownscales[i])),
-                smValidArr ? 1 : 0,
-                smLevel.weight * spatialIcmShare, sigma2, spatialSmooth.foldK ?? 0]) },
-             { buffer: smValid }],
+      if (spatialSmooth.distIcm && hasPrior) {
+        // Distribution ICM (mean-field/BP over 5x5 candidate residuals):
+        // replaces the candidate-adoption ICM sweeps at this level.
+        // Temperature anchored to the noise model: sigma_l = sigma0/cum_l
+        // (plane texels average cum_l^2 sensor samples), expected cost
+        // scale T = tempScale * (SSD: 2 sigma_l^2 * tile^2; L1:
+        // 1.128 sigma_l * tile^2) — see temporalPrior.js.
+        const cumL = cumDownscales[i];
+        const sigmaL = (spatialSmooth.distSigma0 ?? 0) / cumL;
+        const nSamp = tile * tile;
+        const tempBase = useSsd ? 2 * sigmaL * sigmaL * nSamp : 1.128 * sigmaL * nSamp;
+        const temp = Math.max((spatialSmooth.distTempScale ?? 1) * tempBase, 1e-6);
+        const pairK = smLevel.weight * spatialIcmShare;
+        const distBytes = nTilesX * nTilesY * 25 * 4;
+        const costsBuf = gpu.zeros('dist-costs', distBytes);
+        let pCur = gpu.zeros('dist-p', distBytes);
+        let pNext = gpu.zeros('dist-p2', distBytes);
+        gpu.dispatch('dist_costs',
+          [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: curAlign.buf },
+           { buffer: costsBuf }, { buffer: pCur },
+           { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
+             [refLayer.w, refLayer.h, nTilesX, nTilesY, tile, useSsd, ncc ? 1 : 0, temp]) }],
+          groups(nTilesX, nTilesY));
+        if (spatialSmooth.distUnion) {
+          // Union support (35 fixed slots from the initial distributions:
+          // own 5x5 + neighbor MAP/mean-implied by direction + prior +
+          // neighbor median), costs evaluated at all slots, BP over the
+          // neighbor's full 35-slot support.
+          const supBuf = gpu.zeros('dist-sup', nTilesX * nTilesY * 35 * 8);
+          gpu.dispatch('dist_support',
+            [{ buffer: curAlign.buf }, { buffer: pCur }, { buffer: smTp }, { buffer: smValid }, { buffer: supBuf },
+             { buffer: packUniforms(['i32', 'i32', 'i32'], [nTilesX, nTilesY, smValidArr ? 1 : 0]) }],
             groups(nTilesX, nTilesY));
+          const costs35 = gpu.zeros('dist-costs35', nTilesX * nTilesY * 35 * 4);
+          let p35Cur = gpu.zeros('dist-p35', nTilesX * nTilesY * 35 * 4);
+          let p35Next = gpu.zeros('dist-p35b', nTilesX * nTilesY * 35 * 4);
+          gpu.dispatch('dist_costs35',
+            [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: supBuf }, { buffer: costsBuf },
+             { buffer: costs35 }, { buffer: p35Cur },
+             { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32'],
+               [refLayer.w, refLayer.h, nTilesX, nTilesY, tile, useSsd, ncc ? 1 : 0, temp]) }],
+            groups(nTilesX, nTilesY));
+          for (let s = 0; s < sweeps; s++) {
+            gpu.dispatch('dist_bp_sweep35',
+              [{ buffer: costs35 }, { buffer: supBuf }, { buffer: smTp }, { buffer: smHw }, { buffer: smVw },
+               { buffer: smValid }, { buffer: p35Cur }, { buffer: p35Next },
+               { buffer: packUniforms(['i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+                 [nTilesX, nTilesY, smValidArr ? 1 : 0, pairK, sigma2, spatialSmooth.foldK ?? 0, tile / 2, temp,
+                  spatialSmooth.distDamping ?? 0.5]) }],
+              groups(nTilesX, nTilesY));
+            [p35Cur, p35Next] = [p35Next, p35Cur];
+          }
+          const outBuf35 = gpu.zeros('dist-out35', nTilesX * nTilesY * 8);
+          gpu.dispatch('dist_output35',
+            [{ buffer: supBuf }, { buffer: p35Cur }, { buffer: outBuf35 },
+             { buffer: packUniforms(['i32', 'i32', 'i32'], [nTilesX, nTilesY, spatialSmooth.distOutput ?? 0]) }],
+            groups(nTilesX, nTilesY));
+          const oldAlignBufU = curAlign.buf;
+          curAlign.buf = outBuf35;
+          oldAlignBufU.destroy();
+          supBuf.destroy(); costs35.destroy(); p35Cur.destroy(); p35Next.destroy();
+          costsBuf.destroy(); pCur.destroy(); pNext.destroy();
+          if (spatialSmooth.distThenIcm) {
+            for (let s = 0; s < sweeps; s++) {
+              for (let parity = 0; parity < 2; parity++) {
+                gpu.dispatch('icm_refine_tile',
+                  [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: curAlign.buf },
+                   { buffer: smTp }, { buffer: smHw }, { buffer: smVw },
+                   { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32'],
+                     [refLayer.w, refLayer.h, nTilesX, nTilesY, tile, useSsd, ncc ? 1 : 0, parity, hasPrior, hasPrior,
+                      Math.max(4, Math.round(64 * downscaleFactorArray[0] / cumDownscales[i])),
+                      smValidArr ? 1 : 0,
+                      smLevel.weight * spatialIcmShare, sigma2, spatialSmooth.foldK ?? 0]) },
+                   { buffer: smValid }],
+                  groups(nTilesX, nTilesY));
+              }
+            }
+          }
+        } else {
+          for (let s = 0; s < sweeps; s++) {
+            gpu.dispatch('dist_bp_sweep',
+              [{ buffer: costsBuf }, { buffer: curAlign.buf }, { buffer: smTp }, { buffer: smHw }, { buffer: smVw },
+               { buffer: smValid }, { buffer: pCur }, { buffer: pNext },
+               { buffer: packUniforms(['i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+                 [nTilesX, nTilesY, smValidArr ? 1 : 0, pairK, sigma2, spatialSmooth.foldK ?? 0, tile / 2, temp,
+                  spatialSmooth.distDamping ?? 0.5]) }],
+              groups(nTilesX, nTilesY));
+            [pCur, pNext] = [pNext, pCur];
+          }
+          const outBuf = gpu.zeros('dist-out', nTilesX * nTilesY * 8);
+          gpu.dispatch('dist_output',
+            [{ buffer: curAlign.buf }, { buffer: pCur }, { buffer: outBuf },
+             { buffer: packUniforms(['i32', 'i32', 'i32'], [nTilesX, nTilesY, spatialSmooth.distOutput ?? 0]) }],
+            groups(nTilesX, nTilesY));
+          const oldAlignBuf = curAlign.buf;
+          curAlign.buf = outBuf;
+          oldAlignBuf.destroy();
+          costsBuf.destroy(); pCur.destroy(); pNext.destroy();
+        }
+      } else {
+        for (let s = 0; s < sweeps; s++) {
+          for (let parity = 0; parity < 2; parity++) {
+            gpu.dispatch('icm_refine_tile',
+              [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: curAlign.buf },
+               { buffer: smTp }, { buffer: smHw }, { buffer: smVw },
+               { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32'],
+                 [refLayer.w, refLayer.h, nTilesX, nTilesY, tile, useSsd, ncc ? 1 : 0, parity, hasPrior, hasPrior,
+                  Math.max(4, Math.round(64 * downscaleFactorArray[0] / cumDownscales[i])),
+                  smValidArr ? 1 : 0,
+                  smLevel.weight * spatialIcmShare, sigma2, spatialSmooth.foldK ?? 0]) },
+               { buffer: smValid }],
+              groups(nTilesX, nTilesY));
+          }
         }
       }
       smHw.destroy(); smVw.destroy(); smTp.destroy(); smValid.destroy();
@@ -1078,6 +1179,18 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   // (ICM-only F1 vs ICM+search F2 tied within noise on det; F1 kept).
   const tpFoldK = (temporalPriorOptions?.foldPenalty ?? true) ? TEMPORAL_FOLD_PENALTY_K : 0;
   const tpFoldInSearch = !!temporalPriorOptions?.foldInSearch;
+  // Distribution ICM (mean-field/BP) options; distSigma0 anchors the
+  // temperature: huber noise sigma (normalized units) scaled to DN.
+  // Measured on owlet (TP+affine s1): 25-slot BP (MAP/mean) lost to
+  // candidate-adoption ICM on det<0 (its +/-2 window cannot make the
+  // larger neighbor-adoption jumps ICM can), but the UNION support
+  // (own 5x5 + neighbor MAP/mean-implied + prior + median, distUnion)
+  // with MEAN output won on det/slope/NE-region at hops 20/51 — hence
+  // distIcm/distUnion/mean are the defaults; all remain option-togglable.
+  const tpDistIcm = temporalPriorOptions?.distIcm ?? true;
+  const tpDistSigma0 = tpDistIcm
+    ? gridRefineHuber(frames[0]) * Math.max(1, (frames[0].whiteLevel > 0 ? frames[0].whiteLevel : 65535) - meanBlack(frames[0]))
+    : 0;
   // affineFirst innovation form (temporalPrior only): per-frame global
   // affine flow grids A_f. The chain state then stores the INNOVATION
   // I = flow - A_f (and its velocity) instead of the raw flow, and the
@@ -1425,6 +1538,11 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
           edgeMap: edgeMap ?? null, validityLevels,
           spatialPrior: tpSpatialPriorEnabled, spatialAdditive: tpSpatialAdditive,
           foldK: tpFoldK, foldInSearch: tpFoldInSearch,
+          distIcm: tpDistIcm, distSigma0: tpDistSigma0, distUnion: temporalPriorOptions?.distUnion ?? true,
+          distThenIcm: temporalPriorOptions?.distThenIcm ?? true,
+          distTempScale: temporalPriorOptions?.distTempScale ?? 1,
+          distDamping: temporalPriorOptions?.distDamping ?? 0.5,
+          distOutput: temporalPriorOptions?.distOutput === 'map' ? 0 : 1,
           frame: { frameW: W, frameH: H, padX, padY, downscale: downscale0 },
         };
       }

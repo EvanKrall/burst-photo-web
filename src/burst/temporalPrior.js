@@ -53,6 +53,26 @@
 //    no shape to contribute — so the slope comes from the frame's own
 //    pyramid grid instead.)
 //
+// Affine-first innovation form (plan.affineFirst + this aligner): the
+// global affine supplies each frame's A_f (a level-0 flow grid; the
+// existing GPU/CPU global-affine estimator, see computeAffineFlowGrids-
+// Level0 in align.js). The chain state then stores the innovation
+// I = flow - A_f and its velocity, and the prior prediction is
+// A_f + predicted innovation — scoring compares candidates against that
+// affine-inclusive grid, the search seeds at the affine residual level
+// centered on it (reference hop included), and the slope-LK slope comes
+// from it. Sigma is the innovation scale (priorSigmaL0) on every hop:
+// the affine has already absorbed the global inter-frame motion whose
+// uncertainty the large reference-hop sigma (temporalRefSigmaL0) exists
+// to cover. ICM's innovation-difference form is unchanged (the prior
+// grids it subtracts are now affine-inclusive). With affineFirst off,
+// A_f is absent and every path above is exactly as before. Residual
+// double-counting: none in scoring/seeding — the affine evidence enters
+// only through A_f (centering + prior mean), the chain evidence only
+// through the innovation prediction; the one overlap is that a neighbor
+// innovation measured against its own A_nb is extrapolated onto A_f,
+// which is the intended transfer, not a second spend of A_nb itself.
+//
 // Deliberately NOT done (further countermeasures, available if the chain
 // proves too sticky in practice): edge-gating the velocity smoothing
 // (probLK does this for its seed diffusion; here the saturating cap plus
@@ -104,12 +124,82 @@ export const TEMPORAL_PRIOR_LEVEL_DECAY = 0.5;
 // already encodes legitimate spatial flow variation from camera motion/
 // parallax, so smoothness penalizes only deviation *change*), plain flow
 // differences otherwise. Sigma follows the edge-prior convention
-// (1.25 level px at every level).
+// (1.25 level px at every level). Tiles invalid at the prior flow
+// (majority-OOB windows, see TILE_VALID_MIN_AREA_FRAC below) are excluded
+// from the neighbor list entirely — no candidate, no median member, no
+// pairwise term — while an invalid center tile may still adopt a valid
+// neighbor or the prior candidate.
 export const TEMPORAL_SMOOTH_SIGMA = 1.25;
 // Checkerboard sweeps per level (each sweep = both parities): enough for
 // a nonsense patch to be overrun from its boundary at coarse levels
 // (1 coarse tile ≈ several fine tiles of propagation per sweep).
 export const TEMPORAL_SMOOTH_SWEEPS = 4;
+// Per-tile validity for the chain state and ICM: a tile is VALID iff, at
+// its chosen flow, its window center lands inside the (unpadded) comp
+// frame AND at least this fraction of the window's area overlaps the
+// frame. Border tiles whose windows sample mostly padding tie on the
+// sentinel data cost and their picks are prior-decided garbage; measured
+// on owlet, that garbage (stored as posterior/innovation/velocity) is
+// what creeps inward hop by hop. Invalid tiles are excluded from chain
+// prediction inputs and velocity (velocity zeroed at store), from ICM
+// neighbor candidates/median/pairwise terms, and their prior is
+// re-initialized (affine A_f when present, else the valid-tile median)
+// with no stale velocity — see computeTileValidity below and the
+// temporalPrior branch in align.js. The threshold is deliberately
+// measured on owlet (TP+affine, hops 20/51): 0.9 + overwrite beat 0.5
+// and each lever alone on det<0 overall/edge at both hops — tiles whose
+// windows are <90% in-bounds still tie on sentinel costs often enough to
+// contaminate the chain at the lenient threshold.
+// temporalPriorOptions.validMinAreaFrac overrides the threshold per call
+// (align.js); validOverwrite (also an option there, default on) replaces
+// invalid tiles' returned flow with the re-init prior at chain-store.
+export const TILE_VALID_MIN_AREA_FRAC = 0.9;
+
+/**
+ * Validity mask (Uint8Array, 1=valid) for a flow grid at one pyramid
+ * level. `texels` are flows in that level's px (any numeric array);
+ * tile centers use the standard level geometry ((tx+1)·tile/2 in level
+ * px -> sensor via cumDownscale, minus pad), window half-extent is
+ * tileLevelPx·cumDownscale/2 sensor px, frame bounds are the unpadded
+ * [0,frameW)×[0,frameH) sensor rect.
+ */
+export function computeTileValidity(texels, gridW, gridH, { tileLevelPx, cumDownscale, padX, padY, frameW, frameH, minAreaFrac = TILE_VALID_MIN_AREA_FRAC }) {
+  const valid = new Uint8Array(gridW * gridH);
+  const half = tileLevelPx * cumDownscale / 2;
+  const winArea = (2 * half) * (2 * half);
+  for (let ty = 0; ty < gridH; ty++) {
+    const cy = cumDownscale * ((ty + 1) * tileLevelPx / 2) + cumDownscale / 2 - 0.5 - padY;
+    for (let tx = 0; tx < gridW; tx++) {
+      const cx = cumDownscale * ((tx + 1) * tileLevelPx / 2) + cumDownscale / 2 - 0.5 - padX;
+      const o = (ty * gridW + tx) * 2;
+      const sx = cx + texels[o] * cumDownscale;
+      const sy = cy + texels[o + 1] * cumDownscale;
+      if (sx < 0 || sy < 0 || sx >= frameW || sy >= frameH) continue;
+      const ox = Math.min(sx + half, frameW) - Math.max(sx - half, 0);
+      const oy = Math.min(sy + half, frameH) - Math.max(sy - half, 0);
+      if (ox > 0 && oy > 0 && (ox * oy) / winArea >= minAreaFrac) valid[ty * gridW + tx] = 1;
+    }
+  }
+  return valid;
+}
+
+/**
+ * Per-component median of a 2-comp grid over VALID tiles only (the
+ * re-initialization value for invalid tiles in the plain, non-affine
+ * form). Falls back to the all-tile median when no tile is valid.
+ */
+export function validComponentMedians(grid, valid) {
+  const n = valid.length;
+  const medOf = (c, useValid) => {
+    const vals = [];
+    for (let i = 0; i < n; i++) if (!useValid || valid[i]) vals.push(grid[i * 2 + c]);
+    if (!vals.length) return 0;
+    vals.sort((a, b) => a - b);
+    return vals[vals.length >> 1];
+  };
+  const anyValid = valid.some((v) => v);
+  return [medOf(0, anyValid), medOf(1, anyValid)];
+}
 // Clamp on prior slope components (LK px of flow per LK px of position):
 // a fold in the predicted field must not fold the LK warp model.
 export const TEMPORAL_PRIOR_GRAD_CLAMP = 0.75;

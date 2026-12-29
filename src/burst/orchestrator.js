@@ -97,12 +97,10 @@ export function validatePlan(plan) {
   if (plan.affineFirst && (align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU')) {
     throw new Error(`aligner '${align}' already runs the global affine first — drop affineFirst (or use 'pyramid' with affineFirst)`);
   }
-  if (plan.affineFirst && align === 'pyramid+temporalPrior') {
-    // The temporal chain carries its own seed prior (neighbor posterior);
-    // stacking the global-affine seed under it would double-spend two
-    // different priors on the same search centering.
-    throw new Error(`aligner 'pyramid+temporalPrior' cannot combine with affineFirst — drop affineFirst (its temporal prior replaces the affine seed)`);
-  }
+  // affineFirst + 'pyramid+temporalPrior' is valid in innovation form
+  // (align.js): the global affine supplies A_f per frame and the temporal
+  // chain predicts/penalizes only the innovation I = flow - A_f, so the
+  // global-motion evidence is spent once (by the affine), not twice.
   if (!TRUSTS.includes(trust)) throw new Error(`unknown trust provider '${trust}' (known: ${TRUSTS.join(', ')})`);
   if (!MERGES.includes(merge)) throw new Error(`unknown merge operator '${merge}' (known: ${MERGES.join(', ')})`);
   if (!OUTPUTS.includes(output)) throw new Error(`unknown output domain '${output}' (known: ${OUTPUTS.join(', ')})`);
@@ -160,7 +158,11 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
   // Caller-supplied SEEDED grids (opts.seededPrealigned, e.g. a seeded
   // inspection session) are reused as-is; other supplied prealigned grids
   // only feed the mesh blend inside the seeded compute.
-  const wantSeeded = plan.affineFirst
+  // pyramid+temporalPrior + affineFirst is exempt: its refined-grids
+  // compute estimates the per-frame affine grids itself (innovation
+  // form) and the seeded integer grids computed here would be discarded
+  // by every downstream float-aligner path anyway.
+  const wantSeeded = (plan.affineFirst && plan.align !== 'pyramid+temporalPrior')
     || plan.align === 'pyramid+affineSeed' || plan.align === 'pyramid+affineSeedGPU';
   if (wantSeeded && !(opts.prealigned && opts.seededPrealigned)) {
     let edgePriorArg = null;
@@ -262,6 +264,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             pyramidNcc: !!options.pyramidNcc,
             probLKOptions: options.probLKOptions ?? null,
             temporalPriorOptions: options.temporalPriorOptions ?? null,
+            affineFirst: !!plan.affineFirst,
             temporalIndices: options.temporalIndices ?? null,
             edgeMap: options.edgeMap ?? null,
           }),
@@ -291,6 +294,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             pyramidNcc: !!options.pyramidNcc,
             probLKOptions: options.probLKOptions ?? null,
             temporalPriorOptions: options.temporalPriorOptions ?? null,
+            affineFirst: !!plan.affineFirst,
             temporalIndices: options.temporalIndices ?? null,
             edgeMap: options.edgeMap ?? null,
           }),
@@ -316,6 +320,7 @@ export async function mergeBurst(gpu, frames, plan, options = {}, onProgress) {
             pyramidNcc: !!options.pyramidNcc,
             probLKOptions: options.probLKOptions ?? null,
             temporalPriorOptions: options.temporalPriorOptions ?? null,
+            affineFirst: !!plan.affineFirst,
             temporalIndices: options.temporalIndices ?? null,
             edgeMap: options.edgeMap ?? null,
           }),

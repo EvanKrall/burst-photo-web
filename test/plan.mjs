@@ -106,8 +106,10 @@ check('valid (float): temporalPrior -> spatial-pairwise / freq-wiener / sr-gathe
   && makePlan({ align: 'pyramid+temporalPrior', trust: 'srRhat', merge: 'sr-gather' }).merge === 'sr-gather'
   && makePlan({ align: 'pyramid+temporalPrior', trust: 'spatial', merge: 'weighted-average' }).merge === 'weighted-average'
   && makePlan({ align: 'pyramid+temporalPrior', trust: 'lkrIterative', merge: 'lkr-hqs' }).merge === 'lkr-hqs');
-check('reject: temporalPrior + affineFirst (two seed priors double-spend)',
-  throws(() => makePlan({ align: 'pyramid+temporalPrior', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true })));
+check('valid: temporalPrior + affineFirst (innovation form: affine carries global motion, chain prior penalizes flow-A residual)',
+  makePlan({ align: 'pyramid+temporalPrior', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true }).affineFirst === true
+  && makePlan({ align: 'pyramid+temporalPrior', trust: 'srRhat', merge: 'sr-gather', affineFirst: true }).affineFirst === true
+  && makePlan({ align: 'pyramid+temporalPrior', trust: 'spatial', merge: 'weighted-average', affineFirst: true }).affineFirst === true);
 check('reject: lkrIterative (closed-loop) feeding weighted-average',
   throws(() => makePlan({ align: 'pyramid', trust: 'lkrIterative', merge: 'weighted-average' })));
 check('reject: gnRefine float not yet supported by weighted-average',
@@ -136,6 +138,7 @@ check('valid: affineFirst applies to every pyramid-beginning aligner',
   && makePlan({ align: 'pyramid+affineLocal', trust: 'spatial', merge: 'weighted-average', affineFirst: true }).affineFirst === true
   && makePlan({ align: 'pyramid+globalAffine', trust: 'spatial', merge: 'weighted-average', affineFirst: true }).affineFirst === true
   && makePlan({ align: 'pyramid+edgePrior', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true }).affineFirst === true
+  && makePlan({ align: 'pyramid+temporalPrior', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true }).affineFirst === true
   && makePlan({ align: 'pyramid+slimsamEmb', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true }).affineFirst === true);
 check('reject: affineFirst redundant on affineSeed aligners',
   throws(() => makePlan({ align: 'pyramid+affineSeed', trust: 'spatial', merge: 'spatial-pairwise', affineFirst: true }))

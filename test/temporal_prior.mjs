@@ -8,6 +8,7 @@
 import {
   levelPriorWeights, priorSigmaL0, temporalRefSigmaL0, predictTemporalPrior,
   resamplePriorLevel, buildTemporalPriorLevels, priorSlopeGradients,
+  computeTileValidity, validComponentMedians, TILE_VALID_MIN_AREA_FRAC,
   TEMPORAL_PRIOR_DEFAULTS, TEMPORAL_SMOOTH_SIGMA, TEMPORAL_SMOOTH_SWEEPS,
 } from '../src/burst/temporalPrior.js';
 import { gridGeomFrom } from '../src/segment_prior.js';
@@ -168,6 +169,35 @@ const constGrid = (dx, dy) => {
   check('smoothness budget shares sum to the slider weight, decay coarse->fine',
     near(s, 1.0, 1e-12) && shares[0] > shares[3] * 4,
     [...shares].map((v) => v.toFixed(3)).join(','));
+}
+
+// ---- tile validity (chain-store / ICM exclusion) ----
+{
+  check('TILE_VALID_MIN_AREA_FRAC is 0.9 (center in-bounds + >=90% window in-bounds; sweep winner over 0.5)',
+    TILE_VALID_MIN_AREA_FRAC === 0.9);
+  // 128x128 sensor frame, cum 2, level tile 32 (sensor window 64, half 32),
+  // pad 0: tile centers at sensor 32.5 / 64.5 / 96.5 per axis.
+  const geom = { tileLevelPx: 32, cumDownscale: 2, padX: 0, padY: 0, frameW: 128, frameH: 128 };
+  const constFlow = (fx, fy) => {
+    const g = new Float32Array(3 * 3 * 2);
+    for (let i = 0; i < 9; i++) { g[i * 2] = fx; g[i * 2 + 1] = fy; }
+    return g;
+  };
+  const zero = computeTileValidity(constFlow(0, 0), 3, 3, geom);
+  check('validity: zero flow all valid', [...zero].every((v) => v === 1), [...zero].join(''));
+  const shifted = computeTileValidity(constFlow(-20, 0), 3, 3, { ...geom, minAreaFrac: 0.5 }); // -40 sensor px, at the 0.5 threshold
+  check('validity: center pushed OOB invalid, next tile in', shifted[0] === 0 && shifted[1] === 1 && shifted[2] === 1,
+    [...shifted].join(''));
+  const edgeIn = computeTileValidity(constFlow(-16, 0), 3, 3, { ...geom, minAreaFrac: 0.5 }); // center 0.5, area frac ~0.504
+  check('validity: center just in-bounds at >=50% area is valid', edgeIn[0] === 1, `tile0=${edgeIn[0]}`);
+  const edge92 = computeTileValidity(constFlow(-16, 0), 3, 3, { ...geom, minAreaFrac: 0.9 });
+  check('validity: same tile invalid at 0.9 threshold', edge92[0] === 0, `tile0=${edge92[0]}`);
+  const cornerOut = computeTileValidity(constFlow(-16, -16), 3, 3, geom); // fracX*fracY ~0.26
+  check('validity: corner tile below 50% area invalid despite center in-bounds', cornerOut[0] === 0, `tile0=${cornerOut[0]}`);
+  const med = validComponentMedians(new Float32Array([1, 2, 100, 200, 3, 4, 5, 6]), new Uint8Array([1, 0, 1, 1]));
+  check('validComponentMedians excludes invalid tiles', near(med[0], 3) && near(med[1], 4), `${med}`);
+  const medAll = validComponentMedians(new Float32Array([1, 2, 100, 200, 3, 4, 5, 6]), new Uint8Array([0, 0, 0, 0]));
+  check('validComponentMedians falls back to all-tile median when none valid', near(medAll[0], 5) && near(medAll[1], 6), `${medAll}`);
 }
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL CHECKS PASSED');

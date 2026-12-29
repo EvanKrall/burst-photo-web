@@ -536,7 +536,10 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
   const pm = chainPriorMean(seedAll(10, 5), seedAll(0.5, -0.25), nTilesX, nTilesY, 16);
   check('chainPriorMean adds velocity', Math.abs(pm[0]-10.5)<1e-6 && Math.abs(pm[1]-4.75)<1e-6);
   // Median-deviation clamp (edge runaway fix): a lone velocity spike is
-  // clamped to median + vmax/3, not the magnitude cap.
+  // clamped to median + vmax/3, not the magnitude cap. Border-ring ramp
+  // (ee6c640): dev allowance ramps 0 at ring 1 to full at ring 5, so the
+  // center tile of a 9x9 grid (ring 4) gets 3/4 * DEV = 3 (not full 4):
+  // center = median 1 + 3 = 4, decayed (0.5) = 1 + 1.5 = 2.5.
   {
     const GW = 9, GH = 9, nn = GW * GH;
     const vel = new Float32Array(nn * 2), zero = new Float32Array(nn * 2);
@@ -545,12 +548,12 @@ const interior = (tx, ty) => tx >= 2 && ty >= 2 && tx < nTilesX - 2 && ty < nTil
     const out = chainPriorMean(zero, vel, GW, GH, 16, 12);
     const c = (4 * GW + 4) * 2;
     check('chainPriorMean median-deviation clamp on velocity spike',
-      Math.abs(out[c] - 5) < 1e-4 && Math.abs(out[0] - 1) < 1e-4,
-      `center=${out[c].toFixed(2)} corner=${out[0].toFixed(2)} (expect 5 / 1)`);
+      Math.abs(out[c] - 4) < 1e-4 && Math.abs(out[0] - 1) < 1e-4,
+      `center=${out[c].toFixed(2)} corner=${out[0].toFixed(2)} (expect 4 / 1, ramped DEV at ring 4)`);
     const outDecay = chainPriorMean(zero, vel, GW, GH, 16, 12, 0.5);
     check('chainPriorMean velocity-deviation decay',
-      Math.abs(outDecay[c] - 3) < 1e-4 && Math.abs(outDecay[0] - 1) < 1e-4,
-      `center=${outDecay[c].toFixed(2)} corner=${outDecay[0].toFixed(2)} (expect 3 / 1)`);
+      Math.abs(outDecay[c] - 2.5) < 1e-4 && Math.abs(outDecay[0] - 1) < 1e-4,
+      `center=${outDecay[c].toFixed(2)} corner=${outDecay[0].toFixed(2)} (expect 2.5 / 1)`);
   }
 }
 

@@ -406,9 +406,9 @@ function planFromUI() {
     align = 'pyramid';
     affineFirst = true;
   }
-  // temporalPrior carries its own temporal seed prior; the global-affine
-  // seed would double-spend a second prior (validatePlan rejects the combo).
-  if (align === 'pyramid+temporalPrior') affineFirst = false;
+  // temporalPrior + affineFirst is valid in innovation form (align.js):
+  // the affine carries global motion and the temporal chain predicts/
+  // penalizes only the innovation residual, so no double-spend.
   return makePlan({
     align,
     trust: document.getElementById('planTrust').value,

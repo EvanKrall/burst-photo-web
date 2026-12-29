@@ -118,8 +118,13 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
 
   // affineSeed without caller grids: compute the seeded grids here so a
   // direct call cannot silently degrade to the plain pyramid search.
+  // (pyramid+temporalPrior + affineFirst is exempt from the seeded-grids
+  // compute: its refined-grids call below estimates the affine grids
+  // itself in innovation form; seeded grids would only feed its mesh
+  // blend, at the cost of a redundant affine-seeded pyramid search.)
   const prealigned = options.prealigned
-    ?? (align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU' || options.plan?.affineFirst
+    ?? (align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU'
+        || (options.plan?.affineFirst && align !== 'pyramid+temporalPrior')
       ? await computeAffineSeededPyramidGrids(gpu, frames, {
           tileSize: options.tileSize, searchDistance: options.searchDistance, ncc: !!options.pyramidNcc,
           gpuAffine: align === 'pyramid+affineSeedGPU' || !!options.plan?.affineFirst,
@@ -133,6 +138,7 @@ export async function alignMergeWeightedAverage(gpu, frames, options, onProgress
         prealigned, floatGrids: true, pyramidNcc: !!options.pyramidNcc,
         probLKOptions: options.probLKOptions ?? null,
         temporalPriorOptions: options.temporalPriorOptions ?? null,
+        affineFirst: !!options.plan?.affineFirst,
             temporalIndices: options.temporalIndices ?? null,
         edgeMap: options.edgeMap ?? null,
         meshAlphaGrid: options.meshAlphaGrid ?? null,

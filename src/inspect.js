@@ -2010,6 +2010,7 @@ export class InspectionSession {
       p: this.srOptions?.probLKOptions ?? null,
       t: this.srOptions?.temporalPriorOptions ?? null,
       n: !!this.srOptions?.pyramidNcc,
+      a: !!this.displayPlan?.affineFirst,
       e: emTok,
     });
   }
@@ -2067,6 +2068,7 @@ export class InspectionSession {
         searchDistance: this.searchDistance, prealigned: orderedPre, floatGrids: true, onProgress, ...(this.srOptions ?? {}),
         edgeMap: this.probLKEdgeMap ?? this.edgeMap ?? null,
         temporalIndices: orderedIdx,
+        affineFirst: !!this.displayPlan?.affineFirst,
         captureStages: true, // Alignment stage slider: refinement-chain stages ride along in the cache entry
       });
       orderedIdx.forEach((idx, k) => {

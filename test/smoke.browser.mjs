@@ -2123,9 +2123,9 @@ try {
         xs.sort((a, b) => a - b); ys.sort((a, b) => a - b);
         return [xs[xs.length >> 1], ys[ys.length >> 1]];
       };
-      const run27 = (temporalPriorOptions) => computeRoundedRefinedGrids(gpu, frames27, {
+      const run27 = (temporalPriorOptions, extra = {}) => computeRoundedRefinedGrids(gpu, frames27, {
         align: 'pyramid+temporalPrior', tileSize: 16, searchDistance: 32,
-        floatGrids: true, captureStages: true, temporalPriorOptions,
+        floatGrids: true, captureStages: true, temporalPriorOptions, ...extra,
       });
       const grids27 = await run27({ weight: 0.3, sigma: 2, lk: true, velocity: true });
       t27.frame2Median = medVec(grids27[1]?.texels);
@@ -2143,6 +2143,12 @@ try {
       t27.noLKFrame3Median = medVec(gridsNoLK[2]?.texels);
       const gridsW0 = await run27({ weight: 0, sigma: 2, lk: true, velocity: true });
       t27.w0Frame3Median = medVec(gridsW0[2]?.texels);
+      // Affine-first innovation form: per-frame global affine A_f carries
+      // the (4,2)->(8,4) sensor-px shifts, the chain predicts only the
+      // residual innovation — both frames must still land on the shifts.
+      const gridsAff = await run27({ weight: 0.3, sigma: 2, lk: true, velocity: true }, { affineFirst: true });
+      t27.affineFrame2Median = medVec(gridsAff[1]?.texels);
+      t27.affineFrame3Median = medVec(gridsAff[2]?.texels);
     }
 
     // ---- T28: temporalPrior spatial smoothness ICM ----
@@ -3019,6 +3025,9 @@ try {
       check('T27 temporalPrior: LK off and weight 0 still land on (4,2) (no degradation)',
         medNear(out.t27.noLKFrame3Median, 4, 2) && medNear(out.t27.w0Frame3Median, 4, 2),
         `noLK=${JSON.stringify(out.t27.noLKFrame3Median)} w0=${JSON.stringify(out.t27.w0Frame3Median)}`);
+      check('T27 temporalPrior + affineFirst (innovation form): frames land on true shifts (2,1) and (4,2) l0 px',
+        medNear(out.t27.affineFrame2Median, 2, 1) && medNear(out.t27.affineFrame3Median, 4, 2),
+        `affineF2=${JSON.stringify(out.t27.affineFrame2Median)} affineF3=${JSON.stringify(out.t27.affineFrame3Median)}`);
       console.log('T27 details:', JSON.stringify(out.t27));
     }
     if (out.t28) {

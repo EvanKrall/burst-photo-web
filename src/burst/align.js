@@ -11,7 +11,7 @@ import { fitAffine, noiseSigma } from '../lkr_host.js';
 import { alignmentGridGeometry, deriveAlignmentSetup, affineSeedLevel, srGuideBlock, frameCfa, black3 } from './setup.js';
 import { tileEdgeWeights, tileCenterFractions, gridGeomFrom, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
 import { probLKRefine, PROB_LK_MAX_LEVEL, chainPriorMean } from './probLK.js';
-import { buildTemporalPriorLevels, priorSigmaL0, temporalRefSigmaL0, priorSlopeGradients, predictTemporalPrior, levelPriorWeights, TEMPORAL_PRIOR_WEIGHT, TEMPORAL_PRIOR_SIGMA0, TEMPORAL_SMOOTH_SIGMA, TEMPORAL_SMOOTH_SWEEPS } from './temporalPrior.js';
+import { buildTemporalPriorLevels, priorSigmaL0, temporalRefSigmaL0, priorSlopeGradients, predictTemporalPrior, levelPriorWeights, computeTileValidity, validComponentMedians, TILE_VALID_MIN_AREA_FRAC, TEMPORAL_PRIOR_WEIGHT, TEMPORAL_PRIOR_SIGMA0, TEMPORAL_SMOOTH_SIGMA, TEMPORAL_SMOOTH_SWEEPS } from './temporalPrior.js';
 import { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE, solveLinear } from './globalAffine.js';
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
@@ -322,6 +322,12 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
       }
       const hasPrior = useTemporalPrior ? 1 : 0;
       smTp = gpu.storageFromData('icm-tp', hasPrior ? tpLevel.texels : new Int32Array(nTilesX * nTilesY * 2));
+      // Validity exclusion: per-level tile validity from this level's
+      // temporal-prior grid (window-at-prior-flow in-bounds test). When
+      // no prior grid is active this level there is no validity signal
+      // and ICM runs exactly as before (has_validity=0).
+      const smValidArr = spatialSmooth.validityLevels?.[i] ?? null;
+      const smValid = gpu.storageFromData('icm-valid', smValidArr ? Uint32Array.from(smValidArr) : new Uint32Array([1]));
       const sweeps = spatialSmooth.sweeps ?? TEMPORAL_SMOOTH_SWEEPS;
       const sigma2 = 2 * TEMPORAL_SMOOTH_SIGMA * TEMPORAL_SMOOTH_SIGMA;
       for (let s = 0; s < sweeps; s++) {
@@ -329,14 +335,16 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
           gpu.dispatch('icm_refine_tile',
             [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: curAlign.buf },
              { buffer: smTp }, { buffer: smHw }, { buffer: smVw },
-             { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
+             { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
                [refLayer.w, refLayer.h, nTilesX, nTilesY, tile, useSsd, ncc ? 1 : 0, parity, hasPrior, hasPrior,
                 Math.max(4, Math.round(64 * downscaleFactorArray[0] / cumDownscales[i])),
-                smLevel.weight, sigma2]) }],
+                smValidArr ? 1 : 0,
+                smLevel.weight, sigma2]) },
+             { buffer: smValid }],
             groups(nTilesX, nTilesY));
         }
       }
-      smHw.destroy(); smVw.destroy(); smTp.destroy();
+      smHw.destroy(); smVw.destroy(); smTp.destroy(); smValid.destroy();
     }
 
     // with capture on, a captured pick buffer stays alive for readback
@@ -833,7 +841,41 @@ function gridRefineHuber(frame) {
   return Math.min(0.05, Math.max(0.004, 4 * sigma));
 }
 
-export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false, probLKOptions = null, edgeMap = null, temporalIndices = null, temporalPriorOptions = null }) {
+// Per-frame global-affine flow grids (level-0 px) for the temporalPrior
+// affineFirst innovation form: one coarse-seeded global affine fit per
+// frame (GPU kernels, CPU estimator fallback — the same estimator pair
+// computeAffineSeededPyramidGrids uses), sampled at level-0 tile centers.
+// Entry 0 (the reference — frames[0] by contract) and rejected/fallback
+// fits yield null: that frame takes the plain (non-affine) temporalPrior
+// path, while the chain state carries both total flow and innovation so
+// neighbors in either form predict correctly (see the store below).
+async function computeAffineFlowGridsLevel0(gpu, frames, { tileSize, searchDistance, padX, padY, downscale0, tileSize0, nTilesX, nTilesY }) {
+  let transforms;
+  try {
+    transforms = await computeGlobalAffineTransformsGPU(gpu, frames, { tileSize, searchDistance, seedMode: 'coarse' });
+  } catch (err) {
+    console.warn('temporalPrior affineFirst: GPU global affine failed, falling back to the CPU estimator:', err?.stack ?? err);
+    transforms = await computeGlobalAffineTransforms(gpu, frames, { tileSize, searchDistance, seedMode: 'coarse' });
+  }
+  const cum = downscale0;
+  return transforms.map((t, f) => {
+    if (f === 0 || !t?.affine || t.seedFallback) return null;
+    const grid = new Float32Array(nTilesX * nTilesY * 2);
+    for (let ty = 0; ty < nTilesY; ty++) {
+      const cy = cum * ((ty + 1) * tileSize0 / 2) + cum / 2 - 0.5 - padY;
+      for (let tx = 0; tx < nTilesX; tx++) {
+        const cx = cum * ((tx + 1) * tileSize0 / 2) + cum / 2 - 0.5 - padX;
+        const [qx, qy] = applyAffine(t.affine, cx, cy);
+        const o = (ty * nTilesX + tx) * 2;
+        grid[o] = (qx - cx) / cum;
+        grid[o + 1] = (qy - cy) / cum;
+      }
+    }
+    return grid;
+  });
+}
+
+export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize, searchDistance, prealigned = null, meshAlphaGrid = null, floatGrids = false, onProgress = null, edgePrior = null, slimSamEmb = null, pyramidNcc = false, captureStages = false, probLKOptions = null, edgeMap = null, temporalIndices = null, temporalPriorOptions = null, affineFirst = false }) {
   if (align === 'pyramid+affineLocal' || align === 'pyramid+globalAffine' || align === 'pyramid+affineSeed' || align === 'pyramid+affineSeedGPU') {
     // affineSeed grids come back integer already; the sampled shape below
     // (mesh blend + optional float) treats them the same. Its prealigned
@@ -969,11 +1011,45 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   // still record velocity for the next hop.
   const tpChainState = new Map();
   let tpGeom0 = null;
+  // Validity levers (temporalPriorOptions overrides; defaults — the
+  // TILE_VALID_MIN_AREA_FRAC constant and overwrite on — are the owlet
+  // sweep winners, see temporalPrior.js):
+  // validMinAreaFrac = in-bounds window-area threshold for tile validity;
+  // validOverwrite = replace invalid tiles' flow with the re-init prior
+  // at chain-store (before velocity/innovation computation and before
+  // the mesh blend, so the chain posterior and the returned grid agree
+  // outside mesh masks; inside a mesh mask the mesh seed still wins on
+  // the returned grid only, as with the pre-existing posterior store).
+  const tpValidMinAreaFrac = temporalPriorOptions?.validMinAreaFrac ?? TILE_VALID_MIN_AREA_FRAC;
+  const tpValidOverwrite = temporalPriorOptions?.validOverwrite ?? true;
+  // affineFirst innovation form (temporalPrior only): per-frame global
+  // affine flow grids A_f. The chain state then stores the INNOVATION
+  // I = flow - A_f (and its velocity) instead of the raw flow, and the
+  // prior prediction for a frame is A_f + predicted innovation — the
+  // affine carries the global motion, the temporal prior only penalizes/
+  // predicts the residual, so the same global-motion evidence is not
+  // spent twice (once as affine seed, once as chain prior). The
+  // reference's innovation is flow_ref - A_ref = 0 - 0, so the seeded
+  // zero state is unchanged. With affineFirst off none of this runs and
+  // the chain below is exactly the pre-affineFirst behavior.
+  let tpAffineGrids = null;
   if (align === 'pyramid+temporalPrior') {
+    const tpZeroGrid = new Float32Array(nTilesX * nTilesY * 2);
     tpChainState.set(tIdx[0], {
-      flow: new Float32Array(nTilesX * nTilesY * 2), velocity: null, isRef: true });
+      flow: tpZeroGrid, velocity: null,
+      innov: tpZeroGrid, innovVelocity: null, frameIdx: 0, isRef: true,
+      valid: computeTileValidity(tpZeroGrid, nTilesX, nTilesY, {
+        tileLevelPx: tileSizeArray[0], cumDownscale: downscale0, padX, padY, frameW: W, frameH: H,
+        minAreaFrac: tpValidMinAreaFrac,
+      }) });
     tpGeom0 = gridGeomFrom({ gridW: nTilesX, gridH: nTilesY, tileSize: tileSizeArray[0], downscale: downscale0, frameW: W, frameH: H, padX, padY });
-    console.log(`temporalPrior chain active: weight=${temporalPriorOptions?.weight ?? TEMPORAL_PRIOR_WEIGHT} sigma=${temporalPriorOptions?.sigma ?? TEMPORAL_PRIOR_SIGMA0} lk=${tpLK} velocity=${temporalPriorOptions?.velocity ?? true} smoothness=${temporalPriorOptions?.smoothness ?? 0}`);
+    if (affineFirst) {
+      tpAffineGrids = await computeAffineFlowGridsLevel0(gpu, frames, {
+        tileSize, searchDistance, padX, padY, downscale0,
+        tileSize0: tileSizeArray[0], nTilesX, nTilesY,
+      });
+    }
+    console.log(`temporalPrior chain active: weight=${temporalPriorOptions?.weight ?? TEMPORAL_PRIOR_WEIGHT} sigma=${temporalPriorOptions?.sigma ?? TEMPORAL_PRIOR_SIGMA0} lk=${tpLK} velocity=${temporalPriorOptions?.velocity ?? true} smoothness=${temporalPriorOptions?.smoothness ?? 0} affineFirst=${!!affineFirst}`);
   }
   for (const f of frameOrder) {
     onProgress?.({ stage: 'refined-align', frame: f, total: frames.length - 1 });
@@ -1134,6 +1210,10 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       // process-noise sigma (temporalRefSigmaL0), but NO seed (centering
       // stays stock full-depth, which starts at zero at the coarsest
       // level; a shallow seed at zero would cap first-hop capture).
+      // With affineFirst the reference hop instead seeds at the affine
+      // residual level centered on A_f (the affine, not a zero seed, is
+      // what bounds the residual capture), and the chain state carries
+      // innovations I = flow - A_f throughout (see tpAffineGrids above).
       const totalWeight = temporalPriorOptions?.weight ?? TEMPORAL_PRIOR_WEIGHT;
       const sigma0 = temporalPriorOptions?.sigma ?? TEMPORAL_PRIOR_SIGMA0;
       compPadded = await prepareFrame(gpu, comp, padX, padY);
@@ -1144,16 +1224,85 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         if (Math.sign(tIdx[f] - ti) === dir && g < gap) { gap = g; nb = st; }
       }
       let seed = null, tpLevels = null, predicted = null;
+      let priorGridForOverwrite = null;
       let topLevel = nLevels - 1;
-      if (nb && totalWeight > 0) {
+      // affineFirst: this frame's global-affine flow grid (L0 px; null
+      // when affineFirst is off or this frame's fit was rejected). When
+      // present, nb.innov is the neighbor's INNOVATION (flow - A_nb), the
+      // predicted prior is A_f + predicted innovation, the search seeds
+      // at the affine residual level even on the reference hop, and the
+      // scoring sigma is the innovation scale (priorSigmaL0) on every
+      // hop — the first hop's unknown is likewise the post-affine
+      // residual, not the full inter-frame motion. The slope-LK slope
+      // source is the affine-inclusive prior grid on every hop (its
+      // affine gradient is real deformation shape, unlike the zero
+      // reference prior's null slope). With no affine grid (affineFirst
+      // off, or a rejected affine fit) every choice below is the
+      // pre-affineFirst behavior verbatim.
+      const affineGridF = tpAffineGrids ? tpAffineGrids[f] : null;
+      if (nb && (totalWeight > 0 || affineGridF)) {
         const fromRef = nb.isRef;
         // Reference hop: prior grid is the reference's zero flow (nb.flow);
         // `predicted` stays null so the slope-LK falls back to this frame's
-        // own grid slope (a zero slope would just disable the adjustment).
-        const priorGrid = fromRef ? nb.flow : predictTemporalPrior(nb.flow, nb.velocity, gap, dir,
-          nTilesX, nTilesY, tileSizeArray[0] / 2, temporalPriorOptions?.velocity ?? true);
-        if (!fromRef) predicted = priorGrid;
-        topLevel = fromRef ? nLevels - 1 : affineSeedLevel(setup, searchDistance).level;
+        // own grid slope (a zero slope would just disable the adjustment) —
+        // unless affineFirst supplies a non-trivial affine prior grid.
+        // Validity exclusion at prediction: tiles invalid in the
+        // NEIGHBOR frame (window majority-OOB at the neighbor's chosen
+        // flow) never contribute innovation/flow or velocity to the
+        // prediction. Their predicted prior is re-initialized — affine
+        // A_f (+ zero innovation) when present, else the neighbor's
+        // valid-tile median flow — with no stale velocity, so a tile
+        // that becomes valid again after invalid hops restarts from
+        // that clean prior instead of extrapolating stored garbage.
+        // Inputs are pre-cleaned copies (invalid -> reinit value /
+        // velocity 0) so chainPriorMean's medians/smoothing cannot
+        // smear border garbage into valid tiles either; the predicted
+        // grid is overwritten at invalid tiles again afterwards.
+        const nbValid = nb.valid ?? null;
+        const nbHasInvalid = !!nbValid && nbValid.includes(0);
+        const overwriteInvalid = (grid, mx, my) => {
+          for (let i = 0; i < nTilesX * nTilesY; i++) {
+            if (!nbValid[i]) { grid[i * 2] = mx; grid[i * 2 + 1] = my; }
+          }
+        };
+        let priorGrid;
+        if (affineGridF) {
+          const nbInnov0 = nb.innov ?? nb.flow;
+          let predInnov;
+          if (fromRef) {
+            predInnov = Float32Array.from(nbInnov0);
+          } else {
+            let srcFlow = nbInnov0, srcVel = nb.innovVelocity ?? nb.velocity;
+            if (nbHasInvalid) {
+              srcFlow = Float32Array.from(nbInnov0);
+              if (srcVel) srcVel = Float32Array.from(srcVel);
+              overwriteInvalid(srcFlow, 0, 0);
+              if (srcVel) overwriteInvalid(srcVel, 0, 0);
+            }
+            predInnov = predictTemporalPrior(srcFlow, srcVel, gap, dir,
+              nTilesX, nTilesY, tileSizeArray[0] / 2, temporalPriorOptions?.velocity ?? true);
+          }
+          if (nbHasInvalid) overwriteInvalid(predInnov, 0, 0);
+          priorGrid = Float32Array.from(affineGridF, (v, i) => v + predInnov[i]);
+          predicted = priorGrid;
+        } else if (fromRef) {
+          priorGrid = nb.flow;
+        } else {
+          let srcFlow = nb.flow, srcVel = nb.velocity, medValid = null;
+          if (nbHasInvalid) {
+            medValid = validComponentMedians(nb.flow, nbValid);
+            srcFlow = Float32Array.from(nb.flow);
+            if (srcVel) srcVel = Float32Array.from(srcVel);
+            overwriteInvalid(srcFlow, medValid[0], medValid[1]);
+            if (srcVel) overwriteInvalid(srcVel, 0, 0);
+          }
+          priorGrid = predictTemporalPrior(srcFlow, srcVel, gap, dir,
+            nTilesX, nTilesY, tileSizeArray[0] / 2, temporalPriorOptions?.velocity ?? true);
+          if (nbHasInvalid) overwriteInvalid(priorGrid, medValid[0], medValid[1]);
+          predicted = priorGrid;
+        }
+        priorGridForOverwrite = priorGrid;
+        topLevel = (fromRef && !affineGridF) ? nLevels - 1 : affineSeedLevel(setup, searchDistance).level;
         const cumDownscales = [];
         { let acc = 1; for (const ds of downscaleFactorArray) { acc *= ds; cumDownscales.push(acc); } }
         const levelGeoms = [];
@@ -1168,8 +1317,8 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         }
         tpLevels = buildTemporalPriorLevels(priorGrid, tpGeom0, levelGeoms,
           topLevel, totalWeight,
-          fromRef ? temporalRefSigmaL0(sigma0, gap) : priorSigmaL0(sigma0, gap)).levels;
-        if (!fromRef) {
+          (fromRef && !affineGridF) ? temporalRefSigmaL0(sigma0, gap) : priorSigmaL0(sigma0, gap)).levels;
+        if (!fromRef || affineGridF) {
           const sl = tpLevels[topLevel];
           seed = { texels: sl.texels, w: sl.w, h: sl.h, level: topLevel };
         }
@@ -1186,9 +1335,30 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         const shares = levelPriorWeights(smoothWeight, topLevel + 1);
         const smoothLevels = {};
         for (let l = 0; l <= topLevel; l++) smoothLevels[l] = { weight: shares[topLevel - l] };
+        // ICM validity exclusion: per-level validity from this frame's
+        // prior grids (window-at-prior-flow; the prior is the cleaned,
+        // re-initialized prediction above). Invalid neighbors are
+        // dropped from ICM candidates/median/pairwise in the kernel.
+        // No prior levels (weight 0 without affine) -> no validity
+        // signal this frame, ICM runs as before.
+        let validityLevels = null;
+        if (tpLevels) {
+          validityLevels = {};
+          let accCum = 1;
+          for (let l = 0; l <= topLevel; l++) {
+            accCum *= downscaleFactorArray[l];
+            const lv = tpLevels[l];
+            if (lv) {
+              validityLevels[l] = computeTileValidity(lv.texels, lv.w, lv.h, {
+                tileLevelPx: tileSizeArray[l], cumDownscale: accCum, padX, padY, frameW: W, frameH: H,
+                minAreaFrac: tpValidMinAreaFrac,
+              });
+            }
+          }
+        }
         spatialSmooth = {
           levels: smoothLevels, sweeps: TEMPORAL_SMOOTH_SWEEPS,
-          edgeMap: edgeMap ?? null,
+          edgeMap: edgeMap ?? null, validityLevels,
           frame: { frameW: W, frameH: H, padX, padY, downscale: downscale0 },
         };
       }
@@ -1274,13 +1444,75 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       // Chain posterior (pre-mesh-blend, like probLK): velocity from the
       // neighbor actually used (reference included — first hop's velocity
       // is the full ref→frame motion, which seeds the extrapolation).
+      // With affineFirst the stored posterior is the INNOVATION
+      // (flow - A_f) and the velocity is the innovation's per-step
+      // velocity, so the next hop predicts A_next + predicted innovation
+      // instead of extrapolating raw flow (which would re-spend the
+      // affine's global motion as chain evidence).
+      // Validity of THIS frame's tiles at the final (post-clamp) flow:
+      // window center in the unpadded comp frame and >=50% of the window
+      // in-bounds (computeTileValidity). Stored with the posterior;
+      // invalid tiles contribute no velocity to the next prediction.
+      const validMask = computeTileValidity(flowFloat, nTilesX, nTilesY, {
+        tileLevelPx: tileSizeArray[0], cumDownscale: downscale0, padX, padY, frameW: W, frameH: H,
+        minAreaFrac: tpValidMinAreaFrac,
+      });
+      // validOverwrite: invalid tiles' returned flow <- re-init prior
+      // (this frame's cleaned prior grid; else the affine grid; else the
+      // valid-tile median flow). Applied HERE — after the clamp, before
+      // velocity/innovation computation (so chain inputs inherit the
+      // overwritten flow; velocities at invalid tiles are zeroed below
+      // regardless) and before the mesh blend (mesh seed still wins on
+      // the returned grid inside a mask, chain posterior stays the
+      // overwritten flow — the same pre-mesh store convention as before).
+      // The mask itself was computed from the pre-overwrite flow.
+      if (tpValidOverwrite) {
+        const owGrid = priorGridForOverwrite ?? affineGridF ?? null;
+        const owMed = owGrid ? null : validComponentMedians(flowFloat, validMask);
+        for (let i = 0; i < nTilesX * nTilesY; i++) {
+          if (validMask[i]) continue;
+          const o = i * 2;
+          flowFloat[o] = owGrid ? owGrid[o] : owMed[0];
+          flowFloat[o + 1] = owGrid ? owGrid[o + 1] : owMed[1];
+        }
+        // Stage-slider invariant (last captured stage == final grid):
+        // patch the last stage's invalid texels to the overwritten flow.
+        if (captureStages) {
+          const lastStage = lkStageObjs?.at(-1) ?? pyramidStages?.at(-1) ?? null;
+          if (lastStage) {
+            const isInt = lastStage.texels instanceof Int32Array;
+            for (let i = 0; i < nTilesX * nTilesY; i++) {
+              if (validMask[i]) continue;
+              const o = i * 2;
+              lastStage.texels[o] = isInt ? Math.round(flowFloat[o]) : flowFloat[o];
+              lastStage.texels[o + 1] = isInt ? Math.round(flowFloat[o + 1]) : flowFloat[o + 1];
+            }
+          }
+        }
+      }
       let velocity = null;
       if (nb) {
         velocity = new Float32Array(flowFloat.length);
         const inv = 1 / (gap * dir);
-        for (let i = 0; i < flowFloat.length; i++) velocity[i] = (flowFloat[i] - nb.flow[i]) * inv;
+        for (let i = 0; i < flowFloat.length; i++) velocity[i] = validMask[i >> 1] ? (flowFloat[i] - nb.flow[i]) * inv : 0;
       }
-      tpChainState.set(tIdx[f], { flow: Float32Array.from(flowFloat), velocity, isRef: false });
+      // Innovation posterior alongside the total flow (affineFirst mode
+      // only): a frame whose affine fit was rejected (affineGridF null)
+      // takes the plain path above but still records its innovation
+      // against a zero affine, so an affine successor predicts from a
+      // consistent innovation definition whichever form the neighbor took.
+      let innov = null, innovVelocity = null;
+      if (tpAffineGrids) {
+        innov = new Float32Array(flowFloat.length);
+        for (let i = 0; i < innov.length; i++) innov[i] = flowFloat[i] - (affineGridF ? affineGridF[i] : 0);
+        if (nb) {
+          const nbInnov = nb.innov ?? nb.flow;
+          innovVelocity = new Float32Array(flowFloat.length);
+          const inv = 1 / (gap * dir);
+          for (let i = 0; i < flowFloat.length; i++) innovVelocity[i] = validMask[i >> 1] ? (innov[i] - nbInnov[i]) * inv : 0;
+        }
+      }
+      tpChainState.set(tIdx[f], { flow: Float32Array.from(flowFloat), velocity, innov, innovVelocity, frameIdx: f, valid: validMask, isRef: false });
       if (captureStages) refineStages = [...(pyramidStages ?? []), ...(lkStageObjs ?? [])];
       // Mesh override: inside the mask the prealigned (mesh) seed wins over
       // the chain result — blend toward the supplied grid when there is one,

@@ -920,10 +920,17 @@ fn find_best_tile_alignment_temporal(@builtin(global_invocation_id) gid3: vec3<u
 // so candidate costs are comparable with the pick stage's. Ties keep the
 // own flow (candidate 0, strict <). Neighbors have opposite parity and
 // are not written this pass, so in-place updates are race-free.
+// Validity exclusion (has_validity): icm_valid holds the level's
+// per-tile validity (host-computed from the temporal prior grid's
+// windows, see computeTileValidity). Invalid neighbors never enter the
+// neighbor list, so they contribute no candidate, no median member and
+// no pairwise term pulling a valid tile toward garbage border flow —
+// while an invalid CENTER tile still lists its valid neighbors (and the
+// prior candidate) and may adopt them.
 struct IcmParams {
     level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32,
     weight_ssd: i32, use_ncc: i32, parity: i32, has_prior: i32, use_innovation: i32,
-    dev_cap: i32,
+    dev_cap: i32, has_validity: i32,
     pair_k: f32, sigma2: f32,
 };
 @group(0) @binding(0) var<storage, read>       icm_ref:  array<f32>;
@@ -933,6 +940,7 @@ struct IcmParams {
 @group(0) @binding(4) var<storage, read>       icm_hw:   array<f32>;
 @group(0) @binding(5) var<storage, read>       icm_vw:   array<f32>;
 @group(0) @binding(6) var<uniform>             icm_p:    IcmParams;
+@group(0) @binding(7) var<storage, read>       icm_valid: array<u32>;
 
 fn icmDataCost(tx: i32, ty: i32, fx: i32, fy: i32) -> f32 {
     let x0 = tx * icm_p.tile / 2;
@@ -992,15 +1000,16 @@ fn icm_refine_tile(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let own = icm_grid[tile];
     let tpI = select(own, icm_tp[tile], icm_p.has_prior != 0);
 
-    // neighbor flows/weights in fixed order L,R,U,D (absent = skip slots)
+    // neighbor flows/weights in fixed order L,R,U,D (absent = skip slots;
+    // invalid neighbors are absent too when validity is supplied)
     var nf = array<vec2<i32>, 4>();
     var nt = array<i32, 4>(0, 0, 0, 0);
     var nw = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
     var nn = 0;
-    if (tx > 0) { nf[nn] = icm_grid[tile - 1]; nt[nn] = tile - 1; nw[nn] = icm_hw[ty * (nx - 1) + (tx - 1)]; nn++; }
-    if (tx + 1 < nx) { nf[nn] = icm_grid[tile + 1]; nt[nn] = tile + 1; nw[nn] = icm_hw[ty * (nx - 1) + tx]; nn++; }
-    if (ty > 0) { nf[nn] = icm_grid[tile - nx]; nt[nn] = tile - nx; nw[nn] = icm_vw[(ty - 1) * nx + tx]; nn++; }
-    if (ty + 1 < icm_p.n_tiles_y) { nf[nn] = icm_grid[tile + nx]; nt[nn] = tile + nx; nw[nn] = icm_vw[ty * nx + tx]; nn++; }
+    if (tx > 0 && (icm_p.has_validity == 0 || icm_valid[tile - 1] != 0u)) { nf[nn] = icm_grid[tile - 1]; nt[nn] = tile - 1; nw[nn] = icm_hw[ty * (nx - 1) + (tx - 1)]; nn++; }
+    if (tx + 1 < nx && (icm_p.has_validity == 0 || icm_valid[tile + 1] != 0u)) { nf[nn] = icm_grid[tile + 1]; nt[nn] = tile + 1; nw[nn] = icm_hw[ty * (nx - 1) + tx]; nn++; }
+    if (ty > 0 && (icm_p.has_validity == 0 || icm_valid[tile - nx] != 0u)) { nf[nn] = icm_grid[tile - nx]; nt[nn] = tile - nx; nw[nn] = icm_vw[(ty - 1) * nx + tx]; nn++; }
+    if (ty + 1 < icm_p.n_tiles_y && (icm_p.has_validity == 0 || icm_valid[tile + nx] != 0u)) { nf[nn] = icm_grid[tile + nx]; nt[nn] = tile + nx; nw[nn] = icm_vw[ty * nx + tx]; nn++; }
 
     // candidates: own, neighbors, temporal prior, neighbor median
     var cand = array<vec2<i32>, 8>();

@@ -93,6 +93,23 @@ export const TEMPORAL_PRIOR_REF_SIGMA_STEP = 24;
 // Geometric decay of the scoring budget from the coarsest active level
 // (the seed level, where the search is most prior-shaped) to the finest.
 export const TEMPORAL_PRIOR_LEVEL_DECAY = 0.5;
+// Spatial smoothness (ICM refinement, icm_refine_tile kernel in
+// kernels.js): after each level's pick, checkerboard sweeps re-pick each
+// tile from {own, 4-neighbors, temporal prior, neighbor median} minimizing
+// recomputed data cost + Σ_j w_ij·rho(Δinnovation) with the total budget
+// split geometrically across active levels (levelPriorWeights, like the
+// temporal scoring budget — both saturating, so strong data wins). The
+// pairwise term uses INNOVATION differences (f−tp_i)−(f_j−tp_j) when a
+// temporal prior grid exists at that level (fits cleanly: the prior
+// already encodes legitimate spatial flow variation from camera motion/
+// parallax, so smoothness penalizes only deviation *change*), plain flow
+// differences otherwise. Sigma follows the edge-prior convention
+// (1.25 level px at every level).
+export const TEMPORAL_SMOOTH_SIGMA = 1.25;
+// Checkerboard sweeps per level (each sweep = both parities): enough for
+// a nonsense patch to be overrun from its boundary at coarse levels
+// (1 coarse tile ≈ several fine tiles of propagation per sweep).
+export const TEMPORAL_SMOOTH_SWEEPS = 4;
 // Clamp on prior slope components (LK px of flow per LK px of position):
 // a fold in the predicted field must not fold the LK warp model.
 export const TEMPORAL_PRIOR_GRAD_CLAMP = 0.75;
@@ -151,7 +168,10 @@ export function temporalRefSigmaL0(sigma0, gap, step = TEMPORAL_PRIOR_REF_SIGMA_
 export function predictTemporalPrior(nbFlow, velocity, gap, dir, nTilesX, nTilesY, pitchL0, enabled = true) {
   if (!enabled || !velocity) return Float32Array.from(nbFlow);
   const scaled = Float32Array.from(velocity, (v) => v * gap * dir);
-  return chainPriorMean(nbFlow, scaled, nTilesX, nTilesY, pitchL0, 12 * gap);
+  // Velocity-deviation decay rho^gap (rho=0.85/step): extrapolated motion
+  // unsupported by data (border tiles) decays geometrically instead of
+  // integrating into drift; see chainPriorMean.
+  return chainPriorMean(nbFlow, scaled, nTilesX, nTilesY, pitchL0, 12 * gap, 0.85 ** Math.max(1, Math.round(gap) || 1));
 }
 
 /**

@@ -456,8 +456,10 @@ try {
     localStorage.setItem('burst-photo-web-settings-v1', JSON.stringify({ inspectFirst: true })));
   await loadBurst();
 
-  // wait for the inspector pane to become visible
+  // wait for the inspector pane to become visible (the pane now paints
+  // before the InspectorUI finishes constructing — wait for the object too)
   await page.waitForSelector('#inspectorPane:not([hidden])', { timeout: 60000 });
+  await page.waitForFunction(() => !!window.__inspector, { timeout: 60000 });
 
   const insp = await page.evaluate(() => ({
     rows: document.querySelectorAll('.insp-row').length,

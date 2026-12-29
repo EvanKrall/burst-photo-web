@@ -8,7 +8,7 @@
 import {
   levelPriorWeights, priorSigmaL0, temporalRefSigmaL0, predictTemporalPrior,
   resamplePriorLevel, buildTemporalPriorLevels, priorSlopeGradients,
-  TEMPORAL_PRIOR_DEFAULTS,
+  TEMPORAL_PRIOR_DEFAULTS, TEMPORAL_SMOOTH_SIGMA, TEMPORAL_SMOOTH_SWEEPS,
 } from '../src/burst/temporalPrior.js';
 import { gridGeomFrom } from '../src/segment_prior.js';
 
@@ -157,6 +157,17 @@ const constGrid = (dx, dy) => {
   const steep = grad((tx) => [tx * 100, 0]);
   check('priorSlopeGradients clamps fold-scale slopes',
     [...steep].every((v) => Math.abs(v) <= 0.75 + 1e-12));
+}
+
+// ---- spatial smoothness (ICM) constants + budget shares ----
+{
+  check('TEMPORAL_SMOOTH_SIGMA/SWEEPS defaults (edge-prior sigma, 4 sweeps)',
+    TEMPORAL_SMOOTH_SIGMA === 1.25 && TEMPORAL_SMOOTH_SWEEPS === 4);
+  const shares = levelPriorWeights(1.0, 4);
+  const s = [...shares].reduce((a, b) => a + b, 0);
+  check('smoothness budget shares sum to the slider weight, decay coarse->fine',
+    near(s, 1.0, 1e-12) && shares[0] > shares[3] * 4,
+    [...shares].map((v) => v.toFixed(3)).join(','));
 }
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL CHECKS PASSED');

@@ -2244,8 +2244,10 @@ async function runInspectionInner(refIdxOverride = null, carried = null, autoMer
     // resolved at inspection load when probLK + edge strength > 0.
     // Separate provider from edgePrior's: it must not turn the session
     // seed search into the edge-prior search.
-    const probEdgeAligner = effectiveAligner() === 'pyramid+probLK'
-      && probLKOptionsFromUI().edgeStrength > 0;
+    const probEdgeAligner = (effectiveAligner() === 'pyramid+probLK'
+      && probLKOptionsFromUI().edgeStrength > 0)
+      || (effectiveAligner() === 'pyramid+temporalPrior'
+        && temporalPriorOptionsFromUI().smoothness > 0);
     // 'pyramid+slimsamEmb' aligner: per-frame SlimSAM embedding fields are
     // resolved sequentially by the provider below (the shared encoder session
     // cannot run concurrently); any failure falls back to the plain pyramid.
@@ -2384,12 +2386,18 @@ async function runInspectionInner(refIdxOverride = null, carried = null, autoMer
         log(`Refined display alignment (${initialPlan.align}) failed to precompute — the inspector will fall back to the pyramid seed grid.`);
       }
     }
-    setProgress(stageProgress('inspect', 1), 'inspection ready');
+    setProgress(stageProgress('inspect', 1), 'preparing inspector…');
     const at = session.timings;
     if (at.frames > 0) recordTiming('inspectPerShot', (at.totalMs + prewarmMs) / at.frames);
     const avg = at.frames > 0 ? at.totalMs / at.frames : 0;
-    log(`Inspection ready: ${session.tileInfo.w}×${session.tileInfo.h} tile grid, shared alignment scale ${session.alignmentScale} l0-px — alignment took ${(at.totalMs / 1000).toFixed(2)} s (${avg.toFixed(0)} ms/frame). Background calibration measures the shared difference scale.`);
+    log(`Inspection aligned: ${session.tileInfo.w}×${session.tileInfo.h} tile grid, shared alignment scale ${session.alignmentScale} l0-px — alignment took ${(at.totalMs / 1000).toFixed(2)} s (${avg.toFixed(0)} ms/frame). Background calibration measures the shared difference scale.`);
     showPane('inspector'); // pane must be visible before the UI measures its canvas area
+    // Let the pane paint before the synchronous UI construction below
+    // blocks the main thread (100-frame bursts: row building, mask
+    // upscale, score refresh) — otherwise the user watches a frozen
+    // progress pane after the "ready" label instead of the inspector.
+    const paintTwice = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await paintTwice();
     // Capture the inspection alignment for the merge: the session's retained per-frame
     // grids are plain CPU arrays (Int32Array texels) — exactly what alignTextureEx —
     // and thus the merge pipeline — would compute again. Only reusable while the merge
@@ -2453,6 +2461,11 @@ async function runInspectionInner(refIdxOverride = null, carried = null, autoMer
     // inspector BEFORE the auto-merge below (it must merge the checked
     // frames with the warped alignment).
     if (state) {
+      // First scheduled render gets its paint before the restore replay
+      // (saved-baseline recompute / recalibration can run for tens of
+      // seconds on 100-frame bursts — the pane stays live meanwhile).
+      setProgress(stageProgress('inspect', 1), 'restoring saved state…');
+      await paintTwice();
       try {
         await inspector.applyStateJson(state);
         log(`Load state: restored the saved state (${state.meshWarps?.length ?? 0} mesh warp(s), checked frames, refinements, robustness paint and selections).`);
@@ -2479,6 +2492,11 @@ async function runInspectionInner(refIdxOverride = null, carried = null, autoMer
         updateActionButton();
       }
     }
+    // The inspector is constructed and any saved state restored: this is
+    // the honest "ready" point (the inspect slice of the shared bar ends
+    // short of 100% by design — merge/DNG/preview slices follow in a
+    // merge run — so complete the bar here in the manual flow).
+    setProgress(1, 'inspection ready');
     // apply the AF area (if any) as the subject area — by now it has usually finished
     // downloading/running alongside the alignment. On a "Make reference" re-inspection
     // the subject area was carried over, so there is nothing to apply or report.
@@ -2515,7 +2533,10 @@ async function runInspectionInner(refIdxOverride = null, carried = null, autoMer
       log(`Auto-merge: running "Merge ${included.length} of ${loadedFrames.length} images" now.`);
       mergeIncluded(included.map((f) => f.idx));
     } else {
-      await applyAfArea();
+      // Fire-and-forget like the auto-merge path: the AF area only guides
+      // scores/overlay, and awaiting a re-detection on the settled
+      // reference would hold the already-visible inspector hostage.
+      applyAfArea();
       log('Merge the checked frames with the bottom-right button in the inspector.');
       maybeAutoCollapsePanel(); // processing this stack finished at the inspection
     }
@@ -2691,6 +2712,14 @@ async function computeMergedPayload({ frameIndices = null, reuse = null, overrid
       ? inspector.session.probLKEdgeMap
       : frames[0].data ? await computeEdgeMap(frames[0], { useDepth: false }) : null;
     if (!edgeMap && !quiet) log('SlimSAM edge map unavailable — probLK prior unconditioned for this merge.');
+  }
+  // temporalPrior spatial smoothness: SlimSAM edge map gates the ICM
+  // pairwise weights when available (uniform weights otherwise).
+  if (plan.align === 'pyramid+temporalPrior' && (options.temporalPriorOptions?.smoothness ?? 0) > 0 && !edgeMap) {
+    edgeMap = (inspector?.session?.probLKEdgeMap && inspector.session.refIdx === refIdxCapture)
+      ? inspector.session.probLKEdgeMap
+      : frames[0].data ? await computeEdgeMap(frames[0], { useDepth: false }) : null;
+    if (!edgeMap && !quiet) log('SlimSAM edge map unavailable — temporal smoothness ungated (uniform weights) for this merge.');
   }
   if (plan.align === 'pyramid+edgePrior' && !prealigned) {
     edgeMap = frames[0].data ? await computeEdgeMap(frames[0], {
@@ -3357,7 +3386,7 @@ function mergedSettingsMismatch() {
     }
     // temporalPrior tuning sliders: only the temporalPrior aligner consumes them.
     if (ctx.plan?.align === 'pyramid+temporalPrior') {
-      const dflt = { weight: 2 ** -1.75, sigma: 2, lk: true, velocity: true };
+      const dflt = { weight: 2 ** -1.75, sigma: 2, lk: true, velocity: true, smoothness: 0 };
       if (JSON.stringify(ctx.temporalPriorOptions ?? dflt) !== JSON.stringify(cur.temporalPriorOptions)) return true;
     }
   }
@@ -3562,7 +3591,7 @@ actionReprocess.addEventListener('click', () => {
 // (stored in mergeContext) or the bottom-right button never flips from
 // "Download DNG" to "Re-process burst" when the setting changes post-merge.
 const SETTINGS_KEY = 'burst-photo-web-settings-v1';
-const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity', 'tpWeight', 'tpSigma', 'tpLK', 'tpVelocity'];
+const SETTING_IDS = ['mergeAlgorithm', 'noiseReduction', 'tileSize', 'searchDistance', 'inspectFirst', 'autoDownload', 'dngCompression', 'jxlQuality', 'lkrPrior', 'debugViews', 'scrollToZoom', 'planAlign', 'planAffineFirst', 'planTrust', 'planMerge', 'planZoom', 'refMode', 'segmentSubject', 'depthEdgePrior', 'burstMinFrames', 'srKernelSize', 'srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity', 'tpWeight', 'tpSigma', 'tpLK', 'tpVelocity', 'tpSpatialSmoothness'];
 
 function loadSettings() {
   let saved;
@@ -3644,6 +3673,7 @@ function temporalPriorOptionsFromUI(overrides = null) {
     sigma: 2 ** num('tpSigma', 1),
     lk: document.getElementById('tpLK')?.checked ?? true,
     velocity: document.getElementById('tpVelocity')?.checked ?? true,
+    smoothness: num('tpSpatialSmoothness', 0),
   };
 }
 
@@ -3887,6 +3917,7 @@ for (const id of Object.keys(PROB_SLIDER_LABELS)) {
   document.getElementById(id)?.addEventListener('input', () => {
     syncProbLKLabels();
 document.getElementById('probEdgeStrength')?.addEventListener('change', () => { void ensureProbLKEdgeMap(); });
+document.getElementById('tpSpatialSmoothness')?.addEventListener('change', () => { void ensureProbLKEdgeMap(); });
     updateActionButton(); // flip to Re-process live while dragging
   });
 }
@@ -3896,6 +3927,7 @@ syncProbLKLabels();
 const TP_SLIDER_LABELS = {
   tpWeight: (v) => String(Number((2 ** v).toPrecision(3))),
   tpSigma: (v) => String(Number((2 ** v).toPrecision(3))),
+  tpSpatialSmoothness: (v) => v.toFixed(2),
 };
 const syncTemporalPriorLabels = () => {
   for (const [id, fmt] of Object.entries(TP_SLIDER_LABELS)) {
@@ -3919,8 +3951,12 @@ syncTemporalPriorLabels();
 let probEdgeFetchInflight = false;
 async function ensureProbLKEdgeMap() {
   if (!inspector || probEdgeFetchInflight) return;
-  if (effectiveAligner() !== 'pyramid+probLK') return;
-  if (probLKOptionsFromUI().edgeStrength <= 0) return;
+  const alignerNow = effectiveAligner();
+  if (alignerNow === 'pyramid+probLK') {
+    if (probLKOptionsFromUI().edgeStrength <= 0) return;
+  } else if (alignerNow === 'pyramid+temporalPrior') {
+    if (!(temporalPriorOptionsFromUI().smoothness > 0)) return;
+  } else return;
   const session = inspector.session;
   if (session.probLKEdgeMap || session.edgeMap) return;
   const refFrame = loadedFrames[session.refIdx];
@@ -3946,7 +3982,7 @@ async function ensureProbLKEdgeMap() {
 
 // SR regularization toggles: persist, stale-mark the merge, and refresh the
 // inspector's display alignment / robustness mask live.
-for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity', 'tpWeight', 'tpSigma', 'tpLK', 'tpVelocity']) {
+for (const id of ['srSlopeRobustness', 'srSlopeK', 'srDisableJacobian', 'srHfMerge', 'srHfBlur', 'srHfKernel', 'srHfWhen', 'srHfRecombine', 'pyramidNcc', 'probPriorVar', 'probProcessNoise', 'probConfTrace0', 'probSigmaScale', 'probSeedAlpha', 'probSeedIters', 'probResidualK', 'probMaxLevel', 'probIters', 'probWindowSamples', 'probClampPx', 'probEdgeStrength', 'probGainBias', 'probChainQ', 'probChainVelocity', 'tpWeight', 'tpSigma', 'tpLK', 'tpVelocity', 'tpSpatialSmoothness']) {
   document.getElementById(id)?.addEventListener('change', () => {
     saveSettings();
     updateActionButton();

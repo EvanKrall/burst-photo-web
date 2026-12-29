@@ -11,7 +11,7 @@ import { fitAffine, noiseSigma } from '../lkr_host.js';
 import { alignmentGridGeometry, deriveAlignmentSetup, affineSeedLevel, srGuideBlock, frameCfa, black3 } from './setup.js';
 import { tileEdgeWeights, tileCenterFractions, gridGeomFrom, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
 import { probLKRefine, PROB_LK_MAX_LEVEL, chainPriorMean } from './probLK.js';
-import { buildTemporalPriorLevels, priorSigmaL0, temporalRefSigmaL0, priorSlopeGradients, predictTemporalPrior, TEMPORAL_PRIOR_WEIGHT, TEMPORAL_PRIOR_SIGMA0 } from './temporalPrior.js';
+import { buildTemporalPriorLevels, priorSigmaL0, temporalRefSigmaL0, priorSlopeGradients, predictTemporalPrior, levelPriorWeights, TEMPORAL_PRIOR_WEIGHT, TEMPORAL_PRIOR_SIGMA0, TEMPORAL_SMOOTH_SIGMA, TEMPORAL_SMOOTH_SWEEPS } from './temporalPrior.js';
 import { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE, solveLinear } from './globalAffine.js';
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
@@ -94,7 +94,7 @@ function upsampleNearest(gpu, align, outW, outH) {
 // The returned tile geometry describes the level-0 grid: tiles of `tileSize` level-0 px with
 // 50% overlap, grid pitch = tileSize/2, tile (ix, iy) centered at level-0 (ix+1, iy+1)*tileSize/2
 // (see the warp kernel).
-export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null, seed = null, ncc = false, captureStages = false, temporalPrior = null }) {
+export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscaleFactorArray, tileSizeArray, compBlackMean, skipWarp = false, edgePrior = null, slimSamEmb = null, embeddingFrame = null, compPyramid: prebuiltComp = null, seed = null, ncc = false, captureStages = false, temporalPrior = null, spatialSmooth = null }) {
   // prebuiltComp: a caller-owned comparison pyramid (the reference trial aligns
   // one comparison frame against many candidates, so its pyramid is built once
   // and shared) — no rebuild here and no internal destruction of its levels.
@@ -293,6 +293,51 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     }
     hwBuf?.destroy(); vwBuf?.destroy();
     embRefBuf?.destroy(); embCompBuf?.destroy();
+
+    // Spatial-smoothness ICM (spatialSmooth, pyramid+temporalPrior only):
+    // checkerboard sweeps re-picking each tile from {own, neighbors,
+    // temporal prior, neighbor median} against recomputed data cost +
+    // saturating pairwise penalty (innovation form when a temporal prior
+    // grid is active this level). Coarse levels first (loop order), so
+    // nonsense patches can be overrun by coherent neighbors with moves
+    // far larger than this level's ±2 search extent; the budget share
+    // per level was split host-side. In-place on curAlign before the
+    // stage capture below, so the captured pick is the ICM result.
+    const smLevel = spatialSmooth?.levels?.[i];
+    if (smLevel && smLevel.weight > 0 && !useEmb) {
+      let smHw = null, smVw = null, smTp = null;
+      if (spatialSmooth.edgeMap && spatialSmooth.frame) {
+        const { frameW, frameH, padX, padY, downscale: ds0 } = spatialSmooth.frame;
+        const scaleX = refPyramid[0].w / refLayer.w, scaleY = refPyramid[0].h / refLayer.h;
+        const clamp01 = (v) => Math.min(1, Math.max(0, v));
+        const fx = new Float32Array(nTilesX), fy = new Float32Array(nTilesY);
+        for (let tx = 0; tx < nTilesX; tx++) fx[tx] = clamp01((((tx + 1) * tile / 2) * scaleX * ds0 - padX) / frameW);
+        for (let ty = 0; ty < nTilesY; ty++) fy[ty] = clamp01((((ty + 1) * tile / 2) * scaleY * ds0 - padY) / frameH);
+        const { hW, vW } = tileEdgeWeights(spatialSmooth.edgeMap, nTilesX, nTilesY, fx, fy);
+        smHw = gpu.storageFromData('icm-hw', hW.length ? hW : new Float32Array([1]));
+        smVw = gpu.storageFromData('icm-vw', vW.length ? vW : new Float32Array([1]));
+      } else {
+        smHw = gpu.storageFromData('icm-hw', new Float32Array(Math.max(1, (nTilesX - 1) * nTilesY)).fill(1));
+        smVw = gpu.storageFromData('icm-vw', new Float32Array(Math.max(1, nTilesX * Math.max(0, nTilesY - 1))).fill(1));
+      }
+      const hasPrior = useTemporalPrior ? 1 : 0;
+      smTp = gpu.storageFromData('icm-tp', hasPrior ? tpLevel.texels : new Int32Array(nTilesX * nTilesY * 2));
+      const sweeps = spatialSmooth.sweeps ?? TEMPORAL_SMOOTH_SWEEPS;
+      const sigma2 = 2 * TEMPORAL_SMOOTH_SIGMA * TEMPORAL_SMOOTH_SIGMA;
+      for (let s = 0; s < sweeps; s++) {
+        for (let parity = 0; parity < 2; parity++) {
+          gpu.dispatch('icm_refine_tile',
+            [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: curAlign.buf },
+             { buffer: smTp }, { buffer: smHw }, { buffer: smVw },
+             { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
+               [refLayer.w, refLayer.h, nTilesX, nTilesY, tile, useSsd, ncc ? 1 : 0, parity, hasPrior, hasPrior,
+                Math.max(4, Math.round(64 * downscaleFactorArray[0] / cumDownscales[i])),
+                smLevel.weight, sigma2]) }],
+            groups(nTilesX, nTilesY));
+        }
+      }
+      smHw.destroy(); smVw.destroy(); smTp.destroy();
+    }
 
     // with capture on, a captured pick buffer stays alive for readback
     // (it is this level's stage entry, destroyed by the caller afterwards)
@@ -928,7 +973,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
     tpChainState.set(tIdx[0], {
       flow: new Float32Array(nTilesX * nTilesY * 2), velocity: null, isRef: true });
     tpGeom0 = gridGeomFrom({ gridW: nTilesX, gridH: nTilesY, tileSize: tileSizeArray[0], downscale: downscale0, frameW: W, frameH: H, padX, padY });
-    console.log(`temporalPrior chain active: weight=${temporalPriorOptions?.weight ?? TEMPORAL_PRIOR_WEIGHT} sigma=${temporalPriorOptions?.sigma ?? TEMPORAL_PRIOR_SIGMA0} lk=${tpLK} velocity=${temporalPriorOptions?.velocity ?? true}`);
+    console.log(`temporalPrior chain active: weight=${temporalPriorOptions?.weight ?? TEMPORAL_PRIOR_WEIGHT} sigma=${temporalPriorOptions?.sigma ?? TEMPORAL_PRIOR_SIGMA0} lk=${tpLK} velocity=${temporalPriorOptions?.velocity ?? true} smoothness=${temporalPriorOptions?.smoothness ?? 0}`);
   }
   for (const f of frameOrder) {
     onProgress?.({ stage: 'refined-align', frame: f, total: frames.length - 1 });
@@ -1099,6 +1144,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         if (Math.sign(tIdx[f] - ti) === dir && g < gap) { gap = g; nb = st; }
       }
       let seed = null, tpLevels = null, predicted = null;
+      let topLevel = nLevels - 1;
       if (nb && totalWeight > 0) {
         const fromRef = nb.isRef;
         // Reference hop: prior grid is the reference's zero flow (nb.flow);
@@ -1107,7 +1153,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         const priorGrid = fromRef ? nb.flow : predictTemporalPrior(nb.flow, nb.velocity, gap, dir,
           nTilesX, nTilesY, tileSizeArray[0] / 2, temporalPriorOptions?.velocity ?? true);
         if (!fromRef) predicted = priorGrid;
-        const topLevel = fromRef ? nLevels - 1 : affineSeedLevel(setup, searchDistance).level;
+        topLevel = fromRef ? nLevels - 1 : affineSeedLevel(setup, searchDistance).level;
         const cumDownscales = [];
         { let acc = 1; for (const ds of downscaleFactorArray) { acc *= ds; cumDownscales.push(acc); } }
         const levelGeoms = [];
@@ -1128,11 +1174,30 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
           seed = { texels: sl.texels, w: sl.w, h: sl.h, level: topLevel };
         }
       }
+      // Spatial smoothness ICM (temporalPriorOptions.smoothness, total
+      // budget split geometrically across the active levels exactly like
+      // the temporal scoring budget): per-level shares for
+      // alignTextureEx's icm_refine_tile hook. Edge gating uses the
+      // caller's edgeMap when supplied (inspector session map / merges
+      // that resolved one), else uniform weights in the kernel.
+      const smoothWeight = temporalPriorOptions?.smoothness ?? 0;
+      let spatialSmooth = null;
+      if (smoothWeight > 0) {
+        const shares = levelPriorWeights(smoothWeight, topLevel + 1);
+        const smoothLevels = {};
+        for (let l = 0; l <= topLevel; l++) smoothLevels[l] = { weight: shares[topLevel - l] };
+        spatialSmooth = {
+          levels: smoothLevels, sweeps: TEMPORAL_SMOOTH_SWEEPS,
+          edgeMap: edgeMap ?? null,
+          frame: { frameW: W, frameH: H, padX, padY, downscale: downscale0 },
+        };
+      }
       const { alignment } = alignTextureEx(gpu, refPyramid, compPadded, {
         nLevels, downscaleFactorArray, tileSizeArray,
         compBlackMean: meanBlack(comp), skipWarp: true, ncc: pyramidNcc,
         ...(seed ? { seed } : {}),
         ...(tpLevels ? { temporalPrior: { levels: tpLevels } } : {}),
+        ...(spatialSmooth ? { spatialSmooth } : {}),
         captureStages,
       });
       let pyramidTexInt, pyramidStages = null;
@@ -1181,6 +1246,31 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       }
       compPadded.buf.destroy();
       compPadded = null;
+      // Flow clamp at chain-state store: border tiles' windows sample
+      // out of frame at large motions, where the sentinel data cost
+      // ties and picks run away (measured: ±600px flows at frame edges
+      // by distance 51, black wedges creeping inward hop by hop as
+      // garbage posteriors seed the next search). Clamp every tile to
+      // the field median ±limit per component (outer 6 rings ±32
+      // level-0 px — legit border flow is within a few tens of the
+      // median for handheld bursts, rotation included; interior
+      // ±192px leaves parallax untouched).
+      {
+        const medOf = (c) => {
+          const vals = new Float32Array(nTilesX * nTilesY);
+          for (let i = 0; i < vals.length; i++) vals[i] = flowFloat[i * 2 + c];
+          vals.sort();
+          return vals[vals.length >> 1];
+        };
+        const medFx = medOf(0), medFy = medOf(1);
+        for (let ty = 0; ty < nTilesY; ty++) for (let tx = 0; tx < nTilesX; tx++) {
+          const db = Math.min(tx, ty, nTilesX - 1 - tx, nTilesY - 1 - ty);
+          const lim = db <= 5 ? 32 : 192;
+          const o = (ty * nTilesX + tx) * 2;
+          flowFloat[o] = Math.min(medFx + lim, Math.max(medFx - lim, flowFloat[o]));
+          flowFloat[o + 1] = Math.min(medFy + lim, Math.max(medFy - lim, flowFloat[o + 1]));
+        }
+      }
       // Chain posterior (pre-mesh-blend, like probLK): velocity from the
       // neighbor actually used (reference included — first hop's velocity
       // is the full ref→frame motion, which seeds the extrapolation).

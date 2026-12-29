@@ -903,6 +903,163 @@ fn find_best_tile_alignment_temporal(@builtin(global_invocation_id) gid3: vec3<u
     ftp_out[tile] = best_f;
 }
 
+// ============================================ icm_refine_tile
+// Spatial-smoothness ICM refinement for 'pyramid+temporalPrior' (and any
+// caller passing spatialSmooth into alignTextureEx): checkerboard sweeps
+// over the level's tile grid; each tile on the current parity re-picks
+// its flow from {own, 4-neighbors' current flows, temporal prior,
+// component-wise neighbor median} minimizing
+//   dataCost(f) + pair_k·(best data cost)·Σ_j w_ij·(1−exp(−|d_ij|²/σ²))
+// where d_ij is the INNOVATION difference (f−tp_i)−(f_j−tp_j) when a
+// temporal prior grid is present (has_prior), else the plain difference
+// f−f_j. pair_k is this level's share of the total smoothness budget
+// (host-split geometrically across active levels); w_ij are SlimSAM
+// same-side weights (host-uploaded per level, all-1 when no edge map).
+// Data cost replicates compute_tile_differences exactly for an arbitrary
+// integer shift (SSD/L1 with the OOB sentinel, or the NCC residual form),
+// so candidate costs are comparable with the pick stage's. Ties keep the
+// own flow (candidate 0, strict <). Neighbors have opposite parity and
+// are not written this pass, so in-place updates are race-free.
+struct IcmParams {
+    level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32,
+    weight_ssd: i32, use_ncc: i32, parity: i32, has_prior: i32, use_innovation: i32,
+    dev_cap: i32,
+    pair_k: f32, sigma2: f32,
+};
+@group(0) @binding(0) var<storage, read>       icm_ref:  array<f32>;
+@group(0) @binding(1) var<storage, read>       icm_comp: array<f32>;
+@group(0) @binding(2) var<storage, read_write> icm_grid: array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read>       icm_tp:   array<vec2<i32>>;
+@group(0) @binding(4) var<storage, read>       icm_hw:   array<f32>;
+@group(0) @binding(5) var<storage, read>       icm_vw:   array<f32>;
+@group(0) @binding(6) var<uniform>             icm_p:    IcmParams;
+
+fn icmDataCost(tx: i32, ty: i32, fx: i32, fy: i32) -> f32 {
+    let x0 = tx * icm_p.tile / 2;
+    let y0 = ty * icm_p.tile / 2;
+    if (icm_p.use_ncc != 0) {
+        var sr = 0.0; var sc = 0.0; var srr = 0.0; var scc = 0.0; var src = 0.0;
+        var n_in = 0.0;
+        for (var dx1 = 0; dx1 < icm_p.tile; dx1++) {
+            for (var dy1 = 0; dy1 < icm_p.tile; dy1++) {
+                let rx = x0 + dx1;
+                let ry = y0 + dy1;
+                let cx = rx + fx;
+                let cy = ry + fy;
+                if (cx >= 0 && cy >= 0 && cx < icm_p.level_w && cy < icm_p.level_h) {
+                    let rv = icm_ref[ry * icm_p.level_w + rx];
+                    let cv = icm_comp[cy * icm_p.level_w + cx];
+                    sr += rv; sc += cv; srr += rv * rv; scc += cv * cv; src += rv * cv;
+                    n_in += 1.0;
+                }
+            }
+        }
+        if (n_in <= 0.0) { return 1e30; }
+        let n = f32(icm_p.tile * icm_p.tile);
+        let crr = max(srr - sr * sr / n_in, 0.0);
+        let ccc = max(scc - sc * sc / n_in, 0.0);
+        let crc = src - sr * sc / n_in;
+        return max(crr - crc * crc / (ccc + 0.02 * crr + 1e-12), 0.0) + (n - n_in) / n * crr;
+    }
+    var diff = 0.0;
+    let wssd = f32(icm_p.weight_ssd);
+    for (var dx1 = 0; dx1 < icm_p.tile; dx1++) {
+        for (var dy1 = 0; dy1 < icm_p.tile; dy1++) {
+            let rx = x0 + dx1;
+            let ry = y0 + dy1;
+            let cx = rx + fx;
+            let cy = ry + fy;
+            var d: f32;
+            if (cx < 0 || cy < 0 || cx >= icm_p.level_w || cy >= icm_p.level_h) {
+                d = abs(icm_ref[ry * icm_p.level_w + rx] - 2.0 * FLOAT16_MIN_VAL);
+            } else {
+                d = abs(icm_ref[ry * icm_p.level_w + rx] - icm_comp[cy * icm_p.level_w + cx]);
+            }
+            diff += (1.0 - wssd) * d + wssd * d * d;
+        }
+    }
+    return diff;
+}
+
+@compute @workgroup_size(8, 8)
+fn icm_refine_tile(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let tx = i32(gid3.x);
+    let ty = i32(gid3.y);
+    if (tx >= icm_p.n_tiles_x || ty >= icm_p.n_tiles_y) { return; }
+    if ((tx + ty) % 2 != icm_p.parity) { return; }
+    let nx = icm_p.n_tiles_x;
+    let tile = ty * nx + tx;
+    let own = icm_grid[tile];
+    let tpI = select(own, icm_tp[tile], icm_p.has_prior != 0);
+
+    // neighbor flows/weights in fixed order L,R,U,D (absent = skip slots)
+    var nf = array<vec2<i32>, 4>();
+    var nt = array<i32, 4>(0, 0, 0, 0);
+    var nw = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var nn = 0;
+    if (tx > 0) { nf[nn] = icm_grid[tile - 1]; nt[nn] = tile - 1; nw[nn] = icm_hw[ty * (nx - 1) + (tx - 1)]; nn++; }
+    if (tx + 1 < nx) { nf[nn] = icm_grid[tile + 1]; nt[nn] = tile + 1; nw[nn] = icm_hw[ty * (nx - 1) + tx]; nn++; }
+    if (ty > 0) { nf[nn] = icm_grid[tile - nx]; nt[nn] = tile - nx; nw[nn] = icm_vw[(ty - 1) * nx + tx]; nn++; }
+    if (ty + 1 < icm_p.n_tiles_y) { nf[nn] = icm_grid[tile + nx]; nt[nn] = tile + nx; nw[nn] = icm_vw[ty * nx + tx]; nn++; }
+
+    // candidates: own, neighbors, temporal prior, neighbor median
+    var cand = array<vec2<i32>, 8>();
+    var costs = array<f32, 8>();
+    cand[0] = own;
+    var nc = 1;
+    for (var k = 0; k < nn; k++) { cand[nc] = nf[k]; nc++; }
+    if (icm_p.has_prior != 0) { cand[nc] = tpI; nc++; }
+    if (nn > 0) {
+        var xs = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+        var ys = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+        for (var k2 = 0; k2 < nn; k2++) { xs[k2] = f32(nf[k2].x); ys[k2] = f32(nf[k2].y); }
+        for (var a = 0; a < nn; a++) {
+            for (var b = a + 1; b < nn; b++) {
+                if (xs[b] < xs[a]) { let t = xs[a]; xs[a] = xs[b]; xs[b] = t; }
+                if (ys[b] < ys[a]) { let t = ys[a]; ys[a] = ys[b]; ys[b] = t; }
+            }
+        }
+        var mx = 0.0; var my = 0.0;
+        if (nn % 2 == 1) { mx = xs[nn / 2]; my = ys[nn / 2]; }
+        else { mx = 0.5 * (xs[nn / 2 - 1] + xs[nn / 2]); my = 0.5 * (ys[nn / 2 - 1] + ys[nn / 2]); }
+        cand[nc] = vec2<i32>(i32(floor(mx + 0.5)), i32(floor(my + 0.5)));
+        nc++;
+    }
+
+    var bestData = 1e30;
+    let dev2 = f32(icm_p.dev_cap * icm_p.dev_cap);
+    for (var c = 0; c < nc; c++) {
+        // Reject far-outlier candidates (garbage neighbor/prior flows at
+        // frame edges adopt wholesale otherwise): ICM refines locally.
+        let ddx = f32(cand[c].x - own.x);
+        let ddy = f32(cand[c].y - own.y);
+        if (ddx * ddx + ddy * ddy > dev2) { costs[c] = 1e30; continue; }
+        costs[c] = icmDataCost(tx, ty, cand[c].x, cand[c].y);
+        if (costs[c] < bestData) { bestData = costs[c]; }
+    }
+    let scale = icm_p.pair_k * max(bestData, 0.0);
+
+    var bestE = 1e30;
+    var bestF = own;
+    for (var c2 = 0; c2 < nc; c2++) {
+        var e = costs[c2];
+        if (scale > 0.0) {
+            for (var j = 0; j < nn; j++) {
+                if (nw[j] <= 0.0) { continue; }
+                var dx = f32(cand[c2].x - nf[j].x);
+                var dy = f32(cand[c2].y - nf[j].y);
+                if (icm_p.use_innovation != 0 && icm_p.has_prior != 0) {
+                    dx -= f32(tpI.x - icm_tp[nt[j]].x);
+                    dy -= f32(tpI.y - icm_tp[nt[j]].y);
+                }
+                e += scale * nw[j] * (1.0 - exp(-(dx * dx + dy * dy) / icm_p.sigma2));
+            }
+        }
+        if (e < bestE) { bestE = e; bestF = cand[c2]; }
+    }
+    icm_grid[tile] = bestF;
+}
+
 // ============================================ refine_tile_alignment
 // Manual alignment refinement (alignment inspector): one invocation per batch entry
 // searches the level-0 L1 differences within ±search_dist of a per-entry search

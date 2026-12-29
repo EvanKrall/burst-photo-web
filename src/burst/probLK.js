@@ -416,7 +416,7 @@ export function sampleFlowGrid(flow, nTilesX, nTilesY, tx, ty) {
 }
 
 /** Chain-prior prediction: neighbor posterior flow + velocity sampled at warped positions. */
-export function chainPriorMean(fNeighbor, velocity, nTilesX, nTilesY, pitch, vmax = 12) {
+export function chainPriorMean(fNeighbor, velocity, nTilesX, nTilesY, pitch, vmax = 12, velDecay = 1) {
   const out = Float32Array.from(fNeighbor);
   if (!velocity) return out;
   // Velocity is a difference of noisy per-tile posteriors: 3x3-smooth it,
@@ -424,6 +424,8 @@ export function chainPriorMean(fNeighbor, velocity, nTilesX, nTilesY, pitch, vma
   // point ~|f|/pitch tiles away, growing with temporal distance), and
   // clamp per-tile magnitude so one bad tile cannot extrapolate wildly.
   const VMAX = vmax; // level-0 px for this hop (caller scales by gap)
+  // Pass 1: 3x3-smoothed velocity into a scratch field.
+  const sm = new Float32Array(nTilesX * nTilesY * 2);
   for (let ty = 0; ty < nTilesY; ty++) for (let tx = 0; tx < nTilesX; tx++) {
     let vx = 0, vy = 0, n = 0;
     for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
@@ -432,10 +434,47 @@ export function chainPriorMean(fNeighbor, velocity, nTilesX, nTilesY, pitch, vma
       const oo = (yy * nTilesX + xx) * 2;
       vx += velocity[oo]; vy += velocity[oo + 1]; n++;
     }
-    vx /= n; vy /= n;
+    const o = (ty * nTilesX + tx) * 2;
+    sm[o] = vx / n; sm[o + 1] = vy / n;
+  }
+  // Pass 2: clamp each tile's velocity DEVIATION from the field median
+  // (the global camera motion) to ±VMAX/3 per component, then the
+  // magnitude clamp. Border tiles have out-of-frame windows whose data
+  // cost ties under the OOB sentinel, so the prior decides there — an
+  // unclamped local velocity saturates the magnitude clamp in the same
+  // direction every hop and the flow runs away (~12px/step to ±600px
+  // at the owlet frame edges by distance 51, vs ~+250px legit motion).
+  // Legit per-step velocity variation (rotation/parallax) is ~±2px;
+  // ±VMAX/3 = ±4px per step at the default VMAX scaling.
+  const medOf = (c) => {
+    const vals = new Float32Array(nTilesX * nTilesY);
+    for (let i = 0; i < vals.length; i++) vals[i] = sm[i * 2 + c];
+    vals.sort();
+    return vals[vals.length >> 1];
+  };
+  const medX = medOf(0), medY = medOf(1);
+  const DEV = VMAX / 3;
+  for (let ty = 0; ty < nTilesY; ty++) for (let tx = 0; tx < nTilesX; tx++) {
+    const i = ty * nTilesX + tx;
+    const o = i * 2;
+    // Border tiles' windows sample out-of-frame, so their data cost ties
+    // and the prior decides unchecked: any constant velocity deviation
+    // there accumulates linearly with temporal distance (the black
+    // wedges creeping in from the edges on far frames). Border rings
+    // get ZERO velocity deviation (median motion only — any constant
+    // deviation, even ±1px/step, accumulates linearly over hops when
+    // data cannot arbitrate); ring 2 gets DEV/4.
+    const db = Math.min(tx, ty, nTilesX - 1 - tx, nTilesY - 1 - ty);
+    const dev = DEV * (db <= 1 ? 0 : db === 2 ? 0.25 : 1);
+    // Optional per-hop decay of the velocity DEVIATION from median
+    // (velDecay = rho^gap from the caller): motion extrapolated without
+    // data support (border tiles whose costs tie out-of-frame) decays
+    // geometrically instead of integrating a constant bias into drift;
+    // the median (global, data-supported) motion is not decayed.
+    let vx = medX + Math.min(dev, Math.max(-dev, sm[o] - medX)) * velDecay;
+    let vy = medY + Math.min(dev, Math.max(-dev, sm[o + 1] - medY)) * velDecay;
     const m = Math.hypot(vx, vy);
     if (m > VMAX) { vx *= VMAX / m; vy *= VMAX / m; }
-    const o = (ty * nTilesX + tx) * 2;
     out[o] += vx; out[o + 1] += vy;
   }
   return out;

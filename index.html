@@ -766,6 +766,10 @@
           <input type="range" id="tpSigma" min="-2" max="4" step="0.05" value="1" style="width:90px; accent-color:#4a9eff;">
           <span id="tpSigmaVal">2</span>
         </label>
+        <label style="flex-direction:row; align-items:center;" title="Spatial smoothness (ICM refinement at every pyramid level): each tile re-picks from {own flow, neighbors' flows, temporal prior, neighbor median} minimizing recomputed data cost + a saturating pairwise penalty on innovation differences ((f−prior) differences), scaled by the tile's best data cost and SlimSAM same-side edge weights when the edge map is available. The TOTAL budget is split geometrically across levels like the temporal prior, so strong data always wins. 0 = off (default), 1 = full budget. Fixes extreme warps from nonsense tiles in flat areas; watch subject boundaries (edge-gated when the SlimSAM map is present).">spatial smoothness
+          <input type="range" id="tpSpatialSmoothness" min="0" max="1" step="0.05" value="0" style="width:90px; accent-color:#4a9eff;">
+          <span id="tpSpatialSmoothnessVal">0.00</span>
+        </label>
         <label style="flex-direction:row; align-items:center;" title="Constant-velocity prediction of the prior (neighbor flow + smoothed/clamped per-step velocity × gap). Off = neighbor flow as-is.">temporal prior velocity
           <input type="checkbox" id="tpVelocity" checked style="accent-color:#4a9eff;">
         </label>

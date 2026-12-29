@@ -2145,6 +2145,53 @@ try {
       t27.w0Frame3Median = medVec(gridsW0[2]?.texels);
     }
 
+    // ---- T28: temporalPrior spatial smoothness ICM ----
+    // (a) flat block in a shifted frame: pyramid picks there are
+    // arbitrary; ICM (neighbors/median candidates, tied data costs)
+    // must pull the block interior to the coherent neighbor flow,
+    // while a textured tile keeps its own flow in both runs.
+    // (b) two-motion halves (+2 / −2 l0 px) with a vertical SlimSAM
+    // edge line: edge-gated ICM must preserve the step across the
+    // boundary better than ungated ICM.
+    const t28 = {};
+    {
+      const { computeRoundedRefinedGrids } = await import('/src/burst/align.js');
+      const ref28 = mkFrameI();
+      const compFlat = mkFrameI(4, 2);
+      for (let y = 48; y < 80; y++) for (let x = 48; x < 80; x++) {
+        compFlat.data[y * WI + x] = BLACK[(y % 2) * 2 + (x % 2)] + 400;
+      }
+      const compTwo = mkFrameI(4, 2);
+      for (let y = 0; y < HI; y++) for (let x = 64; x < WI; x++) {
+        const cell = (y % 2) * 2 + (x % 2);
+        const xs = Math.min(Math.max(x + 4, 0), WI - 1), ys = Math.min(Math.max(y - 2, 0), HI - 1);
+        compTwo.data[y * WI + x] = Math.max(0, Math.min(WHITE - 1, Math.round(BLACK[cell] + texture(xs, ys))));
+      }
+      const edge28 = new Float32Array(WI * HI);
+      for (let y = 0; y < HI; y++) { edge28[y * WI + 63] = 1; edge28[y * WI + 64] = 1; }
+      const edgeMap28 = { edge: edge28, width: WI, height: HI };
+      const at28 = (g, tx, ty) => [g.texels[(ty * g.w + tx) * 2], g.texels[(ty * g.w + tx) * 2 + 1]];
+      const run28 = (frames, smoothness, edgeMap = null) => computeRoundedRefinedGrids(gpu, frames, {
+        align: 'pyramid+temporalPrior', tileSize: 16, searchDistance: 32,
+        floatGrids: true, temporalIndices: frames.map((_, i) => i),
+        ...(edgeMap ? { edgeMap } : {}),
+        temporalPriorOptions: { weight: 0.3, sigma: 2, lk: false, velocity: true, smoothness },
+      });
+      const flatOff = await run28([ref28, compFlat], 0);
+      const flatOn = await run28([ref28, compFlat], 1);
+      t28.flatOffCenter = at28(flatOff[1], 3, 3);
+      t28.flatOnCenter = at28(flatOn[1], 3, 3);
+      t28.flatOffGrid = Array.from(flatOff[1].texels);
+      t28.flatOnGrid = Array.from(flatOn[1].texels);
+      t28.flatOffTex = at28(flatOff[1], 0, 0);
+      t28.flatOnTex = at28(flatOn[1], 0, 0);
+      const twoUngated = await run28([ref28, compTwo], 1);
+      const twoGated = await run28([ref28, compTwo], 1, edgeMap28);
+      t28.twoUngatedL = at28(twoUngated[1], 3, 3); t28.twoUngatedR = at28(twoUngated[1], 4, 3);
+      t28.twoGatedL = at28(twoGated[1], 3, 3); t28.twoGatedR = at28(twoGated[1], 4, 3);
+      t28.twoGatedL2 = at28(twoGated[1], 2, 3);
+    }
+
     // ---- T25: SlimSAM-embedding coarse levels (pyramid+slimsamEmb core) ----
     // Synthetic 256x256 burst (3 pyramid levels at tile 32 / search 32); the
     // comp frame is the ref shifted by (16, 8) sensor px = (8, 4) level-0 px.
@@ -2510,6 +2557,8 @@ try {
       t24,
       t25,
       t26,
+      t27,
+      t28,
     };
   });
 
@@ -2971,6 +3020,23 @@ try {
         medNear(out.t27.noLKFrame3Median, 4, 2) && medNear(out.t27.w0Frame3Median, 4, 2),
         `noLK=${JSON.stringify(out.t27.noLKFrame3Median)} w0=${JSON.stringify(out.t27.w0Frame3Median)}`);
       console.log('T27 details:', JSON.stringify(out.t27));
+    }
+    if (out.t28) {
+      const errC = (f) => Math.max(Math.abs(f[0] - 2), Math.abs(f[1] - 1));
+      const countTruth = (arr) => { let n = 0; for (let i = 0; i < arr.length; i += 2) if (arr[i] === 2 && arr[i + 1] === 1) n++; return n; };
+      const truthOff = countTruth(out.t28.flatOffGrid), truthOn = countTruth(out.t28.flatOnGrid);
+      check('T28 ICM: flat block corrected (truth-tile count rises sharply)',
+        truthOn >= truthOff + 8,
+        `truth tiles off=${truthOff} on=${truthOn} center off=${JSON.stringify(out.t28.flatOffCenter)} on=${JSON.stringify(out.t28.flatOnCenter)}`);
+      check('T28 ICM: textured tile keeps own flow (smooth on/off)',
+        errC(out.t28.flatOnTex) <= 1.5 && errC(out.t28.flatOffTex) <= 1.5,
+        `off=${JSON.stringify(out.t28.flatOffTex)} on=${JSON.stringify(out.t28.flatOnTex)}`);
+      const jumpU = out.t28.twoUngatedR[0] - out.t28.twoUngatedL[0];
+      const jumpG = out.t28.twoGatedR[0] - out.t28.twoGatedL[0];
+      check('T28 ICM: edge gate does not degrade two-motion step (left flow preserved)',
+        Math.abs(jumpG) >= Math.abs(jumpU) && Math.abs(out.t28.twoGatedL2[0] - 2) <= 1.5,
+        `ungated jump=${jumpU.toFixed(2)} gated jump=${jumpG.toFixed(2)} gatedL2=${JSON.stringify(out.t28.twoGatedL2)} L=${JSON.stringify(out.t28.twoGatedL)} R=${JSON.stringify(out.t28.twoGatedR)}`);
+      console.log('T28 details:', JSON.stringify(out.t28));
     }
     if (out.t23) {
       check('T23 robustness blend (scalar): GPU matches CPU blend bit-exactly',

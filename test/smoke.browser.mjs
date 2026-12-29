@@ -2149,6 +2149,11 @@ try {
       const gridsAff = await run27({ weight: 0.3, sigma: 2, lk: true, velocity: true }, { affineFirst: true });
       t27.affineFrame2Median = medVec(gridsAff[1]?.texels);
       t27.affineFrame3Median = medVec(gridsAff[2]?.texels);
+      // Smoothness 1: in-search spatial prior (half the level share) + ICM
+      // (other half) — medians must still land on the true shifts.
+      const gridsSm = await run27({ weight: 0.3, sigma: 2, lk: true, velocity: true, smoothness: 1 });
+      t27.smoothFrame2Median = medVec(gridsSm[1]?.texels);
+      t27.smoothFrame3Median = medVec(gridsSm[2]?.texels);
     }
 
     // ---- T28: temporalPrior spatial smoothness ICM ----
@@ -3028,6 +3033,9 @@ try {
       check('T27 temporalPrior + affineFirst (innovation form): frames land on true shifts (2,1) and (4,2) l0 px',
         medNear(out.t27.affineFrame2Median, 2, 1) && medNear(out.t27.affineFrame3Median, 4, 2),
         `affineF2=${JSON.stringify(out.t27.affineFrame2Median)} affineF3=${JSON.stringify(out.t27.affineFrame3Median)}`);
+      check('T27 temporalPrior smoothness1 (in-search spatial prior + ICM split): frames land on true shifts',
+        medNear(out.t27.smoothFrame2Median, 2, 1) && medNear(out.t27.smoothFrame3Median, 4, 2),
+        `smoothF2=${JSON.stringify(out.t27.smoothFrame2Median)} smoothF3=${JSON.stringify(out.t27.smoothFrame3Median)}`);
       console.log('T27 details:', JSON.stringify(out.t27));
     }
     if (out.t28) {

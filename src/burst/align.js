@@ -11,7 +11,7 @@ import { fitAffine, noiseSigma } from '../lkr_host.js';
 import { alignmentGridGeometry, deriveAlignmentSetup, affineSeedLevel, srGuideBlock, frameCfa, black3 } from './setup.js';
 import { tileEdgeWeights, tileCenterFractions, gridGeomFrom, SEG_PRIOR_CAP_FRAC } from '../segment_prior.js';
 import { probLKRefine, PROB_LK_MAX_LEVEL, chainPriorMean } from './probLK.js';
-import { buildTemporalPriorLevels, priorSigmaL0, temporalRefSigmaL0, priorSlopeGradients, predictTemporalPrior, levelPriorWeights, computeTileValidity, validComponentMedians, TILE_VALID_MIN_AREA_FRAC, TEMPORAL_PRIOR_WEIGHT, TEMPORAL_PRIOR_SIGMA0, TEMPORAL_SMOOTH_SIGMA, TEMPORAL_SMOOTH_SWEEPS } from './temporalPrior.js';
+import { buildTemporalPriorLevels, priorSigmaL0, temporalRefSigmaL0, priorSlopeGradients, predictTemporalPrior, levelPriorWeights, computeTileValidity, validComponentMedians, resamplePriorLevel, TILE_VALID_MIN_AREA_FRAC, TEMPORAL_PRIOR_WEIGHT, TEMPORAL_PRIOR_SIGMA0, TEMPORAL_SMOOTH_SIGMA, TEMPORAL_SMOOTH_SWEEPS, TEMPORAL_SPATIAL_PRIOR_SHARE, TEMPORAL_FOLD_PENALTY_K } from './temporalPrior.js';
 import { estimateGlobalAffine, estimateCoarseTranslation, invertAffine, applyAffine, sampleAffineFlow, IDENTITY_AFFINE, solveLinear } from './globalAffine.js';
 
 // Port of build_pyramid(): level 0 is avg_pool(scale = downscale_list[0], black_level_mean),
@@ -261,6 +261,9 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
     }
 
     let curAlign = new Plane(gpu.zeros('align-cur', nTilesX * nTilesY * 8), nTilesX, nTilesY);
+    // ICM keeps the remainder of this level's smoothness share when the
+    // in-search spatial prior spends its share (see below).
+    let spatialIcmShare = 1;
     if (useTemporalPrior) {
       // one-pass temporal-prior pick: data cost + capped saturating penalty
       // vs this tile's prior flow at this level (weight/sigma2 pre-split by
@@ -269,12 +272,43 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
         throw new Error(`alignTextureEx: temporal prior grid ${tpLevel.w}x${tpLevel.h} does not match level ${i} tile grid ${nTilesX}x${nTilesY}`);
       }
       const tpBuf = gpu.storageFromData('temporal-prior', tpLevel.texels);
+      // In-search spatial prior: active when this level's smoothness
+      // share is on AND per-level validity from the prior grid exists.
+      // Spends TEMPORAL_SPATIAL_PRIOR_SHARE of the share here; the ICM
+      // block below spends the remainder (total unchanged).
+      const spLevel = spatialSmooth?.levels?.[i];
+      const spValidArr = spatialSmooth?.validityLevels?.[i] ?? null;
+      const spatialActive = !!spLevel && spLevel.weight > 0 && !!spValidArr && spatialSmooth.spatialPrior !== false;
+      let spValidBuf = gpu.storageFromData('ftp-valid', spatialActive ? Uint32Array.from(spValidArr) : new Uint32Array([1]));
+      let spHwBuf = gpu.storageFromData('ftp-hw', new Float32Array([1]));
+      let spVwBuf = gpu.storageFromData('ftp-vw', new Float32Array([1]));
+      let spHasEdge = 0;
+      if (spatialActive) {
+        spatialIcmShare = spatialSmooth.spatialAdditive ? 1 : 1 - TEMPORAL_SPATIAL_PRIOR_SHARE;
+        if (spatialSmooth.edgeMap && spatialSmooth.frame) {
+          const { frameW: spFrameW, frameH: spFrameH, padX: spPadX, padY: spPadY, downscale: spDs0 } = spatialSmooth.frame;
+          const spScaleX = refPyramid[0].w / refLayer.w, spScaleY = refPyramid[0].h / refLayer.h;
+          const clamp01 = (v) => Math.min(1, Math.max(0, v));
+          const spFx = new Float32Array(nTilesX), spFy = new Float32Array(nTilesY);
+          for (let tx = 0; tx < nTilesX; tx++) spFx[tx] = clamp01((((tx + 1) * tile / 2) * spScaleX * spDs0 - spPadX) / spFrameW);
+          for (let ty = 0; ty < nTilesY; ty++) spFy[ty] = clamp01((((ty + 1) * tile / 2) * spScaleY * spDs0 - spPadY) / spFrameH);
+          const { hW: spHW, vW: spVW } = tileEdgeWeights(spatialSmooth.edgeMap, nTilesX, nTilesY, spFx, spFy);
+          spHwBuf.destroy(); spVwBuf.destroy();
+          spHwBuf = gpu.storageFromData('ftp-hw', spHW.length ? spHW : new Float32Array([1]));
+          spVwBuf = gpu.storageFromData('ftp-vw', spVW.length ? spVW : new Float32Array([1]));
+          spHasEdge = 1;
+        }
+      }
       gpu.dispatch('find_best_tile_alignment_temporal',
         [{ buffer: tileDiff.buf }, { buffer: prevUp.buf }, { buffer: tpBuf }, { buffer: curAlign.buf },
-         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
-           [nTilesX, nTilesY, nPos1d, 2, downscale, tpLevel.weight, tpLevel.sigma2]) }],
+         { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32', 'f32', 'f32', 'f32'],
+           [nTilesX, nTilesY, nPos1d, 2, downscale, spatialActive ? 1 : 0, spHasEdge, tpLevel.weight, tpLevel.sigma2,
+            spatialActive ? spLevel.weight * TEMPORAL_SPATIAL_PRIOR_SHARE : 0,
+            2 * TEMPORAL_SMOOTH_SIGMA * TEMPORAL_SMOOTH_SIGMA,
+            (spatialActive && spatialSmooth.foldInSearch) ? TEMPORAL_FOLD_PENALTY_K : 0, tile / 2]) },
+         { buffer: spValidBuf }, { buffer: spHwBuf }, { buffer: spVwBuf }],
         groups(nTilesX, nTilesY));
-      tpBuf.destroy(); // safe: dispatch submits synchronously
+      tpBuf.destroy(); spValidBuf.destroy(); spHwBuf.destroy(); spVwBuf.destroy(); // safe: dispatch submits synchronously
     } else if (useEdgePrior && (i < nLevels - 1 || seed)) {
       // one-pass prior pick: candidates scored against the corrected parent
       // field (prevUp bound as both the candidate center and the neighbor
@@ -335,11 +369,11 @@ export function alignTextureEx(gpu, refPyramid, compPadded, { nLevels, downscale
           gpu.dispatch('icm_refine_tile',
             [{ buffer: refLayer.buf }, { buffer: compLayer.buf }, { buffer: curAlign.buf },
              { buffer: smTp }, { buffer: smHw }, { buffer: smVw },
-             { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32'],
+             { buffer: packUniforms(['i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32', 'f32', 'f32', 'f32'],
                [refLayer.w, refLayer.h, nTilesX, nTilesY, tile, useSsd, ncc ? 1 : 0, parity, hasPrior, hasPrior,
                 Math.max(4, Math.round(64 * downscaleFactorArray[0] / cumDownscales[i])),
                 smValidArr ? 1 : 0,
-                smLevel.weight, sigma2]) },
+                smLevel.weight * spatialIcmShare, sigma2, spatialSmooth.foldK ?? 0]) },
              { buffer: smValid }],
             groups(nTilesX, nTilesY));
         }
@@ -1022,6 +1056,28 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
   // the returned grid only, as with the pre-existing posterior store).
   const tpValidMinAreaFrac = temporalPriorOptions?.validMinAreaFrac ?? TILE_VALID_MIN_AREA_FRAC;
   const tpValidOverwrite = temporalPriorOptions?.validOverwrite ?? true;
+  // validAtAffine (default on, measured decisive win on owlet): evaluate
+  // tile validity at the affine flow A_f (plain mode: at the cleaned
+  // prior grid, else the median flow) instead of the chosen flow —
+  // right-edge tiles whose true match is OOB pick in-bounds garbage
+  // flows that pass chosen-flow validity and fold.
+  const tpValidAtAffine = temporalPriorOptions?.validAtAffine ?? true;
+  // Overwrite source + spatial-prior budget levers (measured separately
+  // on owlet; defaults below are the sweep winners: pure-affine overwrite
+  // + additive spatial budget — best combined det<0 at hops 20/51):
+  // overwritePureAffine: invalid tiles take pure A_f (not A_f+innovation);
+  //   plain mode (no affine grid) keeps the valid-median fallback either way.
+  // spatialPrior: enable the in-search spatial prior (needs smoothness>0).
+  // spatialAdditive: spatial prior spends its share ON TOP of full ICM
+  //   instead of splitting the level smoothness share with ICM.
+  const tpOverwritePureAffine = temporalPriorOptions?.overwritePureAffine ?? true;
+  const tpSpatialPriorEnabled = temporalPriorOptions?.spatialPrior ?? true;
+  const tpSpatialAdditive = temporalPriorOptions?.spatialAdditive ?? true;
+  // Fold barrier: ICM term on by default (foldPenalty option), in-search
+  // find-best term opt-in (foldInSearch) — measured separately on owlet
+  // (ICM-only F1 vs ICM+search F2 tied within noise on det; F1 kept).
+  const tpFoldK = (temporalPriorOptions?.foldPenalty ?? true) ? TEMPORAL_FOLD_PENALTY_K : 0;
+  const tpFoldInSearch = !!temporalPriorOptions?.foldInSearch;
   // affineFirst innovation form (temporalPrior only): per-frame global
   // affine flow grids A_f. The chain state then stores the INNOVATION
   // I = flow - A_f (and its velocity) instead of the raw flow, and the
@@ -1349,7 +1405,15 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
             accCum *= downscaleFactorArray[l];
             const lv = tpLevels[l];
             if (lv) {
-              validityLevels[l] = computeTileValidity(lv.texels, lv.w, lv.h, {
+              // validAtAffine: validity from the pure affine flow
+              // resampled to this level, not the innovation-inclusive prior.
+              const srcTex = (tpValidAtAffine && affineGridF)
+                ? resamplePriorLevel(affineGridF, tpGeom0, {
+                    gridW: lv.w, gridH: lv.h, tileSize: tileSizeArray[l], cumDownscale: accCum,
+                    frameW: W, frameH: H, padX, padY,
+                  })
+                : lv.texels;
+              validityLevels[l] = computeTileValidity(srcTex, lv.w, lv.h, {
                 tileLevelPx: tileSizeArray[l], cumDownscale: accCum, padX, padY, frameW: W, frameH: H,
                 minAreaFrac: tpValidMinAreaFrac,
               });
@@ -1359,6 +1423,8 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         spatialSmooth = {
           levels: smoothLevels, sweeps: TEMPORAL_SMOOTH_SWEEPS,
           edgeMap: edgeMap ?? null, validityLevels,
+          spatialPrior: tpSpatialPriorEnabled, spatialAdditive: tpSpatialAdditive,
+          foldK: tpFoldK, foldInSearch: tpFoldInSearch,
           frame: { frameW: W, frameH: H, padX, padY, downscale: downscale0 },
         };
       }
@@ -1449,14 +1515,39 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       // velocity, so the next hop predicts A_next + predicted innovation
       // instead of extrapolating raw flow (which would re-spend the
       // affine's global motion as chain evidence).
-      // Validity of THIS frame's tiles at the final (post-clamp) flow:
-      // window center in the unpadded comp frame and >=50% of the window
-      // in-bounds (computeTileValidity). Stored with the posterior;
-      // invalid tiles contribute no velocity to the next prediction.
-      const validMask = computeTileValidity(flowFloat, nTilesX, nTilesY, {
-        tileLevelPx: tileSizeArray[0], cumDownscale: downscale0, padX, padY, frameW: W, frameH: H,
-        minAreaFrac: tpValidMinAreaFrac,
-      });
+      // Validity of THIS frame's tiles (computeTileValidity; evaluation
+      // flow selected below). Stored with the posterior; invalid tiles
+      // contribute no velocity to the next prediction.
+      // Validity evaluation flow: chosen flow by default; with
+      // validAtAffine, the pure affine A_f (plain mode: the cleaned
+      // prior grid, else the constant median-flow grid) — chosen-flow
+      // validity passes exactly the right-edge garbage tiles whose
+      // in-bounds picks fold, since their true (affine) match is OOB.
+      let validMask;
+      {
+        const vGeom = {
+          tileLevelPx: tileSizeArray[0], cumDownscale: downscale0, padX, padY, frameW: W, frameH: H,
+          minAreaFrac: tpValidMinAreaFrac,
+        };
+        if (tpValidAtAffine && affineGridF) {
+          validMask = computeTileValidity(affineGridF, nTilesX, nTilesY, vGeom);
+        } else if (tpValidAtAffine && priorGridForOverwrite) {
+          validMask = computeTileValidity(priorGridForOverwrite, nTilesX, nTilesY, vGeom);
+        } else if (tpValidAtAffine) {
+          const medOfC = (c) => {
+            const vals = new Float32Array(nTilesX * nTilesY);
+            for (let i = 0; i < vals.length; i++) vals[i] = flowFloat[i * 2 + c];
+            vals.sort();
+            return vals[vals.length >> 1];
+          };
+          const medGrid = new Float32Array(flowFloat.length);
+          const mmx = medOfC(0), mmy = medOfC(1);
+          for (let i = 0; i < nTilesX * nTilesY; i++) { medGrid[i * 2] = mmx; medGrid[i * 2 + 1] = mmy; }
+          validMask = computeTileValidity(medGrid, nTilesX, nTilesY, vGeom);
+        } else {
+          validMask = computeTileValidity(flowFloat, nTilesX, nTilesY, vGeom);
+        }
+      }
       // validOverwrite: invalid tiles' returned flow <- re-init prior
       // (this frame's cleaned prior grid; else the affine grid; else the
       // valid-tile median flow). Applied HERE — after the clamp, before
@@ -1467,7 +1558,12 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
       // overwritten flow — the same pre-mesh store convention as before).
       // The mask itself was computed from the pre-overwrite flow.
       if (tpValidOverwrite) {
-        const owGrid = priorGridForOverwrite ?? affineGridF ?? null;
+        // Pure-affine overwrite: A_f alone (no predicted innovation —
+        // the innovation part is exactly what creeps); plain mode (no
+        // affine grid) falls through to the valid-median below either way.
+        const owGrid = tpOverwritePureAffine
+          ? (affineGridF ?? null)
+          : (priorGridForOverwrite ?? affineGridF ?? null);
         const owMed = owGrid ? null : validComponentMedians(flowFloat, validMask);
         for (let i = 0; i < nTilesX * nTilesY; i++) {
           if (validMask[i]) continue;

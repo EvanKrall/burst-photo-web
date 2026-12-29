@@ -858,16 +858,32 @@ fn find_best_tile_alignment_prior(@builtin(global_invocation_id) gid3: vec3<u32>
 // full weight per level. With pair_k 0 (or sigma2 huge) it degenerates to the
 // plain argmin bit-exactly. Candidates are centered on the corrected parent
 // field (fbta prev), exactly like the plain kernel.
-// Params: n_tiles_x, n_tiles_y, n_pos_1d, search_dist, downscale, pair_k, sigma2 (= 2σ²)
+// Spatial prior during search (has_spatial, smoothness>0 only): each
+// candidate ALSO pays a saturating penalty for its innovation
+// (candidate - prior_i) deviating from the median neighbor innovation
+// of the corrected parent field, median over eligible neighbors only —
+// valid neighbors, and same-side neighbors only when an edge map gates
+// (has_edge, home-side weight > 0.5). No eligible neighbor -> no penalty
+// for that tile. Budget: spatial_k is this level's in-search share of
+// the smoothness budget (host-split with the ICM post-pick share, see
+// TEMPORAL_SPATIAL_PRIOR_SHARE in temporalPrior.js); sigma2_spatial is
+// 2·TEMPORAL_SMOOTH_SIGMA². With has_spatial=0 the kernel is bit-exact
+// the pre-spatial pick.
+// Params: n_tiles_x, n_tiles_y, n_pos_1d, search_dist, downscale,
+// has_spatial, has_edge, pair_k, sigma2 (= 2σ²), spatial_k, sigma2_spatial
 struct FbtaTpParams {
     n_tiles_x: i32, n_tiles_y: i32, n_pos_1d: i32, search_dist: i32, downscale: i32,
-    pair_k: f32, sigma2: f32,
+    has_spatial: i32, has_edge: i32,
+    pair_k: f32, sigma2: f32, spatial_k: f32, sigma2_spatial: f32, fold_k: f32, half_pitch: f32,
 };
 @group(0) @binding(0) var<storage, read>       ftp_diff:  array<f32>;
 @group(0) @binding(1) var<storage, read>       ftp_prev:  array<vec2<i32>>;
 @group(0) @binding(2) var<storage, read>       ftp_prior: array<vec2<i32>>;
 @group(0) @binding(3) var<storage, read_write> ftp_out:   array<vec2<i32>>;
 @group(0) @binding(4) var<uniform>             ftp_p:     FbtaTpParams;
+@group(0) @binding(5) var<storage, read>       ftp_valid: array<u32>;
+@group(0) @binding(6) var<storage, read>       ftp_hw:    array<f32>;
+@group(0) @binding(7) var<storage, read>       ftp_vw:    array<f32>;
 
 @compute @workgroup_size(8, 8)
 fn find_best_tile_alignment_temporal(@builtin(global_invocation_id) gid3: vec3<u32>) {
@@ -887,6 +903,53 @@ fn find_best_tile_alignment_temporal(@builtin(global_invocation_id) gid3: vec3<u
     let prev = ftp_prev[tile] * vec2<i32>(ftp_p.downscale, ftp_p.downscale);
     let prior = ftp_prior[tile];
 
+    // Spatial prior reference: median neighbor innovation of the
+    // corrected parent field (prevUp, in this level's px) over eligible
+    // neighbors (valid, and same-side when edge-gated). Invalid tiles
+    // never contribute.
+    var sp_mx = 0.0;
+    var sp_my = 0.0;
+    var sp_on = false;
+    // Eligible neighbors' parent flows (current-level px) + directions,
+    // for the in-search fold barrier (same collection as the median).
+    var pfx = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var pfy = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var pdir = array<i32, 4>(0, 0, 0, 0);
+    var pnn = 0;
+    if (ftp_p.has_spatial != 0 && ftp_p.spatial_k > 0.0) {
+        var xs = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+        var ys = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+        var nn = 0;
+        if (tx > 0 && ftp_valid[tile - 1] != 0u && (ftp_p.has_edge == 0 || ftp_hw[ty * (nx - 1) + (tx - 1)] > 0.5)) {
+            xs[nn] = f32(ftp_prev[tile - 1].x * ftp_p.downscale - ftp_prior[tile - 1].x); ys[nn] = f32(ftp_prev[tile - 1].y * ftp_p.downscale - ftp_prior[tile - 1].y);
+            pfx[nn] = f32(ftp_prev[tile - 1].x * ftp_p.downscale); pfy[nn] = f32(ftp_prev[tile - 1].y * ftp_p.downscale); pdir[nn] = 0; nn++; pnn++;
+        }
+        if (tx + 1 < nx && ftp_valid[tile + 1] != 0u && (ftp_p.has_edge == 0 || ftp_hw[ty * (nx - 1) + tx] > 0.5)) {
+            xs[nn] = f32(ftp_prev[tile + 1].x * ftp_p.downscale - ftp_prior[tile + 1].x); ys[nn] = f32(ftp_prev[tile + 1].y * ftp_p.downscale - ftp_prior[tile + 1].y);
+            pfx[nn] = f32(ftp_prev[tile + 1].x * ftp_p.downscale); pfy[nn] = f32(ftp_prev[tile + 1].y * ftp_p.downscale); pdir[nn] = 1; nn++; pnn++;
+        }
+        if (ty > 0 && ftp_valid[tile - nx] != 0u && (ftp_p.has_edge == 0 || ftp_vw[(ty - 1) * nx + tx] > 0.5)) {
+            xs[nn] = f32(ftp_prev[tile - nx].x * ftp_p.downscale - ftp_prior[tile - nx].x); ys[nn] = f32(ftp_prev[tile - nx].y * ftp_p.downscale - ftp_prior[tile - nx].y);
+            pfx[nn] = f32(ftp_prev[tile - nx].x * ftp_p.downscale); pfy[nn] = f32(ftp_prev[tile - nx].y * ftp_p.downscale); pdir[nn] = 2; nn++; pnn++;
+        }
+        if (ty + 1 < i32(ftp_p.n_tiles_y) && ftp_valid[tile + nx] != 0u && (ftp_p.has_edge == 0 || ftp_vw[ty * nx + tx] > 0.5)) {
+            xs[nn] = f32(ftp_prev[tile + nx].x * ftp_p.downscale - ftp_prior[tile + nx].x); ys[nn] = f32(ftp_prev[tile + nx].y * ftp_p.downscale - ftp_prior[tile + nx].y);
+            pfx[nn] = f32(ftp_prev[tile + nx].x * ftp_p.downscale); pfy[nn] = f32(ftp_prev[tile + nx].y * ftp_p.downscale); pdir[nn] = 3; nn++; pnn++;
+        }
+        if (nn > 0) {
+            for (var a = 0; a < nn; a++) {
+                for (var b = a + 1; b < nn; b++) {
+                    if (xs[b] < xs[a]) { let t = xs[a]; xs[a] = xs[b]; xs[b] = t; }
+                    if (ys[b] < ys[a]) { let t = ys[a]; ys[a] = ys[b]; ys[b] = t; }
+                }
+            }
+            if (nn % 2 == 1) { sp_mx = xs[nn / 2]; sp_my = ys[nn / 2]; }
+            else { sp_mx = 0.5 * (xs[nn / 2 - 1] + xs[nn / 2]); sp_my = 0.5 * (ys[nn / 2 - 1] + ys[nn / 2]); }
+            sp_on = true;
+        }
+    }
+    let sp_scale = select(0.0, ftp_p.spatial_k * max(min_diff_val, 0.0), sp_on);
+
     var best_e = 1e30;
     var best_f = vec2<i32>(prev.x - ftp_p.search_dist, prev.y - ftp_p.search_dist);
     for (var i = 0; i < n_pos_2d; i++) {
@@ -897,6 +960,26 @@ fn find_best_tile_alignment_temporal(@builtin(global_invocation_id) gid3: vec3<u
             let dx = f32(cx - prior.x);
             let dy = f32(cy - prior.y);
             e += scale * (1.0 - exp(-(dx * dx + dy * dy) / ftp_p.sigma2));
+        }
+        if (sp_on && sp_scale > 0.0 && ftp_p.sigma2_spatial > 0.0) {
+            let dx = f32(cx - prior.x) - sp_mx;
+            let dy = f32(cy - prior.y) - sp_my;
+            e += sp_scale * (1.0 - exp(-(dx * dx + dy * dy) / ftp_p.sigma2_spatial));
+        }
+        // In-search fold barrier vs eligible neighbors' parent flows
+        // (directional ordering violations, saturating; neighbors were
+        // already validity + same-side gated during collection).
+        if (sp_on && ftp_p.fold_k > 0.0 && sp_scale > 0.0 && ftp_p.sigma2_spatial > 0.0) {
+            for (var fj = 0; fj < pnn; fj++) {
+                var fviol = 0.0;
+                if (pdir[fj] == 0) { fviol = max(0.0, pfx[fj] - f32(cx) - ftp_p.half_pitch); }
+                else if (pdir[fj] == 1) { fviol = max(0.0, f32(cx) - pfx[fj] - ftp_p.half_pitch); }
+                else if (pdir[fj] == 2) { fviol = max(0.0, pfy[fj] - f32(cy) - ftp_p.half_pitch); }
+                else { fviol = max(0.0, f32(cy) - pfy[fj] - ftp_p.half_pitch); }
+                if (fviol > 0.0) {
+                    e += sp_scale * ftp_p.fold_k * (1.0 - exp(-(fviol * fviol) / ftp_p.sigma2_spatial));
+                }
+            }
         }
         if (e < best_e) { best_e = e; best_f = vec2<i32>(cx, cy); }
     }
@@ -931,7 +1014,7 @@ struct IcmParams {
     level_w: i32, level_h: i32, n_tiles_x: i32, n_tiles_y: i32, tile: i32,
     weight_ssd: i32, use_ncc: i32, parity: i32, has_prior: i32, use_innovation: i32,
     dev_cap: i32, has_validity: i32,
-    pair_k: f32, sigma2: f32,
+    pair_k: f32, sigma2: f32, fold_k: f32,
 };
 @group(0) @binding(0) var<storage, read>       icm_ref:  array<f32>;
 @group(0) @binding(1) var<storage, read>       icm_comp: array<f32>;
@@ -1001,15 +1084,18 @@ fn icm_refine_tile(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let tpI = select(own, icm_tp[tile], icm_p.has_prior != 0);
 
     // neighbor flows/weights in fixed order L,R,U,D (absent = skip slots;
-    // invalid neighbors are absent too when validity is supplied)
+    // invalid neighbors are absent too when validity is supplied;
+    // nd records the direction of each collected neighbor for the fold
+    // barrier: 0=L, 1=R, 2=U, 3=D)
     var nf = array<vec2<i32>, 4>();
     var nt = array<i32, 4>(0, 0, 0, 0);
     var nw = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var nd = array<i32, 4>(0, 0, 0, 0);
     var nn = 0;
-    if (tx > 0 && (icm_p.has_validity == 0 || icm_valid[tile - 1] != 0u)) { nf[nn] = icm_grid[tile - 1]; nt[nn] = tile - 1; nw[nn] = icm_hw[ty * (nx - 1) + (tx - 1)]; nn++; }
-    if (tx + 1 < nx && (icm_p.has_validity == 0 || icm_valid[tile + 1] != 0u)) { nf[nn] = icm_grid[tile + 1]; nt[nn] = tile + 1; nw[nn] = icm_hw[ty * (nx - 1) + tx]; nn++; }
-    if (ty > 0 && (icm_p.has_validity == 0 || icm_valid[tile - nx] != 0u)) { nf[nn] = icm_grid[tile - nx]; nt[nn] = tile - nx; nw[nn] = icm_vw[(ty - 1) * nx + tx]; nn++; }
-    if (ty + 1 < icm_p.n_tiles_y && (icm_p.has_validity == 0 || icm_valid[tile + nx] != 0u)) { nf[nn] = icm_grid[tile + nx]; nt[nn] = tile + nx; nw[nn] = icm_vw[ty * nx + tx]; nn++; }
+    if (tx > 0 && (icm_p.has_validity == 0 || icm_valid[tile - 1] != 0u)) { nf[nn] = icm_grid[tile - 1]; nt[nn] = tile - 1; nw[nn] = icm_hw[ty * (nx - 1) + (tx - 1)]; nd[nn] = 0; nn++; }
+    if (tx + 1 < nx && (icm_p.has_validity == 0 || icm_valid[tile + 1] != 0u)) { nf[nn] = icm_grid[tile + 1]; nt[nn] = tile + 1; nw[nn] = icm_hw[ty * (nx - 1) + tx]; nd[nn] = 1; nn++; }
+    if (ty > 0 && (icm_p.has_validity == 0 || icm_valid[tile - nx] != 0u)) { nf[nn] = icm_grid[tile - nx]; nt[nn] = tile - nx; nw[nn] = icm_vw[(ty - 1) * nx + tx]; nd[nn] = 2; nn++; }
+    if (ty + 1 < icm_p.n_tiles_y && (icm_p.has_validity == 0 || icm_valid[tile + nx] != 0u)) { nf[nn] = icm_grid[tile + nx]; nt[nn] = tile + nx; nw[nn] = icm_vw[ty * nx + tx]; nd[nn] = 3; nn++; }
 
     // candidates: own, neighbors, temporal prior, neighbor median
     var cand = array<vec2<i32>, 8>();
@@ -1062,6 +1148,23 @@ fn icm_refine_tile(@builtin(global_invocation_id) gid3: vec3<u32>) {
                     dy -= f32(tpI.y - icm_tp[nt[j]].y);
                 }
                 e += scale * nw[j] * (1.0 - exp(-(dx * dx + dy * dy) / icm_p.sigma2));
+            }
+            // Fold barrier: warped positions must stay monotonic vs
+            // valid neighbors (directional ordering violations only,
+            // edge-weighted so folds across semantic edges are cheaper).
+            if (icm_p.fold_k > 0.0) {
+                let halfPitch = f32(icm_p.tile) * 0.5;
+                for (var j2 = 0; j2 < nn; j2++) {
+                    if (nw[j2] <= 0.0) { continue; }
+                    var viol = 0.0;
+                    if (nd[j2] == 0) { viol = max(0.0, f32(nf[j2].x - cand[c2].x) - halfPitch); }
+                    else if (nd[j2] == 1) { viol = max(0.0, f32(cand[c2].x - nf[j2].x) - halfPitch); }
+                    else if (nd[j2] == 2) { viol = max(0.0, f32(nf[j2].y - cand[c2].y) - halfPitch); }
+                    else { viol = max(0.0, f32(cand[c2].y - nf[j2].y) - halfPitch); }
+                    if (viol > 0.0) {
+                        e += scale * icm_p.fold_k * nw[j2] * (1.0 - exp(-(viol * viol) / icm_p.sigma2));
+                    }
+                }
             }
         }
         if (e < bestE) { bestE = e; bestF = cand[c2]; }

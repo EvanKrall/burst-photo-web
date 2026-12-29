@@ -9,7 +9,7 @@ import {
   levelPriorWeights, priorSigmaL0, temporalRefSigmaL0, predictTemporalPrior,
   resamplePriorLevel, buildTemporalPriorLevels, priorSlopeGradients,
   computeTileValidity, validComponentMedians, TILE_VALID_MIN_AREA_FRAC,
-  TEMPORAL_PRIOR_DEFAULTS, TEMPORAL_SMOOTH_SIGMA, TEMPORAL_SMOOTH_SWEEPS,
+  TEMPORAL_PRIOR_DEFAULTS, TEMPORAL_SMOOTH_SIGMA, TEMPORAL_SMOOTH_SWEEPS, TEMPORAL_SPATIAL_PRIOR_SHARE,
 } from '../src/burst/temporalPrior.js';
 import { gridGeomFrom } from '../src/segment_prior.js';
 
@@ -164,6 +164,8 @@ const constGrid = (dx, dy) => {
 {
   check('TEMPORAL_SMOOTH_SIGMA/SWEEPS defaults (edge-prior sigma, 4 sweeps)',
     TEMPORAL_SMOOTH_SIGMA === 1.25 && TEMPORAL_SMOOTH_SWEEPS === 4);
+  check('TEMPORAL_SPATIAL_PRIOR_SHARE is 0.5 (in-search spatial prior vs ICM split of each level smoothness share)',
+    TEMPORAL_SPATIAL_PRIOR_SHARE === 0.5);
   const shares = levelPriorWeights(1.0, 4);
   const s = [...shares].reduce((a, b) => a + b, 0);
   check('smoothness budget shares sum to the slider weight, decay coarse->fine',

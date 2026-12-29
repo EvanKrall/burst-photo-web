@@ -134,6 +134,33 @@ export const TEMPORAL_SMOOTH_SIGMA = 1.25;
 // a nonsense patch to be overrun from its boundary at coarse levels
 // (1 coarse tile ≈ several fine tiles of propagation per sweep).
 export const TEMPORAL_SMOOTH_SWEEPS = 4;
+// In-search spatial prior (find_best_tile_alignment_temporal, gated by
+// the same smoothness slider): candidates additionally pay a saturating
+// penalty for their innovation (candidate - prior) deviating from the
+// median neighbor innovation of the corrected parent field — valid
+// neighbors only, same-side only when an edge map gates (weight > 0.5).
+// Budget: this spends TEMPORAL_SPATIAL_PRIOR_SHARE of each level's
+// smoothness share DURING the pick; ICM keeps the remaining share
+// after the pick. Total smoothness spend per level is unchanged (one
+// budget, split in-search vs post-pick), both terms saturating.
+// temporalPriorOptions.spatialAdditive (default on, sweep winner)
+// spends the in-search share ON TOP of a full ICM share instead (total
+// 1+SHARE× per level), and spatialPrior:false disables the in-search
+// term entirely.
+export const TEMPORAL_SPATIAL_PRIOR_SHARE = 0.5;
+// Fold barrier (ICM, and the in-search spatial prior when enabled via
+// temporalPriorOptions.foldInSearch): candidates pay a saturating
+// penalty per neighbor-ordering violation — warped tile positions must
+// stay monotonic (tile i must not cross its left/right/up/down
+// neighbor's warped position; violation = how far past the neighbor it
+// lands, in level px, vs the tile pitch). Weighted by the same-side
+// edge weight (free fold across a semantic edge), valid neighbors only,
+// sigma = TEMPORAL_SMOOTH_SIGMA. Saturating, so true occlusions whose
+// relative motion exceeds a pitch can still fold, at a bounded cost.
+// Budget: multiplier on the ICM pairwise scale (TEMPORAL_FOLD_PENALTY_K
+// × pair_k × bestData per neighbor term); the in-search term rides the
+// spatial share's scale the same way. foldPenalty:false disables both.
+export const TEMPORAL_FOLD_PENALTY_K = 1.0;
 // Per-tile validity for the chain state and ICM: a tile is VALID iff, at
 // its chosen flow, its window center lands inside the (unpadded) comp
 // frame AND at least this fraction of the window's area overlaps the

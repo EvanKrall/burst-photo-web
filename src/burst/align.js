@@ -1265,7 +1265,7 @@ export async function computeRoundedRefinedGrids(gpu, frames, { align, tileSize,
         const medFx = medOf(0), medFy = medOf(1);
         for (let ty = 0; ty < nTilesY; ty++) for (let tx = 0; tx < nTilesX; tx++) {
           const db = Math.min(tx, ty, nTilesX - 1 - tx, nTilesY - 1 - ty);
-          const lim = db <= 5 ? 32 : 192;
+          const lim = 32 + 160 * Math.min(1, Math.max(0, (db - 2) / 8)); // ramp 32 -> 192 over rings 2..10
           const o = (ty * nTilesX + tx) * 2;
           flowFloat[o] = Math.min(medFx + lim, Math.max(medFx - lim, flowFloat[o]));
           flowFloat[o + 1] = Math.min(medFy + lim, Math.max(medFy - lim, flowFloat[o + 1]));

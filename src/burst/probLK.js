@@ -465,7 +465,7 @@ export function chainPriorMean(fNeighbor, velocity, nTilesX, nTilesY, pitch, vma
     // deviation, even ±1px/step, accumulates linearly over hops when
     // data cannot arbitrate); ring 2 gets DEV/4.
     const db = Math.min(tx, ty, nTilesX - 1 - tx, nTilesY - 1 - ty);
-    const dev = DEV * (db <= 1 ? 0 : db === 2 ? 0.25 : 1);
+    const dev = DEV * Math.min(1, Math.max(0, (db - 1) / 4)); // ramp 0 at ring 1 -> full at ring 5 (hard steps create slope discontinuities)
     // Optional per-hop decay of the velocity DEVIATION from median
     // (velDecay = rho^gap from the caller): motion extrapolated without
     // data support (border tiles whose costs tie out-of-frame) decays

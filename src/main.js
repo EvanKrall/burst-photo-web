@@ -2270,6 +2270,14 @@ async function runInspectionInner(refIdxOverride = null, carried = null, autoMer
       tileSize: Number(document.getElementById('tileSize').value),
       searchDistance: Number(document.getElementById('searchDistance').value),
       pyramidNcc: document.getElementById('pyramidNcc')?.checked ?? false,
+      // Seed the session's srOptions NOW (not at inspector creation):
+      // prewarmDisplayGrids below computes refined display grids from
+      // session.srOptions, and without this it ran with null options
+      // (temporalPrior defaults, smoothness 0), after which the
+      // inspector's setMergeContext(srOptionsFromUI()) invalidated and
+      // recomputed everything with the real options — a full second
+      // refined compute on every load/redesignate.
+      srOptions: srOptionsFromUI(),
       ...(edgeAligner ? {
         edgePriorProvider: async (idx) => {
           setProgress(stageProgress('inspect', 0.02), 'computing semantic edge map…');

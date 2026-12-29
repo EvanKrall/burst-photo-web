@@ -465,6 +465,10 @@ export async function performInspection(gpu, frames, options, onProgress) {
     alignmentSetup: { downscaleFactorArray, tileSizeArray, nLevels },
     searchDistance,
   });
+  // Seed refined-display options before any prewarm/cache use (see
+  // main.js): without this, prewarm computed with null srOptions and
+  // the inspector's later setMergeContext invalidated + recomputed.
+  if (options.srOptions) session.setSrOptions(options.srOptions);
 
   // Dense edge prior (e.g. the 'pyramid+edgePrior' aligner): resolve the
   // edge map for the SETTLED reference frame — via options.edgePriorProvider
@@ -1864,7 +1868,8 @@ export class InspectionSession {
     const changed = ['srSlopeRobustness', 'pyramidNcc']
       .some((k) => !!next[k] !== !!this.srOptions?.[k])
       || (next.srSlopeK ?? 0.1) !== (this.srOptions?.srSlopeK ?? 0.1)
-      || JSON.stringify(next.probLKOptions ?? null) !== JSON.stringify(this.srOptions?.probLKOptions ?? null);
+      || JSON.stringify(next.probLKOptions ?? null) !== JSON.stringify(this.srOptions?.probLKOptions ?? null)
+      || JSON.stringify(next.temporalPriorOptions ?? null) !== JSON.stringify(this.srOptions?.temporalPriorOptions ?? null);
     this.srOptions = next;
     if (changed) {
       this._invalidateDisplayGrids();
